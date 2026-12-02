@@ -85,11 +85,15 @@ RECOVERIES = {
     "live watchlist refreshed from supabase":
         "supabase refresh failed; keeping current watchlist",
 }
-# pe-service reads service_config every 30 s and keeps its last settings after a failed read
-# (crates/service/src/config_poller.rs), so only repeated failures are a problem.
+# pe-service rereads service_config (crates/service/src/config_poller.rs) and its live accounts
+# (crates/service/src/live_accounts.rs, main.rs) from Supabase every 30 s and retries a failed read on the next
+# tick, so only repeated failures are a problem (docs/_GLOSSARY.md watchdog_config_reads).
 CONFIG_READ_FAILURES = frozenset({
     "service_config poll failed; keeping last-known-good config",
     "service_config poll timed out; keeping last-known-good config",
+    "live accounts boot fetch failed; starting with none armed",
+    "live accounts control poll failed; last-good rows are display only",
+    "live credential metadata unavailable",
 })
 CONFIG_READ_WINDOW = dt.timedelta(minutes=5)
 CONFIG_READ_PROBLEM = 3
@@ -380,16 +384,16 @@ def evaluate(state, observation, now):
     See observe's observation schema. now is an aware UTC datetime. Failed reads
     break unit poll streaks; a failed cursor seek requests a cursor reset. Recovery
     events resolve matching recent message keys (including every kind variant).
-    Failed settings reads count by journal time, so a backlog of old ones stays silent; refused
+    Failed settings and live-account reads count once per journal record by journal time, so a backlog of old
+    ones stays silent; refused
     Polymarket requests are compared with each other by it, so a backlog of them is reported.
     A not-ready episode whose every answer lists only FEED_ISSUES stays silent until it lasts
     FEED_QUIET_WINDOW; any other not-ready answer in it keeps the two-answer rule. not_ready is
     the counter the previous version also keeps; not_ready_since/not_ready_other describe the episode.
     """
     s = copy.deepcopy(state)
-    for key in ("open", "cursors", "events", "host_failures", "unit_polls", "probe"):
+    for key in ("open", "cursors", "events", "host_failures", "unit_polls", "probe", "config_read_cursors"):
         s.setdefault(key, {})
-    s.setdefault("config_read_failures", [])
     venue = s.setdefault("venue", {"refusals": {}, "quiet": 0})  # cursor -> journal time
     s["events"] = {key: last for key, last in s["events"].items()
                    if now - dt.datetime.fromisoformat(last) <= EVENT_WINDOW}
@@ -445,7 +449,7 @@ def evaluate(state, observation, now):
         if records:
             s["cursors"][host] = records[-1]["__CURSOR"]
         failed_units = set()
-        config_read_raw = None
+        config_read_raws = {}  # cursor -> raw line, for this run's counted records
         refused = False
         for record in records:
             unit = record_unit(host, record)
@@ -498,9 +502,9 @@ def evaluate(state, observation, now):
                                      f" ({VENUE_REFUSALS} refusals logged from {ct(times[0])} to {ct(times[-1])}); the"
                                      " service retries by itself, but a copy could be late or skipped")
                     continue
-                if message in CONFIG_READ_FAILURES:
-                    s["config_read_failures"].append(record_time(record).isoformat())
-                    config_read_raw = raw
+                if message in CONFIG_READ_FAILURES:  # keyed by cursor: a reread after a cursor reset counts once
+                    s["config_read_cursors"][record["__CURSOR"]] = record_time(record).isoformat()
+                    config_read_raws[record["__CURSOR"]] = raw
                     continue
                 failure = RECOVERIES.get(message)
                 if failure:
@@ -534,17 +538,27 @@ def evaluate(state, observation, now):
                 elif NGINX_ERROR.search(raw):
                     event(host, unit, parts, "site error (nginx error log)")
         if host == "vps":
-            reads = [t for t in s["config_read_failures"]
-                     if now - dt.datetime.fromisoformat(t) <= CONFIG_READ_WINDOW]
-            s["config_read_failures"] = reads
-            if len(reads) >= CONFIG_READ_PROBLEM and "config_reads" not in s["open"]:
-                open_problem("config_reads", "copy service cannot read its settings from Supabase since "
-                             f"{ct(dt.datetime.fromisoformat(reads[0]))} ({len(reads)} failed reads in 5 min;"
-                             " it keeps its last settings)")
-                if config_read_raw:
-                    evidence.append(f"  vps pe-service.service: {one_line(config_read_raw)}")
-            elif not reads:
-                close_problem("config_reads", "copy service reads its settings again")
+            # Kept for two windows: a burst's first record is at most one window before its last, which counts while
+            # at most one window old (records can also be newer than now, which is taken before the read).
+            s["config_read_cursors"] = {cursor: t for cursor, t in s["config_read_cursors"].items()
+                                        if now - dt.datetime.fromisoformat(t) <= 2 * CONFIG_READ_WINDOW}
+            reads = sorted(((dt.datetime.fromisoformat(t), cursor) for cursor, t in s["config_read_cursors"].items()),
+                           key=lambda read: read[0])  # cursors do not sort
+            burst = max(([read for read in reads if end - CONFIG_READ_WINDOW <= read[0] <= end]
+                         for end, _ in reads if now - end <= CONFIG_READ_WINDOW), key=len, default=[])
+            minutes = int(CONFIG_READ_WINDOW.total_seconds() // 60)
+            if len(burst) >= CONFIG_READ_PROBLEM and "config_reads" not in s["open"]:
+                open_problem("config_reads", f"copy service logged {len(burst)} failed Supabase reads of its settings"
+                             f" or live accounts within {minutes} min, starting at {ct(burst[0][0])}")
+                members = {cursor for _, cursor in burst}
+                quoted = next((raw for cursor, raw in reversed(config_read_raws.items()) if cursor in members), None)
+                if quoted:  # the burst's record this run read last
+                    evidence.append(f"  vps pe-service.service: {one_line(quoted)}")
+            # As for refusals: a full read may have stopped before newer failures, and a stopped service logs none.
+            elif (not any(now - t <= CONFIG_READ_WINDOW for t, _ in reads) and len(records) < JOURNAL_LIMIT
+                  and result["units"]["pe-service.service"] == "active"):
+                close_problem("config_reads", f"the copy service logged no more of these Supabase read failures for"
+                              f" {minutes} min")
             if refused:
                 venue["quiet"] = 0
             # A full read may have stopped before newer refusals, and a stopped service logs none.
@@ -642,6 +656,7 @@ def main():
         state.pop("not_ready_other", None)
         state.pop("probe", None)
         state.pop("venue", None)
+        state.pop("config_read_failures", None)  # the list an earlier version counted settings reads in
         for key in ("venue", *("slow:" + label for label in PROBES)):
             state.get("open", {}).pop(key, None)
     now = dt.datetime.now(dt.timezone.utc)

@@ -1187,10 +1187,12 @@ Telegram (empty output is silent).
 - It messages only for a problem, when that problem clears, for a single event, or for a requested test line: no daily
   or routine status (owner, 2026-11-18). A planned `flag_stop` is silent; if the loop stays stopped, the no-new-batch
   alert (11 hours after the last batch) still fires.
-- pe-service rereads `service_config` every 30 s and keeps its last settings after a failed read, so a single failed
-  read is silent; three within 5 minutes are a problem, which clears after 5 minutes without one. A
-  `best-effort owner degraded` warning within 2 minutes after `shutdown signal received` is part of a coordinated stop
-  and is silent too.
+- pe-service rereads its settings and its live accounts from Supabase every 30 s, so a single failed read is silent:
+  after a failed settings read it keeps its last settings, failed accounts or credential-metadata reads block staging
+  new live dispatch seeds, and a failed accounts control read also pauses pending targets.
+  [`watchdog_config_reads`](_GLOSSARY.md#watchdog_config_reads) says when failed reads are a problem and when that ends.
+  A `best-effort owner degraded` warning within 2 minutes after `shutdown signal received` is part of a coordinated
+  stop and is silent too.
 - pe-service answers `/health/ready` with 503 while fewer than two of its live trade-feed connections are receiving
   trades. That also happens whenever Polymarket pauses trading, for example during its announced trading-engine
   restarts, and copying continues through the 30-second polling backup meanwhile. So a not-ready episode whose answers
