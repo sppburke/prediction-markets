@@ -384,9 +384,9 @@ def evaluate(state, observation, now):
     See observe's observation schema. now is an aware UTC datetime. Failed reads
     break unit poll streaks; a failed cursor seek requests a cursor reset. Recovery
     events resolve matching recent message keys (including every kind variant).
-    Failed settings and live-account reads count once per journal record by journal time, so a backlog of old
-    ones stays silent; refused
-    Polymarket requests are compared with each other by it, so a backlog of them is reported.
+    Failed settings and live-account reads count once per journal record by journal time, so a backlog
+    of old ones stays silent; refused Polymarket requests are compared with each other by it, so a
+    backlog of them is reported.
     A not-ready episode whose every answer lists only FEED_ISSUES stays silent until it lasts
     FEED_QUIET_WINDOW; any other not-ready answer in it keeps the two-answer rule. not_ready is
     the counter the previous version also keeps; not_ready_since/not_ready_other describe the episode.
@@ -449,7 +449,7 @@ def evaluate(state, observation, now):
         if records:
             s["cursors"][host] = records[-1]["__CURSOR"]
         failed_units = set()
-        config_read_raws = {}  # cursor -> raw line, for this run's counted records
+        config_read_raws = []  # (cursor, raw line) of this run's counted records, in read order
         refused = False
         for record in records:
             unit = record_unit(host, record)
@@ -504,7 +504,7 @@ def evaluate(state, observation, now):
                     continue
                 if message in CONFIG_READ_FAILURES:  # keyed by cursor: a reread after a cursor reset counts once
                     s["config_read_cursors"][record["__CURSOR"]] = record_time(record).isoformat()
-                    config_read_raws[record["__CURSOR"]] = raw
+                    config_read_raws.append((record["__CURSOR"], raw))
                     continue
                 failure = RECOVERIES.get(message)
                 if failure:
@@ -551,7 +551,7 @@ def evaluate(state, observation, now):
                 open_problem("config_reads", f"copy service logged {len(burst)} failed Supabase reads of its settings"
                              f" or live accounts within {minutes} min, starting at {ct(burst[0][0])}")
                 members = {cursor for _, cursor in burst}
-                quoted = next((raw for cursor, raw in reversed(config_read_raws.items()) if cursor in members), None)
+                quoted = next((raw for cursor, raw in reversed(config_read_raws) if cursor in members), None)
                 if quoted:  # the burst's record this run read last
                     evidence.append(f"  vps pe-service.service: {one_line(quoted)}")
             # As for refusals: a full read may have stopped before newer failures, and a stopped service logs none.

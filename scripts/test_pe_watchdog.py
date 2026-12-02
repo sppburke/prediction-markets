@@ -1073,6 +1073,10 @@ class Events(unittest.TestCase):
         self.assertEqual(alerts(m), [READS_PROBLEM])
         self.assertEqual(len(m), 2)
         self.assertIn(READS[2], m[1])
+        # A record repeated in one read counts once and is quoted as read last.
+        _, m = w.evaluate(QUIET, obs(vps_records=four[:3] + four[:1]), T0 + dt.timedelta(seconds=340))
+        self.assertEqual((alerts(m), len(m)), ([READS_PROBLEM], 2))
+        self.assertIn(READS[0], m[1])
         # One timestamp, three cursors over two reads: the record this run read is quoted.
         when = T0 + dt.timedelta(seconds=10)
         s, m = self.step(observation=obs(vps_records=[config_read(when, READS[0], "s=a;i=f"),
@@ -1107,11 +1111,11 @@ class Events(unittest.TestCase):
         self.assertEqual(m, [READS_RESOLVED + " (lasted 0 h 6 min)"])
         self.assertNotIn("config_reads", s["open"])
 
-    def test_a_backlog_of_old_failed_settings_reads_is_silent(self):
-        old = [config_read(T0 - dt.timedelta(minutes=n)) for n in (30, 20, 10, 6)]
+    def test_a_backlog_of_old_failed_reads_is_silent(self):
+        # Three within 5 minutes, but the newest is 6 minutes old; the 11-minute one is past the two-window retention.
+        old = [config_read(T0 - dt.timedelta(minutes=n)) for n in (11, 10, 8, 6)]
         s, m = self.step(observation=obs(vps_records=old))
-        self.assertEqual(m, [])
-        self.assertNotIn("config_reads", s["open"])
+        self.assertEqual((m, len(s["config_read_cursors"])), ([], 3))
 
     def test_unreadable_vps_keeps_the_settings_problem_open(self):
         reads = [config_read(T0 + dt.timedelta(seconds=n)) for n in (0, 30, 60)]
