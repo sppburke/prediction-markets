@@ -65,8 +65,18 @@ def at(r, when):
     return {**r, "__REALTIME_TIMESTAMP": str(int(when.timestamp() * 1_000_000))}
 
 
-def config_read(when, message="service_config poll failed; keeping last-known-good config"):
-    return at(service(message, error=CONFIG_ERROR), when)
+READS = ("service_config poll failed; keeping last-known-good config",
+         "service_config poll timed out; keeping last-known-good config",
+         "live accounts boot fetch failed; starting with none armed",
+         "live accounts control poll failed; last-good rows are display only",
+         "live credential metadata unavailable")
+READS_PROBLEM = ("PROBLEM: copy service logged 3 failed Supabase reads of its settings or live accounts within 5 min,"
+                 " starting at 2:00 PM Nov 17")
+READS_RESOLVED = "RESOLVED: the copy service logged no more of these Supabase read failures for 5 min"
+
+
+def config_read(when, message=READS[0], cursor=None):
+    return {**at(service(message, error=CONFIG_ERROR), when), "__CURSOR": cursor or f"{message}@{when.isoformat()}"}
 
 
 def skipped(reason, level="INFO", cursor="c1"):
@@ -1022,28 +1032,75 @@ class Events(unittest.TestCase):
         self.assertEqual(len(s["events"]), 8)
         self.assertTrue(all("\n" not in line for line in m))
 
-    def test_isolated_failed_settings_reads_are_silent(self):
-        # The 14 days before 2026-11-19 held five failed reads, each alone (45 min to 11 days apart).
-        timed_out = "service_config poll timed out; keeping last-known-good config"
+    def test_isolated_failed_supabase_reads_are_silent(self):
+        # Each alone: five failed settings reads in the 14 days before 2026-11-19 (45 min to 11 days apart), one
+        # failed credential read in the 13 days to 2026-12-02.
         s = QUIET
-        for minutes, extra in ((0, ()), (45, (timed_out,)), (24 * 60, ())):
-            now = T0 + dt.timedelta(minutes=minutes)
-            s, m = w.evaluate(s, obs(vps_records=[config_read(now - dt.timedelta(seconds=20), *extra)],
+        for n, message in enumerate(READS):
+            now = T0 + dt.timedelta(minutes=45 * n)
+            s, m = w.evaluate(s, obs(vps_records=[config_read(now - dt.timedelta(seconds=20), message)],
                                      created=now - dt.timedelta(hours=1)), now)
             self.assertEqual(m, [])
-        _, m = self.step(observation=obs(vps_records=[config_read(T0), config_read(T0 + dt.timedelta(seconds=30))]),
-                         minutes=1)
+        two = [config_read(T0), config_read(T0 + dt.timedelta(seconds=30))]
+        s, m = self.step(observation=obs(vps_records=two), minutes=1)
+        self.assertEqual(m, [])
+        s, m = self.step(s, obs(vps_records=two), 2)  # the same records again, as after a cursor reset
+        self.assertEqual((m, len(s["config_read_cursors"])), ([], 2))
+        _, m = self.step({"config_read_failures": [T0.isoformat()] * 2},  # an earlier version's list is not read
+                         obs(vps_records=[config_read(T0 + dt.timedelta(seconds=10))]), 1)
         self.assertEqual(m, [])
 
-    def test_three_failed_settings_reads_in_five_minutes_report_until_five_quiet_minutes(self):
+    def test_three_records_count_by_cursor_within_five_minutes_ending_at_a_recent_one(self):
+        same = [config_read(T0 + dt.timedelta(seconds=10), cursor=f"c{n}") for n in range(3)]
+        _, m = self.step(observation=obs(vps_records=same), minutes=1)  # one journal timestamp, three records
+        self.assertEqual(alerts(m), [READS_PROBLEM])
+        # Records can be newer than the run's clock: +0 s, +290 s and +310 s span more than 5 minutes.
+        spread = [config_read(T0 + dt.timedelta(seconds=n)) for n in (0, 290, 310)]
+        s, m = self.step(observation=obs(vps_records=spread), minutes=5)
+        self.assertEqual(m, [])
+        _, m = self.step(s, obs(), 6)
+        self.assertEqual(m, [])
+        # +0 s, +150 s and +300 s span exactly 5 minutes; the run that reads the last one comes a little later.
+        burst = [config_read(T0 + dt.timedelta(seconds=n)) for n in (0, 150, 300)]
+        s, m = w.evaluate(QUIET, obs(vps_records=burst[:2]), T0 + dt.timedelta(seconds=200))
+        self.assertEqual(m, [])
+        _, m = w.evaluate(s, obs(vps_records=burst[2:]), T0 + dt.timedelta(seconds=361))
+        self.assertEqual(alerts(m), [READS_PROBLEM])
+        # A later failure in the same read does not hide the burst +0 s, +10 s, +300 s, which is the one quoted.
+        four = [config_read(T0 + dt.timedelta(seconds=n), message) for n, message in
+                ((0, READS[0]), (10, READS[1]), (300, READS[2]), (330, READS[4]))]
+        _, m = w.evaluate(QUIET, obs(vps_records=four), T0 + dt.timedelta(seconds=340))
+        self.assertEqual(alerts(m), [READS_PROBLEM])
+        self.assertEqual(len(m), 2)
+        self.assertIn(READS[2], m[1])
+        # A record repeated in one read counts once and is quoted as read last.
+        _, m = w.evaluate(QUIET, obs(vps_records=four[:3] + four[:1]), T0 + dt.timedelta(seconds=340))
+        self.assertEqual((alerts(m), len(m)), ([READS_PROBLEM], 2))
+        self.assertIn(READS[0], m[1])
+        # One timestamp, three cursors over two reads: the record this run read is quoted.
+        when = T0 + dt.timedelta(seconds=10)
+        s, m = self.step(observation=obs(vps_records=[config_read(when, READS[0], "s=a;i=f"),
+                                                      config_read(when, READS[1], "s=a;i=e")]), minutes=1)
+        self.assertEqual(m, [])
+        _, m = self.step(s, obs(vps_records=[config_read(when, READS[4], "s=a;i=10")]), 2)
+        self.assertEqual((alerts(m), len(m)), ([READS_PROBLEM], 2))
+        self.assertIn(READS[4], m[1])
+        # After a cursor reset the run rereads earlier records: the quote follows this run's read order.
+        s, _ = self.step(observation=obs(vps_records=[config_read(when, READS[4], "s=a;i=10")]), minutes=1)
+        reread = [config_read(when, READS[0], "s=a;i=e"), config_read(when, READS[1], "s=a;i=f"),
+                  config_read(when, READS[4], "s=a;i=10")]
+        _, m = self.step(s, obs(vps_records=reread), 2)
+        self.assertEqual((alerts(m), len(m)), ([READS_PROBLEM], 2))
+        self.assertIn(READS[4], m[1])
+
+    def test_three_failed_supabase_reads_in_five_minutes_report_until_five_quiet_minutes(self):
         def sec(n):
             return T0 + dt.timedelta(seconds=n)
 
-        s, m = self.step(observation=obs(vps_records=[config_read(sec(0)), config_read(sec(30))]), minutes=1)
+        s, m = self.step(observation=obs(vps_records=[config_read(sec(0)), config_read(sec(30), READS[4])]), minutes=1)
         self.assertEqual(m, [])
-        s, m = self.step(s, obs(vps_records=[config_read(sec(60))]), 2)
-        self.assertEqual(alerts(m), ["PROBLEM: copy service cannot read its settings from Supabase since "
-                                     "2:00 PM Nov 17 (3 failed reads in 5 min; it keeps its last settings)"])
+        s, m = self.step(s, obs(vps_records=[config_read(sec(60), READS[3])]), 2)
+        self.assertEqual(alerts(m), [READS_PROBLEM])
         self.assertEqual(len(m), 2)
         self.assertIn(CONFIG_ERROR, m[1])
         s, m = self.step(s, obs(vps_records=[config_read(sec(90)), config_read(sec(120))]), 3)
@@ -1051,24 +1108,54 @@ class Events(unittest.TestCase):
         s, m = self.step(s, obs(), 7)  # the 2:02:00 failure is still inside the window
         self.assertEqual(m, [])
         s, m = self.step(s, obs(), 8)
-        self.assertEqual(m, ["RESOLVED: copy service reads its settings again (lasted 0 h 6 min)"])
-        self.assertEqual(s["config_read_failures"], [])
+        self.assertEqual(m, [READS_RESOLVED + " (lasted 0 h 6 min)"])
+        self.assertNotIn("config_reads", s["open"])
 
-    def test_a_backlog_of_old_failed_settings_reads_is_silent(self):
-        old = [config_read(T0 - dt.timedelta(minutes=n)) for n in (30, 20, 10, 6)]
+    def test_a_backlog_of_old_failed_reads_is_silent(self):
+        # Three within 5 minutes, but the newest is 6 minutes old; the 11-minute one is past the two-window retention.
+        old = [config_read(T0 - dt.timedelta(minutes=n)) for n in (11, 10, 8, 6)]
         s, m = self.step(observation=obs(vps_records=old))
-        self.assertEqual(m, [])
-        self.assertEqual(s["config_read_failures"], [])
+        self.assertEqual((m, len(s["config_read_cursors"])), ([], 3))
 
     def test_unreadable_vps_keeps_the_settings_problem_open(self):
         reads = [config_read(T0 + dt.timedelta(seconds=n)) for n in (0, 30, 60)]
         s, m = self.step(observation=obs(vps_records=reads), minutes=1)
-        self.assertTrue(alerts(m)[0].startswith("PROBLEM: copy service cannot read its settings"))
+        self.assertEqual(alerts(m), [READS_PROBLEM])
         for minutes in range(2, 12):
             s, m = self.step(s, obs(errors={"vps": "timeout"}), minutes)
-            self.assertFalse(any("settings again" in x for x in m))
+            self.assertFalse(any(x.startswith(READS_RESOLVED) for x in m))
         s, m = self.step(s, obs(), 12)
-        self.assertIn("RESOLVED: copy service reads its settings again (lasted 0 h 11 min)", m)
+        self.assertIn(READS_RESOLVED + " (lasted 0 h 11 min)", m)
+
+    def test_failed_reads_resolve_only_on_a_complete_read_with_the_service_active(self):
+        reads = [config_read(T0 + dt.timedelta(seconds=n)) for n in (0, 30, 60)]
+        s, m = self.step(observation=obs(vps_records=reads), minutes=1)
+        self.assertEqual(alerts(m), [READS_PROBLEM])
+        for minutes in range(2, 9):
+            s, m = self.step(s, obs(vps_states={SERVICE: "inactive"}), minutes)
+            self.assertFalse(any(x.startswith(READS_RESOLVED) for x in m))
+        with patch.object(w, "JOURNAL_LIMIT", 1):
+            s, m = self.step(s, obs(vps_records=[service("unrelated", "INFO")]), 9)
+        self.assertFalse(any(x.startswith(READS_RESOLVED) for x in m))
+        s, m = self.step(s, obs(), 10)
+        self.assertIn(READS_RESOLVED + " (lasted 0 h 9 min)", m)
+
+    def test_counted_read_texts_match_the_copy_service_and_stale_snapshots_still_report(self):
+        source = "".join(path.read_text() for path in
+                         (Path(__file__).resolve().parents[1] / "crates/service/src").glob("*.rs"))
+        self.assertEqual(w.CONFIG_READ_FAILURES, set(READS))
+        for text in READS:
+            with self.subTest(text=text):
+                self.assertEqual(source.count(f'"{text}"'), 1)
+        # Kept on purpose: staleness can have other causes than a counted read (docs/_GLOSSARY.md watchdog_config_reads),
+        # so after one counted control failure either stale warning, or both, still messages.
+        stale = ("live accounts snapshot is stale; dispatch staging paused (no new live aggregates)",
+                 "live accounts snapshot is stale; pending target paused")
+        records = [config_read(T0 - dt.timedelta(seconds=30), READS[3])] + [service(text) for text in stale]
+        _, m = self.step(observation=obs(vps_records=records))
+        self.assertEqual(alerts(m), [f"EVENT: copy service warning/error at 2:00 PM Nov 17: {text}" for text in stale])
+        for text in stale:
+            self.assertEqual(source.count(f'"{text}"'), 1)
 
     def test_degraded_best_effort_owner_is_silent_only_during_a_coordinated_stop(self):
         degraded = "best-effort owner degraded"
@@ -1523,6 +1610,13 @@ class Main(unittest.TestCase):
         self.assertEqual(self.run_main(), "")  # one bad sample, none from before
         self.assertEqual(set(json.loads(self.state.read_text())["open"]), {"loop_failing"})
         self.assertIn("clob.polymarket.com", self.run_main())  # the second opens it again
+
+    def test_reset_flag_drops_an_earlier_settings_read_list(self):
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps({"config_read_failures": [T0.isoformat()] * 2}))
+        self.reset.touch()
+        self.assertEqual(self.run_main(), "")
+        self.assertNotIn("config_read_failures", json.loads(self.state.read_text()))
 
     def test_reset_flag_drops_earlier_refusals_and_their_problem_only(self):
         old = {"since": T0.isoformat(), "text": "from before the install"}
