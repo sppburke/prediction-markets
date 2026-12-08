@@ -595,22 +595,35 @@ venue, financial, risk, redemption, and idempotency checks remain separate order
 order check does not demote the requested mode. A pending, ambiguous, or failed redemption closes
 new-BUY admission for that account until custody reconciliation.
 
+### Live settlement and custody
+
 Venue settlement is payoff authority (Decision 11). Ordinary live admission composes an automated
 `VenueSettlementRecord` from resolver evidence with fresh market evidence: condition, outcome, and
-token identity must agree. The compact CLOB response is the sole runtime fee authority; Gamma fee
-fields never enter economics. Missing, stale, ambiguous, or disagreeing evidence fails closed, except
-the [`0.01`/`0.001` tick refinement](_GLOSSARY.md#market-admission-tick).
+trading ID must agree. The compact CLOB response supplies the runtime fee schedule. See the
+[admission tick rule](_GLOSSARY.md#market-admission-tick) and
+[live BUY routes](_GLOSSARY.md#polymarket-live-buy-routes).
 
-Resolved positions redeem automatically (Decision 12), including losing positions: zero-payout
-resolutions remain receivables until custody. NegRisk evidence selects the V2 collateral adapter.
-Only deposit-wallet custody submits through the Relayer; NULL `accounts.custody_wallet_kind`
-means deposit wallet, and any other kind closes redemption as unsupported. `drive_redemptions`
-finishes one unresolved family per account before starting another and applies no dust floor.
-A submission without a transaction id retries after its journaled request deadline; a
-relayer-reported failure retries at the next pass. A known transaction keeps reconciling until
-the relayer reports confirmed or failed. BUY admission reopens after custody reconciliation.
-Retry and reconciliation cadences are canonical in
-[`_GLOSSARY.md`](_GLOSSARY.md#ordinary-multi-account-live-execution-pe-service-issue-508).
+CLOB `/markets/{condition}` resolves the held condition once its orders clear, its ordered IDs
+match, and `BinaryPayoutVector` accepts a winner or an even split. Credit floors per outcome.
+Every resolved holding, including a losing position, remains a receivable until custody
+reconciliation (Decision 12).
+
+Verified prepared orders and finalized fills identify the held route and amounts. Deposit Wallet
+custody submits through the Relayer. CTF holdings use the appropriate collateral adapter and its
+existing retry policy. Protocol V2 holdings redeem through a Router batch, with a
+`redeem(bytes31,uint256,uint256)` call in outcome order for every positive holding, including
+losing shares. A journal reservation precedes the send. Confirmation requires the
+Relayer-reported transaction's canonical finalized Polygon receipt, with a distinct Router event
+matching the wallet, position ID, and amount for each call. The receipt block timestamp must fall
+within the reservation and signed deadline.
+
+After confirmation, the service reconciles inventory and pUSD before clearing the receivable and
+reopening BUY admission. An unresolved Router attempt keeps BUY admission closed, including after
+restart. The [glossary](_GLOSSARY.md#dispatch-custody-and-reconciliation) defines the retry and
+evidence-stamp rules. [#808](https://github.com/sppburke/prediction-markets/issues/808) owns recovery
+of unresolved Router attempts.
+
+### Dispatch staging and recovery
 
 The dispatch aggregate is durably staged at shared signal admission, before the paper outcome can
 be durable, with frozen ordered account targets and credential bindings. The seed moves

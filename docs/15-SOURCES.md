@@ -417,7 +417,7 @@ earliest time's rows as that earliest listing and still refuses any other mixed-
 | https://docs.polymarket.com/llms.txt | — | — |
 | https://docs.polymarket.com/market-data/market-details | 2026-11-13 | 2027-01-12 |
 | https://docs.polymarket.com/market-data/prices-order-books | 2026-10-03 | 2026-12-02 |
-| https://docs.polymarket.com/trading/place-orders | 2026-11-13 | 2027-01-12 |
+| https://docs.polymarket.com/trading/place-orders | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/resources/error-codes | 2026-11-13 | 2027-01-12 |
 | https://docs.polymarket.com/api-reference/rate-limits | 2026-09-17 | 2026-11-16 |
 | https://docs.polymarket.com/market-data/websocket/overview | 2026-05-02 | 2026-07-01 |
@@ -428,12 +428,12 @@ earliest time's rows as that earliest listing and still refuses any other mixed-
 | https://docs.polymarket.com/v2-migration | 2026-10-26 | 2026-12-25 |
 | https://docs.polymarket.com/trading/overview | 2026-07-17 | 2026-09-15 |
 | https://docs.polymarket.com/trading/orders/create | 2026-08-11 | 2026-10-10 |
-| https://docs.polymarket.com/trading/fees | 2026-09-15 | 2026-11-14 |
+| https://docs.polymarket.com/trading/fees | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/builders/fees | 2026-09-05 | 2026-11-04 |
 | https://docs.polymarket.com/trading/deposit-wallets | 2026-07-17 | 2026-09-15 |
 | https://docs.polymarket.com/trading/wallets-auth | 2026-10-27 | 2026-12-26 |
-| https://docs.polymarket.com/resources/onchain-position-data | 2026-10-27 | 2026-12-26 |
-| https://docs.polymarket.com/trading/positions/manage | 2026-08-11 | 2026-10-10 |
+| https://docs.polymarket.com/resources/onchain-position-data | 2026-12-07 | 2027-02-05 |
+| https://docs.polymarket.com/trading/positions/manage | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/trading/clients/l2 | 2026-07-17 | 2026-09-15 |
 | https://docs.polymarket.com/concepts/order-lifecycle | — | — |
 | https://docs.polymarket.com/api-reference/authentication | 2026-07-17 | 2026-09-15 |
@@ -443,7 +443,10 @@ earliest time's rows as that earliest listing and still refuses any other mixed-
 | https://docs.polymarket.com/trading/bridge/deposit | 2026-05-02 | 2026-07-01 |
 | https://docs.polymarket.com/trading/bridge/supported-assets | — | — |
 | https://docs.polymarket.com/trading/bridge/status | — | — |
-| https://docs.polymarket.com/resources/contracts | 2026-08-11 | 2026-10-10 |
+| https://docs.polymarket.com/resources/contracts | 2026-12-07 | 2027-02-05 |
+| https://docs.polymarket.com/migrate/polymarket-v2/overview | 2026-12-07 | 2027-02-05 |
+| https://docs.polymarket.com/migrate/polymarket-v2/api-integrations | 2026-12-07 | 2027-02-05 |
+| https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/api-reference/relayer/submit-a-transaction | 2026-10-26 | 2026-12-25 |
 | https://docs.polymarket.com/api-reference/relayer/get-relayer-address-and-nonce | 2026-10-26 | 2026-12-25 |
 | https://docs.polymarket.com/api-reference/relayer/get-a-transaction-by-id | 2026-10-26 | 2026-12-25 |
@@ -605,6 +608,16 @@ Treat as research inspiration; not a production decision input unless an authori
 
 ## Last research pass
 
+- 2026-12-07 CT (#910): re-read the Protocol V2 migration, position, contract, order, and fee
+  references above. The sampled Gamma and CLOB market and book responses agreed on V2 identity.
+  The closed sample preserved the IDs and its winner flags agreed with a pinned payout read.
+  Pinned Polygon evidence confirmed the ExchangeV3 signing domain and typed order hash, the
+  shared fill event layout, and the Router redemption event. The
+  [fixture manifest](../crates/venue-polymarket/tests/fixtures/protocol_v2/captures.json) maps the
+  public response files to their UTC capture times and digests. See the
+  [live BUY routes](_GLOSSARY.md#polymarket-live-buy-routes) and
+  [D3 pre-arm checks](35-PE-SERVICE-DEPLOY-RUNBOOK.md#d3_v2_prearm).
+
 - 2026-11-12 (Gamma page size, #877): Gamma now refuses `/events` and `/events/keyset` pages whose `limit`
   is above 50 unless the request sends `Accept-Encoding: gzip`: `HTTP 406 {"error":"gzip_required","hint":"send the
   header Accept-Encoding: gzip. /events and /events/keyset pages with limit above 50 are served compressed only."}`.
@@ -671,13 +684,10 @@ Treat as research inspiration; not a production decision input unless an authori
   - Relayer: `GET /v1/account/transactions/params?address=<signer>&type=WALLET` answered 200 with
     no key and with a dummy key, naming a different address each time. Only an answer naming the
     signer passes pe-service's nonce check (`crates/venue-polymarket/src/redemption.rs`).
-  - Position systems: Gamma `version` `"v1"` markets use Conditional Tokens and the CTF exchanges
-    (EIP-712 domain version `"2"`); `"v2"` markets (Polymarket Protocol V2) use PositionManager
-    `0x006F54F7f9A22e0000CC2AB60031000000ae9fEF` and the Polymarket V2 Exchange
-    `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa` (domain version `"3"`). The vendored SDK signs
-    only for the CTF exchanges, and the compact-market parser does not read the `v` field. Gamma
-    lists active `"v2"` markets (for example sports and weather markets created on 2026-10-25); all
-    138 markets paper copied in the 7 days to 2026-10-27 were `"v1"`.
+  - Position systems: Gamma listed active Protocol V2 markets, including sports and weather
+    markets created on 2026-10-25. All 138 markets paper copied in the 7 days to 2026-10-27
+    were `"v1"`. For the shipped routing contract, see
+    [live BUY routes](_GLOSSARY.md#polymarket-live-buy-routes).
 
 - 2026-10-15 (copy-scope gate F, #779 follow-up): the official Gamma OpenAPI
   (`/api-spec/gamma-openapi.yaml`) documents `Market.events` → `Event.series` →
@@ -777,9 +787,7 @@ Treat as research inspiration; not a production decision input unless an authori
   `/relay-payload` plus `/transaction?id=`. Auth is `RELAYER_API_KEY` plus
   `RELAYER_API_KEY_ADDRESS`, or a Builder key/secret/passphrase emitting `POLY_BUILDER_*` headers
   whose signature is padded URL-safe-Base64 HMAC-SHA256 over `timestamp + method + path + body`.
-  Official order docs select the standard or
-  NegRisk V2 exchange from token market context; the shipped vendored SDK re-reads `neg_risk` for
-  the token at sign time (`third_party/polymarket_client_sdk_v2/src/clob/client.rs:1832`).
+  The CTF route selects the standard or NegRisk exchange from the admitted market context.
 
 - 2026-07-28: Re-verified the official Gamma `GET /events` reference for issue #506. It continues
   to expose offset/limit pagination and embedded `markets[]` rows carrying `conditionId` and

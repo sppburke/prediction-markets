@@ -46,15 +46,30 @@ The signing module is isolated. Golden tests, no secret logging, explicit L1/L2 
 
 Polymarket uses signature types and a funder address that can be an EOA, proxy wallet, or Gnosis Safe. Public profile/trade data exposes `proxyWallet`; authenticated trading uses the configured funder. The venue adapter keeps these concepts typed and never assumes the displayed wallet is the same thing as the original funding EOA.
 
+### Ordinary live BUY FOKs
+
+Routing comes from the [recorded market protocol](_GLOSSARY.md#polymarket-live-buy-routes).
+Admission checks the Gamma condition and ordered outcomes against long and compact CLOB metadata.
+It corroborates any supplied long, compact, or book version and binds the selected trading ID to
+the book and prepared order. The admitted exchange supplies the EIP-712 verifying contract, pUSD
+spender, and fill emitter. Paper admission keeps using the compatibility alias.
+
+The vendored SDK signs and hashes the shared payload in the admitted domain. The service sends
+the exact L2-authenticated bytes once, with redirects and retries disabled, and reconciles an
+uncertain response by the retained order hash. Fresh dispatch, recovery, and replay verify the
+prepared order against admission. A finalized fill credits only with the full signed principal,
+at least the signed quantity, and a fee within reserve. See the
+[fee bound](_GLOSSARY.md#polymarket-live-buy-routes) and the
+[settlement and custody rules](19-WINNER-FOLLOW-STRATEGY.md#live-settlement-and-custody).
+
 ### Isolated V2 canary boundary
 
-The retired V1 signing/submission implementation is absent. Ordinary `pe-service` now has a #508
-per-account V2 execution path that ships dark until armed. The dedicated, initially inactive
-`pe-service-live-canary` remains a separate standard-exchange-only role. It pins SDK 0.7.0 with the
-`clob` feature only, the explicit production CLOB host, Polygon standard V2 exchange, `POLY_1271`,
-and a deposit-wallet maker/signer/funder. Its reachable order surface is BUY-only limit FOK with
-zero builder/metadata, `postOnly = false`, and explicit `deferExec = false`; batches, replacement,
-market-order builders, hidden polling, and V1 are unreachable.
+The dedicated, initially inactive `pe-service-live-canary` remains a separate standard-CTF-exchange
+role with independent artifact authorization. It pins SDK 0.7.0 with the
+`clob` feature only, the explicit production CLOB host, the standard CTF exchange, `POLY_1271`,
+and a deposit-wallet maker/signer/funder. It submits collateral-sized BUY FOKs with an explicit
+price limit, zero builder and metadata, and `deferExec = false`. The raw one-shot send returns
+the exact response for reconciliation.
 
 Admission requires strict agreement among Gamma canonical tag identity and direct market-tag
 evidence, CLOB long/short metadata, the fresh book, resolver card, authenticated account reads,

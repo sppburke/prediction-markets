@@ -1316,6 +1316,9 @@ rollback.
 
 ## Procedure
 
+For #910, apply the [Protocol V2 dark-release checks](#910-protocol-v2-dark-release) at the named
+steps below.
+
 **#730 Part 1 ordinary in-era update.** Use the existing locked binary-swap procedure below
 with one service restart. Copying pauses during that restart; the measured 2026-10-01
 restart took 164 s, not a guaranteed bound. This update preserves the existing era and its
@@ -1591,7 +1594,7 @@ Hash comparisons decide what remains, but never substitute for process clearance
    step 4's cleared census and swap. If it already hashes to the desired binary, run
    `target/release/pe-service --version` and `--verify-staged-identity` against step 1, then go to
    step 4's cleared census and on to step 5. In both cases the unit stays disabled and stopped
-   until that fresh clearance.
+   until that fresh clearance. For #910, also apply [dark release resume](#dark_release_resume).
 
    Before activation, while the old service still runs, prepare the disposable source checkpoint
    with the staged binary against the exact installed paper-state path:
@@ -1774,6 +1777,92 @@ Hash comparisons decide what remains, but never substitute for process clearance
    `consecutive_reconnects` and drop cadence: a churn pattern is the evidence for any keepalive
    follow-up (the first-party client sends `ping` every 5 s; `pe-service` does not).
 
+### #910 Protocol V2 dark release
+
+After merge, deploy only `pe-service` with the [guarded procedure](#procedure), including step 6 as
+written. This release is a binary swap with zero schema or configuration migrations. Fresh
+dispatch staging needs an armed account with a verified sealed credential binding.
+
+#### `dark_release_posture`
+
+Under the deploy lock, run the same dark check at step 3 serving preflight, after step 4's drain
+and fresh cleared census before swap, immediately before step 5's single start, and after that
+start before accepting step 6. Use the step 2 hash-checked helper for the account census and
+privileged read. Set `live_journal` to `live_journal.log` beside the configured event log and
+`paper_state` to the configured paper-state database. Save the serving roster's census receipt
+in the step 3 release directory. Each checkpoint requires the exact roster, both modes `off`
+for every account, zero credential rows, the header-only journal, and zero unfinished dispatch seeds.
+Use `serving`, `drained`, `pre-start`, and `post-start` as the checkpoint names.
+
+```bash
+dark_release_posture() {
+  local receipt="$art/dark.$1" credentials seeds
+  PGOPTIONS='-c default_transaction_read_only=on' account_census_receipt > "$receipt.accounts" || return 1
+  if [[ "$1" != serving ]]; then
+    cmp -s "$art/dark.serving.accounts" "$receipt.accounts" || return 1
+  fi
+  credentials=$(PGOPTIONS='-c default_transaction_read_only=on' psql_service_db -XqAt -v ON_ERROR_STOP=1 \
+    -c 'select count(*) from public.account_credentials;') || return 1
+  printf '%s\n' "$credentials" > "$receipt.credentials" || return 1
+  [[ "$credentials" == 0 ]] || return 1
+  cmp <(printf 'EDGE\001') "$live_journal" > "$receipt.journal" 2>&1 || return 1
+  seeds=$(sqlite3 -readonly "$paper_state" \
+    "select count(*) from dispatch_seeds where state = 'pending_paper';
+     select count(*) from dispatch_seeds where state = 'ready' and finalized_at_unix is null;") || return 1
+  printf '%s\n' "$seeds" > "$receipt.seeds" || return 1
+  [[ "$seeds" == $'0\n0' ]]
+}
+```
+
+Retain each checkpoint's result, including any read error. Keep these with the installed and
+running identity, invocation-bound listening, readiness, and checkpoint receipts in `$art`.
+Require available, fresh live control from the running invocation and save its receipt using
+the [live accounts freshness bound](_GLOSSARY.md#dispatch-custody-and-reconciliation).
+
+Run the checks in an `if` in the locked shell so a read failure reaches the failure action.
+A failed or unreadable check blocks the next deploy action. At serving preflight leave the prior
+invocation serving. Once the desired binary is installed, keep the lock and run the disable and
+stop even if the unit has no PID. Attempt stop even if disable fails. Use step 4's stopped proof
+and fresh census before recovery.
+
+```bash
+dark_release_stop() {
+  "${SERVICE_MUTATE[@]}" disable pe-service || :
+  "${SERVICE_MUTATE[@]}" stop pe-service || :
+  local unit="$art/unit.dark-refusal"
+  systemctl show pe-service -p ActiveState -p SubState -p UnitFileState -p MainPID > "$unit" || return 1
+  grep -Fxq UnitFileState=disabled "$unit" &&
+    grep -Fxq ActiveState=inactive "$unit" &&
+    grep -Fxq MainPID=0 "$unit" || return 1
+  census > "$art/census.dark-refusal.jsonl"
+}
+```
+
+Preserve the evidence and fix forward after any live append. Otherwise follow the runbook's
+recovery only after the stopped proof.
+
+#### `dark_release_resume`
+
+Follow the [ordinary resume rules](#procedure). Reacquire the lock and run this check before any
+further step and again after any start. Pass the census arguments from the ordinary resume rules.
+Use distinct resume checkpoint names and keep the serving receipt for the roster comparison. Use the same
+[failure action](#dark_release_posture) if the dark check fails.
+
+```bash
+dark_release_resume() {
+  local checkpoint=$1
+  shift
+  census "$@" > "$art/census.dark.$checkpoint.jsonl" || return 1
+  dark_release_posture "$checkpoint"
+}
+```
+
+The stored modes and absence of sealed credentials keep the release dark through an interruption
+or reboot. Reverse only after drain, fresh clearance and dark checks, and a pass on the
+[rollback matrix](#737-release-1-checkpoint-restart-and-rollback) for the exact prior binary.
+Apply the existing [rollback prerequisites](#rollback). A live append, incompatible durable
+state, or failed rollback gate requires preservation and fix-forward recovery.
+
 ## #544 database, paper-boundary, and site activation lane
 
 Before staging the service, apply the additive projection function/schema and then the guarded
@@ -1916,32 +2005,37 @@ before the swap.
 
 ### D2 — owner mode request
 
-The owner can request `live_tiny` with **Request mode** at any time, including before service
-deployment or order setup. The request is the sole account-mode command. Observe the audited
-effective-mode transition after the updated service starts; request `off` to disarm. Observe
-`status.json` mode state, control availability and age, and credential-binding readiness.
+Keep both modes `off` through the [#910 dark release](#910-protocol-v2-dark-release). The owner
+uses **Request mode** for `live_tiny` only after [D3 pre-arm](#d3_v2_prearm) passes. Request `off`
+to disarm. Observe the audited effective-mode transition and the `status.json` mode state,
+control availability and age, and credential-binding readiness.
 
 ### D3 — Ordinary live go-live
 
-1. Deploy with the account's requested and effective modes `off`.
+1. Complete the [dark release](#910-protocol-v2-dark-release). Deploy and verify
+   [#808](https://github.com/sppburke/prediction-markets/issues/808) redemption recovery and
+   preparation clearance on the running revision while both modes are `off`. Record that revision
+   and mode evidence before arming.
 2. Owner, before sealing:
    - Use a polymarket.com account with a Deposit Wallet deployed on or after 2026-05-04, holding
      $1,000 pUSD and no positions: the first live Baseline fails on a nonempty venue inventory or
      a zero balance.
-   - From that deposit wallet, approve pUSD for both V2 exchanges
+   - From that deposit wallet, approve pUSD for both CTF exchanges
      (`0xE111180000d2663C0091e4f400237545B87B996B` and
      `0xe2222d279d744050d28e00520010520000310F59`) and the Neg Risk Adapter
      (`0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296`; the CLOB rejects negative-risk buys without
      it), and Conditional Tokens `isApprovedForAll` for both collateral adapters
      (`0xAdA100Db00Ca00073811820692005400218FcE1f` and
      `0xadA2005600Dec949baf300f4C6120000bDB6eAab`). Active polymarket.com deposit wallets held
-     all of these on 2026-10-27, the pUSD ones unlimited
-     ([15-SOURCES](15-SOURCES.md#last-research-pass)).
+     these CTF approvals on 2026-10-27 ([15-SOURCES](15-SOURCES.md#last-research-pass)).
+     For Protocol V2, approve pUSD for ExchangeV3 and grant Router operator approval on
+     PositionManager. The owner authorizes funding, approvals, and arming separately.
+     [Polymarket contract addresses](https://docs.polymarket.com/resources/contracts)
    - Refresh the CLOB's cached balance and allowances (`GET /balance-allowance/update` with
      `asset_type=COLLATERAL` and `signature_type=3`, L2-authenticated): the CLOB checks orders
      against that cache, and pe-service reads it before every order. The CLOB's
      `GET /balance-allowance` answer must then report the on-chain balance, and allowances of at
-     least that balance for both exchanges and the Neg Risk Adapter.
+     least that balance for both CTF exchanges, the Neg Risk Adapter, and ExchangeV3.
    - Create the Relayer key for the signer address of `private_key` and check it: a nonce read
      (`GET /v1/account/transactions/params?address=<signer>&type=WALLET` with the key's
      `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS` headers) must name the signer's address, as
@@ -1950,10 +2044,7 @@ effective-mode transition after the updated service starts; request `off` to dis
    - Seal one bundle in `/admin/accounts` with `private_key`, `deposit_wallet`, `api_key`,
      `api_secret`, `api_passphrase`, and `relayer_api_key`. Leave **Sizing mode** unset.
      Plaintext must never enter `.env`, Supabase, logs, or shell history.
-3. Operator pre-arm check (read-only): verify the service's loaded age identity matches the site's
-   `PE_AGE_RECIPIENT`, the allowances and approvals above are present on chain, the venue
-   inventory is empty, and sealed bundle metadata matches the account binding. Confirm account
-   sizing is unset, shared sizing is `cash_fraction`, and inspect the `status.json` live block.
+3. Operator: pass the read-only [pre-arm checks](#d3_v2_prearm).
 4. Owner: request `live_tiny`. Operator: confirm the audited effective-mode transition.
 5. After arming, never re-seal the bundle or change the service identity or site recipient, and
    never trade, deposit or withdraw manually in that wallet. The live-Baseline preservation rule
@@ -1961,6 +2052,29 @@ effective-mode transition after the updated service starts; request `off` to dis
 
 Credential, venue, financial, resolver, source, risk, and redemption checks apply per order and
 do not change the owner's requested mode.
+
+#### `d3_v2_prearm`
+
+Verify D3 step 1 on the running revision before the read-only checks. Verify the service's loaded
+age identity matches the site's `PE_AGE_RECIPIENT`. Verify D3 step 2's approvals on chain and
+its refreshed L2 readback, including ExchangeV3 in the same pUSD balance-coverage check.
+Verify the venue inventory is empty and sealed bundle metadata matches the account binding.
+Confirm account sizing is unset, shared sizing is `cash_fraction`, and inspect the
+`status.json` live block.
+The PositionManager operator flag must be `true` for Router and `false` for AutoRedeemer.
+From service egress, read the chain ID and a successful receipt through the configured Polygon RPC.
+The receipt's block must match the canonical block at its height and be at or below the finalized
+head. Mark `d3_readback` as `pass` once the service and account checks and balance coverage pass.
+An unreadable or failed result blocks the `live_tiny` request.
+
+```bash
+d3_v2_prearm() {
+  [[ -n "$running_revision" && "$running_revision" == "$verified_808_revision" &&
+     "$requested_mode" == off && "$effective_mode" == off ]] &&
+  [[ "$d3_readback" == pass && "$router_operator" == true && "$autoredeemer_operator" == false ]] &&
+  [[ "$chain_id" == 137 && "$receipt" == canonical_finalized ]]
+}
+```
 
 ## Rollback
 

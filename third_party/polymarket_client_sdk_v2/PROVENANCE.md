@@ -25,10 +25,10 @@ Repository-local delta is limited to the repository's auditable adapter seams:
   version refresh, batching, and replacement remain outside this boundary;
 - `cancel_order_once_raw` provides the same exact-response, no-retry boundary for defensive
   cancellation of an unexpected live FOK order; and
-- the ordinary-live caller selects the existing `OrderV2` payload and an explicit EIP-712 domain
-  for its admitted CTF or ExchangeV3 route. This is a narrow backport of the explicit domain
-  selection in upstream 0.9.2. The SDK's Alloy `OrderV2` hash serves signing and audit
-  reconstruction. `POLY_1271` keeps its separate wrapper digest.
+- the ordinary-live caller uses `v2_payload` to build the shared `OrderV2` at the recorded
+  timestamp and `sign_v2_for_domain` to sign in the admitted domain. This backports explicit
+  domain selection from upstream 0.9.2. `V2OrderDomain::order_hash` supplies the typed hash for
+  signing and audit reconstruction. `POLY_1271` keeps its separate wrapper digest.
 
 The backport preserves amount rounding and serialized order fields. The vendor gate compares the
 local delta with the pinned registry archive.

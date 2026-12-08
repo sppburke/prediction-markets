@@ -267,7 +267,14 @@ case "$1" in
     [[ ! -e "$state/fail-$1" ]] || exit 95
     if [[ "$1" == enable ]]; then echo true > "$state/service.enabled"; else echo false > "$state/service.enabled"; fi ;;
   show)
-    if [[ "$*" == *MainPID* ]]; then
+    if [[ -f "$state/dark-release" && "$*" == *UnitFileState*MainPID* ]]; then
+      if [[ $(<"$state/service.enabled") == true ]]; then echo UnitFileState=enabled; else echo UnitFileState=disabled; fi
+      if [[ $(<"$state/service.active") == true ]]; then
+        printf '%s\n' ActiveState=active MainPID=99999999
+      else
+        printf '%s\n' ActiveState=inactive MainPID=0
+      fi
+    elif [[ "$*" == *MainPID* ]]; then
       if [[ $(<"$state/service.active") == true ]]; then echo 99999999; else echo 0; fi
     elif [[ "$*" == *ExecMainStatus* ]]; then
       if [[ -e "$state/status-78" ]]; then echo 78; else echo 0; fi
@@ -416,7 +423,13 @@ elif [[ "$stdin" == *"anon must exist and must not bypass RLS"* ]]; then
       exit 94
     }
   fi
+elif [[ "$sql" == 'select count(*) from public.account_credentials;' ]]; then
+  [[ -f "$state/dark-release" && "${PGOPTIONS:-}" == '-c default_transaction_read_only=on' ]] || exit 93
+  if [[ -e "$state/sealed-credential" ]]; then echo 1; else echo 0; fi
 elif [[ "$sql" == *"from public.accounts"* ]]; then
+  if [[ -f "$state/dark-release" ]]; then
+    [[ "${PGOPTIONS:-}" == '-c default_transaction_read_only=on' ]] || exit 93
+  fi
   count=0
   [[ ! -f "$state/rehearsal-account-census-query-count" ]] ||
     count=$(<"$state/rehearsal-account-census-query-count")
@@ -526,6 +539,10 @@ SH
   cat > "$bin/sqlite3" <<'SH'
 #!/usr/bin/env bash
 state=${PE_ACTIVATION_TEST_ROOT:?}/test-state
+if [[ -f "$state/dark-read-error" ]]; then
+  echo "fixture SQLite read failed" >&2
+  exit 1
+fi
 if [[ -f "$state/slow-sqlite" ]]; then
   echo $$ > "$state/slow-sqlite.pid"
   sleep 20
@@ -534,6 +551,134 @@ exec /usr/bin/sqlite3 "$@"
 SH
   chmod +x "$bin/python3" "$bin/systemctl" "$bin/psql" "$bin/curl" "$bin/sqlite3"
 }
+
+if shard_owns 1; then
+# Exercise the exact runbook predicates. The existing shims own every external command result.
+dark_checks=$TEST_TMP/dark-checks.sh
+python3 - "$RUNBOOK" > "$dark_checks" <<'PY'
+import sys
+
+runbook = open(sys.argv[1], encoding="utf-8").read()
+for name in ("dark_release_posture", "dark_release_stop", "dark_release_resume", "d3_v2_prearm"):
+    prefix = f"```bash\n{name}() {{"
+    before, found, after = runbook.partition(prefix)
+    assert found and prefix not in after, name
+    print((found + after.split("```", 1)[0]).removeprefix("```bash\n"))
+PY
+
+for scenario in healthy sealed-at-preflight post-start-mode-drift live-append read-error; do
+  (
+    root=$TEST_TMP/dark-$scenario
+    art=$root/release
+    state=$root/test-state
+    mkdir -p "$art" "$state" "$root/prediction-markets/gen/g557"
+    write_shims "$root"
+    export PE_ACTIVATION_TESTING=1 PE_ACTIVATION_TEST_ROOT="$root" PATH="$root/bin:$PATH"
+    export SUPABASE_DB_URL='postgresql://harness:harness@127.0.0.1:1/harness'
+    source "$COMMON"
+    source "$dark_checks"
+    : > "$state/dark-release"
+    echo true > "$state/service.enabled"
+    echo true > "$state/service.active"
+    live_journal=$root/live_journal.log
+    paper_state=$root/paper_state.db
+    printf 'EDGE\001' > "$live_journal"
+    sqlite3 "$paper_state" "create table dispatch_seeds(state, finalized_at_unix);
+      insert into dispatch_seeds values ('ready', 42);" || fail "seed fixture setup"
+    census() {
+      if [[ "$*" == '--allow 99999999' ]]; then
+        [[ $(<"$state/service.active") == true ]] || return 3
+      else
+        [[ $# == 0 && $(<"$state/service.active") == false ]] || return 3
+      fi
+      printf '%s\n' '{"matches":[]}'
+    }
+
+    if [[ "$scenario" == sealed-at-preflight ]]; then
+      : > "$state/sealed-credential"
+      ! dark_release_posture serving || fail "serving preflight accepted a sealed credential row"
+      [[ $(<"$art/dark.serving.credentials") == 1 && $(<"$state/service.active") == true &&
+         $(<"$state/service.enabled") == true && ! -e "$state/stop-count" &&
+         ! -e "$state/start-count" ]] || fail "serving preflight disturbed the prior invocation"
+      exit 0
+    fi
+
+    dark_release_posture serving || fail "$scenario serving preflight"
+    systemctl disable pe-service
+    systemctl stop pe-service
+    census > "$art/census.cleared.jsonl"
+    dark_release_posture drained || fail "$scenario post-drain check"
+
+    # The desired binary is now installed. A read error before start proves the already-stopped
+    # case, including a failed disable command with a successful stopped readback.
+    if [[ "$scenario" == read-error ]]; then
+      : > "$state/dark-read-error"
+      : > "$state/fail-disable"
+      ! dark_release_posture pre-start 2> "$art/read-error" || fail "pre-start accepted a read error"
+      grep -Fq 'fixture SQLite read failed' "$art/read-error" || fail "missing the injected read error"
+      dark_release_stop || fail "read error did not reach stopped proof"
+      [[ $(<"$state/stop-count") == 2 && ! -e "$state/start-count" ]] ||
+        fail "read error skipped stop or started the service"
+      exit 0
+    fi
+
+    # Resume while stopped. An old cleared receipt grants no clearance for another step.
+    dark_release_resume resume-stopped || fail "$scenario stopped resume"
+    systemctl enable pe-service
+    dark_release_posture pre-start || fail "$scenario pre-start check"
+    systemctl start pe-service
+    case "$scenario" in
+      post-start-mode-drift) : > "$state/authority-account-unsafe" ;;
+      live-append) printf 'fixture frame' >> "$live_journal" ;;
+    esac
+    if [[ "$scenario" == healthy ]]; then
+      dark_release_posture post-start || fail "healthy post-start check"
+      dark_release_resume resume-serving --allow 99999999 || fail "serving resume"
+      ! dark_release_resume stale-clearance || fail "resume accepted the stale cleared census"
+      [[ ! -e "$art/dark.stale-clearance.accounts" ]] || fail "resume skipped the fresh census"
+      [[ $(<"$state/start-count") == 1 ]] || fail "healthy resume repeated the start"
+    else
+      ! dark_release_posture post-start || fail "$scenario bypassed post-start refusal"
+      dark_release_stop || fail "$scenario did not reach stopped proof"
+      [[ $(<"$state/stop-count") == 2 && $(<"$state/start-count") == 1 &&
+         -s "$art/census.dark-refusal.jsonl" ]] || fail "$scenario stopped proof is incomplete"
+      if [[ "$scenario" == live-append ]]; then
+        cmp -s <(printf 'EDGE\001fixture frame') "$live_journal" ||
+          fail "live append changed before fix-forward"
+        ! dark_release_resume reverse || fail "resume allowed reversal across a live append"
+      fi
+    fi
+  ) || fail "dark release walkthrough failed at $scenario"
+done
+echo "PASS: dark_release_posture (sealed credential, mode drift, live append, read error)"
+echo "PASS: dark_release_resume (fresh census, single start, live-append reversal refusal)"
+
+for result in pass revision requested effective allowance router autoredeemer chain receipt; do
+  (
+    source "$dark_checks"
+    running_revision=$(printf '1%.0s' {1..40})
+    verified_808_revision=$running_revision
+    requested_mode=off effective_mode=off d3_readback=pass
+    router_operator=true autoredeemer_operator=false chain_id=137 receipt=canonical_finalized
+    case "$result" in
+      revision) verified_808_revision=$(printf '2%.0s' {1..40}) ;;
+      requested) requested_mode=live_tiny ;;
+      effective) effective_mode=live_tiny ;;
+      allowance) d3_readback=fail ;;
+      router) router_operator=false ;;
+      autoredeemer) autoredeemer_operator=true ;;
+      chain) chain_id=1 ;;
+      receipt) receipt=unfinalized ;;
+    esac
+    if [[ "$result" == pass ]]; then
+      d3_v2_prearm || fail "complete D3 pre-arm evidence refused"
+    else
+      ! d3_v2_prearm || fail "D3 pre-arm accepted $result"
+    fi
+  ) || fail "D3 pre-arm walkthrough failed at $result"
+done
+echo "PASS: d3_v2_prearm (verified revision, off modes, allowance, operator flags, finalized Polygon receipt)"
+fi
 
 write_rehearsal_evidence() {
   local root=$1
