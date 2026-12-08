@@ -120,6 +120,14 @@ const PRUNE_INTERVAL_SECS: i64 = 3_600;
 const DISPATCH_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const REDEMPTION_RETRY_SECS: i64 = 30;
 const REDEMPTION_MAXIMUM_POLLS: u32 = 5;
+
+fn redemption_poll_policy() -> RelayerPollPolicy {
+    RelayerPollPolicy {
+        request_timeout: Duration::from_secs(10),
+        poll_interval: Duration::from_secs(2),
+        maximum_polls: REDEMPTION_MAXIMUM_POLLS,
+    }
+}
 /// Ordinary redemption inventory/status reconcile cadence (Decision 12).
 const REDEMPTION_RECONCILE_CADENCE_SECS: i64 = 300;
 const COMPLETE_POSITIONS_SOURCE_ID: &str = "polymarket.data.complete-positions";
@@ -1413,13 +1421,14 @@ async fn run_dispatch_pass(state: &mut FanoutState) -> Result<(), FanoutError> {
             if target.state == "terminal" {
                 continue;
             }
+            let now = (state.clock)();
             let control = process_target(
                 state,
                 &seed,
                 &target,
                 &frozen.signal,
                 &frozen.observation,
-                OffsetDateTime::now_utc(),
+                now,
             )
             .await?;
             match control {
@@ -1430,10 +1439,10 @@ async fn run_dispatch_pass(state: &mut FanoutState) -> Result<(), FanoutError> {
                 PassControl::FreezePass => return Ok(()),
             }
         }
-        state.config.paper_state.finalize_dispatch_if_terminal(
-            &seed.dispatch_id,
-            OffsetDateTime::now_utc().unix_timestamp(),
-        )?;
+        state
+            .config
+            .paper_state
+            .finalize_dispatch_if_terminal(&seed.dispatch_id, (state.clock)().unix_timestamp())?;
     }
     Ok(())
 }
@@ -1863,7 +1872,7 @@ where
             match PolymarketLiveVenue::from_credentials(&credentials, &state.config.clob_base_url)
                 .await
             {
-                Ok(venue) => venue,
+                Ok(venue) => venue.with_order_clock(state.clock.clone()),
                 Err(_) => {
                     freeze = true;
                     continue;
@@ -2571,7 +2580,7 @@ async fn process_target(
     )
     .await
     {
-        Ok(venue) => venue,
+        Ok(venue) => venue.with_order_clock(state.clock.clone()),
         Err(error) => {
             warn!(account_id = %target.account_id, error = %error, "live V2 client construction failed; seed paused");
             return Ok(PassControl::StopSeed);
@@ -4178,6 +4187,7 @@ fn validate_economic_observation<L>(
     evidence_cutoff_unix_ms: i64,
     live_binding: Option<LiveObservationBinding<'_>>,
     paper_continuation: Option<&DecisionContinuationV3>,
+    buy_route: Option<PolymarketBuyRoute>,
     lookup: &mut L,
 ) -> Result<(), EconomicReplayError>
 where
@@ -4228,10 +4238,15 @@ where
                 ));
             }
             let parts = frame.group_id.components();
+            let uses_position_id = buy_route == Some(PolymarketBuyRoute::ExchangeV3);
             if continuation.facts.market_id.to_string() != economic.market.market_id
                 || continuation.facts.outcome_id.0 != u16::from(economic.market.outcome_index)
                 || continuation.facts.side != economic.market.side
-                || parts.asset.as_ref() != Some(&economic.market.token_id)
+                || if uses_position_id {
+                    parts.condition_id.as_ref() != Some(&economic.market.condition_id)
+                } else {
+                    parts.asset.as_ref() != Some(&economic.market.token_id)
+                }
             {
                 return Err(economic_replay_error(
                     "economic observation trade identity differs from the frame admission",
@@ -4405,24 +4420,39 @@ where
             "live economic wire version is invalid",
         ));
     }
-    if let Some(observation) = &economic.observation {
+    if live_binding.is_none()
+        && let Some(observation) = &economic.observation
+    {
         validate_economic_observation(
             economic,
             observation,
             evidence_cutoff_unix_ms,
-            live_binding,
+            None,
             paper_continuation,
+            None,
             &mut lookup,
         )?;
     }
-    replay_economic_market_and_book(
+    let replay = replay_economic_market_and_book(
         economic,
         evidence_cutoff_unix_ms,
         cash_before,
         paper_continuation,
         live_binding.is_some(),
-        lookup,
-    )
+        &mut lookup,
+    )?;
+    if let (Some(binding), Some(observation)) = (live_binding, &economic.observation) {
+        validate_economic_observation(
+            economic,
+            observation,
+            evidence_cutoff_unix_ms,
+            Some(binding),
+            None,
+            replay.admission.market.buy_route,
+            &mut lookup,
+        )?;
+    }
+    Ok(replay)
 }
 
 fn replay_economic_market_and_book<L>(
@@ -8845,12 +8875,15 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
         let router_family = router_families
             .values()
             .find(|family| family.closure.is_some());
+        let router_action = router_family.and_then(|family| family.next_action(&attempts, now));
         if let Some(family) = router_family {
-            let reason = family.closure.clone();
-            set_router_closure(state, &account, reason.clone());
+            set_router_closure(state, &account, family.closure.clone());
             if !matches!(
-                reason,
-                Some(RouterClosure::AwaitingCustody | RouterClosure::AwaitingProof)
+                router_action,
+                Some(
+                    pe_execution_core::RedemptionAction::ReconcileExisting { .. }
+                        | pe_execution_core::RedemptionAction::ReconcileBalance
+                )
             ) {
                 continue;
             }
@@ -9007,11 +9040,7 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
             api_key: api_key.clone(),
             address: owner_signer.clone(),
         };
-        let policy = RelayerPollPolicy {
-            request_timeout: Duration::from_secs(10),
-            poll_interval: Duration::from_secs(2),
-            maximum_polls: REDEMPTION_MAXIMUM_POLLS,
-        };
+        let policy = redemption_poll_policy();
         let adapter = match LiveRedemptionAdapter::new(
             relayer_credentials,
             &state.config.relayer_base_url,
@@ -9039,7 +9068,10 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
         }
 
         if let Some(family) = router_family {
-            if family.closure == Some(RouterClosure::AwaitingProof) {
+            if matches!(
+                router_action,
+                Some(pe_execution_core::RedemptionAction::ReconcileExisting { .. })
+            ) {
                 let result =
                     router_redemption::reconcile(state, &adapter, &policy, family.clone()).await;
                 set_router_closure(
@@ -10186,6 +10218,8 @@ mod tests {
         .unwrap();
 
         let mut candidate = finality_prepared();
+        // Keep the candidate's Gamma receipt independent of the prior order's route evidence.
+        candidate.economic.admission.receipts.gamma = fixture_receipt(204);
         candidate.economic.admission.market.observed_at_unix = now.unix_timestamp();
         candidate.economic.admission.settlement.observed_at_unix = now.unix_timestamp();
         candidate.identity = projection_identity("risk-candidate");
@@ -10197,6 +10231,7 @@ mod tests {
             now,
             now,
         );
+        sources.push(economic_source_envelopes(&candidate, now).remove(0));
         candidate.economic.balance.cash_before =
             CollateralAmount::from_decimal_exact(derived.economic_cash.unwrap()).unwrap();
         let projection = candidate.identity.fill_projection.as_ref().unwrap();

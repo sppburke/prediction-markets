@@ -268,28 +268,26 @@ pub fn verify_router_events(
         }
         let id = U256::from_str_radix(&id.0, 10).map_err(|_| RouterReceiptError::EventMismatch)?;
         let mut found = false;
+        let expected_topics = [
+            TOPIC_ROUTER_REDEEMED,
+            wallet.into_word(),
+            B256::from(id.to_be_bytes::<32>()),
+        ];
+        let expected_amount = B256::from(U256::from(quantity.atomic()).to_be_bytes::<32>());
         for log in &receipt.logs {
-            let expected_topics = [
-                TOPIC_ROUTER_REDEEMED,
-                wallet.into_word(),
-                B256::from(id.to_be_bytes::<32>()),
-            ];
-            if log.address != router || log.topics != expected_topics {
+            if log.address != router
+                || log.topics != expected_topics
+                || B256::from_str(&log.data).ok() != Some(expected_amount)
+            {
                 continue;
             }
             if log.removed {
                 return Err(RouterReceiptError::RemovedEvent);
             }
-            if B256::from_str(&log.data).ok()
-                == Some(B256::from(
-                    U256::from(quantity.atomic()).to_be_bytes::<32>(),
-                ))
-            {
-                if found || !identities.insert((log.transaction_hash.as_str(), log.log_index)) {
-                    return Err(RouterReceiptError::EventMismatch);
-                }
-                found = true;
+            if found || !identities.insert((log.transaction_hash.as_str(), log.log_index)) {
+                return Err(RouterReceiptError::EventMismatch);
             }
+            found = true;
         }
         if !found {
             return Err(RouterReceiptError::EventMismatch);

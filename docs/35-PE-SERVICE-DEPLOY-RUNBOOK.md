@@ -2064,7 +2064,10 @@ Confirm account sizing is unset, shared sizing is `cash_fraction`, and inspect t
 The PositionManager operator flag must be `true` for Router and `false` for AutoRedeemer.
 From service egress, read the chain ID and a successful receipt through the configured Polygon RPC.
 The receipt's block must match the canonical block at its height and be at or below the finalized
-head. Mark `d3_readback` as `pass` once the service and account checks and balance coverage pass.
+head. Ordinary Router confirmation must collect Polygon proof after the Relayer confirmation
+within the original attempt budget and signed deadline. The shared action machine keeps unresolved
+Router attempts closed after restart. Mark `d3_readback` as `pass` once the service and account
+checks and balance coverage pass.
 An unreadable or failed result blocks the `live_tiny` request.
 
 ```bash

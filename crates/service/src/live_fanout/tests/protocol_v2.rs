@@ -131,6 +131,21 @@ fn valid_wire(route: PolymarketBuyRoute) -> [Value; 4] {
     [gamma, long, compact, book]
 }
 
+fn wire_with_position_ids(condition: &PolymarketConditionId, ids: &[String; 2]) -> [Value; 4] {
+    let [mut gamma, mut long, mut compact, mut book] = valid_wire(PolymarketBuyRoute::ExchangeV3);
+    gamma[0]["conditionId"] = json!(condition.0);
+    gamma[0]["positionIds"] = json!(ids);
+    long["condition_id"] = json!(condition.0);
+    compact["c"] = json!(condition.0);
+    book["market"] = json!(condition.0);
+    for (index, id) in ids.iter().enumerate() {
+        long["tokens"][index]["token_id"] = json!(id);
+        compact["t"][index]["t"] = json!(id);
+    }
+    book["asset_id"] = json!(ids[0]);
+    [gamma, long, compact, book]
+}
+
 async fn protocol_server(
     wire: Arc<Mutex<[Value; 4]>>,
     requests: Arc<Mutex<Vec<Uri>>>,
@@ -203,7 +218,7 @@ async fn sign(
     .await
     .unwrap();
     let request = V2BuyRequest {
-        condition_id: condition(),
+        condition_id: replay.admission.market.condition_id.clone(),
         outcome_id: OutcomeId(0),
         token_id: replay.admission.market.ordered_outcome_token_ids[0].clone(),
         limit_price: replay.sized.ladder.limit_price,
@@ -243,42 +258,42 @@ async fn live_protocol_admission_matrix() {
         .validate_identity(&position().0, Some(&condition().0))
         .unwrap();
 
-    let dir = tempdir().unwrap();
-    let db = Arc::new(PaperStateDb::open(&dir.path().join("paper.db")).unwrap());
     let clock = Arc::new(now);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let wire = Arc::new(Mutex::new(protocol_payloads()));
     let (host, server) = protocol_server(wire.clone(), requests.clone()).await;
-    let state = fanout_state(&dir, db, armed_snapshot("account"), &host, None);
-    let builder = LiveAdmissionBuilder::new(
-        state.config.http.clone(),
+    let source_dir = tempdir().unwrap();
+    let source_db = Arc::new(PaperStateDb::open(&source_dir.path().join("paper.db")).unwrap());
+    let source_owner = fanout_state(
+        &source_dir,
+        source_db,
+        armed_snapshot("account"),
         &host,
-        &host,
-        state.config.source_log.clone(),
-    )
-    .with_clock(clock.clone());
-    let book_fetcher = ReqwestClobBookFetcher::new(state.config.http.clone())
+        None,
+    );
+    let source_log = &source_owner.config.source_log;
+    let source_index = &source_owner.config.source_receipts;
+    let http = &source_owner.config.http;
+    let builder = LiveAdmissionBuilder::new(http.clone(), &host, &host, source_log.clone())
+        .with_clock(clock.clone());
+    let book_fetcher = ReqwestClobBookFetcher::new(http.clone())
         .with_base_url(host.clone())
-        .with_source_log(state.config.source_log.clone())
+        .with_source_log(source_log.clone())
         .with_clock(clock);
 
-    for (case, (route, alias)) in [
+    for (route, alias) in [
         (PolymarketBuyRoute::Ctf, Some(json!("[\"123\",\"124\"]"))),
         (PolymarketBuyRoute::ExchangeV3, None),
         (
             PolymarketBuyRoute::ExchangeV3,
             Some(json!("[\"123\",\"124\"]")),
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        stage(
-            &state.config.paper_state,
-            &format!("protocol-{case}"),
-            now().unix_timestamp(),
-            &["account"],
-        );
+    ] {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(PaperStateDb::open(&dir.path().join("paper.db")).unwrap());
+        let mut state = fanout_state(&dir, db, armed_snapshot("account"), &host, None);
+        state.config.source_log = source_log.clone();
+        state.config.source_receipts = source_index.clone();
         let mut responses = valid_wire(route);
         if let Some(alias) = alias {
             responses[0][0]["clobTokenIds"] = alias;
@@ -313,13 +328,7 @@ async fn live_protocol_admission_matrix() {
             admission.receipts.clob_compact,
             actual.book_receipt,
         ]
-        .map(|receipt| {
-            state
-                .config
-                .source_receipts
-                .source_envelope(receipt)
-                .unwrap()
-        });
+        .map(|receipt| source_index.source_envelope(receipt).unwrap());
         let verified = replay(&actual, &sources).unwrap();
         let signed = sign(&host, &verified, route).await;
         assert_eq!(signed.token_id, *token);
@@ -331,6 +340,14 @@ async fn live_protocol_admission_matrix() {
             admission.receipts,
         );
         assert!(ensure_target_membership(&state, &audit).await);
+        assert!(
+            state
+                .config
+                .paper_state
+                .market_membership(&condition().0)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             requests
                 .lock()
@@ -342,20 +359,37 @@ async fn live_protocol_admission_matrix() {
         );
     }
 
-    let mut bad_condition = condition().0;
-    bad_condition.replace_range(64..66, "01");
-    let mut bad_module = condition().0;
-    bad_module.replace_range(2..4, "02");
-    let mut bad_arity = condition().0;
-    bad_arity.replace_range(36..40, "0001");
-    let mut bad_index = condition().0;
-    bad_index.replace_range(60..64, "0001");
-    for market_id in [bad_condition, bad_module, bad_arity, bad_index] {
+    for (field, range, bytes) in [
+        ("padding", 64..66, "01"),
+        ("module", 2..4, "02"),
+        ("arity", 36..40, "0001"),
+        ("condition index", 60..64, "0001"),
+    ] {
         let route = PolymarketBuyRoute::ExchangeV3;
-        let mut payloads = valid_wire(route);
-        let condition = PolymarketConditionId(market_id);
-        payloads[0][0]["conditionId"] = json!(condition.0);
-        assert!(live_gamma_route(&serde_json::to_vec(&payloads[0]).unwrap(), &condition).is_err());
+        let mut invalid = condition();
+        invalid.0.replace_range(range, bytes);
+        let ids = layout_position_ids(&invalid);
+        let responses = wire_with_position_ids(&invalid, &ids);
+        requests.lock().unwrap().clear();
+        *wire.lock().unwrap() = responses.clone();
+        assert!(
+            builder.build_for_live(&invalid, now()).await.is_err(),
+            "{field}"
+        );
+
+        let mut economic = economics(route);
+        economic.market.condition_id = invalid.clone();
+        economic.market.market_id = invalid.0;
+        economic.market.token_id = pe_core_types::PolymarketTokenId(ids[0].clone());
+        let bodies = responses.map(|body| serde_json::to_vec(&body).unwrap());
+        assert!(
+            replay(
+                &economic,
+                &sources_for(&economic, bodies.each_ref().map(Vec::as_slice))
+            )
+            .is_err(),
+            "{field}"
+        );
     }
 
     for (index, field, value) in [
@@ -414,6 +448,7 @@ async fn live_protocol_admission_matrix() {
         );
     }
     server.abort();
+    super::unattended_scenario::crash_after_order_post(PolymarketBuyRoute::ExchangeV3, false).await;
 }
 
 fn account_with_allowance(
@@ -471,8 +506,14 @@ async fn live_protocol_fill_and_reserve() {
     assert_eq!(fills[0].quantity.atomic(), 100_100_000);
     assert_eq!(fills[0].fee.atomic(), 0);
 
-    let base = economics(route);
-    let bodies = valid_wire(route).map(|body| serde_json::to_vec(&body).unwrap());
+    let condition = synthetic_condition();
+    let ids = synthetic_ids();
+    let mut base = economics(route);
+    base.market.condition_id = condition.clone();
+    base.market.market_id = condition.0.clone();
+    base.market.token_id = pe_core_types::PolymarketTokenId(ids[0].clone());
+    let bodies =
+        wire_with_position_ids(&condition, &ids).map(|body| serde_json::to_vec(&body).unwrap());
     let sources = sources_for(&base, bodies.each_ref().map(Vec::as_slice));
     let verified = replay(&base, &sources).unwrap();
     assert_eq!(verified.sized.ladder.best_ask, Price(dec!(0.499)));
@@ -497,7 +538,7 @@ async fn live_protocol_fill_and_reserve() {
         .fill_projection
         .as_mut()
         .unwrap()
-        .market_id = condition().0;
+        .market_id = condition.0.clone();
     prepared.prepared = sign("http://127.0.0.1:9", &verified, route).await;
     prepared.economic = EconomicPrepared::compose(EconomicInputs {
         market: base.market.clone(),
@@ -615,7 +656,7 @@ async fn live_protocol_fill_and_reserve() {
             log["address"] = json!(emitter);
             log["topics"][1] = json!(order_hash);
             let mut data = log["data"].as_str().unwrap().to_owned();
-            data.replace_range(66..130, condition().0.trim_start_matches("0x"));
+            data.replace_range(66..130, condition.0.trim_start_matches("0x"));
             log["data"] = json!(data);
         }
         serde_json::to_vec(&receipt).unwrap()
@@ -751,15 +792,57 @@ async fn live_protocol_fill_and_reserve() {
 const CLOSED: &[u8] =
     include_bytes!("../../../../venue-polymarket/tests/fixtures/protocol_v2/clob-closed.json");
 
-fn v2_tokens() -> [pe_core_types::PolymarketTokenId; 2] {
-    let payload = protocol_payloads();
-    [0, 1].map(|index| {
-        pe_core_types::PolymarketTokenId(
-            payload[0][0]["positionIds"][index]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        )
+// Decode the fixture condition independently of the production layout validator.
+fn layout_position_ids(condition: &PolymarketConditionId) -> [String; 2] {
+    [0_u8, 1].map(|outcome| {
+        let mut digits = vec![0_u8];
+        for offset in (2..64).step_by(2) {
+            let byte = u8::from_str_radix(&condition.0[offset..offset + 2], 16).unwrap();
+            extend_decimal(&mut digits, byte);
+        }
+        extend_decimal(&mut digits, outcome);
+        digits
+            .into_iter()
+            .rev()
+            .map(|digit| char::from(b'0' + digit))
+            .collect()
+    })
+}
+
+fn extend_decimal(digits: &mut Vec<u8>, byte: u8) {
+    let mut carry = u16::from(byte);
+    for digit in digits.iter_mut() {
+        let value = u16::from(*digit) * 256 + carry;
+        *digit = u8::try_from(value % 10).unwrap();
+        carry = value / 10;
+    }
+    while carry != 0 {
+        digits.push(u8::try_from(carry % 10).unwrap());
+        carry /= 10;
+    }
+}
+
+pub(super) fn synthetic_condition() -> PolymarketConditionId {
+    PolymarketConditionId(format!("0x01{}{}", "42".repeat(16), "00".repeat(15)))
+}
+
+pub(super) fn synthetic_ids() -> [String; 2] {
+    layout_position_ids(&synthetic_condition())
+}
+
+fn synthetic_closed_market() -> Value {
+    json!({
+        "condition_id": synthetic_condition().0,
+        "closed": true,
+        "active": false,
+        "neg_risk": false,
+        "is_50_50_outcome": false,
+        "tokens": synthetic_ids().into_iter().zip([("Up", "1", true), ("Down", "0", false)]).map(|(id, (outcome, price, winner))| json!({
+            "token_id": id,
+            "outcome": outcome,
+            "price": price,
+            "winner": winner,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -772,28 +855,28 @@ fn v2_fill_stream(
     let mut events = vec![baseline_event(account, 1)];
     let mut sources = baseline_sources(account);
     for &outcome in outcomes {
-        let tokens = v2_tokens();
+        let tokens = synthetic_ids().map(pe_core_types::PolymarketTokenId);
         let token = tokens[usize::from(outcome)].clone();
         let mut order = finality_prepared();
         order.identity = projection_identity(&format!("v2-outcome-{outcome}"));
         order.identity.idempotency_key =
             LiveOrderIdentity::idempotency_key_for(&order.identity.dispatch_id, account);
         let projection = order.identity.fill_projection.as_mut().unwrap();
-        projection.market_id = condition().0;
+        projection.market_id = synthetic_condition().0;
         projection.outcome_id = i64::from(outcome);
-        order.economic.market.condition_id = condition();
-        order.economic.market.market_id = condition().0;
+        order.economic.market.condition_id = synthetic_condition();
+        order.economic.market.market_id = synthetic_condition().0;
         order.economic.market.outcome_index = outcome;
         order.economic.market.token_id = token.clone();
-        order.economic.admission.market.condition_id = condition();
+        order.economic.admission.market.condition_id = synthetic_condition();
         order.economic.admission.market.ordered_outcome_token_ids = tokens;
         order.economic.admission.market.observed_at_unix = at.unix_timestamp();
-        order.economic.admission.settlement.condition_id = condition();
+        order.economic.admission.settlement.condition_id = synthetic_condition();
         order.economic.admission.settlement.observed_at_unix = at.unix_timestamp();
         order.economic.applied_configuration_hash = order.identity.config_hash.clone();
         order.economic.fee.reserve = CollateralAmount::from_atomic(600);
         order.economic.balance.worst_case_debit = CollateralAmount::from_atomic(2_500_600);
-        order.prepared.condition_id = condition();
+        order.prepared.condition_id = synthetic_condition();
         order.prepared.outcome_id = OutcomeId(u16::from(outcome));
         order.prepared.token_id = token;
         order.prepared.exchange_domain_version = 3;
@@ -816,7 +899,13 @@ fn v2_fill_stream(
             let mut source = source_envelope(
                 order.economic.admission.receipts.gamma,
                 GAMMA_MARKETS_SOURCE_ID,
-                GAMMA.to_vec(),
+                serde_json::to_vec(&json!([{
+                    "conditionId": synthetic_condition().0,
+                    "version": "v2",
+                    "negRisk": false,
+                    "positionIds": synthetic_ids(),
+                }]))
+                .unwrap(),
                 at,
             );
             source.schema_version = GAMMA_MARKETS_SCHEMA_VERSION;
@@ -872,7 +961,7 @@ fn v2_fill_stream(
         log["address"] = json!(EXCHANGE_V3.to_string());
         log["topics"][1] = json!(order.prepared.order_hash);
         let mut data = log["data"].as_str().unwrap().to_owned();
-        let mut packed = condition().0;
+        let mut packed = synthetic_condition().0;
         packed.replace_range(64.., &format!("{outcome:02x}"));
         data.replace_range(66..130, packed.trim_start_matches("0x"));
         log["data"] = json!(data);
@@ -895,7 +984,7 @@ fn resolution_case(
     source.parser_version = pe_source_polymarket_public::CLOB_RESOLUTION_PARSER_VERSION;
     let payload = LiveJournalPayload::ResolutionFinalized(Arc::new(
         pe_execution_core::ResolutionFinalizedAudit {
-            condition_id: condition(),
+            condition_id: synthetic_condition(),
             payout_by_outcome_index_json: payout.canonical_json(),
             source_append_receipt: receipt,
         },
@@ -911,13 +1000,34 @@ fn protocol_v2_clob_resolution() {
     let (events, sources) = v2_fill_stream(&account, stamp, &[0, 1]);
     let payout_for_winner = BinaryPayoutVector::winner(0).unwrap();
     let half = BinaryPayoutVector::from_canonical_json(r#"["0.5","0.5"]"#).unwrap();
-    let mut half_body = serde_json::from_slice::<Value>(CLOSED).unwrap();
+    let captured = pe_source_polymarket_public::parse_clob_market(CLOSED)
+        .unwrap()
+        .resolution_evidence();
+    let ordered = layout_position_ids(&condition());
+    assert_eq!(
+        captured.condition_id.as_deref(),
+        Some(condition().0.as_str())
+    );
+    assert_eq!(
+        captured
+            .tokens
+            .iter()
+            .map(|token| token.token_id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ordered
+    );
+    assert_eq!(
+        captured.payout,
+        ClobPayoutResolution::Resolved(payout_for_winner.clone())
+    );
+    let winner = synthetic_closed_market();
+    let mut half_body = winner.clone();
     half_body["is_50_50_outcome"] = json!(true);
     for token in half_body["tokens"].as_array_mut().unwrap() {
         token["winner"] = json!(false);
         token["price"] = json!("0.5");
     }
-    let mut reversed = serde_json::from_slice::<Value>(CLOSED).unwrap();
+    let mut reversed = winner.clone();
     reversed["tokens"].as_array_mut().unwrap().reverse();
     let mut unexpected = half_body.clone();
     unexpected["is_50_50_outcome"] = json!(false);
@@ -925,7 +1035,7 @@ fn protocol_v2_clob_resolution() {
     unexpected["tokens"][1]["price"] = json!("0.75");
     for (body, payout, expected, pending) in [
         (
-            CLOSED.to_vec(),
+            serde_json::to_vec(&synthetic_closed_market()).unwrap(),
             payout_for_winner.clone(),
             Ok(3_125_001),
             false,
@@ -948,7 +1058,12 @@ fn protocol_v2_clob_resolution() {
             Err("payout"),
             false,
         ),
-        (CLOSED.to_vec(), payout_for_winner, Err("pending"), true),
+        (
+            serde_json::to_vec(&synthetic_closed_market()).unwrap(),
+            payout_for_winner,
+            Err("pending"),
+            true,
+        ),
     ] {
         let mut history = events.clone();
         if pending {
@@ -968,7 +1083,7 @@ fn protocol_v2_clob_resolution() {
             Ok(credit) => {
                 let derived = result.unwrap();
                 assert_eq!(
-                    derived.receivable_by_condition[&condition().0].atomic(),
+                    derived.receivable_by_condition[&synthetic_condition().0].atomic(),
                     credit
                 );
                 assert_eq!(derived.custody_positions.len(), 2);
@@ -1053,7 +1168,7 @@ fn router_evidence(
         .unwrap()
         .clone();
     let mut logs = vec![];
-    let mut canonical = condition().0;
+    let mut canonical = synthetic_condition().0;
     for i in [0, 1] {
         let mut log = public_log.clone();
         canonical.replace_range(64.., &format!("{i:02x}"));
@@ -1064,9 +1179,15 @@ fn router_evidence(
         log["logIndex"] = json!(format!("0x{i:x}"));
         logs.push(log);
     }
-    let mut sibling = public_log;
-    sibling["transactionHash"] = json!(hash);
-    logs.push(sibling);
+    let mut unrelated = logs[0].clone();
+    unrelated["topics"][1] = json!(format!("0x{:0>64}", "22".repeat(20)));
+    unrelated["logIndex"] = json!("0x10");
+    logs.push(unrelated);
+    let mut removed_sibling = logs[0].clone();
+    removed_sibling["data"] = json!(format!("0x{:064x}", 3_125_002));
+    removed_sibling["removed"] = json!(true);
+    removed_sibling["logIndex"] = json!("0x20");
+    logs.push(removed_sibling);
     result["logs"] = json!(logs);
     result["transactionHash"] = json!(hash);
     let block = json!({
@@ -1145,11 +1266,14 @@ fn router_reservation(
     at: OffsetDateTime,
 ) -> (RedemptionAttemptIdentity, String) {
     use pe_venue_polymarket::redemption::*;
-    let call =
-        build_router_redemption(condition(), [ShareAmount::from_atomic(3_125_001); 2]).unwrap();
+    let call = build_router_redemption(
+        synthetic_condition(),
+        [ShareAmount::from_atomic(3_125_001); 2],
+    )
+    .unwrap();
     let identity = RedemptionAttemptIdentity {
         account_id: account.clone(),
-        condition_id: condition(),
+        condition_id: synthetic_condition(),
         adapter: call.to.clone(),
         custody_wallet: ROUTER_WALLET.to_owned(),
     };
@@ -1253,7 +1377,7 @@ fn router_resolved_history(
         &account,
         stamp,
         BinaryPayoutVector::winner(0).unwrap(),
-        CLOSED.to_vec(),
+        serde_json::to_vec(&synthetic_closed_market()).unwrap(),
     );
     sources.push(source);
     v2_record(&account, &mut events, stamp, payload);
@@ -1293,8 +1417,11 @@ async fn protocol_v2_router_one_attempt() {
     let (account, mut events, mut sources) = router_resolved_history(reserved);
     let (identity, body_hash) = router_reservation(&account, &mut events, reserved);
 
-    let call =
-        build_router_redemption(condition(), [ShareAmount::from_atomic(3_125_001); 2]).unwrap();
+    let call = build_router_redemption(
+        synthetic_condition(),
+        [ShareAmount::from_atomic(3_125_001); 2],
+    )
+    .unwrap();
     // Keccak-256 selector independently checked with libnettle.
     let selector = "d217a3cc";
     let expected = [0, 1]
@@ -1302,7 +1429,7 @@ async fn protocol_v2_router_one_attempt() {
             format!(
                 "{}{}{:064x}{:064x}",
                 selector,
-                condition().0.trim_start_matches("0x"),
+                synthetic_condition().0.trim_start_matches("0x"),
                 outcome,
                 3_125_001,
             )
@@ -1421,11 +1548,42 @@ async fn protocol_v2_router_one_attempt() {
             router_transition(&mut unresolved, &identity, after, Ambiguous, None, wrong);
             if let Ok(fold) = router_fold(&account, &unresolved, &sources) {
                 assert_ne!(
-                    fold.main.router_redemptions[&condition().0].closure,
+                    fold.main.router_redemptions[&synthetic_condition().0].closure,
                     Some(RouterClosure::AwaitingCustody)
                 );
             }
         }
+    }
+    let late = reserved + time::Duration::seconds(69);
+    let mut late_proof = router_evidence(reserved, late, &tx);
+    late_proof[0] = evidence[0].clone();
+    let mut premature = evidence.clone();
+    let RawHttpAttempt::Response(chain) = &mut premature[1] else {
+        unreachable!()
+    };
+    chain.observed_at = reserved;
+    chain.received_at = reserved;
+    for (at, invalid) in [(late, late_proof), (after, premature)] {
+        let mut history = events.clone();
+        router_transition(
+            &mut history,
+            &identity,
+            at,
+            Confirmed,
+            Some(tx.clone()),
+            invalid.clone(),
+        );
+        assert!(matches!(
+            router_fold(&account, &history, &sources),
+            Err(ProjectionReducerError::InvalidRouterRedemption)
+        ));
+        history.pop();
+        router_transition(&mut history, &identity, at, Ambiguous, None, invalid);
+        let fold = router_fold(&account, &history, &sources).unwrap();
+        assert_eq!(
+            fold.main.router_redemptions[&synthetic_condition().0].closure,
+            Some(RouterClosure::ProofBudget)
+        );
     }
     let mut proven = events.clone();
     router_transition(
@@ -1547,7 +1705,7 @@ async fn protocol_v2_router_one_attempt() {
     let family = router_fold(&account, &events, &sources)
         .unwrap()
         .main
-        .router_redemptions[&condition().0]
+        .router_redemptions[&synthetic_condition().0]
         .clone();
     router_budget_check(family, reserved).await;
 }
@@ -1567,7 +1725,11 @@ async fn router_transport_checks(
     let key = format!("0x{:064x}", 1);
     let signed = sign_deposit_wallet_redemption(
         &key,
-        &build_router_redemption(condition(), [ShareAmount::from_atomic(3_125_001); 2]).unwrap(),
+        &build_router_redemption(
+            synthetic_condition(),
+            [ShareAmount::from_atomic(3_125_001); 2],
+        )
+        .unwrap(),
         ROUTER_WALLET,
         "9",
         router_redemption::router_deadline(before).unwrap(),
@@ -1639,7 +1801,7 @@ async fn router_transport_checks(
             RedemptionAttemptState::InFlight { .. }
         ));
         assert_eq!(
-            fold.main.router_redemptions[&condition().0].closure,
+            fold.main.router_redemptions[&synthetic_condition().0].closure,
             Some(RouterClosure::Relayer(RouterRelayerError::StatusTransport(
                 error_class
             )))
@@ -1653,7 +1815,7 @@ async fn router_transport_checks(
 
     let legacy = sign_deposit_wallet_redemption(
         &key,
-        &build_redemption_call(condition(), false).unwrap(),
+        &build_redemption_call(synthetic_condition(), false).unwrap(),
         ROUTER_WALLET,
         "9",
         router_redemption::router_deadline(before).unwrap(),
@@ -1735,13 +1897,12 @@ async fn router_budget_check(family: RouterFamily, reserved: OffsetDateTime) {
     tokio::time::pause();
     let clock_at = reserved + time::Duration::seconds(67);
     let clock: FanoutClock = Arc::new(move || clock_at);
-    let policy = RelayerPollPolicy {
-        request_timeout: Duration::from_secs(10),
-        poll_interval: Duration::from_secs(2),
-        maximum_polls: 5,
-    };
+    assert!(matches!(
+        router_redemption::attempt_end(&family, reserved + time::Duration::seconds(69)),
+        Err(RouterClosure::ProofBudget)
+    ));
     let started = tokio::time::Instant::now();
-    let end = router_redemption::attempt_end(&policy, &family, clock_at).unwrap();
+    let end = router_redemption::attempt_end(&family, clock_at).unwrap();
     assert_eq!(end.duration_since(started), Duration::from_secs(1));
     let hash = format!("0x{}", "93".repeat(32));
     let attempts = router_evidence(reserved, clock_at, &hash);

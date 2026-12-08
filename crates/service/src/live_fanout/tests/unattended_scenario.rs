@@ -54,13 +54,8 @@ impl Market {
 
     fn protocol_v2(winner: u8) -> Self {
         let mut market = Self::new(0, winner);
-        let gamma: Value = serde_json::from_slice(include_bytes!(
-            "../../../../venue-polymarket/tests/fixtures/protocol_v2/gamma-active-admission.json"
-        ))
-        .unwrap();
-        market.condition = gamma[0]["conditionId"].as_str().unwrap().to_owned();
-        market.tokens =
-            [0, 1].map(|index| gamma[0]["positionIds"][index].as_str().unwrap().to_owned());
+        market.condition = super::protocol_v2::synthetic_condition().0;
+        market.tokens = super::protocol_v2::synthetic_ids();
         market.router = true;
         market
     }
@@ -99,6 +94,7 @@ struct Script {
     order_arrived: Option<Arc<tokio::sync::Notify>>,
     pause_reply: Option<(String, Arc<tokio::sync::Notify>)>,
     legacy_clob_ids: bool,
+    paper_ids: bool,
     clock_after_earlier_account: Option<Arc<AtomicI64>>,
 }
 
@@ -192,7 +188,12 @@ async fn respond(
             let market = &script.markets[0];
             let mut gamma: Value =
                 serde_json::from_slice(&economic_source_payloads(&market.condition)[0]).unwrap();
-            gamma[0]["clobTokenIds"] = json!(serde_json::to_string(&market.tokens).unwrap());
+            gamma[0]["clobTokenIds"] = if market.router {
+                json!("[\"123\",\"124\"]")
+            } else {
+                json!(serde_json::to_string(&market.tokens).unwrap())
+            };
+            gamma[0]["events"] = json!([{"series":[{"recurrence":"15m","slug":"synthetic-15m"}]}]);
             if market.router {
                 gamma[0]["version"] = json!("v2");
                 gamma[0]["positionIds"] = json!(market.tokens);
@@ -201,7 +202,7 @@ async fn respond(
         }
         "/book" => {
             let market = &script.markets[0];
-            json!({"market":market.condition,"asset_id":market.tokens[0],"tick_size":"0.01",
+            json!({"market":market.condition,"asset_id":if script.paper_ids { "123" } else { &market.tokens[0] },"tick_size":"0.01",
                 "asks":[{"price":"0.8","size":"10"}]})
         }
         "/data/orders" | "/data/trades" => {
@@ -212,8 +213,10 @@ async fn respond(
             let market = &script.markets[0];
             let mut compact: Value =
                 serde_json::from_slice(&economic_source_payloads(&market.condition)[2]).unwrap();
-            compact["t"][0]["t"] = json!(market.tokens[0]);
-            compact["t"][1]["t"] = json!(market.tokens[1]);
+            if !script.paper_ids {
+                compact["t"][0]["t"] = json!(market.tokens[0]);
+                compact["t"][1]["t"] = json!(market.tokens[1]);
+            }
             compact
         }
         "/version" => json!({"version": 2}),
@@ -399,7 +402,7 @@ async fn respond(
                 {"token_id": market.tokens[0], "outcome": "Yes", "price": if market.winner == 0 { "1" } else { "0" }, "winner": market.closed && market.winner == 0},
                 {"token_id": market.tokens[1], "outcome": "No", "price": if market.winner == 1 { "1" } else { "0" }, "winner": market.closed && market.winner == 1},
             ]);
-            if script.legacy_clob_ids {
+            if script.legacy_clob_ids || script.paper_ids {
                 payload["tokens"][0]["token_id"] = json!("123");
                 payload["tokens"][1]["token_id"] = json!("124");
             }
@@ -495,6 +498,7 @@ impl Harness {
             order_arrived: None,
             pause_reply: None,
             legacy_clob_ids: false,
+            paper_ids: false,
             clock_after_earlier_account: None,
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1208,8 +1212,7 @@ async fn redemption_driver_one_family_before_the_next() {
 async fn redemption_driver_resolves_after_pre_post_failure() {
     let mut h = Harness::new(None, &[0]).await;
     h.fill(0).await;
-    let mut failed = h.candidate(0, "pre-post-failed").await;
-    failed.prepared.order_hash = format!("0x{}", "44".repeat(32));
+    let failed = h.candidate(0, "pre-post-failed").await;
     h.expire_before_post(&failed);
     h.assert_oracle();
     h.close();
@@ -1344,11 +1347,11 @@ async fn redemption_driver_unattended_end_to_end() {
         );
         return;
     }
-    let mut h = Harness::new(None, &[0, 0, 1]).await;
+    let mut h = Harness::new(None, &[0, 0, 1, 0]).await;
     for index in 0..3 {
         h.fill(index).await;
     }
-    for market in &mut h.script.lock().unwrap().markets {
+    for market in &mut h.script.lock().unwrap().markets[..3] {
         market.redeemable = true;
     }
     h.gate().await;
@@ -1520,9 +1523,45 @@ async fn redemption_driver_unattended_end_to_end() {
     );
 }
 
+fn next_actions(
+    attempts: &imbl::HashMap<RedemptionAttemptIdentity, RedemptionAttempt>,
+    now: OffsetDateTime,
+) -> BTreeMap<String, Vec<pe_execution_core::RedemptionAction>> {
+    attempts
+        .values()
+        .map(|attempt| {
+            let route =
+                if pe_venue_polymarket::redemption::is_position_router(&attempt.identity.adapter) {
+                    PolymarketBuyRoute::ExchangeV3
+                } else {
+                    PolymarketBuyRoute::Ctf
+                };
+            let (_, actions) = pe_execution_core::advance(
+                route,
+                attempt.state.clone(),
+                pe_execution_core::RedemptionEvent::ResolvedWinnerBalanceObserved {
+                    now,
+                    redeemable_balance: CollateralAmount::ZERO,
+                    request_hash: "next-fixture-request".to_owned(),
+                },
+            );
+            (attempt.identity.condition_id.0.clone(), actions)
+        })
+        .collect()
+}
+
 fn restart_redemption_harness(h: &mut Harness) {
     let records = h.records();
     let before = complete_snapshot(&h.state, &h.account.account_id);
+    let after_deadlines = h.now + time::Duration::minutes(5);
+    let before_actions = {
+        let live = sync_live(&h.state).unwrap();
+        let view = live.view(&h.account.account_id).unwrap().unwrap();
+        next_actions(
+            view.financial.main.redemption_attempts.as_map(),
+            after_deadlines,
+        )
+    };
     h.state.live = Mutex::default();
     let spare = LiveJournal::open(h.dir.path().join("restart-spare.journal")).unwrap();
     drop(std::mem::replace(
@@ -1541,6 +1580,28 @@ fn restart_redemption_harness(h: &mut Harness) {
         view.financial.main.redemption_attempts.clone().into_inner(),
         attempts
     );
+    let restarted_actions = next_actions(
+        view.financial.main.redemption_attempts.as_map(),
+        after_deadlines,
+    );
+    assert_eq!(restarted_actions, before_actions);
+    for attempt in view.financial.main.redemption_attempts.as_map().values() {
+        if matches!(
+            attempt.state,
+            RedemptionAttemptState::Failed { .. }
+                | RedemptionAttemptState::SubmissionReserved { .. }
+        ) {
+            let actions = &restarted_actions[&attempt.identity.condition_id.0];
+            if pe_venue_polymarket::redemption::is_position_router(&attempt.identity.adapter) {
+                assert_eq!(actions, &[pe_execution_core::RedemptionAction::Closed]);
+            } else {
+                assert!(matches!(
+                    actions.as_slice(),
+                    [pe_execution_core::RedemptionAction::SubmitOnce { .. }]
+                ));
+            }
+        }
+    }
     assert_eq!(
         view.recovery.inventory().open_orders,
         recovery_inventory(h.state.config.journal.path(), None)
@@ -1846,11 +1907,266 @@ fn check_protocol_v2_preparation(h: &Harness) {
     ));
 }
 
-async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched: bool) {
-    use crate::decision_replay::{
-        AuthorityEvidence, DecisionEvidenceAccumulator, TerminalDispositionEvidence,
-        replay_decision_pending,
+async fn stage_order_frame(h: &Harness, market: &Market) -> (DispatchSeedRow, AppendReceipt) {
+    use crate::frame_admission::FeedHistoryFrontier;
+    use crate::orchestrator::{
+        Orchestrator, OrchestratorConfig, SCENARIO_TERMINAL_CLOCK, ScenarioHooks,
     };
+    use crate::orchestrator_control::{OrchestratorControl, ReconciliationUpdate};
+    use crate::paper_recovery::{QualificationStarted, TailBinding};
+    use pe_strategy_winner_follow::{ExecutionMode, WinnerFollowStrategy};
+
+    let state = &h.state;
+    let db = &state.config.paper_state;
+    let wallet = WalletAddress([0xaa; 20]);
+    db.record_reconciled_history_status(&pe_paper_state::WalletHistoryStatusRecord {
+        wallet,
+        complete: true,
+        proof_json: "{}".to_owned(),
+        updated_at_unix: START - 1,
+    })
+    .unwrap();
+    let runtime = state.config.runtime_config.snapshot();
+    let paper_path = h.dir.path().join("paper.log");
+    let source_path = h.dir.path().join("live-source.log");
+    let start = state
+        .config
+        .paper_log
+        .append_synced(EnvelopeIn {
+            source_id: SourceId("pe-service.paper".to_owned()),
+            schema_version: crate::paper_recovery::PAPER_LOG_SCHEMA_VERSION,
+            parser_version: 1,
+            observed_at: SourceTimestamp(h.now),
+            received_at: ReceivedAt(h.now),
+            content_type: ContentType::Json,
+            payload: serde_json::to_vec(&PaperLogRecord::QualificationStarted(Arc::new(
+                QualificationStarted {
+                    starting_bankroll: CollateralAmount::from_atomic(10_000_000),
+                    paper_prefix: TailBinding::from(
+                        &pe_event_log::Scanner::verify(&paper_path).unwrap(),
+                    ),
+                    source_prefix: TailBinding::from(
+                        &pe_event_log::Scanner::verify(&source_path).unwrap(),
+                    ),
+                    live_prefix: TailBinding::from(
+                        &LiveJournal::verified_tail(state.config.journal.path()).unwrap(),
+                    ),
+                    artifact_blake3: "fixture".to_owned(),
+                    static_config_hash: "fixture".to_owned(),
+                    hot_config_hash: runtime.canonical_hash(),
+                    generation: "protocol-frame".to_owned(),
+                    activation_id: "protocol-frame".to_owned(),
+                    ranking_batch_id: 1,
+                    membership: vec![wallet],
+                    membership_proofs_hash: "fixture".to_owned(),
+                    schema_version: 3,
+                    parser_version: 1,
+                    financial_semantic_version: crate::paper_recovery::FINANCIAL_SEMANTIC_VERSION,
+                },
+            )))
+            .unwrap(),
+        })
+        .unwrap();
+    db.reset_financial_era(start, CollateralAmount::from_atomic(10_000_000), None)
+        .unwrap();
+
+    let health = crate::health::new_shared_health_with_ws(false, true, 90);
+    let (control, receiver) = tokio::sync::mpsc::channel(4);
+    let hooks = Arc::new(ScenarioHooks::default());
+    hooks.financial_clock_unix.store(START, Ordering::SeqCst);
+    hooks.age_clock.lock().unwrap().extend([h.now; 16]);
+    let host = state.config.clob_base_url.clone();
+    let source = &state.config.source_log;
+    let mut owner = Orchestrator::new(
+        LiveWatchlist::new(Watchlist {
+            entries: vec![pe_trader_index::WatchlistEntry {
+                wallet,
+                tier: pe_trader_index::WatchlistTier::Active,
+                leader_score_bps: BasisPoints(500),
+                lcb_5pct_bps: BasisPoints(500),
+                win_rate_bps: BasisPoints(9_000),
+                closed_trades_in_window: 100,
+                reconstruction_quality: ReconstructionQuality::new(100).unwrap(),
+            }],
+            snapshot_at: SourceTimestamp(h.now),
+            active_count: 1,
+            incubator_count: 0,
+        }),
+        OrchestratorConfig {
+            bankroll: dec!(10),
+            mode: ExecutionMode::Paper,
+            signal_config: pe_copy_signal_engine::SignalConfig::default(),
+            max_resolution_horizon_secs: 0,
+            min_resolution_horizon_secs: 0,
+            max_fill_price: dec!(0.99),
+            min_fill_price: Decimal::ZERO,
+            price_impact_cap_bps: runtime.price_impact_cap_bps,
+            entry_gate_config: crate::entry_gate::CopyEntryGateConfig,
+            runtime_config: Some(state.config.runtime_config.clone()),
+            live_accounts: Some(state.config.live_accounts.clone()),
+            live_journal: Some(crate::orchestrator::LiveJournalAccess::Writable(
+                state.config.journal.clone(),
+            )),
+            activity_ws_enabled: true,
+            copy_latency_budget_secs: 120,
+            watchlist_writer_lock: None,
+        },
+        WinnerFollowStrategy::new(runtime.winner_follow_config()),
+        state.config.paper_log.clone(),
+        db.clone(),
+        pe_position_ledger::PositionLedger::new(),
+        health,
+        MidPriceCache::new(host.clone()).with_clock(state.clock.clone()),
+        receiver,
+        None,
+        None,
+        None,
+        state.config.book_fetcher.clone(),
+    )
+    .unwrap()
+    .with_activity_frames(
+        source.clone(),
+        90,
+        Arc::new(crate::asset_identity::AssetIdentityResolver::new_runtime(
+            Arc::new(pe_source_polymarket_public::ReqwestFetcher::new(
+                state.config.http.clone(),
+            )),
+            host.clone(),
+            1,
+            source.clone(),
+        )),
+    )
+    .with_live_dispatch_ready(state.config.dispatch_ready.clone());
+    owner
+        .configure_financial_log_paths(
+            paper_path,
+            source_path,
+            state.admission.clone(),
+            Arc::new(HistoricalMarkAdapter::new(
+                state.config.http.clone(),
+                &host,
+                source.clone(),
+            )),
+            state.config.source_receipts.clone(),
+        )
+        .unwrap();
+    owner.set_scenario_hooks(hooks);
+
+    let page = source
+        .append(EnvelopeIn {
+            source_id: SourceId(crate::trade_poller::ACTIVITY_POLL_SOURCE_ID.to_owned()),
+            schema_version: 3,
+            parser_version: 2,
+            observed_at: SourceTimestamp(h.now),
+            received_at: ReceivedAt(h.now),
+            content_type: ContentType::Json,
+            payload: b"[]".to_vec(),
+        })
+        .await
+        .unwrap();
+    let (occurrence, page) =
+        activity_page_fixture(page, b"[]", Some(START - 2), START - 1, 0, h.now);
+    let commitment = source
+        .append(EnvelopeIn {
+            source_id: SourceId(
+                crate::bucket_commit::ACTIVITY_READ_COMMITMENT_SOURCE_ID.to_owned(),
+            ),
+            schema_version: 2,
+            parser_version: 1,
+            observed_at: SourceTimestamp(h.now),
+            received_at: ReceivedAt(h.now),
+            content_type: ContentType::Json,
+            payload: crate::bucket_commit::activity_read_commitment_payload_v2(
+                wallet,
+                START - 1,
+                std::slice::from_ref(&occurrence),
+                std::slice::from_ref(&page),
+                &[],
+            )
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let (acknowledged, ack) = tokio::sync::oneshot::channel();
+    control
+        .send(OrchestratorControl::ReconciliationUpdate {
+            update: ReconciliationUpdate::Frontier(
+                FeedHistoryFrontier {
+                    version: 1,
+                    wallet,
+                    fixed_end: START - 1,
+                    commitment,
+                    page_occurrences: vec![occurrence],
+                    pages: vec![page],
+                },
+                None,
+            ),
+            acknowledged,
+        })
+        .await
+        .unwrap();
+
+    let mut task = tokio::spawn(SCENARIO_TERMINAL_CLOCK.scope(h.now, async move {
+        owner.run_coordinated(std::future::pending::<()>()).await
+    }));
+    ack.await.unwrap().unwrap();
+    let mut economic = finality_prepared().economic;
+    economic.market.condition_id = PolymarketConditionId(market.condition.clone());
+    economic.market.token_id = pe_core_types::PolymarketTokenId("123".to_owned());
+    let (payload, _, trade) =
+        activity_payload_pair(&economic, h.now, wallet, &format!("0x{}", "55".repeat(32)));
+    let receipt = source
+        .append(EnvelopeIn {
+            source_id: SourceId(crate::activity_ingest::ACTIVITY_WS_SOURCE_ID.to_owned()),
+            schema_version: pe_source_polymarket_public::ACTIVITY_SCHEMA_VERSION,
+            parser_version: pe_source_polymarket_public::ACTIVITY_PARSER_VERSION,
+            observed_at: SourceTimestamp(h.now),
+            received_at: ReceivedAt(h.now),
+            content_type: ContentType::Json,
+            payload,
+        })
+        .await
+        .unwrap();
+    control
+        .send(OrchestratorControl::ActivityFrameDecision { receipt })
+        .await
+        .unwrap();
+    let (captured, barrier) = tokio::sync::oneshot::channel();
+    control
+        .send(OrchestratorControl::CaptureAdmissionLedger { wallet, captured })
+        .await
+        .unwrap();
+    tokio::select! {
+        result = barrier => { result.unwrap().unwrap(); }
+        stopped = &mut task => panic!("frame owner stopped before staging: {stopped:?}"),
+    }
+    task.abort();
+    let _ = task.await;
+    let row = db.decision_pending_for(&trade).unwrap().unwrap();
+    let replay = crate::decision_replay::replay_decision_pending_with_control(
+        &row,
+        state.config.journal.path(),
+    )
+    .unwrap();
+    assert!(replay.continuation.is_activity_frame());
+    let seeds = db.unfinalized_ready_dispatch_seeds().unwrap();
+    assert_eq!(
+        seeds.len(),
+        1,
+        "frame decision: {}",
+        row.post_commit_inputs_json
+    );
+    let seed = seeds.into_iter().next().unwrap();
+    let frozen = parse_frozen_signal(&seed).unwrap();
+    assert_eq!(frozen.observation.source_receipt, receipt);
+    assert_eq!(frozen.observation.complete_bound_receipt, receipt);
+    assert!(frozen.control_journal_seq.is_some());
+    let proof: crate::frame_admission::FrameDecisionProof =
+        serde_json::from_value(replay.continuation.facts.decision_inputs).unwrap();
+    (seed, proof.inputs.identity.unwrap().receipt)
+}
+
+pub(super) async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched: bool) {
     let mut h = Harness::new(None, &[0]).await;
     if route == PolymarketBuyRoute::ExchangeV3 {
         h.script.lock().unwrap().markets[0] = Market::protocol_v2(0);
@@ -1884,89 +2200,20 @@ async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched: bool) {
     runtime.per_trade_cap = pe_strategy_winner_follow::PerTradeCap::Unlimited;
     runtime.min_fill_price = Decimal::ZERO;
     runtime.max_fill_price = dec!(0.99);
+    runtime.min_resolution_horizon_secs = 0;
+    runtime.max_resolution_horizon_secs = 0;
+    // Stage normally, then take the paper-only below-minimum branch. The loopback account
+    // supplies its own dollar sizing for ordinary live.
+    runtime.sizing_mode = SizingMode::CashFraction {
+        fraction: dec!(0.01),
+    };
     h.state.config.runtime_config.store(runtime);
     let market = h.script.lock().unwrap().markets[0].clone();
-    let mut template = finality_prepared();
-    template.economic.market.condition_id = PolymarketConditionId(market.condition.clone());
-    template
-        .economic
-        .market
-        .market_id
-        .clone_from(&market.condition);
-    template
-        .economic
-        .market
-        .token_id
-        .0
-        .clone_from(&market.tokens[0]);
-    bind_empty_live_risk_to_paper_prefix(&h.state, &mut template, h.now);
-    append_economic_sources(
-        &h.state,
-        &mut template,
-        &h.account.account_id,
-        h.now,
-        Some(crate::bucket_commit::PaperFreshnessPolicy {
-            activity_ws_enabled: false,
-            copy_latency_budget_secs: 120,
-        }),
-        Some("0xee"),
-    )
-    .await;
-    let db = h.state.config.paper_state.clone();
-    let pending = db.open_decision_pending().unwrap().remove(0);
-    let continuation: DecisionContinuationV3 =
-        serde_json::from_str(&pending.frozen_inputs_json).unwrap();
-    let terminal = DecisionEvidenceAccumulator::for_continuation(&continuation)
-        .render(
-            AuthorityEvidence::not_read("paper_no_fill"),
-            TerminalDispositionEvidence::no_fill("paper_book_unavailable"),
-        )
-        .unwrap();
-    let mut signal = projection_signal();
-    signal.source_trade_id = continuation.facts.source_trade_id;
-    signal.market_id = continuation.facts.market_id;
-    signal.leader_price = continuation.facts.price;
-    signal.observed_at =
-        OffsetDateTime::from_unix_timestamp(continuation.facts.source_epoch).unwrap();
-    signal.received_at = signal.observed_at;
-    let observation = template.economic.observation.unwrap();
-    db.close_decision_pending(
-        &signal.source_trade_id,
-        &terminal,
-        "no_fill",
-        h.now.unix_timestamp(),
-    )
-    .unwrap();
-    let paper = db
-        .decision_pending_for(&signal.source_trade_id)
-        .unwrap()
-        .unwrap();
-    replay_decision_pending(&paper).unwrap();
-
-    let dispatch = "mixed-live-order-crash";
-    db.stage_dispatch_seed(&DispatchSeedRecord {
-        dispatch_id: dispatch.to_owned(),
-        signal_json: json!({"schema_version":1,"signal":signal,"observation":observation})
-            .to_string(),
-        source_trade_id: signal.source_trade_id.0.clone(),
-        created_at_unix: h.now.unix_timestamp(),
-        targets: vec![DispatchTargetSeed {
-            account_id: h.account.account_id.as_str().to_owned(),
-            credential_bundle_version: 1,
-            credential_key_id: "key".to_owned(),
-        }],
-    })
-    .unwrap();
-    db.flip_dispatch_ready(dispatch, "no_fill").unwrap();
-    let seed = db.dispatch_seed(dispatch).unwrap().unwrap();
-    let target = db.dispatch_targets(dispatch).unwrap().remove(0);
+    h.script.lock().unwrap().paper_ids = true;
+    let (seed, frame_gamma) = stage_order_frame(&h, &market).await;
+    h.script.lock().unwrap().paper_ids = false;
     if mismatched {
-        assert_eq!(
-            process_target(&mut h.state, &seed, &target, &signal, &observation, h.now)
-                .await
-                .unwrap(),
-            PassControl::Continue
-        );
+        run_dispatch_pass(&mut h.state).await.unwrap();
         assert!(
             !h.script
                 .lock()
@@ -1982,7 +2229,7 @@ async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched: bool) {
         return;
     }
     {
-        let dispatch = process_target(&mut h.state, &seed, &target, &signal, &observation, h.now);
+        let dispatch = run_dispatch_pass(&mut h.state);
         tokio::pin!(dispatch);
         tokio::select! {
             () = posted.notified() => {}
@@ -2006,10 +2253,16 @@ async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched: bool) {
     let hash = prepared.prepared.order_hash.clone();
     prepared.prepared.verify_buy_route(route).unwrap();
     assert_eq!(prepared.prepared.salt, "42");
-    assert_ne!(
-        prepared.economic.admission.receipts.gamma,
-        template.economic.admission.receipts.gamma
+    assert_eq!(prepared.identity.dispatch_id, seed.dispatch_id);
+    assert_eq!(
+        prepared.prepared.timestamp_ms,
+        u64::try_from(unix_millis_i64(h.now)).unwrap()
     );
+    assert_eq!(prepared.prepared.token_id.0, market.tokens[0]);
+    assert_ne!(prepared.economic.admission.receipts.gamma, frame_gamma);
+    if route == PolymarketBuyRoute::ExchangeV3 {
+        assert_ne!(prepared.prepared.token_id.0, "123");
+    }
     restart_redemption_harness(&mut h);
     fn fixed_order_time() -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp(START).unwrap()

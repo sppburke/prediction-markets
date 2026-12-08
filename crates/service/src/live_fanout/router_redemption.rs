@@ -2,7 +2,9 @@ use pe_execution_core::live_journal::{
     RedemptionCustodyAudit, RedemptionReceiptAudit, RedemptionReceiptStatusAudit,
     RedemptionRequestedAudit, RedemptionTransactionAudit, verified_rpc_body,
 };
-use pe_execution_core::redemption_machine::redemption_request_audit;
+use pe_execution_core::redemption_machine::{
+    redemption_receipt, redemption_reservation, redemption_transaction,
+};
 use pe_venue_polymarket::receipt::{
     FINALIZED_CHAIN_ID, RouterReceiptError, verify_router_block_window, verify_router_events,
 };
@@ -272,6 +274,26 @@ impl ProjectionReducer {
 }
 
 impl RouterFamily {
+    pub(super) fn next_action(
+        &self,
+        attempts: &imbl::HashMap<RedemptionAttemptIdentity, RedemptionAttempt>,
+        now: OffsetDateTime,
+    ) -> Option<pe_execution_core::RedemptionAction> {
+        let attempt = attempts.get(&self.identity)?;
+        pe_execution_core::advance(
+            self.held.route,
+            attempt.state.clone(),
+            pe_execution_core::RedemptionEvent::ResolvedWinnerBalanceObserved {
+                now,
+                redeemable_balance: CollateralAmount::ZERO,
+                request_hash: String::new(),
+            },
+        )
+        .1
+        .into_iter()
+        .next()
+    }
+
     fn reserve(
         audit: &RedemptionRequestedAudit,
         held: HeldCondition,
@@ -418,7 +440,7 @@ impl RouterFamily {
                 Ok(RouterRelayerStatus::Pending) => {}
                 Ok(RouterRelayerStatus::Confirmed(hash)) => {
                     let proof = &evidence[index + 1..];
-                    verify_proof(self, &hash, proof, at)?;
+                    verify_proof(self, &hash, proof, attempt_times(raw).1, at)?;
                     return Ok(hash);
                 }
                 Err(RouterRelayerError::InvalidRequest) => {
@@ -467,16 +489,20 @@ fn verify_proof(
     family: &RouterFamily,
     hash: &str,
     proof: &[RawHttpAttempt],
+    confirmed_at: OffsetDateTime,
     at: OffsetDateTime,
 ) -> Result<(), RouterClosure> {
-    if proof.iter().any(|attempt| {
-        let (observed, received) = attempt_times(attempt);
-        observed < family.reservation || deadline_passed(family.deadline, received)
-    }) {
+    let end = proof_window_end(family)?;
+    if confirmed_at >= end
+        || proof.iter().any(|attempt| {
+            let (observed, received) = attempt_times(attempt);
+            observed < confirmed_at || received >= end
+        })
+    {
         return Err(RouterClosure::ProofBudget);
     }
     let result = verify_canonical_proof(family, hash, proof);
-    if result == Err(RouterClosure::MissingProof) && deadline_passed(family.deadline, at) {
+    if result == Err(RouterClosure::MissingProof) && at >= end {
         return Err(RouterClosure::ProofBudget);
     }
     result
@@ -602,22 +628,32 @@ async fn submit(
     request_hash: String,
     reserved_at: OffsetDateTime,
 ) -> Result<RouterClosure, RouterClosure> {
-    let audit = RedemptionRequestedAudit {
-        identity: identity.clone(),
-        attempt_count: 1,
-        redeemable_balance: held.redeemable_amount().map_err(journal_error)?,
-        request: redemption_request_audit(request, request_hash),
+    let redeemable_balance = held.redeemable_amount().map_err(journal_error)?;
+    let (attempt_state, actions) = pe_execution_core::advance(
+        held.route,
+        RedemptionAttemptState::default(),
+        pe_execution_core::RedemptionEvent::ResolvedWinnerBalanceObserved {
+            now: reserved_at,
+            redeemable_balance,
+            request_hash,
+        },
+    );
+    let [pe_execution_core::RedemptionAction::SubmitOnce { request_hash }] = actions.as_slice()
+    else {
+        return Err(RouterClosure::InventoryMissing);
     };
+    let attempt = RedemptionAttempt {
+        identity,
+        state: attempt_state,
+    };
+    let audit = redemption_reservation(&attempt, redeemable_balance, request, request_hash.clone())
+        .map_err(journal_error)?;
     let mut family = RouterFamily::reserve(&audit, held, reserved_at).map_err(journal_error)?;
     let journal = &state.config.journal;
     journal
-        .append(
-            identity.account_id.clone(),
-            reserved_at,
-            LiveJournalPayload::RedemptionRequested(Box::new(audit)),
-        )
+        .append_redemption_requested(reserved_at, audit)
         .map_err(journal_error)?;
-    let end = attempt_end(policy, &family, (state.clock)())?;
+    let end = attempt_end(&family, (state.clock)())?;
     let response = adapter
         .relayer()
         .submit_router(request, state.clock.as_ref())
@@ -625,23 +661,13 @@ async fn submit(
     let id = router_submit_identity(&response)?;
     let evidence = vec![RawHttpAttempt::Response(response)];
     let identified_at = stamp((state.clock)(), family.last_stamp, &evidence);
-    let audit = RedemptionTransactionAudit {
-        identity: identity.clone(),
-        attempt_count: 1,
-        transaction_id: id,
-        submit_body_hash: family.request_hash.clone(),
-        evidence_hashes: http_attempt_hashes(&evidence).map_err(journal_error)?,
-        evidence,
-    };
+    let audit = redemption_transaction(&attempt, &id, &family.request_hash, evidence)
+        .map_err(journal_error)?;
     family
         .identify(&audit, identified_at)
         .map_err(journal_error)?;
     journal
-        .append(
-            identity.account_id.clone(),
-            identified_at,
-            LiveJournalPayload::RedemptionTransactionIdentified(Box::new(audit)),
-        )
+        .append_redemption_transaction(identified_at, audit)
         .map_err(journal_error)?;
     finish(state, adapter, policy, family, end, policy.maximum_polls).await
 }
@@ -652,36 +678,32 @@ pub(super) async fn reconcile(
     policy: &RelayerPollPolicy,
     family: RouterFamily,
 ) -> Result<RouterClosure, RouterClosure> {
-    let end = attempt_end(policy, &family, (state.clock)())
-        .unwrap_or_else(|_| tokio::time::Instant::now());
+    let end = attempt_end(&family, (state.clock)()).unwrap_or_else(|_| tokio::time::Instant::now());
     finish(state, adapter, policy, family, end, 1).await
 }
 
-// One POST, up to five polls and four intervals share the existing budget. Proof uses the
-// remainder, bounded again by the wall-clock deadline signed by the wallet.
-pub(super) fn attempt_end(
-    policy: &RelayerPollPolicy,
-    family: &RouterFamily,
-    now: OffsetDateTime,
-) -> Result<tokio::time::Instant, RouterClosure> {
+// The POST, status reads, poll intervals and Polygon reads share one window.
+fn proof_window_end(family: &RouterFamily) -> Result<OffsetDateTime, RouterClosure> {
     let deadline = i64::try_from(family.deadline)
         .ok()
         .and_then(|unix| OffsetDateTime::from_unix_timestamp(unix).ok())
         .ok_or(RouterRelayerError::Expired)?;
-    let remaining = Duration::try_from(deadline - now).map_err(|_| RouterRelayerError::Expired)?;
-    if remaining.is_zero() {
+    let policy = redemption_poll_policy();
+    let budget = policy.request_timeout * (policy.maximum_polls + 1)
+        + policy.poll_interval * (policy.maximum_polls - 1);
+    Ok((family.reservation + budget).min(deadline))
+}
+
+pub(super) fn attempt_end(
+    family: &RouterFamily,
+    now: OffsetDateTime,
+) -> Result<tokio::time::Instant, RouterClosure> {
+    if deadline_passed(family.deadline, now) {
         return Err(RouterRelayerError::Expired.into());
     }
-    let budget = policy
-        .request_timeout
-        .saturating_mul(policy.maximum_polls.saturating_add(1))
-        .saturating_add(
-            policy
-                .poll_interval
-                .saturating_mul(policy.maximum_polls.saturating_sub(1)),
-        );
-    let elapsed = Duration::try_from(now - family.reservation).unwrap_or(Duration::ZERO);
-    Ok(tokio::time::Instant::now() + budget.saturating_sub(elapsed).min(remaining))
+    let remaining = Duration::try_from(proof_window_end(family)? - now)
+        .map_err(|_| RouterClosure::ProofBudget)?;
+    Ok(tokio::time::Instant::now() + remaining)
 }
 
 async fn finish(
@@ -736,24 +758,21 @@ async fn finish(
     let at = stamp((state.clock)(), family.last_stamp, &evidence);
     let (status, transaction_hash, closure) =
         family.classify(&evidence, at).map_err(journal_error)?;
-    let audit = RedemptionReceiptAudit {
+    let attempt = RedemptionAttempt {
         identity: family.identity.clone(),
-        attempt_count: 1,
-        transaction_id: id,
-        transaction_hash,
-        status,
-        evidence_hashes: http_attempt_hashes(&evidence).map_err(journal_error)?,
-        evidence,
+        state: RedemptionAttemptState::InFlight {
+            attempt_count: 1,
+            transaction_id: id.clone(),
+            submit_body_hash: family.request_hash.clone(),
+        },
     };
+    let audit = redemption_receipt(&attempt, &id, transaction_hash, status, evidence)
+        .map_err(journal_error)?;
     family.transition(&audit, at).map_err(journal_error)?;
     state
         .config
         .journal
-        .append(
-            family.identity.account_id.clone(),
-            at,
-            LiveJournalPayload::RedemptionReceiptTransition(Box::new(audit)),
-        )
+        .append_redemption_receipt(at, audit)
         .map_err(journal_error)?;
     Ok(closure)
 }
@@ -766,6 +785,9 @@ pub(super) async fn collect_proof(
     clock: &FanoutClock,
     evidence: &mut Vec<RawHttpAttempt>,
 ) {
+    let Ok(wall_end) = proof_window_end(family) else {
+        return;
+    };
     let proof = async {
         let chain = rpc.chain_id().await;
         let right_chain = response_body(&chain)
@@ -773,7 +795,7 @@ pub(super) async fn collect_proof(
             .and_then(|body| parse_chain_id_response(body).ok())
             == Some(FINALIZED_CHAIN_ID);
         evidence.push(chain);
-        if !right_chain || deadline_passed(family.deadline, clock()) {
+        if !right_chain || clock() >= wall_end {
             return;
         }
         let raw = rpc.transaction_receipt(hash).await;
@@ -785,7 +807,7 @@ pub(super) async fn collect_proof(
         let Some(receipt) = receipt else {
             return;
         };
-        if deadline_passed(family.deadline, clock()) {
+        if clock() >= wall_end {
             return;
         }
         let raw = rpc.finalized_block().await;
@@ -793,13 +815,11 @@ pub(super) async fn collect_proof(
             .ok()
             .and_then(|body| parse_finalized_block_response(body).ok());
         evidence.push(raw);
-        if head.is_some_and(|head| receipt.block_number < head.number)
-            && !deadline_passed(family.deadline, clock())
-        {
+        if head.is_some_and(|head| receipt.block_number < head.number) && clock() < wall_end {
             evidence.push(rpc.block_by_number(receipt.block_number).await);
         }
     };
-    if tokio::time::Instant::now() < end && !deadline_passed(family.deadline, clock()) {
+    if tokio::time::Instant::now() < end && clock() < wall_end {
         let _ = tokio::time::timeout_at(end, proof).await;
     }
 }

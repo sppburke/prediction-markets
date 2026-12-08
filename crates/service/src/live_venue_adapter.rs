@@ -286,6 +286,7 @@ pub enum LiveVenueAdapterError {
 pub struct PolymarketLiveVenue {
     client: CanaryV2Client,
     account_binding: LiveAccountBindingAudit,
+    clock: std::sync::Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
 }
 
 impl PolymarketLiveVenue {
@@ -328,7 +329,16 @@ impl PolymarketLiveVenue {
         Ok(Self {
             client,
             account_binding,
+            clock: std::sync::Arc::new(OffsetDateTime::now_utc),
         })
+    }
+
+    pub(crate) fn with_order_clock(
+        mut self,
+        clock: std::sync::Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+    ) -> Self {
+        self.clock = clock;
+        self
     }
 
     #[must_use]
@@ -412,24 +422,32 @@ impl LiveOrderVenue for PolymarketLiveVenue {
         request: LiveVenuePrepareRequest,
     ) -> LiveVenuePrepareFuture<'a, Self::Submission> {
         Box::pin(async move {
-            let route = request
-                .buy_route
-                .unwrap_or_else(|| PolymarketBuyRoute::ctf(request.neg_risk));
+            let order = V2BuyRequest {
+                condition_id: request.condition_id,
+                outcome_id: request.outcome_id,
+                token_id: request.token_id,
+                limit_price: request.limit_price,
+                shares: request.shares,
+                maximum_collateral: request.maximum_collateral,
+                tick_size: request.tick_size,
+                metadata_hashes: request.metadata_hashes,
+            };
             let submission = tokio::time::timeout(
                 Duration::from_secs(LIVE_ORDER_REQUEST_TIMEOUT_SECS),
-                self.client.prepare_buy_for_route(
-                    V2BuyRequest {
-                        condition_id: request.condition_id,
-                        outcome_id: request.outcome_id,
-                        token_id: request.token_id,
-                        limit_price: request.limit_price,
-                        shares: request.shares,
-                        maximum_collateral: request.maximum_collateral,
-                        tick_size: request.tick_size,
-                        metadata_hashes: request.metadata_hashes,
-                    },
-                    route,
-                ),
+                async {
+                    match request.buy_route {
+                        Some(route) => {
+                            self.client
+                                .prepare_buy_for_route(order, route, (self.clock)())
+                                .await
+                        }
+                        None => {
+                            self.client
+                                .prepare_buy_for_market(order, request.neg_risk)
+                                .await
+                        }
+                    }
+                },
             )
             .await
             .map_err(|_| LiveVenuePreparationError::Venue)?

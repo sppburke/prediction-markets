@@ -614,12 +614,15 @@ existing retry policy. Protocol V2 holdings redeem through a Router batch, with 
 `redeem(bytes31,uint256,uint256)` call in outcome order for every positive holding, including
 losing shares. A journal reservation precedes the send. Confirmation requires the
 Relayer-reported transaction's canonical finalized Polygon receipt, with a distinct Router event
-matching the wallet, position ID, and amount for each call. The receipt block timestamp must fall
-within the reservation and signed deadline.
+matching the wallet, position ID, and amount for each call. A matching removed log invalidates
+proof. The receipt block timestamp must fall within the reservation and signed deadline. Runtime and
+strict replay require all Polygon observations to follow the confirming Relayer response and finish
+within the remaining shared POST and polling budget, bounded by the signed deadline.
 
 After confirmation, the service reconciles inventory and pUSD before clearing the receivable and
 reopening BUY admission. An unresolved Router attempt keeps BUY admission closed, including after
-restart. The [glossary](_GLOSSARY.md#dispatch-custody-and-reconciliation) defines the retry and
+restart. The shared action machine keeps the family closed after an unidentified reservation,
+failed attempt or ambiguous proof. The [glossary](_GLOSSARY.md#dispatch-custody-and-reconciliation) defines the retry and
 evidence-stamp rules. [#808](https://github.com/sppburke/prediction-markets/issues/808) owns recovery
 of unresolved Router attempts.
 

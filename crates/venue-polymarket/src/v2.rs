@@ -2,7 +2,6 @@
 
 use std::str::FromStr as _;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use pe_core_types::{
     CollateralAmount, OutcomeId, PolymarketBuyRoute, PolymarketConditionId, PolymarketTokenId,
@@ -248,12 +247,10 @@ impl CanaryV2Client {
         &self,
         request: V2BuyRequest,
         route: PolymarketBuyRoute,
+        now: OffsetDateTime,
     ) -> Result<PreparedSubmission, CanaryV2Error> {
-        let timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|time| u64::try_from(time.as_millis()).ok())
-            .ok_or(CanaryV2Error::Clock)?;
+        let timestamp_ms = u64::try_from(now.unix_timestamp_nanos().div_euclid(1_000_000))
+            .map_err(|_| CanaryV2Error::Clock)?;
         self.prepare_buy_at(request, route, Some(timestamp_ms))
             .await
     }

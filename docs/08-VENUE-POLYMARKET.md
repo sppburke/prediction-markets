@@ -52,7 +52,9 @@ Routing comes from the [recorded market protocol](_GLOSSARY.md#polymarket-live-b
 Admission checks the Gamma condition and ordered outcomes against long and compact CLOB metadata.
 It corroborates any supplied long, compact, or book version and binds the selected trading ID to
 the book and prepared order. The admitted exchange supplies the EIP-712 verifying contract, pUSD
-spender, and fill emitter. Paper admission keeps using the compatibility alias.
+spender, and fill emitter. A verified websocket frame binds the condition, outcome and side.
+For Protocol V2, strict replay binds the trading ID independently from retained Gamma and CLOB
+receipts. Shared intake and paper admission use the compatibility alias.
 
 The vendored SDK signs and hashes the shared payload in the admitted domain. The service sends
 the exact L2-authenticated bytes once, with redirects and retries disabled, and reconciles an

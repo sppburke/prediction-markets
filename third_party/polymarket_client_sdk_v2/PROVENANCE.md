@@ -26,7 +26,8 @@ Repository-local delta is limited to the repository's auditable adapter seams:
 - `cancel_order_once_raw` provides the same exact-response, no-retry boundary for defensive
   cancellation of an unexpected live FOK order; and
 - the ordinary-live caller uses `v2_payload` to build the shared `OrderV2` at the recorded
-  timestamp and `sign_v2_for_domain` to sign in the admitted domain. This backports explicit
+  timestamp supplied by the fan-out clock and `sign_v2_for_domain` to sign in the admitted domain.
+  Callers without an admitted route use the SDK's existing preparation path. This backports explicit
   domain selection from upstream 0.9.2. `V2OrderDomain::order_hash` supplies the typed hash for
   signing and audit reconstruction. `POLY_1271` keeps its separate wrapper digest.
 
