@@ -85,7 +85,7 @@ def parse_args():
     p.add_argument("--price-max", type=float, default=0.65,
                    help="schema-two repriced band upper bound (exclusive)")
     p.add_argument("--before-ranking-json",
-                   help="cycle-start snapshot of the active published batch; required for schema two")
+                   help="optional prior ranking snapshot for comparison")
     p.add_argument("--cycle-manifest-file",
                    help="frozen source/cache manifest; required for schema two")
     p.add_argument("--cache-stage-record",
@@ -406,10 +406,9 @@ def main() -> int:
     finally:
         probe.close()
     if (schema_version >= 2
-            and (not a.before_ranking_json or not a.cycle_manifest_file
-                 or not a.cache_stage_record or a.as_of is None)):
+            and (not a.cycle_manifest_file or not a.cache_stage_record or a.as_of is None)):
         # An explicit anchor keeps decay independent of which wallets are evaluated.
-        log("FATAL: schema two requires cycle-start ranking, cache manifests and --as-of")
+        log("FATAL: schema two requires cache manifests and --as-of")
         return 1
     if schema_version < 2:
         if next(load_candidates(a.ranked_csv, a.floor_tstat), None) is None:
@@ -471,8 +470,8 @@ def rerank(con, a, schema_version):
         writer = csv.DictWriter(destination, fieldnames=RANKED_FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(ranked_rows(con))
-    diff_path = os.path.join(a.out_dir, "before_after_diff.json")
     if a.before_ranking_json:
+        diff_path = os.path.join(a.out_dir, "before_after_diff.json")
         write_before_after_diff(diff_path, a.before_ranking_json,
                                 ranked_rows(con, by_wallet=True), a.target_n)
 
@@ -518,9 +517,6 @@ def rerank(con, a, schema_version):
         "inputs": {
             "ranked_csv_sha256": sha256_file(a.ranked_csv),
             "positions_csv_sha256": sha256_file(a.positions_csv),
-            "before_ranking_sha256": (
-                sha256_file(a.before_ranking_json) if a.before_ranking_json else None
-            ),
             "cycle_manifest_sha256": (
                 sha256_file(a.cycle_manifest_file) if a.cycle_manifest_file else None
             ),
@@ -532,11 +528,11 @@ def rerank(con, a, schema_version):
         "outputs": {
             "latency_shift_ranked_sha256": sha256_file(ranked_path),
             "oracle_outcomes_sha256": sha256_file(outcomes_path),
-            "before_after_diff_sha256": (
-                sha256_file(diff_path) if a.before_ranking_json else None
-            ),
         },
     }
+    if a.before_ranking_json:
+        manifest["inputs"]["before_ranking_sha256"] = sha256_file(a.before_ranking_json)
+        manifest["outputs"]["before_after_diff_sha256"] = sha256_file(diff_path)
     manifest_path = os.path.join(a.out_dir, "oracle_manifest.json")
     rendered = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     with open(manifest_path, "w") as f:

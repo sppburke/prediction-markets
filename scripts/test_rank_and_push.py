@@ -283,9 +283,6 @@ Path('stage2_done').write_text('yes')
             '        for key in ("side_path", "fixed_path", "prior_cache_backup_path", "expected_sha256"): print(activation[key])\n'
             '        if "stage_evidence_sha256" in activation: print(activation["stage_evidence_sha256"])\n'
             '    raise SystemExit(0)\n'
-            'if "--snapshot-current" in a:\n'
-            '    Path(a[a.index("--snapshot-current") + 1]).write_text("[]\\n")\n'
-            '    raise SystemExit(0)\n'
             'if "--request-file" in a:\n'
             '    request = Path(a[a.index("--request-file") + 1])\n'
             '    request.parent.mkdir(parents=True, exist_ok=True)\n'
@@ -849,7 +846,7 @@ Path('stage2_done').write_text('yes')
         r = self._run(exit_env={"STUB_EXIT_export": "1"})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIsNone(self._log("rank.log"))
-        self.assertTrue(all(line.startswith("--snapshot-current ") for line in (self._log("push.log") or "").splitlines()))
+        self.assertIsNone(self._log("push.log"))
 
 
     def test_pass1_failure_stops_before_rerank_and_publish(self):
@@ -857,7 +854,7 @@ Path('stage2_done').write_text('yes')
         r = self._run(exit_env={"STUB_EXIT_rank": "1"})
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIsNone(self._log("rerank.log"))
-        self.assertTrue(all(line.startswith("--snapshot-current ") for line in (self._log("push.log") or "").splitlines()))
+        self.assertIsNone(self._log("push.log"))
         self.assertTrue(
             (self.root / "data/eval-results/rank_and_push.cycle").is_file()
         )
@@ -870,8 +867,7 @@ Path('stage2_done').write_text('yes')
         r = self._run(exit_env={"STUB_NO_MANIFEST": "1"})
         self.assertEqual(r.returncode, 1, f"stderr={r.stderr}")
         self.assertIn("refusing provenance-less publish", r.stderr)
-        calls = (self._log("push.log") or "").splitlines()
-        self.assertTrue(all(line.startswith("--snapshot-current ") for line in calls), calls)
+        self.assertIsNone(self._log("push.log"))
         self.assertFalse(list(self.root.glob("data/eval-results/cron-*/ranking_publish_request.json")))
         print("PASS: fresh run with missing manifest fails closed before publication")
 
@@ -1618,11 +1614,11 @@ Path('stage2_done').write_text('yes')
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         push_lines = (self._log("push.log") or "").splitlines()
-        self.assertIn("--snapshot-current", push_lines[0])
-        self.assertIn("--prepare-only", push_lines[1])
-        self.assertIn("--cache-stage-record", push_lines[1])
-        self.assertIn("--validate-request", push_lines[2])
-        self.assertIn("--resume-request", push_lines[3])
+        self.assertEqual(len(push_lines), 3, push_lines)
+        self.assertIn("--prepare-only", push_lines[0])
+        self.assertIn("--cache-stage-record", push_lines[0])
+        self.assertIn("--validate-request", push_lines[1])
+        self.assertIn("--resume-request", push_lines[2])
         bootstrap = (self._log("pe_bootstrap.log") or "").splitlines()
         operations = [line.split()[0] for line in bootstrap]
         self.assertEqual(
@@ -4128,7 +4124,7 @@ finally:
         self.assertEqual(list((self.root / "phys").glob("wallet_cache.*.side.db")), [])
         self._assert_lane_record(cycles[-1] / "cycle_manifest.json")
         self._assert_lane_record(cycles[-1] / "accepted_cycle_manifest.json")
-        self.assertEqual(len((self._log("push.log") or "").splitlines()), 8)
+        self.assertEqual(len((self._log("push.log") or "").splitlines()), 6)
         print("PASS: initial schema-one cutover retains its capture, then runs a second full cycle")
 
     def test_explicit_resume_pending_in_the_candidate_lane_writes_lane_record(self):
@@ -4293,6 +4289,86 @@ finally:
         configuration = next(self.root.glob("data/eval-results/cron-*/cycle_configuration.json"))
         self.assertNotIn("cache_lane", configuration.read_text())
         print("PASS: the lane is a frozen cycle property")
+
+    def test_forge_wrapper_omits_automatic_comparison(self):
+        from test_ranker_duck_parity import build_format_three_cache, write_market_scope
+
+        fixed = self._prepare_incremental_fixture()
+        self._shift_clock("2026-02-06 00:05 UTC")
+        installed = fixed.read_bytes()
+        fixture = self.root / "wallet_cache.cron-20260206T000500Z.side.db"
+        rows, entry, _ = build_format_three_cache(str(fixture))
+        now = entry + 12 * 3600 + 300  # Feb 6 at 00:05 UTC, after the ranking window.
+        with sqlite3.connect(fixture) as con:
+            con.execute("ATTACH DATABASE ? AS installed", (str(fixed),))
+            con.execute("CREATE TABLE meta AS SELECT * FROM installed.meta")
+            con.execute("UPDATE clob_payout_evidence_v2 SET fetched_at_unix=?", (now,))
+            con.execute("UPDATE clob_payout_coverage_manifests_v2 SET completed_at_unix=?", (now,))
+        scope = write_market_scope(self.root / "scope.json",
+                                   (row["condition_id"] for row in rows), completed_at=now)
+
+        # The bootstrap fake supplies the finalized candidate and scope. Both ranking
+        # passes, the export checks and publication preparation use production Python.
+        boot = self.root / "target/release/pe-bootstrap"
+        boot.write_text(boot.read_text().replace(
+            'case "$1" in cache-stage-v2',
+            f'if [[ "$1" == "market-scope" ]]; then cp {shlex.quote(scope)} "$3"; exit $?; fi\n'
+            'if [[ "$1" == "cache-finalize-v2" ]]; then\n'
+            '  if [[ " $* " == *" --ready-file "* ]]; then\n'
+            f'    exec {shlex.quote(sys.executable)} scripts/_stub_stage2_ready.py "$@"\n'
+            '  fi\n'
+            f'  cp {shlex.quote(str(fixture))} "$3" || exit $?\n'
+            f'  exec cp {shlex.quote(str(fixture) + ".projection-v3.jsonl")} "$3.projection-v3.jsonl"\n'
+            'fi\n'
+            'case "$1" in cache-stage-v2',
+        ))
+        scripts = self.root / "scripts"
+        for name in ("export_trades_parquet.py", "rank_72hr_buyandhold.py",
+                     "ranker_duck.py", "latency_shift_rerank.py"):
+            shutil.copy(WRAPPER.parent / name, scripts / name)
+        (scripts / "push_ranking_to_supabase.py").write_text(f"""
+import publisher_contract as pub
+
+def fake_request(method, url, key, **kwargs):
+    with open("transport.log", "a") as log:
+        log.write(f"{{method}} {{url}}\\n")
+    if method == "GET" and "/latest_ranking?" in url:
+        return 200, [{{"batch_id": 1}}]
+    if method == "GET" and "/ranking_entries?" in url:
+        return 200, [{{"batch_id": 1, "rank": 1, "wallet_hex": {"0x" + "a" * 40!r},
+                      "ls_tstat": 4, "survives": True}}]
+    raise AssertionError(f"unexpected request {{method}} {{url}}")
+
+build_parser = pub.build_parser
+load_publish_request = pub.load_publish_request
+save_pending_pointer = pub.save_pending_pointer
+if __name__ == "__main__":
+    pub.time.time = lambda: {now}
+    pub._request_once = fake_request
+    raise SystemExit(pub.main())
+""")
+
+        result = self._run()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        pending = self.root / "data/eval-results/rank_and_push.pending"
+        self.assertTrue(pending.is_file(), result.stdout + result.stderr)
+        request_path = pending.read_text().strip()
+        self.assertIn(f"RANK_AND_PUSH_PREPARED_ONLY={request_path}", result.stdout.splitlines())
+        request = json.loads((self.root / request_path).read_bytes())
+        self.assertTrue(request["entries"])
+        out = (self.root / request_path).parent
+        manifest_bytes = (out / "oracle_manifest.json").read_bytes().rstrip(b"\n")
+        manifest = json.loads(manifest_bytes)
+        self.assertEqual(manifest["oracle_version"], 8)
+        self.assertEqual(manifest["versions"]["ranker"], 8)
+        self.assertEqual(request["batch"]["config_hash"], hashlib.sha256(manifest_bytes).hexdigest())
+        self.assertIsNone(self._log("transport.log"))
+        self.assertFalse((out / "before_ranking.json").exists())
+        self.assertFalse((out / "before_after_diff.json").exists())
+        self.assertNotIn("before_ranking_sha256", manifest["inputs"])
+        self.assertNotIn("before_after_diff_sha256", manifest["outputs"])
+        self.assertEqual(fixed.read_bytes(), installed)
+        print("PASS: forge_wrapper_omits_automatic_comparison")
 
     def test_prepare_boundary_stops_before_activation_and_recovery_publishes_the_exact_request(self):
         """PASS: with PE_RANK_SCHEMA_TWO_CUTOVER=prepare the lane stops after

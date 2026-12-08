@@ -720,7 +720,6 @@ if [[ -v PE_RANK_RESEARCH_LINK_DIR ]]; then
 fi
 
 CUTOVER_MODE="0"
-BEFORE_RANKING_JSON=""
 if [[ -n "$CACHE_STAGE_RECORD" ]]; then
   [[ -f "$CACHE_STAGE_RECORD" && ! -L "$CACHE_STAGE_RECORD" ]] || {
     echo "FATAL: --cache-stage-record must be a regular file" >&2; exit 2;
@@ -728,8 +727,7 @@ if [[ -n "$CACHE_STAGE_RECORD" ]]; then
   CUTOVER_MODE="1"
 fi
 
-# Validate the finalized candidate and snapshot the current publication. Runs
-# after Step 0 because the candidate lane finalizes its candidate there.
+# Validate the candidate after Step 0 finalizes it.
 require_cutover_inputs() {
   [[ -n "$FIXED_DB" && -f "$FIXED_DB" ]] || {
     echo "FATAL: schema-two cutover requires an existing --fixed-db" >&2; exit 2;
@@ -751,9 +749,6 @@ with sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True) as connection:
         raise SystemExit(f"schema-two cutover --db has schema {schema}, expected PRAGMA user_version=2")
 PY
   "$PYTHON_BIN" -c 'import duckdb'
-  BEFORE_RANKING_JSON="$OUT_DIR/before_ranking.json"
-  "$PYTHON_BIN" scripts/push_ranking_to_supabase.py \
-    --snapshot-current "$BEFORE_RANKING_JSON"
 }
 
 ACTIVATION_RUN_HASH="$("$PYTHON_BIN" -c \
@@ -1198,7 +1193,6 @@ if [[ "$SKIP_RANK" == "0" ]]; then
   RERANK_CACHE_ARGS=()
   if [[ "$CUTOVER_MODE" == "1" ]]; then
     RERANK_CACHE_ARGS+=(
-      --before-ranking-json "$BEFORE_RANKING_JSON"
       --cycle-manifest-file "$OUT_DIR/candidate_cycle_manifest.json"
       --cache-stage-record "$CACHE_STAGE_RECORD"
     )
