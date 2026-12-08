@@ -650,7 +650,7 @@ async fn submit(
     journal
         .append_redemption_requested(reserved_at, audit)
         .map_err(journal_error)?;
-    let end = attempt_end(policy, &family, (state.clock)())?;
+    let end = attempt_end(policy, &family, (state.clock)(), Duration::ZERO)?;
     let response = adapter
         .relayer()
         .submit_router(request, state.clock.as_ref())
@@ -675,8 +675,11 @@ pub(super) async fn reconcile(
     policy: &RelayerPollPolicy,
     family: RouterFamily,
 ) -> Result<RouterClosure, RouterClosure> {
-    let end = attempt_end(policy, &family, (state.clock)())
-        .unwrap_or_else(|_| tokio::time::Instant::now());
+    let now = (state.clock)();
+    // After restart, the reservation is the only evidence of time already spent.
+    let elapsed = Duration::try_from(now - family.reservation).unwrap_or(Duration::ZERO);
+    let end =
+        attempt_end(policy, &family, now, elapsed).unwrap_or_else(|_| tokio::time::Instant::now());
     finish(state, adapter, policy, family, end, 1).await
 }
 
@@ -686,6 +689,7 @@ pub(super) fn attempt_end(
     policy: &RelayerPollPolicy,
     family: &RouterFamily,
     now: OffsetDateTime,
+    elapsed: Duration,
 ) -> Result<tokio::time::Instant, RouterClosure> {
     let deadline = i64::try_from(family.deadline)
         .ok()
@@ -703,7 +707,6 @@ pub(super) fn attempt_end(
                 .poll_interval
                 .saturating_mul(policy.maximum_polls.saturating_sub(1)),
         );
-    let elapsed = Duration::try_from(now - family.reservation).unwrap_or(Duration::ZERO);
     Ok(tokio::time::Instant::now() + budget.saturating_sub(elapsed).min(remaining))
 }
 

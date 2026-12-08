@@ -567,7 +567,7 @@ python3 - "$RUNBOOK" > "$dark_checks" <<'PY'
 import sys
 
 runbook = open(sys.argv[1], encoding="utf-8").read()
-for name in ("dark_release_setup", "dark_release_posture", "dark_release_post_start",
+for name in ("dark_release_setup", "dark_release_posture", "dark_release_startup_receipts", "dark_release_post_start",
              "dark_release_stop", "dark_release_resume", "dark_release_reverse",
              "prior_binary_rollback_matrix", "d3_v2_prearm"):
     prefix = f"```bash\n{name}() {{"
@@ -581,7 +581,8 @@ live_accounts_stale_after_secs=$(awk -F ' *[|] *' '$2 == "`live_accounts_stale_a
 [[ "$live_accounts_stale_after_secs" =~ ^[0-9]+$ ]] || fail "missing glossary live accounts freshness bound"
 
 for scenario in healthy sealed-at-preflight post-start-mode-drift live-append read-error \
-    stale-control unavailable-control wrong-binary wrong-invocation not-ready rollback-pass rollback-fail; do
+    stale-control unavailable-control wrong-running-binary wrong-invocation not-ready missing-checkpoint \
+    missing-helper rollback-pass rollback-fail rollback-wrong-matrix-hash rollback-wrong-backup-hash; do
   (
     root=$TEST_TMP/dark-$scenario
     art=$root/release
@@ -600,7 +601,7 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
     exec 9> "$root/deploy.lock"
     flock -n 9
     export PROC_ROOT=$root/proc
-    dark_release_setup || fail "$scenario serving setup"
+    dark_release_setup prior || fail "$scenario serving setup"
     [[ "${SUPABASE_DB_URL:-}" == "$(<"$session_pooler_url_file")" ]] || fail "protected URL was not loaded"
     : > "$state/dark-release"
     echo true > "$state/service.enabled"
@@ -618,18 +619,27 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
       fi
       printf '%s\n' '{"matches":[]}'
     }
+    sudo() {
+      [[ "$*" == '-n systemctl disable pe-service' || "$*" == '-n systemctl stop pe-service' ]] ||
+        fail "unexpected service-control command"
+      shift 2
+      systemctl "$@"
+    }
     resume_dark_release() (
       export root state art live_journal paper_state dark_checks common_helper common_sha256 session_pooler_url_file
       export status_path ready_url revision invocation desired_sha256 fixture_now live_accounts_stale_after_secs
-      export -f census fail
-      if (( $# > 1 )); then export -f date journalctl; fi
+      export checkpoint_hash checkpoint_prefix
+      export -f census sudo fail
+      if [[ "$3" == desired ]]; then export -f date journalctl; fi
       env -u SUPABASE_DB_URL bash -c '
         set -euo pipefail
         exec 9< "$root/deploy.lock"
         flock -n 9
         ! declare -F psql_service_db >/dev/null
         source "$dark_checks"
-        dark_release_setup && dark_release_resume "$@"
+        dark_release_setup "$1" || exit 1
+        shift
+        dark_release_resume "$@"
       ' bash "$@"
     )
 
@@ -643,6 +653,37 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
     fi
 
     dark_release_posture serving || fail "$scenario serving preflight"
+    running_binary=$root/running-pe-service
+    printf '%s\n' prior-invocation > "$state/invocation"
+    mkdir -p "$PROC_ROOT/99999999" "$(dirname "$SERVICE_BINARY")" "$(dirname "$SERVICE_CONFIG")"
+    printf 'prior binary fixture\n' > "$SERVICE_BINARY"
+    cp "$SERVICE_BINARY" "$running_binary"
+    : > "$SERVICE_CONFIG"
+    : > "$SERVICE_ENV"
+    ln -s "$running_binary" "$PROC_ROOT/99999999/exe"
+    ln -s "$SERVICE_ROOT" "$PROC_ROOT/99999999/cwd"
+    printf '%s\0' "$SERVICE_BINARY" "$SERVICE_CONFIG" > "$PROC_ROOT/99999999/cmdline"
+    printf 'CREDENTIALS_DIRECTORY=/run/credentials/pe-service.service\0' > "$PROC_ROOT/99999999/environ"
+    if [[ "$scenario" == healthy ]]; then
+      # Resume an interruption after the serving receipt and before the ordinary stop.
+      (verify_installed_unit_owner) || fail "prior serving owner proof"
+      read_service_process_snapshot || fail "prior serving PID"
+      exec 9>&-
+      resume_dark_release prior resume-prior prior "$SERVICE_SNAPSHOT_PID" ||
+        fail "interrupted serving preflight could not resume with the prior PID"
+      exec 9< "$root/deploy.lock"
+      flock -n 9
+      [[ -s "$art/census.dark.resume-prior.jsonl" && -s "$art/dark.resume-prior.seeds" &&
+         ! -e "$art/dark.resume-prior.identity" && $(<"$state/service.active") == true &&
+         ! -e "$state/stop-count" && ! -e "$state/start-count" ]] ||
+        fail "prior resume did not complete serving preflight before the ordinary stop"
+      # The prior census alone grants no clearance when the roster has changed.
+      printf 'live-b|off|off\n' > "$state/rehearsal-account-census-after"
+      printf 'live-a|off|off\n' > "$state/rehearsal-account-census-before"
+      ! dark_release_resume resume-prior-roster-drift prior "$SERVICE_SNAPSHOT_PID" ||
+        fail "prior resume accepted a changed roster"
+      rm "$state/rehearsal-account-census-before" "$state/rehearsal-account-census-after"
+    fi
     systemctl disable pe-service
     systemctl stop pe-service
     census > "$art/census.cleared.jsonl"
@@ -653,9 +694,14 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
       printf 'prior binary fixture\n' > "$prior_binary"
       prior_sha256=$(sha256sum "$prior_binary" | cut -d ' ' -f1)
       cargo() {
+        local matrix_sha256
         [[ "$*" == 'nextest run -p pe-service --all-features --test scenario_source_log_boot previous_binary --no-capture' &&
            "$PE_ROLLBACK_SERVICE_BINARY" == "$prior_binary" ]] || fail "wrong prior-binary matrix invocation"
-        printf 'rollback executable identity: %s\n' "$(sha256sum "$PE_ROLLBACK_SERVICE_BINARY")"
+        matrix_sha256=$(sha256sum "$PE_ROLLBACK_SERVICE_BINARY" | cut -d ' ' -f1)
+        if [[ "$scenario" == rollback-wrong-matrix-hash ]]; then
+          matrix_sha256=$(printf 'b%.0s' {1..64})
+        fi
+        printf 'rollback executable identity: %s %s\n' "$matrix_sha256" "$PE_ROLLBACK_SERVICE_BINARY"
         if [[ "$scenario" == rollback-fail ]]; then
           printf '%s\n' 'FAIL pe-service::scenario_source_log_boot previous_binary_rollback_matrix'
           return 100
@@ -663,13 +709,19 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
         printf '%s\n' 'PASS pe-service::scenario_source_log_boot previous_binary_rollback_matrix'
       }
       prior_binary_rollback_matrix || :
+      expected_matrix_exit=0
+      if [[ "$scenario" == rollback-fail ]]; then expected_matrix_exit=100; fi
+      if [[ "$scenario" == rollback-wrong-backup-hash ]]; then
+        printf 'different backup fixture\n' > "$prior_binary"
+      fi
+      [[ $(<"$art/rollback-matrix.exit") == "$expected_matrix_exit" ]] ||
+        fail "$scenario did not produce its expected matrix exit"
       if dark_release_reverse; then
-        [[ "$scenario" == rollback-pass ]] || fail "failed matrix permitted reversal"
-        [[ $(<"$art/rollback-matrix.exit") == 0 && -s "$art/census.dark.reverse.jsonl" ]] ||
-          fail "reversal lacks matrix or census receipt"
+        [[ "$scenario" == rollback-pass ]] || fail "$scenario permitted reversal"
+        [[ -s "$art/census.dark.reverse.jsonl" ]] || fail "reversal lacks a census receipt"
       else
-        [[ "$scenario" == rollback-fail ]] || fail "passing matrix refused reversal"
-        [[ $(<"$art/rollback-matrix.exit") == 100 && -s "$art/census.dark.reverse.jsonl" &&
+        [[ "$scenario" != rollback-pass ]] || fail "passing matrix refused reversal"
+        [[ -s "$art/census.dark.reverse.jsonl" &&
            -s "$art/dark.reverse.seeds" && $(<"$state/service.active") == false &&
            $(<"$state/service.enabled") == false && ! -e "$state/start-count" ]] &&
           cmp -s <(printf 'EDGE\001') "$live_journal" || fail "matrix refusal did not preserve state"
@@ -692,7 +744,7 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
 
     # Resume while stopped. An old cleared receipt grants no clearance for another step.
     exec 9>&-
-    resume_dark_release resume-stopped || fail "$scenario stopped resume from fresh environment"
+    resume_dark_release prior resume-stopped stopped || fail "$scenario stopped resume from fresh environment"
     exec 9< "$root/deploy.lock"
     flock -n 9
 
@@ -701,20 +753,21 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
     revision=$(printf '1%.0s' {1..40})
     invocation=$(printf 'a%.0s' {1..32})
     printf '%s\n' "$invocation" > "$state/invocation"
-    mkdir -p "$PROC_ROOT/99999999" "$(dirname "$SERVICE_BINARY")" "$(dirname "$SERVICE_CONFIG")"
     printf 'desired binary fixture\n' > "$SERVICE_BINARY"
-    : > "$SERVICE_CONFIG"
-    : > "$SERVICE_ENV"
-    ln -s "$SERVICE_BINARY" "$PROC_ROOT/99999999/exe"
-    ln -s "$SERVICE_ROOT" "$PROC_ROOT/99999999/cwd"
-    printf '%s\0' "$SERVICE_BINARY" "$SERVICE_CONFIG" > "$PROC_ROOT/99999999/cmdline"
-    printf 'CREDENTIALS_DIRECTORY=/run/credentials/pe-service.service\0' > "$PROC_ROOT/99999999/environ"
+    cp "$SERVICE_BINARY" "$running_binary"
     desired_sha256=$(sha256sum "$SERVICE_BINARY" | cut -d ' ' -f1)
+    checkpoint_hash=$(printf 'c%.0s' {1..64})
+    checkpoint_prefix=$(printf 'd%.0s' {1..64})
     journalctl() {
       [[ "$*" == "-u pe-service _SYSTEMD_INVOCATION_ID=$invocation -o json --all" ]] ||
         fail "listening receipt was not scoped to the running invocation"
       jq -nc --arg id "${listening_invocation:-$invocation}" \
         '{_SYSTEMD_INVOCATION_ID:$id,MESSAGE:({message:"pe-service listening"}|tojson)}'
+      [[ ! -e "$state/missing-checkpoint" ]] || return 0
+      jq -nc --arg id "$invocation" --arg hash "$checkpoint_hash" --arg prefix "$checkpoint_prefix" \
+        '{_SYSTEMD_INVOCATION_ID:$id,MESSAGE:({message:"source checkpoint verification completed",
+          checkpoint_used:true,checkpoint_offset:1024,checkpoint_sequence:42,
+          checkpoint_hash:$hash,prefix_blake3:$prefix}|tojson)}'
     }
     fixture_now=$(date -u -d '2026-12-08 00:05:00 UTC' +%s)
     date() {
@@ -727,16 +780,17 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
     systemctl enable pe-service
     dark_release_posture pre-start || fail "$scenario pre-start check"
     systemctl start pe-service
-    control_age=$live_accounts_stale_after_secs
+    control_age=$((live_accounts_stale_after_secs - 1))
     control_available=true
     case "$scenario" in
       post-start-mode-drift) : > "$state/authority-account-unsafe" ;;
       live-append) printf 'fixture frame' >> "$live_journal" ;;
-      stale-control) control_age=$((live_accounts_stale_after_secs + 1)) ;;
+      stale-control) control_age=$live_accounts_stale_after_secs ;;
       unavailable-control) control_available=false ;;
-      wrong-binary) printf 'wrong binary fixture\n' > "$SERVICE_BINARY" ;;
+      wrong-running-binary) printf 'wrong running binary fixture\n' > "$running_binary" ;;
       wrong-invocation) listening_invocation=$(printf 'b%.0s' {1..32}) ;;
       not-ready) echo not_ready > "$state/readiness-mode" ;;
+      missing-checkpoint) : > "$state/missing-checkpoint" ;;
     esac
     # Keep the status producer's age fields nominal. The operator compares the actual
     # poll timestamp against the observation time and the configured freshness bound.
@@ -746,17 +800,27 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
     if [[ "$scenario" == healthy ]]; then
       dark_release_post_start post-start || fail "healthy post-start check"
       exec 9>&-
-      resume_dark_release resume-serving --allow 99999999 || fail "serving resume from fresh environment"
+      resume_dark_release desired resume-desired desired 99999999 ||
+        fail "desired serving resume from fresh environment"
       exec 9< "$root/deploy.lock"
       flock -n 9
-      ! dark_release_resume stale-clearance || fail "resume accepted the stale cleared census"
+      ! dark_release_resume stale-clearance stopped || fail "resume accepted the stale cleared census"
       [[ ! -e "$art/dark.stale-clearance.accounts" ]] || fail "resume skipped the fresh census"
       [[ $(<"$state/start-count") == 1 ]] || fail "healthy resume repeated the start"
     else
-      ! dark_release_post_start post-start || fail "$scenario bypassed post-start refusal"
-      dark_release_stop || fail "$scenario did not reach stopped proof"
+      if [[ "$scenario" == missing-helper ]]; then
+        mv "$common_helper" "$common_helper.missing"
+        exec 9>&-
+        ! resume_dark_release desired resume-desired desired 99999999 ||
+          fail "desired resume accepted a missing helper"
+      else
+        ! dark_release_post_start post-start || fail "$scenario bypassed post-start refusal"
+        dark_release_stop || fail "$scenario did not reach stopped proof"
+      fi
       [[ $(<"$state/stop-count") == 2 && $(<"$state/start-count") == 1 &&
-         -s "$art/census.dark-refusal.jsonl" ]] || fail "$scenario stopped proof is incomplete"
+         $(<"$state/service.enabled") == false && $(<"$state/service.active") == false &&
+         -s "$art/unit.dark-refusal" && -s "$art/census.dark-refusal.jsonl" ]] ||
+        fail "$scenario stopped proof is incomplete"
       if [[ "$scenario" == live-append ]]; then
         cmp -s <(printf 'EDGE\001fixture frame') "$live_journal" ||
           fail "live append changed before fix-forward"
@@ -766,11 +830,11 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
     fi
   ) || fail "dark release walkthrough failed at $scenario"
 done
-echo "PASS: dark_release_posture (clean setup, four planned injections, invocation and control checks)"
-echo "PASS: dark_release_resume (fresh setup and census, single start, exact prior-binary matrix)"
+echo "PASS: dark_release_posture (four planned injections, running owner, checkpoint, exclusive control freshness)"
+echo "PASS: dark_release_resume (prior, stopped and desired invocation, missing-helper stop, exact prior-binary matrix)"
 
-for result in pass revision requested effective onchain-short l2-short router autoredeemer \
-    chain receipt-noncanonical receipt-unfinalized; do
+for result in pass pass-equal-height revision requested effective onchain-short l2-short router autoredeemer \
+    chain receipt-noncanonical receipt-unfinalized receipt-conflicting-finalized receipt-malformed; do
   (
     source "$dark_checks"
     running_revision=$(printf '1%.0s' {1..40})
@@ -785,9 +849,11 @@ for result in pass revision requested effective onchain-short l2-short router au
     balance=1000000000
     onchain_v3=$balance l2_v3=$balance
     chain_id=0x89 receipt_block=0x10 finalized_head=0x11
+    receipt_tx_hash=0x$(printf '1%.0s' {1..64})
     receipt_hash=0x$(printf 'a%.0s' {1..64})
-    canonical_hash=$receipt_hash
+    canonical_hash=$receipt_hash finalized_hash=$receipt_hash
     case "$result" in
+      pass-equal-height) finalized_head=$receipt_block ;;
       revision) verified_808_revision=$(printf '2%.0s' {1..40}) ;;
       requested) requested_mode=live_tiny ;;
       effective) effective_mode=live_tiny ;;
@@ -798,6 +864,9 @@ for result in pass revision requested effective onchain-short l2-short router au
       chain) chain_id=0x1 ;;
       receipt-noncanonical) canonical_hash=0x$(printf 'b%.0s' {1..64}) ;;
       receipt-unfinalized) finalized_head=0xf ;;
+      receipt-conflicting-finalized)
+        finalized_head=$receipt_block finalized_hash=0x$(printf 'b%.0s' {1..64}) ;;
+      receipt-malformed) receipt_hash=placeholder canonical_hash=placeholder ;;
     esac
     balance_allowance_read() {
       jq -nc --arg balance "$balance" --arg v3 "$1" '{
@@ -811,19 +880,23 @@ for result in pass revision requested effective onchain-short l2-short router au
     balance_allowance_read "$onchain_v3" > "$onchain_readback"
     balance_allowance_read "$l2_v3" > "$l2_readback"
     printf '{"result":"%s"}\n' "$chain_id" > "$chain_readback"
-    printf '{"result":{"status":"0x1","blockNumber":"%s","blockHash":"%s"}}\n' \
-      "$receipt_block" "$receipt_hash" > "$receipt_readback"
-    printf '{"result":{"number":"%s"}}\n' "$finalized_head" > "$finalized_readback"
+    jq -nc --arg height "$receipt_block" --arg hash "$receipt_hash" --arg tx "$receipt_tx_hash" \
+      '{result:{status:"0x1",blockNumber:$height,blockHash:$hash,transactionHash:$tx}}' > "$receipt_readback"
+    if [[ "$result" == receipt-malformed ]]; then
+      jq 'del(.result.transactionHash)' "$receipt_readback" > "$readbacks/malformed.json"
+      receipt_readback=$readbacks/malformed.json
+    fi
+    printf '{"result":{"number":"%s","hash":"%s"}}\n' "$finalized_head" "$finalized_hash" > "$finalized_readback"
     printf '{"result":{"number":"%s","hash":"%s"}}\n' \
       "$receipt_block" "$canonical_hash" > "$canonical_readback"
-    if [[ "$result" == pass ]]; then
+    if [[ "$result" == pass* ]]; then
       d3_v2_prearm || fail "complete D3 pre-arm evidence refused"
     else
       ! d3_v2_prearm || fail "D3 pre-arm accepted $result"
     fi
   ) || fail "D3 pre-arm walkthrough failed at $result"
 done
-echo "PASS: d3_v2_prearm (verified revision, off modes, allowance, operator flags, finalized Polygon receipt)"
+echo "PASS: d3_v2_prearm (verified revision, off modes, allowance, operator flags, transaction and finalized block binding)"
 fi
 
 write_rehearsal_evidence() {

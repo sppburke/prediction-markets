@@ -2247,6 +2247,32 @@ pub(super) async fn crash_after_order_post(route: PolymarketBuyRoute, case: Orde
     let market = h.script.lock().unwrap().markets[0].clone();
     h.script.lock().unwrap().paper_ids = true;
     let (seed, frame_gamma) = stage_order_frame(&h, &market).await;
+    if market.router && matches!(case, OrderFrameCase::Matching) {
+        // Historical continuations use build(), while the staged frame uses build_paper().
+        let historical = h
+            .state
+            .admission
+            .build(&PolymarketConditionId(market.condition.clone()), h.now)
+            .await
+            .unwrap();
+        let gamma = h
+            .state
+            .config
+            .source_receipts
+            .source_envelope(historical.receipts.gamma)
+            .unwrap();
+        let gamma: Value = serde_json::from_slice(&gamma.payload).unwrap();
+        let alias: [String; 2] =
+            serde_json::from_str(gamma[0]["clobTokenIds"].as_str().unwrap()).unwrap();
+        let position_ids: [String; 2] =
+            serde_json::from_value(gamma[0]["positionIds"].clone()).unwrap();
+        let selected = historical
+            .market
+            .ordered_outcome_token_ids
+            .map(|token| token.0);
+        assert_eq!(selected, alias);
+        assert_ne!(selected, position_ids);
+    }
     {
         let mut script = h.script.lock().unwrap();
         script.paper_ids = false;
@@ -2432,12 +2458,32 @@ pub(super) async fn successful_redemption_request_counts() {
     }
 }
 
-pub(super) async fn router_proof_across_wall_clock_step() {
+pub(super) async fn router_proof_across_wall_clock_step(before_post: bool) {
     let mut h = Harness::new(None, &[1]).await;
     h.script.lock().unwrap().markets[0] = Market::protocol_v2(1);
     h.fill(0).await;
     h.close();
-    h.script.lock().unwrap().clock_during_router_proof = Some(h.clock.clone());
+    if before_post {
+        let journal = Arc::downgrade(&h.state.config.journal);
+        let clock = h.clock.clone();
+        h.state.clock = Arc::new(move || {
+            // Move UTC on the first read after the reservation has been appended.
+            if journal.upgrade().is_some_and(|journal| {
+                journal
+                    .records_from(0)
+                    .unwrap()
+                    .last()
+                    .is_some_and(|event| {
+                        matches!(event.payload, LiveJournalPayload::RedemptionRequested(_))
+                    })
+            }) {
+                clock.store(START + 69, Ordering::SeqCst);
+            }
+            OffsetDateTime::from_unix_timestamp(clock.load(Ordering::SeqCst)).unwrap()
+        });
+    } else {
+        h.script.lock().unwrap().clock_during_router_proof = Some(h.clock.clone());
+    }
 
     tokio::time::pause();
     let started = tokio::time::Instant::now();
@@ -2449,6 +2495,12 @@ pub(super) async fn router_proof_across_wall_clock_step() {
     assert_eq!(started.elapsed(), Duration::ZERO);
     tokio::time::resume();
 
+    assert_eq!(h.submissions(), [h.condition(0)]);
+    assert_eq!(
+        h.script.lock().unwrap().requests
+            [&("GET".to_owned(), "/v1/account/transactions/tx-1".to_owned())],
+        1
+    );
     let records = h.records();
     let transition = records
         .iter()
@@ -2466,6 +2518,7 @@ pub(super) async fn router_proof_across_wall_clock_step() {
         .iter()
         .find_map(|event| match &event.payload {
             LiveJournalPayload::RedemptionRequested(reservation) => {
+                assert_eq!(event.timestamp.unix_timestamp(), START);
                 reservation.request.deadline_unix
             }
             _ => None,

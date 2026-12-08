@@ -1797,13 +1797,23 @@ to the protected mode-0600 session-pooler URL file. Load the database-admin URL 
 
 ```bash
 dark_release_setup() {
-  printf '%s  %s\n' "$common_sha256" "$common_helper" | sha256sum -c - || return 1
-  . "$common_helper" || return 1
-  read -r SUPABASE_DB_URL < "$session_pooler_url_file" && export SUPABASE_DB_URL
+  SERVICE_MUTATE=(sudo -n systemctl)
+  if printf '%s  %s\n' "$common_sha256" "$common_helper" | sha256sum -c - &&
+    . "$common_helper" &&
+    read -r SUPABASE_DB_URL < "$session_pooler_url_file" && export SUPABASE_DB_URL; then
+    return 0
+  fi
+  if [[ "$1" == desired ]]; then
+    dark_release_stop || echo 'dark release stopped proof failed' >&2
+  fi
+  return 1
 }
 ```
 
-Run `dark_release_setup` in the locked shell and stop the procedure if it fails. Set
+Define step 4's `census` and the functions in this section before running setup so the
+stopped proof is available even if the helper cannot load. In the locked shell, run
+`dark_release_setup prior` before the swap or `dark_release_setup desired` once the desired
+binary has been installed. Stop the procedure on refusal. Set
 `live_journal` to `live_journal.log` beside the configured event log and
 `paper_state` to the configured paper-state database. Save the serving roster's census receipt
 in the step 3 release directory. Each checkpoint requires the exact roster, both modes `off`
@@ -1834,9 +1844,24 @@ Retain each checkpoint's result, including any read error. For step 6, set `desi
 and `revision` from step 1, `status_path` to the serving status file, `ready_url` to its
 loopback readiness URL, and `live_accounts_stale_after_secs` from the
 [live accounts freshness bound](_GLOSSARY.md#dispatch-custody-and-reconciliation).
-Run `dark_release_post_start post-start` and keep its receipts with the standard step 6
-checkpoint evidence in `$art`. Require the same running PID and invocation across the
-listening, readiness, and live control reads.
+Run `dark_release_post_start post-start`. Retain the listening and checkpoint receipts from the
+same invocation beside the step 3 `checkpoint-prepare.stdout` in `$art`. Require
+`checkpoint_used=true`. The boot's offset, sequence, hash, and prefix digest equal the prepared
+receipt unless the prior invocation republished the checkpoint after preparation
+([`CHECKPOINT_PUBLISH_SECS`](_GLOSSARY.md#configuration-defaults--concrete-values)).
+Require the same running PID and invocation across checkpoint, listening, readiness, and live control.
+
+```bash
+dark_release_startup_receipts() {
+  local journal=$1 invocation=$2
+  journalctl -u pe-service "_SYSTEMD_INVOCATION_ID=$invocation" -o json --all > "$journal" || return 1
+  jq -se --arg invocation "$invocation" '
+    [.[] | select(._SYSTEMD_INVOCATION_ID == $invocation) | .MESSAGE | fromjson?] as $events |
+    any($events[]; .message == "pe-service listening") and
+    any($events[]; .message == "source checkpoint verification completed" and .checkpoint_used == true)
+  ' "$journal" >/dev/null
+}
+```
 
 ```bash
 dark_release_post_start() {
@@ -1849,16 +1874,14 @@ dark_release_post_start() {
   printf '%s  %s\n' "$desired_sha256" "$SERVICE_BINARY" | sha256sum -c - > "$receipt.identity" || return 1
   (verify_installed_unit_owner) >> "$receipt.identity" 2>&1 || return 1
   printf '%s\n' "MainPID=$pid" "InvocationID=$invocation" "StartedUnix=$started" >> "$receipt.identity" || return 1
-  journalctl -u pe-service "_SYSTEMD_INVOCATION_ID=$invocation" -o json --all > "$receipt.journalctl" || return 1
-  jq -se --arg invocation "$invocation" 'any(.[]; ._SYSTEMD_INVOCATION_ID == $invocation and
-    ((.MESSAGE | fromjson?).message == "pe-service listening"))' "$receipt.journalctl" >/dev/null || return 1
+  dark_release_startup_receipts "$receipt.journalctl" "$invocation" || return 1
   curl -fsS --output "$receipt.ready" "$ready_url" &&
     jq -e '.ready == true and ((.issues // []) == [])' "$receipt.ready" >/dev/null || return 1
   cp "$status_path" "$receipt.control" && now=$(date -u +%s) || return 1
   jq -e --arg revision "$revision" --argjson start "$started" --argjson now "$now" \
     --argjson max "$live_accounts_stale_after_secs" '
     .revision == $revision and (.live | .control_available == true and .stale == false and
-    (.fetched_at_unix | type == "number" and . >= $start and . <= $now and $now - . <= $max))
+    (.fetched_at_unix | type == "number" and . >= $start and . <= $now and $now - . < $max))
   ' "$receipt.control" >/dev/null || return 1
   read_service_process_snapshot && [[ "$SERVICE_SNAPSHOT_ACTIVE" == active &&
     "$SERVICE_SNAPSHOT_PID" == "$pid" && "$SERVICE_SNAPSHOT_INVOCATION" == "$invocation" ]]
@@ -1889,19 +1912,29 @@ recovery only after the stopped proof.
 
 #### `dark_release_resume`
 
-Follow the [ordinary resume rules](#procedure). Reacquire the lock in the fresh shell and set
-the same setup inputs as at serving preflight. Run `dark_release_setup` in that shell before
-the first dark check. Run `dark_release_resume` before any further step and again after any
-start. Pass `--allow "$pid"` only for a running desired invocation,
-as in the ordinary census. Use distinct resume checkpoint names and keep the serving receipt
-for the roster comparison. Use the same [failure action](#dark_release_posture) for a refusal.
+Follow the [ordinary resume rules](#procedure). Reacquire the lock in the fresh shell, define
+the census and dark checks, and run the setup for the installed binary as described above.
+Run `dark_release_resume` before any further step and again after any start. Use distinct
+resume checkpoint names and keep the serving receipt for the roster comparison.
+
+- While the verified prior invocation still serves, run `dark_release_resume resume-prior prior "$pid"`
+  before proceeding to step 4's ordinary stop. The census allows the verified prior PID and
+  the direct dark check compares its roster with the serving receipt.
+- While stopped, run `dark_release_resume resume-stopped stopped` for a clear census and direct dark check.
+- When verifying the desired invocation, run `dark_release_resume resume-desired desired "$pid"`
+  with its verified PID for the census and post-start acceptance.
+
+Use the same [failure action](#dark_release_posture) for a refusal.
 
 ```bash
 dark_release_resume() {
-  local checkpoint=$1
-  shift
-  census "$@" > "$art/census.dark.$checkpoint.jsonl" || return 1
-  if (( $# )); then
+  local checkpoint=$1 invocation=$2
+  case "$invocation" in
+    prior|desired) census --allow "$3" ;;
+    stopped) census ;;
+    *) return 1 ;;
+  esac > "$art/census.dark.$checkpoint.jsonl" || return 1
+  if [[ "$invocation" == desired ]]; then
     dark_release_post_start "$checkpoint"
   else
     dark_release_posture "$checkpoint"
@@ -1920,7 +1953,7 @@ incompatible durable state, or failed rollback gate requires preservation and fi
 
 ```bash
 dark_release_reverse() {
-  dark_release_resume reverse || return 1
+  dark_release_resume reverse stopped || return 1
   local output="$art/rollback-matrix.log"
   printf '%s  %s\n' "$prior_sha256" "$prior_binary" | sha256sum -c - || return 1
   [[ $(<"$art/rollback-matrix.exit") == 0 ]] &&
@@ -2137,8 +2170,8 @@ Use the PositionManager `isApprovedForAll` results as `router_operator` and
 `autoredeemer_operator`. From service egress, save the configured Polygon RPC responses for
 `eth_chainId`, `eth_getTransactionReceipt`, the `finalized` block, and the canonical block at
 the receipt's number to `chain_readback`, `receipt_readback`, `finalized_readback`, and
-`canonical_readback`. Run `d3_v2_prearm` with these receipts and require exit 0 before the
-`live_tiny` request.
+`canonical_readback`. Set `receipt_tx_hash` to the hash requested in the receipt read.
+Run `d3_v2_prearm` with these receipts and require exit 0 before the `live_tiny` request.
 
 ```bash
 d3_v2_prearm() {
@@ -2146,12 +2179,14 @@ d3_v2_prearm() {
      "$requested_mode" == off && "$effective_mode" == off &&
      "$router_operator" == true && "$autoredeemer_operator" == false ]] || return 1
   python3 -I - "$onchain_readback" "$l2_readback" "$chain_readback" "$receipt_readback" \
-    "$finalized_readback" "$canonical_readback" <<'PY'
+    "$finalized_readback" "$canonical_readback" "$receipt_tx_hash" <<'PY'
 import json
+import re
 import sys
 
+*paths, requested_hash = sys.argv[1:]
 onchain, l2, chain, receipt, finalized, canonical = [
-    json.load(open(path), parse_float=str) for path in sys.argv[1:]
+    json.load(open(path), parse_float=str) for path in paths
 ]
 spenders = (
     "0xe111180000d2663c0091e4f400237545b87b996b",
@@ -2166,10 +2201,16 @@ for read in (onchain, l2):
         sys.exit("pUSD balance or allowance readback failed")
 receipt, finalized, canonical = (response["result"] for response in (receipt, finalized, canonical))
 height = int(receipt["blockNumber"], 16)
+finalized_height = int(finalized["number"], 16)
+hashes = (receipt.get("blockHash"), finalized.get("hash"), canonical.get("hash"))
+block_hash, finalized_hash, canonical_hash = hashes
 sys.exit(not (
     int(chain["result"], 16) == 137 and int(receipt["status"], 16) == 1
-    and height <= int(finalized["number"], 16) and height == int(canonical["number"], 16)
-    and receipt["blockHash"] and receipt["blockHash"].lower() == canonical["hash"].lower()
+    and receipt.get("transactionHash") == requested_hash
+    and all(isinstance(value, str) and re.fullmatch(r"0x[0-9a-f]{64}", value) for value in hashes)
+    and height <= finalized_height and height == int(canonical["number"], 16)
+    and block_hash == canonical_hash
+    and (height < finalized_height or block_hash == finalized_hash)
 ))
 PY
 }

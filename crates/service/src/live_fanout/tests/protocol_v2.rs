@@ -1752,7 +1752,9 @@ async fn protocol_v2_router_one_attempt() {
 
     router_transport_checks(reserved, after, &events, &sources, &identity).await;
     super::unattended_scenario::successful_redemption_request_counts().await;
-    super::unattended_scenario::router_proof_across_wall_clock_step().await;
+    for before_post in [false, true] {
+        super::unattended_scenario::router_proof_across_wall_clock_step(before_post).await;
+    }
     let family = router_fold(&account, &events, &sources)
         .unwrap()
         .main
@@ -1950,7 +1952,8 @@ async fn router_budget_check(family: RouterFamily, reserved: OffsetDateTime) {
     let clock: FanoutClock = Arc::new(move || clock_at);
     let policy = redemption_poll_policy();
     let started = tokio::time::Instant::now();
-    let end = router_redemption::attempt_end(&policy, &family, clock_at).unwrap();
+    let end = router_redemption::attempt_end(&policy, &family, clock_at, Duration::from_secs(67))
+        .unwrap();
     assert_eq!(end.duration_since(started), Duration::from_secs(1));
     let hash = format!("0x{}", "93".repeat(32));
     let attempts = router_evidence(reserved, clock_at, &hash);
