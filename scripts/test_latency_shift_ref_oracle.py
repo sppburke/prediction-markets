@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import sys
 import tempfile
@@ -15,7 +16,7 @@ from unittest import mock
 import duckdb
 
 import latency_shift_rerank as ranker
-from test_ranker_duck_parity import all_markets_scope, write_market_scope
+from test_ranker_duck_parity import fee_evidence, write_market_scope
 
 WALLET = '0x' + '1' * 40
 DAY = 1_776_384_000 // 86400 * 86400
@@ -34,6 +35,7 @@ def first_entry(row, px=.4, *, fee=True, wallet=None, second=None):
 def args(root, **overrides):
     result = SimpleNamespace(positions_csv=str(root / 'positions.csv'), min_trl=0,
                              market_scope=str(root / 'market_scope.json'),
+                             out_dir=str(root), db=str(root / 'candidate.db'),
                              min_ttr_secs=60, ttr_max_secs=86400, latency_shift_secs=2.,
                              fill_window_secs=120., slip_cents=.5, price_min=.15, price_max=.65,
                              floor_tstat=3., half_life_days=0., schema_two=True)
@@ -45,24 +47,29 @@ class PrintOracle(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.con = duckdb.connect()
-        self.con.execute('SET threads=4')
-        self.con.execute('CREATE TABLE entries (wallet_hex VARCHAR, condition_id VARCHAR, outcome_id INTEGER, '
-                         'source_time_unix BIGINT, share_amount_str VARCHAR, '
-                         'price_weighted_share_amount_str VARCHAR, source_usdc_amount_str VARCHAR)')
-        self.con.execute('CREATE VIEW projection AS SELECT * FROM entries')
+        self.con = self.print_connection()
+
+    @staticmethod
+    def print_connection():
+        con = duckdb.connect()
+        con.execute('SET threads=2')
+        con.execute('CREATE TABLE entries (wallet_hex VARCHAR, condition_id VARCHAR, outcome_id INTEGER, '
+                    'source_time_unix BIGINT, share_amount_str VARCHAR, '
+                    'price_weighted_share_amount_str VARCHAR, source_usdc_amount_str VARCHAR)')
+        con.execute('CREATE VIEW projection AS SELECT * FROM entries')
+        return con
 
     def tearDown(self):
         self.con.close()
         self.tmp.cleanup()
 
-    def write_positions(self, positions, scope=None):
+    def write_positions(self, positions, scope=None, fees=None):
         with open(self.root / 'positions.csv', 'w', newline='') as file:
             writer = csv.writer(file)
             writer.writerow(FIELDS)
             writer.writerows(positions)
         write_market_scope(self.root / 'market_scope.json',
-                           scope if scope is not None else {row[1] for row in positions})
+                           scope if scope is not None else {row[1] for row in positions}, fees=fees)
 
     def run_pipeline(self, positions, prints, **overrides):
         self.write_positions(positions)
@@ -111,6 +118,120 @@ class PrintOracle(unittest.TestCase):
         self.run_pipeline(positions, [(*first_entry(row, wallet='over', second=row[3] + 3)[:-1], '4.002001')
                                       for row in positions])
         self.assertTrue(all(value[0:2] == ('repriced', DAY + 103) for value in self.outcomes().values()))
+
+    def test_oracle_v9_match_time_fee_and_print_parity(self):
+        cutover = 1795219379
+        marker = cutover // 86400 * 86400
+        btc_old = position('btc', cutover - 3, marker=marker)
+        btc_new = ('second', *position('btc', cutover - 2, marker=marker)[1:])
+        eth = position('eth', cutover - 1, marker=marker)
+        new_series = position('new-metal-series', cutover, marker=marker)
+        band = position('band', cutover, marker=marker)
+        positions = [btc_old, btc_new, eth, new_series, band,
+                     ('second', *position('no-print', cutover, marker=marker)[1:])]
+        entries = [first_entry(row) for row in positions] + [
+            (*first_entry(btc_old, wallet='equal', second=cutover - 1)[:-1], '4.002'),
+            first_entry(btc_old, .35, wallet='old', second=cutover - 1),
+            first_entry(btc_new, .55, wallet='new', second=cutover),
+            first_entry(btc_new, .45, wallet='lower', second=cutover),
+            first_entry(btc_new, .61, wallet='later', second=cutover + 1),
+            first_entry(eth, .45, wallet='eth-print', second=cutover + 2),
+            first_entry(new_series, .50, wallet='metal-print', second=cutover + 2),
+            first_entry(band, .90, wallet='band-print', second=cutover + 2),
+        ]
+        fees = {'btc': fee_evidence(.05, 'crypto_btc_5m_15m_fees'),
+                'eth': fee_evidence(), 'new-metal-series': fee_evidence(), 'band': None}
+
+        def run(con, *, compact, oracle, reverse=False):
+            self.write_positions(positions[::-1] if reverse else positions, fees=fees)
+            con.executemany('INSERT INTO entries VALUES (?,?,?,?,?,?,?)',
+                            entries[::-1] if reverse else entries)
+            if not compact:
+                con.execute('DROP VIEW projection')
+                con.execute("CREATE TABLE activity_groups_v2 AS SELECT *, "
+                            "ROW_NUMBER() OVER () AS source_trade_id, 1 AS coverage_generation, "
+                            "'yes' AS asset FROM entries")
+                con.execute("CREATE TABLE ranker_entries_v2 AS SELECT source_trade_id, "
+                            "coverage_generation AS activity_generation FROM activity_groups_v2")
+                con.execute("CREATE TABLE clob_payout_evidence_v2 AS SELECT DISTINCT condition_id AS market_id, "
+                            """'[{"token_id":"yes"},{"token_id":"no"}]' AS tokens_json FROM entries""")
+            a = args(self.root)
+            ranker.load_positions(con, a)
+            if oracle == 8:
+                ranker.classify_positions(con, a)
+                con.execute("ALTER TABLE positions ADD COLUMN net DOUBLE")
+                con.execute("UPDATE positions SET net=payoff/(eff*(1+?*(1-eff)))-1 "
+                            "WHERE outcome='repriced'", [.07])
+            else:
+                self.assertEqual(ranker.reprice_positions(con, a), {'0.070': 1, '0.050': 1, '0.010': 2})
+            ranker.score_wallets(con, a, cutover + 86400)
+            results = {(wallet, market): (reason, second, price, net)
+                       for wallet, market, reason, second, price, net in con.execute(
+                           'SELECT wallet, market_id, outcome, sample_t, sample_price, net FROM positions'
+                       ).fetchall()}
+            return results, {row['wallet']: (row['maker_share'], row['eligible'], row['survives'])
+                             for row in ranker.ranked_rows(con)}
+
+        old, eligibility = run(self.con, compact=True, oracle=8)
+        for compact in (True, False):
+            for reverse in (False, True):
+                with self.subTest(compact=compact, reverse=reverse):
+                    self.con.close()
+                    self.con = self.print_connection()
+                    new, verdicts = run(self.con, compact=compact, oracle=9, reverse=reverse)
+                    self.assertEqual(verdicts, eligibility)
+                    self.assertEqual({key: value[:3] for key, value in new.items()},
+                                     {key: value[:3] for key, value in old.items()})
+                    self.assertEqual(new[WALLET, 'btc'], old[WALLET, 'btc'])
+                    self.assertEqual(new[WALLET, 'band'][:3], ('price_band', cutover + 2, .90))
+                    self.assertEqual(new['second', 'no-print'], ('no_print', None, None, None))
+                    for wallet, market, second, price, rate in (
+                        (WALLET, 'btc', cutover - 1, .35, .07),
+                        ('second', 'btc', cutover, .55, .05),
+                        (WALLET, 'eth', cutover + 2, .45, .01),
+                        (WALLET, 'new-metal-series', cutover + 2, .50, .01),
+                    ):
+                        eff = price + .005
+                        self.assertEqual(new[wallet, market],
+                                         ('repriced', second, price, 1 / (eff * (1 + rate * (1 - eff))) - 1))
+
+    def test_oracle_v9_refuses_only_required_fee_evidence(self):
+        cutover = 1795219379
+        marker = cutover // 86400 * 86400
+        valid = fee_evidence(.05, 'crypto_btc_5m_15m_fees')
+        cases = [({}, 'missing'), ({'market': None}, 'conflicting'),
+                 ({'market': {**valid, 'feesEnabled': False}}, 'feesEnabled'),
+                 ({'market': {**valid, 'feeSchedule': 'malformed'}}, 'malformed'),
+                 ({'market': {**valid, 'feeSchedule': {**valid['feeSchedule'], 'exponent': 2}}}, 'exponent'),
+                 ({'market': {**valid, 'feeSchedule': {**valid['feeSchedule'], 'takerOnly': False}}}, 'takerOnly'),
+                 ({'market': fee_evidence(.01, 'crypto_btc_5m_15m_fees')}, 'pair'),
+                 ({'market': valid}, 'nearby decimal')]
+        for evidence, reason in cases:
+            for sample_t in (cutover - 1, cutover):
+                with self.subTest(reason=reason, sample_t=sample_t), self.print_connection() as con:
+                    current = [position('market', sample_t - 2, marker=marker),
+                               position('no-print', cutover - 3, marker=marker)]
+                    self.write_positions(current, fees=evidence)
+                    if reason == 'nearby decimal':
+                        scope = self.root / 'market_scope.json'
+                        scope.write_text(scope.read_text().replace('0.05', '0.0500000000000000001'))
+                    con.executemany('INSERT INTO entries VALUES (?,?,?,?,?,?,?)',
+                                    [first_entry(row) for row in current] +
+                                    [first_entry(current[0], wallet='print', second=sample_t)])
+                    a = args(self.root)
+                    with mock.patch.object(ranker, 'log') as logged:
+                        if sample_t < cutover:
+                            ranker.load_positions(con, a)
+                            self.assertEqual(ranker.reprice_positions(con, a), {'0.070': 1})
+                            self.assertIn('required=0 resolved=0', logged.call_args.args[0])
+                        else:
+                            self.assertEqual(ranker.rerank(con, a, 2), 1)
+                            self.assertEqual(sum('fee coverage: ' in call.args[0] for call in logged.call_args_list), 1)
+                            failure = logged.call_args.args[0]
+                            self.assertIn(f"cycle={self.root.name} condition=market print_second={cutover}", failure)
+                            self.assertIn('pair' if reason == 'nearby decimal' else reason, failure)
+                            self.assertFalse((self.root / 'oracle_outcomes.csv').exists())
+                            self.assertFalse((self.root / 'latency_shift_ranked.csv').exists())
 
     def test_future_entry_and_print_tail_are_independent_of_decay_anchor(self):
         positions = [position('a', DAY + 1000), position('b', DAY + 2000)]
@@ -190,8 +311,9 @@ class PrintOracle(unittest.TestCase):
             a = ranker.parse_args()
         self.assertEqual((a.slip_cents, a.floor_tstat, a.min_ttr_secs, a.ttr_max_secs, a.price_max),
                          (.5, 3., 60, 86400, .65))
-        self.assertEqual((ranker.ORACLE_NAME, ranker.ORACLE_VERSION, ranker.TAKER_FEE_RATE, ranker.MAKER_SHARE_CAP,
-                          ranker.MIN_ACTIVE_DAYS), ('first-entry-taker-print', 8, .07, .5, 10))
+        self.assertEqual((ranker.ORACLE_NAME, ranker.ORACLE_VERSION, ranker.PRE_CUTOVER_FEE_RATE,
+                          ranker.MAKER_SHARE_CAP, ranker.MIN_ACTIVE_DAYS),
+                         ('first-entry-taker-print', 9, .07, .5, 10))
         self.assertIn('maker_share', ranker.RANKED_FIELDS)
         for removed in ('emit_targets', 'min_fill_rate', 'min_active_months', 'min_avg_per_month'):
             self.assertFalse(hasattr(a, removed))
@@ -214,7 +336,6 @@ class PrintOracle(unittest.TestCase):
 
 class ManifestRun(unittest.TestCase):
     def test_real_export_manifest_identity_hashes_and_spill_retry(self):
-        import hashlib
         import os
         from test_ranker_duck_parity import build_format_three_cache, _export_certified_cache
         from ranker_duck import get_engine, duck_extract_positions_v2
@@ -222,7 +343,7 @@ class ManifestRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             db = root / 'cache.db'
-            build_format_three_cache(str(db))
+            rows, _, _ = build_format_three_cache(str(db), with_prints=True)
             parquet = root / 'parquet'
             projection = _export_certified_cache(str(db), str(parquet))
             self.assertEqual(projection['oracle_version'], 6)
@@ -234,6 +355,18 @@ class ManifestRun(unittest.TestCase):
                 for chunk in duck_extract_positions_v2(engine, ['0x' + 'a' * 40, '0x' + 'b' * 40], 0, 2**62):
                     writer.writerows(chunk.itertuples(index=False, name=None))
             engine.close()
+            with positions.open(newline='') as file:
+                fieldnames, first, *remaining = csv.reader(file)
+            tied = [('0x' + digit * 40, *first[1:]) for digit in ('c', 'd')]
+
+            def write_positions(rows):
+                with positions.open('w', newline='') as file:
+                    writer = csv.writer(file)
+                    writer.writerow(fieldnames)
+                    writer.writerows(rows)
+
+            physical_order = [first, *remaining, *tied]
+            write_positions(physical_order)
             ranked = root / 'ranked.csv'; ranked.write_text('wallet\n')
             before = root / 'before.json'; before.write_text('[]')
             cycle = root / 'cycle.json'; cycle.write_text('{}')
@@ -244,25 +377,32 @@ class ManifestRun(unittest.TestCase):
                                                 clob_resolution_parser=2, cache_schema=2, configuration=1)))
             out = root / 'out'; out.mkdir()
             unrelated = out / 'pass2-unrelated'; unrelated.mkdir(); (unrelated / 'keep').write_text('retained')
-            scope = all_markets_scope(str(db), root / 'scope.json')
+            fees = {row["condition_id"]: fee_evidence() for row in rows}
+            scope = write_market_scope(root / 'scope.json', fees, fees=fees)
             argv = ['rank', '--db', str(db), '--ranked-csv', str(ranked), '--positions-csv', str(positions),
-                    '--out-dir', str(out), '--as-of', '2026-04-01', '--before-ranking-json', str(before),
+                    '--out-dir', str(out), '--as-of', '2030-03-17', '--before-ranking-json', str(before),
                     '--cycle-manifest-file', str(cycle), '--cache-stage-record', str(stage),
                     '--pipeline-versions-file', str(versions), '--market-scope', scope]
             manifests = []
-            for _ in range(2):
+            ranked_bytes = []
+            for threads in ('1', '4'):
                 spill = out / 'pass2-spill'; spill.mkdir(); (spill / 'stale').write_text('old')
-                with mock.patch.dict(os.environ, {'PE_RANKER_PARQUET_DIR': str(parquet)}), mock.patch.object(sys, 'argv', argv):
+                with mock.patch.dict(os.environ, {'PE_RANKER_PARQUET_DIR': str(parquet),
+                                                  'PE_RANKER_DUCKDB_THREADS': threads}), mock.patch.object(sys, 'argv', argv):
                     self.assertEqual(ranker.main(), 0)
                 self.assertFalse(spill.exists())
                 self.assertEqual((unrelated / 'keep').read_text(), 'retained')
                 manifests.append((out / 'oracle_manifest.json').read_bytes())
+                ranked_bytes.append((out / 'latency_shift_ranked.csv').read_bytes())
             self.assertEqual(manifests[0], manifests[1])
+            self.assertEqual(ranked_bytes[0], ranked_bytes[1])
             manifest = json.loads(manifests[0])
             self.assertEqual((manifest['oracle'], manifest['oracle_version'], manifest['slip'],
-                              manifest['fee_rate'], manifest['fill_window_secs'], manifest['maker_share_cap'],
+                              manifest['fee_rate_counts'], manifest['fill_window_secs'], manifest['maker_share_cap'],
                               manifest['min_active_days']),
-                             ('first-entry-taker-print', 8, .005, .07, 120., .5, 10))
+                             ('first-entry-taker-print', 9, .005, {'0.010': 20}, 120., .5, 10))
+            self.assertEqual(manifest['versions']['ranker'], 9)
+            self.assertNotIn('fee_rate', manifest)
             scope_bytes = Path(scope).read_bytes()
             self.assertEqual(manifest['inputs']['market_scope_sha256'], hashlib.sha256(scope_bytes).hexdigest())
             self.assertEqual(manifest['market_scope'], {key: json.loads(scope_bytes)[key] for key in
@@ -276,6 +416,33 @@ class ManifestRun(unittest.TestCase):
                 self.assertEqual(manifest['outputs'][key], hashlib.sha256((out / filename).read_bytes()).hexdigest())
             self.assertEqual(manifest['price_band']['maximum_exclusive'], .65)
             self.assertEqual(manifest['scheduled_horizon']['maximum_secs_exclusive'], 86400)
+
+            def rows_at(path):
+                with path.open(newline='') as file:
+                    return list(csv.DictReader(file))
+
+            original_scores = rows_at(out / 'latency_shift_ranked.csv')
+            original_outcomes = rows_at(out / 'oracle_outcomes.csv')
+            write_positions(reversed(physical_order))
+            Path(scope).write_text(json.dumps(json.loads(scope_bytes), sort_keys=True))
+            with (mock.patch.dict(os.environ, {'PE_RANKER_PARQUET_DIR': str(parquet)}),
+                  mock.patch.object(sys, 'argv', argv)):
+                self.assertEqual(ranker.main(), 0)
+            reordered = json.loads((out / 'oracle_manifest.json').read_bytes())
+            for key, path in (('positions_csv_sha256', positions), ('market_scope_sha256', Path(scope))):
+                self.assertEqual(reordered['inputs'][key], hashlib.sha256(path.read_bytes()).hexdigest())
+                self.assertNotEqual(reordered['inputs'][key], manifest['inputs'][key])
+            new_scores = rows_at(out / 'latency_shift_ranked.csv')
+            self.assertEqual(sorted(new_scores, key=lambda row: row['wallet']),
+                             sorted(original_scores, key=lambda row: row['wallet']))
+            identity = lambda row: (row['wallet'], row['market_id'], row['outcome_id'])
+            self.assertEqual(sorted(rows_at(out / 'oracle_outcomes.csv'), key=identity),
+                             sorted(original_outcomes, key=identity))
+            tied_wallets = [row[0] for row in tied]
+            self.assertEqual([row['wallet'] for row in original_scores if row['wallet'] in tied_wallets],
+                             tied_wallets)
+            self.assertEqual([row['wallet'] for row in new_scores if row['wallet'] in tied_wallets],
+                             tied_wallets[::-1])
             # A damaged certified export fails before writing another result.
             with (parquet / 'projection.parquet').open('ab') as file:
                 file.write(b'changed')

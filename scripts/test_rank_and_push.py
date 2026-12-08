@@ -4290,22 +4290,32 @@ finally:
         self.assertNotIn("cache_lane", configuration.read_text())
         print("PASS: the lane is a frozen cycle property")
 
-    def test_forge_wrapper_omits_automatic_comparison(self):
-        from test_ranker_duck_parity import build_format_three_cache, write_market_scope
+    def _install_oracle_fixture(self, *, with_prints=False):
+        from test_ranker_duck_parity import build_format_three_cache, fee_evidence, write_market_scope
 
         fixed = self._prepare_incremental_fixture()
-        self._shift_clock("2026-02-06 00:05 UTC")
+        cycle = "20300317T174640Z" if with_prints else "20260206T000500Z"
+        self._shift_clock("2030-03-17 17:46:40 UTC" if with_prints else "2026-02-06 00:05 UTC")
         installed = fixed.read_bytes()
-        fixture = self.root / "wallet_cache.cron-20260206T000500Z.side.db"
-        rows, entry, _ = build_format_three_cache(str(fixture))
-        now = entry + 12 * 3600 + 300  # Feb 6 at 00:05 UTC, after the ranking window.
+        fixture = self.root / f"wallet_cache.cron-{cycle}.side.db"
+        rows, entry, _ = build_format_three_cache(str(fixture), with_prints=with_prints)
+        now = 1_900_000_000 if with_prints else entry + 12 * 3600 + 300
+        if with_prints:
+            ops = self.root / "scripts/_stub_cache_ops.py"
+            ops.write_text(ops.read_text().replace("now = int(time.time())", f"now = {now}"))
+            cycle_manifest = self.root / "scripts/rank_cycle_manifest.py"
+            cycle_manifest.write_text(cycle_manifest.read_text().replace(
+                "max_staleness_hours=args.max_staleness_hours,",
+                f"now={now}, max_staleness_hours=args.max_staleness_hours,"))
         with sqlite3.connect(fixture) as con:
             con.execute("ATTACH DATABASE ? AS installed", (str(fixed),))
             con.execute("CREATE TABLE meta AS SELECT * FROM installed.meta")
             con.execute("UPDATE clob_payout_evidence_v2 SET fetched_at_unix=?", (now,))
             con.execute("UPDATE clob_payout_coverage_manifests_v2 SET completed_at_unix=?", (now,))
-        scope = write_market_scope(self.root / "scope.json",
-                                   (row["condition_id"] for row in rows), completed_at=now)
+        conditions = sorted({row["condition_id"] for row in rows})
+        fees = {condition: (fee_evidence(.05, "crypto_btc_5m_15m_fees") if index % 2 else fee_evidence())
+                for index, condition in enumerate(conditions)} if with_prints else None
+        scope = write_market_scope(self.root / "scope.json", conditions, completed_at=now, fees=fees)
 
         # The bootstrap fake supplies the finalized candidate and scope. Both ranking
         # passes, the export checks and publication preparation use production Python.
@@ -4326,28 +4336,59 @@ finally:
         for name in ("export_trades_parquet.py", "rank_72hr_buyandhold.py",
                      "ranker_duck.py", "latency_shift_rerank.py"):
             shutil.copy(WRAPPER.parent / name, scripts / name)
+        rerank = scripts / "latency_shift_rerank.py"
+        rerank.rename(scripts / "real_rerank.py")
+        rerank.write_text("""
+import os
+from pathlib import Path
+from real_rerank import ORACLE_VERSION, main
+if __name__ == "__main__":
+    if os.environ.get("STUB_DAMAGE_EXPORT"):
+        with (Path(os.environ["PE_RANKER_PARQUET_DIR"]) / "projection.parquet").open("ab") as export:
+            export.write(b"changed after pass one")
+    raise SystemExit(main())
+""")
         (scripts / "push_ranking_to_supabase.py").write_text(f"""
+import json
+import os
+import sys
+from pathlib import Path
 import publisher_contract as pub
+
+published = Path("published.json")
 
 def fake_request(method, url, key, **kwargs):
     with open("transport.log", "a") as log:
         log.write(f"{{method}} {{url}}\\n")
+    if method == "POST" and "/rpc/publish_ranking_batch_v2" in url:
+        published.write_text(json.dumps(kwargs["body"]))
+        return 200, 9
     if method == "GET" and "/latest_ranking?" in url:
-        return 200, [{{"batch_id": 1}}]
-    if method == "GET" and "/ranking_entries?" in url:
-        return 200, [{{"batch_id": 1, "rank": 1, "wallet_hex": {"0x" + "a" * 40!r},
-                      "ls_tstat": 4, "survives": True}}]
+        return 200, [{{"batch_id": 9}}]
+    if method == "GET" and "/ranking_entries?" in url and "batch_id=eq.9" in url:
+        return 200, [dict(batch_id=9, **row) for row in json.loads(published.read_text())["p_entries"]]
+    if method == "GET" and "ranking_batches?select=config_hash&batch_id=eq.9" in url:
+        return 200, [{{"config_hash": json.loads(published.read_text())["p_batch"]["config_hash"]}}]
+    if method == "GET" and "ranking_batches?select=batch_id" in url:
+        return 200, []
     raise AssertionError(f"unexpected request {{method}} {{url}}")
 
 build_parser = pub.build_parser
 load_publish_request = pub.load_publish_request
 save_pending_pointer = pub.save_pending_pointer
 if __name__ == "__main__":
+    if os.environ.get("STUB_SWAP_SCOPE") and "--prepare-only" in sys.argv:
+        path = Path(sys.argv[sys.argv.index("--market-scope") + 1])
+        value = json.loads(path.read_text())
+        value["fee_schedules_by_condition"][{conditions[0]!r}] = {fee_evidence(.05, "crypto_btc_5m_15m_fees")!r}
+        path.write_text(json.dumps(value))
     pub.time.time = lambda: {now}
     pub._request_once = fake_request
     raise SystemExit(pub.main())
 """)
+        return fixed, installed
 
+    def _prepare_oracle_request(self, fixed, installed):
         result = self._run()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         pending = self.root / "data/eval-results/rank_and_push.pending"
@@ -4359,8 +4400,8 @@ if __name__ == "__main__":
         out = (self.root / request_path).parent
         manifest_bytes = (out / "oracle_manifest.json").read_bytes().rstrip(b"\n")
         manifest = json.loads(manifest_bytes)
-        self.assertEqual(manifest["oracle_version"], 8)
-        self.assertEqual(manifest["versions"]["ranker"], 8)
+        self.assertEqual(manifest["oracle_version"], 9)
+        self.assertEqual(manifest["versions"]["ranker"], 9)
         self.assertEqual(request["batch"]["config_hash"], hashlib.sha256(manifest_bytes).hexdigest())
         self.assertIsNone(self._log("transport.log"))
         self.assertFalse((out / "before_ranking.json").exists())
@@ -4368,7 +4409,51 @@ if __name__ == "__main__":
         self.assertNotIn("before_ranking_sha256", manifest["inputs"])
         self.assertNotIn("before_after_diff_sha256", manifest["outputs"])
         self.assertEqual(fixed.read_bytes(), installed)
+        return out, request, manifest
+
+    def test_forge_wrapper_omits_automatic_comparison(self):
+        self._prepare_oracle_request(*self._install_oracle_fixture())
         print("PASS: forge_wrapper_omits_automatic_comparison")
+
+    def test_oracle_v9_export_to_publish_request(self):
+        for mode, reason in (("STUB_DAMAGE_EXPORT", "Parquet hash mismatch"),
+                             ("STUB_SWAP_SCOPE", "market scope SHA-256 differs")):
+            with self.subTest(mode=mode):
+                fixed, installed = self._install_oracle_fixture(with_prints=True)
+                refused = self._run(exit_env={mode: "1"})
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn(reason, refused.stderr + refused.stdout)
+                self.assertFalse(list(self.root.glob("data/eval-results/cron-*/ranking_publish_request.json")))
+                self.assertFalse((self.root / "data/eval-results/rank_and_push.pending").exists())
+                self.assertIsNone(self._log("transport.log"))
+                self.assertEqual(fixed.read_bytes(), installed)
+            self.tearDown()
+            self.setUp()
+
+        out, request, manifest = self._prepare_oracle_request(*self._install_oracle_fixture(with_prints=True))
+        scope = out / "market_scope.json"
+        self.assertEqual(manifest["inputs"]["market_scope_sha256"], hashlib.sha256(scope.read_bytes()).hexdigest())
+        self.assertEqual(manifest["fee_rate_counts"], {"0.010": 10, "0.050": 10})
+        dispositions = (out / "oracle_outcomes.csv").read_text().splitlines()[1:]
+        self.assertEqual(sum(manifest["fee_rate_counts"].values()),
+                         sum(row.endswith(",repriced") for row in dispositions))
+        saved = out / "ranking_publish_request.json"
+        before = saved.read_bytes()
+        for path in (scope, out / "oracle_manifest.json", out / "latency_shift_ranked.csv"):
+            path.unlink()
+        with (self.root / ".env").open("a") as env:
+            env.write("PE_RANK_SCHEMA_TWO_CUTOVER=1\n")
+        resumed = self._run("--resume-pending")
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertIn("config_hash round-trip verified", resumed.stdout)
+        self.assertEqual(saved.read_bytes(), before)
+        published = json.loads((self.root / "published.json").read_text())
+        self.assertEqual(published["p_batch"], request["batch"])
+        self.assertEqual(published["p_entries"], request["entries"])
+        self.assertEqual(published["p_publish_key"], request["publish_key"])
+        service_fixture = WRAPPER.parent.parent / "crates/service/tests/fixtures/oracle_v9_pinned_batch.json"
+        self.assertEqual(json.loads(service_fixture.read_text()),
+                         {"batch_id": 9, "entries": [dict(batch_id=9, **row) for row in published["p_entries"]]})
 
     def test_prepare_boundary_stops_before_activation_and_recovery_publishes_the_exact_request(self):
         """PASS: with PE_RANK_SCHEMA_TWO_CUTOVER=prepare the lane stops after
@@ -4547,6 +4632,7 @@ if Path("stop_after_two").exists() and count >= 2:
             # Input fixture is installed before the real prepare function runs.
             publisher.write_text(f'''
 import csv, json, hashlib, sys
+import os
 from pathlib import Path
 import real_publisher as pub
 pub.time.time=lambda: {self.NOW}
@@ -4557,6 +4643,13 @@ if "--ranked-csv" in args:
     if "--manifest-file" in args:
         manifest=Path(args[args.index("--manifest-file")+1])
         manifest.write_text(json.dumps({{"oracle_version":8,"market_scope":{{"recurrence":"15m","count":1,"digest":"d"*64,"end_date_min_unix":0,"completed_at_unix":1}},"inputs":{{"market_scope_sha256":"e"*64}},"price_band":{{"minimum_inclusive":0.15,"maximum_exclusive":0.85}},"scheduled_horizon":{{"minimum_secs":10,"maximum_secs_exclusive":172800}},"latency_shift_secs":2.0,"outputs":{{"latency_shift_ranked_sha256":hashlib.sha256(path.read_bytes()).hexdigest()}}}}))
+        if os.environ.get("STUB_REPUSH_ORACLE9"):
+            value=json.loads(manifest.read_text())
+            scope=Path(args[args.index("--market-scope")+1])
+            assert scope.resolve()==(path.parent/"market_scope.json").resolve()
+            value["oracle_version"]=9
+            value["inputs"]["market_scope_sha256"]=os.environ["STUB_REPUSH_ORACLE9"]
+            manifest.write_text(json.dumps(value))
 entries=[]
 config_hash=None
 def transport(method,url,key,body=None,**kwargs):
@@ -4606,6 +4699,8 @@ raise SystemExit(real_ranker.main())
 
 
     def test_real_pure_repush_excludes_before_limit_and_resume_is_immutable_without_analytics(self):
+        from test_ranker_duck_parity import fee_evidence, write_market_scope
+
         db=self.prepare("publish_partial",active=False)
         out=self.root/"data/eval-results/cron-retained";out.mkdir()
         (out/"latency_shift_ranked.csv").write_text("wallet\nplaceholder\n")
@@ -4620,13 +4715,32 @@ raise SystemExit(real_ranker.main())
         args=("--skip-rank","--skip-discovery","--skip-backfill","--out-dir",str(out),"--top-n","1")
         result=self._run(*args,exit_env={"PYTHONPATH":str(blocker)})
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        request=out/"ranking_publish_request.json";before=request.read_bytes()
+        request=out/"ranking_publish_request.json"
+        self.assertEqual(json.loads(request.read_bytes())["entries"][0]["wallet_hex"],self.wb)
+        request.unlink()
+
+        scope = Path(write_market_scope(out / "market_scope.json", ["fixture"],
+                                        fees={"fixture": fee_evidence()}))
+        scope_bytes = scope.read_bytes()
+        env = {"PYTHONPATH": str(blocker), "STUB_REPUSH_ORACLE9": hashlib.sha256(scope_bytes).hexdigest()}
+        scope.unlink()
+        refused = self._run(*args,exit_env=env)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("market_scope.json", refused.stderr)
+        self.assertFalse(request.exists())
+        scope.write_bytes(scope_bytes)
+        result = self._run(*args,exit_env=env)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertNotIn("market-scope", self._log("pe_bootstrap.log") or "")
+        self.assertEqual(scope.read_bytes(), scope_bytes)
+        before=request.read_bytes()
         self.assertEqual(json.loads(before)["entries"][0]["wallet_hex"],self.wb)
         self.assertEqual(json.loads(before)["batch"]["ttr_floor_secs"], 10)
         with sqlite3.connect(db) as con: con.execute("UPDATE wallets SET backfill_partial=1")
-        unavailable=self._run(*args,exit_env={"PYTHONPATH":str(blocker)})
+        unavailable=self._run(*args,exit_env=env)
         self.assertEqual(unavailable.returncode,75,unavailable.stdout+unavailable.stderr)
         self.assertEqual(request.read_bytes(),before)
+        scope.unlink()
         (self.root/"data/eval-results/rank_and_push.pending").write_text(str(request.relative_to(self.root))+"\n")
         result=self._run("--resume-pending",exit_env={"PYTHONPATH":str(blocker)})
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)

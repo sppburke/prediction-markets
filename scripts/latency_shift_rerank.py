@@ -21,12 +21,14 @@ import sqlite3
 import statistics
 import sys
 import time
+from collections import Counter
+from decimal import Decimal
 from itertools import groupby
 
 import pandas as pd
 
-from ranker_duck import (duck_first_entry_prints_v2, get_engine, limit_memory, load_market_scope,
-                         require_scope_coverage)
+from ranker_duck import (duck_first_entry_prints_v2, get_engine, limit_memory,
+                         load_market_scope_with_fees, require_scope_coverage)
 
 from ranker_decay import (
     DEFAULT_HALF_LIFE_DAYS,
@@ -38,9 +40,11 @@ from ranker_decay import (
 
 # The projection's oracle_version=6 identifies its format, independently of pricing.
 ORACLE_NAME = "first-entry-taker-print"
-ORACLE_VERSION = 8
-# Only 15-minute crypto markets are scored (#784); their taker rate is `crypto_fees_v2_rate`.
-TAKER_FEE_RATE = 0.07
+ORACLE_VERSION = 9
+# The fill block second, not the entry or market opening, determines the rate.
+FEE_CUTOVER_UNIX = 1795219379
+PRE_CUTOVER_FEE_RATE = 0.07
+FEE_RATES = {"crypto_btc_5m_15m_fees": Decimal("0.05"), "crypto_fees_v2": Decimal("0.01")}
 MAKER_SHARE_CAP = 0.5
 # Survival needs repriced entries on this many distinct UTC days, the clusters of its t
 # (docs/_GLOSSARY ranker_min_active_days; owner decision 2026-10-21).
@@ -267,7 +271,9 @@ def load_positions(con, a):
     )
     # Every pass-one row must be in the 15-minute scope pass one used (#784), checked before any
     # count, maker share or failed row is formed.
-    scope, a.market_scope_summary = load_market_scope(a.market_scope)
+    scope, a.market_scope_summary, a.fee_schedules, a.market_scope_sha256 = (
+        load_market_scope_with_fees(a.market_scope)
+    )
     markets = con.execute("SELECT DISTINCT market_id FROM raw_positions WHERE wallet != ''").fetchall()
     outside = [market for (market,) in markets if market not in scope]
     if outside:
@@ -293,16 +299,16 @@ def load_positions(con, a):
     con.execute("DROP TABLE raw_positions")
 
 
-def reprice_positions(con, a):
-    con.execute("CREATE TABLE priced_positions AS SELECT *, NULL::BIGINT AS sample_t, "
+def classify_positions(con, a):
+    con.execute("CREATE TABLE classified_positions AS SELECT *, NULL::BIGINT AS sample_t, "
                 "NULL::DOUBLE AS sample_price, NULL::VARCHAR AS outcome, "
-                "NULL::DOUBLE AS net, NULL::DOUBLE AS print_delay FROM positions WHERE false")
+                "NULL::DOUBLE AS eff, NULL::DOUBLE AS print_delay FROM positions WHERE false")
     # One pair belongs wholly to one bucket, bounding each as-of join's memory.
     # A wallet's own first entry predates its lookup window, so eligible prints
     # necessarily come from other wallets in the certified first-entry projection.
     for bucket in range(8):
         con.execute(
-            "INSERT INTO priced_positions WITH matched AS ("
+            "INSERT INTO classified_positions WITH matched AS ("
             "SELECT c.*, p.sample_t, p.sample_price, "
             "LEAST(p.sample_price + ?, 0.999) AS eff "
             "FROM (SELECT * FROM positions WHERE hash(market_id) % 8 = ?) c "
@@ -315,14 +321,87 @@ def reprice_positions(con, a):
             "FROM matched) SELECT " + ", ".join(POSITION_FIELDS) + ", "
             "CASE WHEN reason IN ('repriced','price_band') THEN sample_t END, "
             "CASE WHEN reason IN ('repriced','price_band') THEN sample_price END, reason, "
-            "CASE WHEN reason='repriced' THEN payoff / (eff * (1 + ? * (1 - eff))) - 1 END, "
+            "CASE WHEN reason='repriced' THEN eff END, "
             "CASE WHEN reason='repriced' THEN sample_t - entry_ts END FROM classified",
             [a.slip_cents / 100.0, bucket, bucket, a.latency_shift_secs,
-             a.fill_window_secs, a.price_min, a.price_max, TAKER_FEE_RATE],
+             a.fill_window_secs, a.price_min, a.price_max],
         )
     con.execute("DROP TABLE positions")
-    con.execute("ALTER TABLE priced_positions RENAME TO positions")
+    con.execute("ALTER TABLE classified_positions RENAME TO positions")
     con.execute("DROP TABLE first_entry_prints")
+
+
+def fee_schedule_rate(schedules, condition):
+    if not isinstance(schedules, dict):
+        return None, "unsupported", "malformed fee_schedules_by_condition"
+    if condition not in schedules:
+        return None, "missing", "fee schedule absent"
+    evidence = schedules[condition]
+    if evidence is None:
+        return None, "conflicting", "fee observations disagree"
+    if not isinstance(evidence, dict):
+        return None, "unsupported", "malformed fee evidence"
+    if not {"feesEnabled", "feeType", "feeSchedule"} <= evidence.keys():
+        return None, "missing", "incomplete fee evidence"
+    if evidence["feesEnabled"] is not True:
+        return None, "unsupported", "feesEnabled must be true"
+    schedule = evidence["feeSchedule"]
+    if not isinstance(schedule, dict):
+        return None, "unsupported", "malformed feeSchedule"
+    if not {"rate", "exponent", "takerOnly"} <= schedule.keys():
+        return None, "missing", "incomplete feeSchedule"
+    if type(schedule["exponent"]) is not int or schedule["exponent"] != 1:
+        return None, "unsupported", "feeSchedule.exponent must be 1"
+    if schedule["takerOnly"] is not True:
+        return None, "unsupported", "feeSchedule.takerOnly must be true"
+    family, rate = evidence["feeType"], schedule["rate"]
+    expected = FEE_RATES.get(family) if isinstance(family, str) else None
+    if expected is None or type(rate) is not Decimal or rate != expected:
+        return None, "unsupported", "invalid feeType/feeSchedule.rate pair"
+    return rate, "resolved", None
+
+
+def reprice_positions(con, a):
+    classify_positions(con, a)
+    # The null group counts historical positions without reading their fee evidence.
+    required = con.execute(
+        "SELECT CASE WHEN sample_t >= ? THEN market_id END AS condition, MIN(sample_t), COUNT(*) "
+        "FROM positions WHERE outcome='repriced' GROUP BY 1 ORDER BY 1",
+        [FEE_CUTOVER_UNIX],
+    ).fetchall()
+    rates = []
+    counts = Counter()
+    coverage = Counter()
+    first_error = None
+    for condition, sample_t, count in required:
+        if condition is None:
+            counts[f"{PRE_CUTOVER_FEE_RATE:.3f}"] = count
+            continue
+        rate, status, reason = fee_schedule_rate(a.fee_schedules, condition)
+        coverage[status] += 1
+        if rate is not None:
+            rates.append((condition, float(rate)))
+            counts[f"{rate:.3f}"] += count
+        elif first_error is None:
+            first_error = f"condition={condition} print_second={sample_t} reason={status}: {reason}"
+    cycle = os.path.basename(os.path.normpath(a.out_dir))
+    log(f"fee coverage: cycle={cycle} candidate={a.db} scope_sha256={a.market_scope_sha256} "
+        f"required={sum(coverage.values())} resolved={coverage['resolved']} "
+        f"missing={coverage['missing']} conflicting={coverage['conflicting']} "
+        f"unsupported={coverage['unsupported']}")
+    if first_error is not None:
+        raise ValueError(f"fee coverage refused: cycle={cycle} {first_error}")
+
+    con.execute("CREATE TABLE fee_rates (market_id VARCHAR PRIMARY KEY, rate DOUBLE)")
+    append_rows(con, "fee_rates", ["market_id", "rate"], rates)
+    con.execute(
+        "CREATE OR REPLACE TABLE positions AS SELECT p.* EXCLUDE(eff), "
+        "CASE WHEN outcome='repriced' THEN payoff / (eff * (1 + "
+        "(CASE WHEN sample_t < ? THEN ? ELSE rate END) * (1 - eff))) - 1 END AS net "
+        "FROM positions p LEFT JOIN fee_rates USING (market_id)",
+        [FEE_CUTOVER_UNIX, PRE_CUTOVER_FEE_RATE],
+    )
+    return dict(counts)
 
 
 def score_wallets(con, a, as_of):
@@ -448,7 +527,11 @@ def rerank(con, a, schema_version):
     pair_count = con.execute("SELECT COUNT(*) FROM pairs").fetchone()[0]
     log(f"candidate positions: {npos} across {pair_count} (market,outcome) pairs")
     shift = a.latency_shift_secs
-    reprice_positions(con, a)
+    try:
+        fee_rate_counts = reprice_positions(con, a)
+    except ValueError as error:
+        log(f"FATAL: {error}")
+        return 1
 
     outcomes_path = os.path.join(a.out_dir, "oracle_outcomes.csv")
     with open(outcomes_path, "w", newline="") as destination:
@@ -495,7 +578,7 @@ def rerank(con, a, schema_version):
         "latency_shift_secs": a.latency_shift_secs,
         "fill_window_secs": a.fill_window_secs,
         "slip": slip,
-        "fee_rate": TAKER_FEE_RATE,
+        "fee_rate_counts": fee_rate_counts,
         "maker_share_cap": MAKER_SHARE_CAP,
         "slip_cents": a.slip_cents,
         "half_life_days": a.half_life_days,
@@ -523,7 +606,7 @@ def rerank(con, a, schema_version):
             "cache_stage_record_sha256": (
                 sha256_file(a.cache_stage_record) if a.cache_stage_record else None
             ),
-            "market_scope_sha256": sha256_file(a.market_scope),
+            "market_scope_sha256": a.market_scope_sha256,
         },
         "outputs": {
             "latency_shift_ranked_sha256": sha256_file(ranked_path),

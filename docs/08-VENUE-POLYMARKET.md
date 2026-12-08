@@ -104,10 +104,21 @@ Polymarket is the primary Winner-Follow venue because its public data surfaces s
 - leaderboard rankings;
 - public trades filtered by user/profile address;
 - public current and closed positions;
-- user activity (see the [verified ascending collection lookup](15-SOURCES.md#forge-forward-activity-window-lookup-747)
+- wallet-attributed Data API v2 activity (see the [verified ascending collection lookup](15-SOURCES.md#forge-forward-activity-window-lookup-747)
   and [fills listed twice](15-SOURCES.md#activity-listing-a-transactions-fills-twice-747));
 - market data/orderbook websockets for watched markets;
 - transaction hashes for timing verification.
+
+The December 7 RTDS probe observed older-format attributed trades and no confirmed
+Protocol V2 trades across seven tested subscriptions. The public CLOB prints in the
+capture carried transaction hashes and omitted account attribution. The service uses the
+public wallet activity feed for its authenticated-receipt REST backstop. Discovery
+provenance and reference dates are recorded in [sources](15-SOURCES.md#polymarket).
+
+The ranker collects platform fee evidence from the Gamma keyset pages it already uses
+for scope. It applies the [match-time schedule](_GLOSSARY.md#ranker-fee-rate) to repriced
+positions. Gamma has rewritten fee metadata on closed markets, so the ranker uses its
+historical rate before the recorded transition.
 
 The Rust adapter implements:
 

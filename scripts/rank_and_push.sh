@@ -17,7 +17,7 @@
 #                  pe-bootstrap winner-discovery --defer-activation (ordinary discovery on refusal)
 #     activate     pe-bootstrap activate-next     at most the next audited batch of non-infra wallets (glossary default)
 #     backfill     pe-bootstrap backfill --defer-activation  trade history for every active wallet
-#     events       pe-bootstrap events            condition→event + fee maps (eligibility gate)
+#     events       pe-bootstrap events            condition→event
 #     resolutions  pe-bootstrap resolutions       CLOB→Gamma resolutions + schedule end_dates, run
 #                                                  ONCE (fetch_resolutions_and_schedules; the latter
 #                                                  is the --scheduled-only TTR clock)
@@ -764,6 +764,7 @@ ACTIVATION_AUDIT_CSV="$OUT_DIR/activated_wallets.csv"
 RANKED_CSV="$OUT_DIR/ranked_72hr_buyandhold.csv"
 POSITIONS_CSV="$OUT_DIR/qualifying_positions_72hr.csv"
 LATENCY_CSV="$OUT_DIR/latency_shift_ranked.csv"
+MARKET_SCOPE_FILE="$OUT_DIR/market_scope.json"
 PUBLISH_REQUEST_FILE="$OUT_DIR/ranking_publish_request.json"
 GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 PIPELINE_VERSIONS_FILE="$OUT_DIR/pipeline_versions.json"
@@ -842,7 +843,6 @@ refresh_stage_status() {
 # covered series in schema two. It takes no cache lock, so the fresh lane runs it beside
 # collection and only joins it at the market-scope step.
 market_scope_command() {
-  MARKET_SCOPE_FILE="$OUT_DIR/market_scope.json"
   MARKET_SCOPE_CMD=("$PE_BOOTSTRAP_BIN" market-scope --out "$MARKET_SCOPE_FILE"
     --end-date-min "$scope_floor" --recurrences "${PE_RANK_MARKET_RECURRENCES:-15m}"
     "${BOOTSTRAP_CONFIG_ARGS[@]}")
@@ -1308,11 +1308,15 @@ print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$EXPORT_MANIF
     --floor-tstat "$FLOOR_TSTAT" --git-sha "$GIT_SHA" \
     --pipeline-versions-file "$PIPELINE_VERSIONS_FILE" --market-scope "$MARKET_SCOPE_FILE" \
     "${RERANK_CACHE_ARGS[@]}"
+elif [[ "$RESUME_PENDING" == "1" ]]; then
+  echo "── Stages 1-2 skipped; resuming saved publication request ──"
 else
   echo "── Stages 1-2 skipped (--skip-rank); reusing $LATENCY_CSV ──"
 fi
 
-[[ -s "$LATENCY_CSV" ]] || { echo "FATAL: ranking produced no $LATENCY_CSV" >&2; exit 1; }
+[[ "$RESUME_PENDING" == "1" || -s "$LATENCY_CSV" ]] || {
+  echo "FATAL: ranking produced no $LATENCY_CSV" >&2; exit 1
+}
 
 # Auto-prune the multi-GB pass-1 intermediate now that pass-2 has consumed it. qualifying_positions_72hr.csv
 # (often >5 GB) is the raw per-(wallet,market) first-buy extraction read ONLY by latency_shift_rerank.py
@@ -1353,7 +1357,7 @@ else
   # publishes config_hash = null (the documented legacy-replay shape).
   MANIFEST_FILE="$OUT_DIR/oracle_manifest.json"
   if [[ -f "$MANIFEST_FILE" ]]; then
-    PUSH_ARGS+=(--manifest-file "$MANIFEST_FILE")
+    PUSH_ARGS+=(--manifest-file "$MANIFEST_FILE" --market-scope "$MARKET_SCOPE_FILE")
   elif [[ "$SKIP_RANK" == "0" ]]; then
     echo "FATAL: fresh rerank left no $MANIFEST_FILE — refusing provenance-less publish" >&2
     exit 1
