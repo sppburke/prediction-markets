@@ -616,8 +616,9 @@ losing shares. A journal reservation precedes the send. Confirmation requires th
 Relayer-reported transaction's canonical finalized Polygon receipt, with a distinct Router event
 matching the wallet, position ID, and amount for each call. A matching removed log invalidates
 proof. The receipt block timestamp must fall within the reservation and signed deadline. Runtime and
-strict replay require all Polygon observations to follow the confirming Relayer response and finish
-within the remaining shared POST and polling budget, bounded by the signed deadline.
+strict replay require each Polygon observation to follow the confirming Relayer response and each
+response to arrive before the signed deadline. The collector uses the remaining monotonic time
+in the shared POST and polling budget.
 
 After confirmation, the service reconciles inventory and pUSD before clearing the receivable and
 reopening BUY admission. An unresolved Router attempt keeps BUY admission closed, including after

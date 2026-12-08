@@ -94,7 +94,9 @@ struct Script {
     order_arrived: Option<Arc<tokio::sync::Notify>>,
     pause_reply: Option<(String, Arc<tokio::sync::Notify>)>,
     legacy_clob_ids: bool,
+    omit_live_alias: bool,
     paper_ids: bool,
+    clock_during_router_proof: Option<Arc<AtomicI64>>,
     clock_after_earlier_account: Option<Arc<AtomicI64>>,
 }
 
@@ -197,6 +199,9 @@ async fn respond(
             if market.router {
                 gamma[0]["version"] = json!("v2");
                 gamma[0]["positionIds"] = json!(market.tokens);
+                if script.omit_live_alias && !script.paper_ids {
+                    gamma[0].as_object_mut().unwrap().remove("clobTokenIds");
+                }
             }
             gamma
         }
@@ -243,6 +248,11 @@ async fn respond(
         }
         "/polygon" => {
             let rpc: Value = serde_json::from_slice(&body).unwrap();
+            if rpc["method"] == "eth_chainId"
+                && let Some(clock) = script.clock_during_router_proof.take()
+            {
+                clock.store(START + 69, Ordering::SeqCst);
+            }
             let market = script.markets.iter().find(|market| market.router).unwrap();
             let request = script.router_requests.last().unwrap();
             let deadline: u64 = request["depositWalletParams"]["deadline"]
@@ -498,7 +508,9 @@ impl Harness {
             order_arrived: None,
             pause_reply: None,
             legacy_clob_ids: false,
+            omit_live_alias: false,
             paper_ids: false,
+            clock_during_router_proof: None,
             clock_after_earlier_account: None,
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1623,12 +1635,15 @@ fn restart_redemption_harness(h: &mut Harness) {
 
 #[tokio::test]
 async fn mixed_protocol_live_restart() {
-    for (route, mismatched) in [
-        (PolymarketBuyRoute::Ctf, false),
-        (PolymarketBuyRoute::ExchangeV3, false),
-        (PolymarketBuyRoute::ExchangeV3, true),
+    for (route, case) in [
+        (PolymarketBuyRoute::Ctf, OrderFrameCase::Matching),
+        (PolymarketBuyRoute::ExchangeV3, OrderFrameCase::Matching),
+        (
+            PolymarketBuyRoute::ExchangeV3,
+            OrderFrameCase::MismatchedClobIds,
+        ),
     ] {
-        crash_after_order_post(route, mismatched).await;
+        crash_after_order_post(route, case).await;
     }
     for (path, identified) in [("/submit", false), ("/v1/account/transactions/tx-1", true)] {
         let mut h = Harness::new(None, &[1]).await;
@@ -2157,6 +2172,20 @@ async fn stage_order_frame(h: &Harness, market: &Market) -> (DispatchSeedRow, Ap
         row.post_commit_inputs_json
     );
     let seed = seeds.into_iter().next().unwrap();
+    assert_eq!(
+        seed.paper_outcome.as_deref(),
+        Some("no_fill:impact_absorbs_zero")
+    );
+    // This paper-only decline occurs before an order is prepared. The terminal book evidence
+    // records the paper policy's selected trading ID from the source-backed admission.
+    let paper_book = replay.post_boundary.body.book.as_ref().unwrap();
+    assert_eq!(paper_book.request_token_id.as_deref(), Some("123"));
+    if market.router {
+        assert_ne!(
+            paper_book.request_token_id.as_deref(),
+            Some(market.tokens[0].as_str())
+        );
+    }
     let frozen = parse_frozen_signal(&seed).unwrap();
     assert_eq!(frozen.observation.source_receipt, receipt);
     assert_eq!(frozen.observation.complete_bound_receipt, receipt);
@@ -2166,7 +2195,14 @@ async fn stage_order_frame(h: &Harness, market: &Market) -> (DispatchSeedRow, Ap
     (seed, proof.inputs.identity.unwrap().receipt)
 }
 
-pub(super) async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched: bool) {
+#[derive(Clone, Copy)]
+pub(super) enum OrderFrameCase {
+    Matching,
+    MissingLiveAlias,
+    MismatchedClobIds,
+}
+
+pub(super) async fn crash_after_order_post(route: PolymarketBuyRoute, case: OrderFrameCase) {
     let mut h = Harness::new(None, &[0]).await;
     if route == PolymarketBuyRoute::ExchangeV3 {
         h.script.lock().unwrap().markets[0] = Market::protocol_v2(0);
@@ -2175,7 +2211,7 @@ pub(super) async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched
     {
         let mut script = h.script.lock().unwrap();
         script.order_arrived = Some(posted.clone());
-        script.legacy_clob_ids = mismatched;
+        script.legacy_clob_ids = matches!(case, OrderFrameCase::MismatchedClobIds);
     }
     let mut snapshot = h.state.config.live_accounts.snapshot().as_ref().clone();
     snapshot.fetched_at_unix = Some(h.now.unix_timestamp());
@@ -2211,8 +2247,12 @@ pub(super) async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched
     let market = h.script.lock().unwrap().markets[0].clone();
     h.script.lock().unwrap().paper_ids = true;
     let (seed, frame_gamma) = stage_order_frame(&h, &market).await;
-    h.script.lock().unwrap().paper_ids = false;
-    if mismatched {
+    {
+        let mut script = h.script.lock().unwrap();
+        script.paper_ids = false;
+        script.omit_live_alias = matches!(case, OrderFrameCase::MissingLiveAlias);
+    }
+    if matches!(case, OrderFrameCase::MismatchedClobIds) {
         run_dispatch_pass(&mut h.state).await.unwrap();
         assert!(
             !h.script
@@ -2260,6 +2300,26 @@ pub(super) async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched
     );
     assert_eq!(prepared.prepared.token_id.0, market.tokens[0]);
     assert_ne!(prepared.economic.admission.receipts.gamma, frame_gamma);
+    if matches!(case, OrderFrameCase::MissingLiveAlias) {
+        let retained_gamma = |receipt| {
+            let envelope = h
+                .state
+                .config
+                .source_receipts
+                .source_envelope(receipt)
+                .unwrap();
+            serde_json::from_slice::<Value>(&envelope.payload).unwrap()
+        };
+        assert_eq!(
+            retained_gamma(frame_gamma)[0]["clobTokenIds"],
+            "[\"123\",\"124\"]"
+        );
+        assert!(
+            retained_gamma(prepared.economic.admission.receipts.gamma)[0]
+                .get("clobTokenIds")
+                .is_none()
+        );
+    }
     if route == PolymarketBuyRoute::ExchangeV3 {
         assert_ne!(prepared.prepared.token_id.0, "123");
     }
@@ -2370,4 +2430,67 @@ pub(super) async fn successful_redemption_request_counts() {
             );
         }
     }
+}
+
+pub(super) async fn router_proof_across_wall_clock_step() {
+    let mut h = Harness::new(None, &[1]).await;
+    h.script.lock().unwrap().markets[0] = Market::protocol_v2(1);
+    h.fill(0).await;
+    h.close();
+    h.script.lock().unwrap().clock_during_router_proof = Some(h.clock.clone());
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    tokio::select! {
+        () = h.pass() => {}
+        () = async { loop { tokio::task::yield_now().await; } } => unreachable!(),
+    }
+    // Keep paused time from auto-advancing while loopback I/O is pending.
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    tokio::time::resume();
+
+    let records = h.records();
+    let transition = records
+        .iter()
+        .find(|event| {
+            matches!(
+                event.payload,
+                LiveJournalPayload::RedemptionReceiptTransition(_)
+            )
+        })
+        .unwrap();
+    let LiveJournalPayload::RedemptionReceiptTransition(audit) = &transition.payload else {
+        unreachable!()
+    };
+    let signed_deadline = records
+        .iter()
+        .find_map(|event| match &event.payload {
+            LiveJournalPayload::RedemptionRequested(reservation) => {
+                reservation.request.deadline_unix
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(transition.timestamp.unix_timestamp(), START + 69);
+    assert!(u64::try_from(transition.timestamp.unix_timestamp()).unwrap() < signed_deadline);
+    assert_eq!(
+        audit.status,
+        pe_execution_core::RedemptionReceiptStatusAudit::Confirmed
+    );
+    {
+        let live = sync_live(&h.state).unwrap();
+        let view = live.view(&h.account.account_id).unwrap().unwrap();
+        assert_eq!(
+            view.financial.main.router_redemptions[&h.condition(0)].closure,
+            Some(RouterClosure::AwaitingCustody)
+        );
+    }
+
+    restart_redemption_harness(&mut h);
+    let live = sync_live(&h.state).unwrap();
+    let view = live.view(&h.account.account_id).unwrap().unwrap();
+    assert_eq!(
+        view.financial.main.router_redemptions[&h.condition(0)].closure,
+        Some(RouterClosure::AwaitingCustody)
+    );
 }

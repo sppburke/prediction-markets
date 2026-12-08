@@ -996,7 +996,7 @@ mod tests {
         redirect_requests: Arc<AtomicUsize>,
         version: Arc<AtomicU32>,
         order_status: Arc<AtomicU16>,
-        order_delay_ms: Arc<AtomicU64>,
+        pause_order_response: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
         geoblock_delay_ms: Arc<AtomicU64>,
         balance_delay_ms: Arc<AtomicU64>,
         orders_calls: Arc<AtomicUsize>,
@@ -1015,7 +1015,7 @@ mod tests {
                 redirect_requests: Arc::new(AtomicUsize::new(0)),
                 version: Arc::new(AtomicU32::new(2)),
                 order_status: Arc::new(AtomicU16::new(200)),
-                order_delay_ms: Arc::new(AtomicU64::new(0)),
+                pause_order_response: Arc::new(Mutex::new(None)),
                 geoblock_delay_ms: Arc::new(AtomicU64::new(0)),
                 balance_delay_ms: Arc::new(AtomicU64::new(0)),
                 orders_calls: Arc::new(AtomicUsize::new(0)),
@@ -1051,9 +1051,10 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         *state.post_headers.lock().unwrap() = headers;
-        let delay = state.order_delay_ms.load(Ordering::SeqCst);
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+        let pause = state.pause_order_response.lock().unwrap().take();
+        if let Some(posted) = pause {
+            let _ = posted.send(());
+            std::future::pending::<()>().await;
         }
         let status = StatusCode::from_u16(state.order_status.load(Ordering::SeqCst)).unwrap();
         let response = state.order_response.lock().unwrap().clone();
@@ -1683,21 +1684,25 @@ mod tests {
     #[tokio::test]
     async fn caller_timeout_does_not_retry_the_post_seam() {
         let (client, state) = client().await;
-        state.order_delay_ms.store(100, Ordering::SeqCst);
-
-        let result = tokio::time::timeout(
-            Duration::from_millis(10),
-            client.post_order_once(prepared(&client).await.unwrap()),
-        )
-        .await;
-        assert!(result.is_err());
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while state.posts.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
+        let (posted, received) = tokio::sync::oneshot::channel();
+        *state.pause_order_response.lock().unwrap() = Some(posted);
+        let post = client.post_order_once(prepared(&client).await.unwrap());
+        tokio::pin!(post);
+        let arrived = tokio::select! {
+            _ = &mut post => false,
+            received = tokio::time::timeout(Duration::from_secs(5), received) => {
+                matches!(received, Ok(Ok(())))
             }
-        })
-        .await
-        .unwrap();
+        };
+        assert!(
+            arrived,
+            "the loopback server must receive the POST before timeout"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), post)
+                .await
+                .is_err()
+        );
         assert_eq!(state.posts.load(Ordering::SeqCst), 1);
     }
 

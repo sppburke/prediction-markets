@@ -1717,7 +1717,9 @@ Hash comparisons decide what remains, but never substitute for process clearance
    projection convergence. Prove ownership with the staged, hash-checked helper from step 2:
    `( . /home/sean/pe-generation-common.<desired-sha12>.sh && verify_installed_unit_owner ) && echo owned`
    (a subshell, because the helper exits on failure); it proves the stable unit PID runs the
-   installed binary with its exact argv, environment and cwd. Check the invalidation fence is present before the first
+   installed binary with its exact argv, environment and cwd. For #910, the
+   [post-start dark check](#dark_release_posture) runs this ownership proof from the helper already
+   loaded in the locked shell. Check the invalidation fence is present before the first
    retention tick. Record the prepare output, every census, disabled/stopped states, ownership proof
    and restart timings. Full/checkpoint restart preserves retained history, ledger and financial
    state. Retention checkpoints require fix-forward recovery as documented in the release-2 section;
@@ -1787,8 +1789,22 @@ dispatch staging needs an armed account with a verified sealed credential bindin
 
 Under the deploy lock, run the same dark check at step 3 serving preflight, after step 4's drain
 and fresh cleared census before swap, immediately before step 5's single start, and after that
-start before accepting step 6. Use the step 2 hash-checked helper for the account census and
-privileged read. Set `live_journal` to `live_journal.log` beside the configured event log and
+start before accepting step 6. In the locked serving preflight shell, set `common_helper` to
+the step 2 staged helper, `common_sha256` to its recorded hash, and `session_pooler_url_file`
+to the protected mode-0600 session-pooler URL file. Load the database-admin URL with
+`read -r … && export` and keep it out of argv and shell tracing, as in the
+[rehearsal setup](#bounded-final-head-rehearsal).
+
+```bash
+dark_release_setup() {
+  printf '%s  %s\n' "$common_sha256" "$common_helper" | sha256sum -c - || return 1
+  . "$common_helper" || return 1
+  read -r SUPABASE_DB_URL < "$session_pooler_url_file" && export SUPABASE_DB_URL
+}
+```
+
+Run `dark_release_setup` in the locked shell and stop the procedure if it fails. Set
+`live_journal` to `live_journal.log` beside the configured event log and
 `paper_state` to the configured paper-state database. Save the serving roster's census receipt
 in the step 3 release directory. Each checkpoint requires the exact roster, both modes `off`
 for every account, zero credential rows, the header-only journal, and zero unfinished dispatch seeds.
@@ -1814,10 +1830,40 @@ dark_release_posture() {
 }
 ```
 
-Retain each checkpoint's result, including any read error. Keep these with the installed and
-running identity, invocation-bound listening, readiness, and checkpoint receipts in `$art`.
-Require available, fresh live control from the running invocation and save its receipt using
-the [live accounts freshness bound](_GLOSSARY.md#dispatch-custody-and-reconciliation).
+Retain each checkpoint's result, including any read error. For step 6, set `desired_sha256`
+and `revision` from step 1, `status_path` to the serving status file, `ready_url` to its
+loopback readiness URL, and `live_accounts_stale_after_secs` from the
+[live accounts freshness bound](_GLOSSARY.md#dispatch-custody-and-reconciliation).
+Run `dark_release_post_start post-start` and keep its receipts with the standard step 6
+checkpoint evidence in `$art`. Require the same running PID and invocation across the
+listening, readiness, and live control reads.
+
+```bash
+dark_release_post_start() {
+  local receipt="$art/dark.$1" pid invocation started now
+  dark_release_posture "$1" || return 1
+  read_service_process_snapshot || return 1
+  pid=$SERVICE_SNAPSHOT_PID invocation=$SERVICE_SNAPSHOT_INVOCATION
+  started=$(systemctl show pe-service -p ExecMainStartTimestamp --value) &&
+    started=$(date -u -d "$started" +%s) || return 1
+  printf '%s  %s\n' "$desired_sha256" "$SERVICE_BINARY" | sha256sum -c - > "$receipt.identity" || return 1
+  (verify_installed_unit_owner) >> "$receipt.identity" 2>&1 || return 1
+  printf '%s\n' "MainPID=$pid" "InvocationID=$invocation" "StartedUnix=$started" >> "$receipt.identity" || return 1
+  journalctl -u pe-service "_SYSTEMD_INVOCATION_ID=$invocation" -o json --all > "$receipt.journalctl" || return 1
+  jq -se --arg invocation "$invocation" 'any(.[]; ._SYSTEMD_INVOCATION_ID == $invocation and
+    ((.MESSAGE | fromjson?).message == "pe-service listening"))' "$receipt.journalctl" >/dev/null || return 1
+  curl -fsS --output "$receipt.ready" "$ready_url" &&
+    jq -e '.ready == true and ((.issues // []) == [])' "$receipt.ready" >/dev/null || return 1
+  cp "$status_path" "$receipt.control" && now=$(date -u +%s) || return 1
+  jq -e --arg revision "$revision" --argjson start "$started" --argjson now "$now" \
+    --argjson max "$live_accounts_stale_after_secs" '
+    .revision == $revision and (.live | .control_available == true and .stale == false and
+    (.fetched_at_unix | type == "number" and . >= $start and . <= $now and $now - . <= $max))
+  ' "$receipt.control" >/dev/null || return 1
+  read_service_process_snapshot && [[ "$SERVICE_SNAPSHOT_ACTIVE" == active &&
+    "$SERVICE_SNAPSHOT_PID" == "$pid" && "$SERVICE_SNAPSHOT_INVOCATION" == "$invocation" ]]
+}
+```
 
 Run the checks in an `if` in the locked shell so a read failure reaches the failure action.
 A failed or unreadable check blocks the next deploy action. At serving preflight leave the prior
@@ -1843,25 +1889,45 @@ recovery only after the stopped proof.
 
 #### `dark_release_resume`
 
-Follow the [ordinary resume rules](#procedure). Reacquire the lock and run this check before any
-further step and again after any start. Pass the census arguments from the ordinary resume rules.
-Use distinct resume checkpoint names and keep the serving receipt for the roster comparison. Use the same
-[failure action](#dark_release_posture) if the dark check fails.
+Follow the [ordinary resume rules](#procedure). Reacquire the lock in the fresh shell and set
+the same setup inputs as at serving preflight. Run `dark_release_setup` in that shell before
+the first dark check. Run `dark_release_resume` before any further step and again after any
+start. Pass `--allow "$pid"` only for a running desired invocation,
+as in the ordinary census. Use distinct resume checkpoint names and keep the serving receipt
+for the roster comparison. Use the same [failure action](#dark_release_posture) for a refusal.
 
 ```bash
 dark_release_resume() {
   local checkpoint=$1
   shift
   census "$@" > "$art/census.dark.$checkpoint.jsonl" || return 1
-  dark_release_posture "$checkpoint"
+  if (( $# )); then
+    dark_release_post_start "$checkpoint"
+  else
+    dark_release_posture "$checkpoint"
+  fi
 }
 ```
 
 The stored modes and absence of sealed credentials keep the release dark through an interruption
-or reboot. Reverse only after drain, fresh clearance and dark checks, and a pass on the
-[rollback matrix](#737-release-1-checkpoint-restart-and-rollback) for the exact prior binary.
-Apply the existing [rollback prerequisites](#rollback). A live append, incompatible durable
-state, or failed rollback gate requires preservation and fix-forward recovery.
+or reboot. Before reversal, run the [rollback matrix](#737-release-1-checkpoint-restart-and-rollback)
+from the reviewed release checkout on the build box using the exact prior binary. Retain its
+exit and output receipts in the release directory. In the locked VPS shell set `prior_binary`
+to the preserved backup and `prior_sha256` to the prior hash recorded at the swap.
+Require `dark_release_reverse` and all
+existing [rollback prerequisites](#rollback) before the reversed swap. A live append,
+incompatible durable state, or failed rollback gate requires preservation and fix-forward recovery.
+
+```bash
+dark_release_reverse() {
+  dark_release_resume reverse || return 1
+  local output="$art/rollback-matrix.log"
+  printf '%s  %s\n' "$prior_sha256" "$prior_binary" | sha256sum -c - || return 1
+  [[ $(<"$art/rollback-matrix.exit") == 0 ]] &&
+    grep -Fq "rollback executable identity: $prior_sha256 " "$output" &&
+    ! grep -Fq 'SKIP previous_binary_' "$output"
+}
+```
 
 ## #544 database, paper-boundary, and site activation lane
 
@@ -2056,28 +2122,63 @@ do not change the owner's requested mode.
 #### `d3_v2_prearm`
 
 Verify D3 step 1 on the running revision before the read-only checks. Verify the service's loaded
-age identity matches the site's `PE_AGE_RECIPIENT`. Verify D3 step 2's approvals on chain and
-its refreshed L2 readback, including ExchangeV3 in the same pUSD balance-coverage check.
-Verify the venue inventory is empty and sealed bundle metadata matches the account binding.
-Confirm account sizing is unset, shared sizing is `cash_fraction`, and inspect the
-`status.json` live block.
-The PositionManager operator flag must be `true` for Router and `false` for AutoRedeemer.
-From service egress, read the chain ID and a successful receipt through the configured Polygon RPC.
-The receipt's block must match the canonical block at its height and be at or below the finalized
-head. Ordinary Router confirmation must collect Polygon proof after the Relayer confirmation
-within the original attempt budget and signed deadline. The shared action machine keeps unresolved
-Router attempts closed after restart. Mark `d3_readback` as `pass` once the service and account
-checks and balance coverage pass.
-An unreadable or failed result blocks the `live_tiny` request.
+age identity matches the site's `PE_AGE_RECIPIENT`, the venue inventory is empty, and sealed bundle
+metadata matches the account binding. Confirm account sizing is unset, shared sizing is
+`cash_fraction`, and inspect the `status.json` live block.
+
+Read the wallet's pUSD `balanceOf` and each spender's `allowance` on chain. Record the results in
+`onchain_readback` using the L2 shape `{"balance":"…","allowances":{"<spender address>":"…"}}`
+with quantities in decimal atomics. Save the refreshed L2 `GET /balance-allowance` response in
+`l2_readback`. On both reads, each of the two CTF exchanges, Neg Risk Adapter and ExchangeV3
+must cover the full on-chain pUSD balance. The refreshed L2 balance must equal that balance.
+
+Verify the Conditional Tokens operator approvals for both collateral adapters from D3 step 2.
+Use the PositionManager `isApprovedForAll` results as `router_operator` and
+`autoredeemer_operator`. From service egress, save the configured Polygon RPC responses for
+`eth_chainId`, `eth_getTransactionReceipt`, the `finalized` block, and the canonical block at
+the receipt's number to `chain_readback`, `receipt_readback`, `finalized_readback`, and
+`canonical_readback`. Run `d3_v2_prearm` with these receipts and require exit 0 before the
+`live_tiny` request.
 
 ```bash
 d3_v2_prearm() {
   [[ -n "$running_revision" && "$running_revision" == "$verified_808_revision" &&
-     "$requested_mode" == off && "$effective_mode" == off ]] &&
-  [[ "$d3_readback" == pass && "$router_operator" == true && "$autoredeemer_operator" == false ]] &&
-  [[ "$chain_id" == 137 && "$receipt" == canonical_finalized ]]
+     "$requested_mode" == off && "$effective_mode" == off &&
+     "$router_operator" == true && "$autoredeemer_operator" == false ]] || return 1
+  python3 -I - "$onchain_readback" "$l2_readback" "$chain_readback" "$receipt_readback" \
+    "$finalized_readback" "$canonical_readback" <<'PY'
+import json
+import sys
+
+onchain, l2, chain, receipt, finalized, canonical = [
+    json.load(open(path), parse_float=str) for path in sys.argv[1:]
+]
+spenders = (
+    "0xe111180000d2663c0091e4f400237545b87b996b",
+    "0xe2222d279d744050d28e00520010520000310f59",
+    "0xd91e80cf2e7be2e162c6513ced06f1dd0da35296",
+    "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+)
+balance = int(onchain["balance"])
+for read in (onchain, l2):
+    allowances = {address.lower(): int(amount) for address, amount in read["allowances"].items()}
+    if int(read["balance"]) != balance or any(allowances[spender] < balance for spender in spenders):
+        sys.exit("pUSD balance or allowance readback failed")
+receipt, finalized, canonical = (response["result"] for response in (receipt, finalized, canonical))
+height = int(receipt["blockNumber"], 16)
+sys.exit(not (
+    int(chain["result"], 16) == 137 and int(receipt["status"], 16) == 1
+    and height <= int(finalized["number"], 16) and height == int(canonical["number"], 16)
+    and receipt["blockHash"] and receipt["blockHash"].lower() == canonical["hash"].lower()
+))
+PY
 }
 ```
+
+Ordinary Router collection starts after Relayer confirmation and uses the remainder of the
+shared monotonic attempt timer, with a signed wall-clock deadline. Strict replay checks
+the retained ordering and signed deadline. The shared action machine keeps unresolved Router
+attempts closed after restart.
 
 ## Rollback
 
@@ -2303,8 +2404,17 @@ are separate. Missing receipt/binding evidence or a failed publication leaves AC
 Before a rollback, run the matrix against the previous production binary, which already has the source checkpoint
 and its retention fence (today `cfaf643`); the same command runs `previous_binary_reuses_runtime_tail_anchor`:
 
+Set `prior_binary` to the absolute path to the previous production binary and `art` to the
+release artifact directory on the build box. Run `prior_binary_rollback_matrix` and retain both
+receipts, including on a failure.
+
 ```bash
-PE_ROLLBACK_SERVICE_BINARY='<absolute path to the previous production binary>' cargo nextest run -p pe-service --all-features --test scenario_source_log_boot previous_binary --no-capture
+prior_binary_rollback_matrix() {
+  local result=0
+  PE_ROLLBACK_SERVICE_BINARY="$prior_binary" cargo nextest run -p pe-service --all-features \
+    --test scenario_source_log_boot previous_binary --no-capture > "$art/rollback-matrix.log" 2>&1 || result=$?
+  printf '%s\n' "$result" > "$art/rollback-matrix.exit" && [[ "$result" == 0 ]]
+}
 ```
 
 Without the variable (CI leaves it unset) the matrix prints SKIP and returns early, and

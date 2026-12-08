@@ -492,17 +492,14 @@ fn verify_proof(
     confirmed_at: OffsetDateTime,
     at: OffsetDateTime,
 ) -> Result<(), RouterClosure> {
-    let end = proof_window_end(family)?;
-    if confirmed_at >= end
-        || proof.iter().any(|attempt| {
-            let (observed, received) = attempt_times(attempt);
-            observed < confirmed_at || received >= end
-        })
-    {
+    if proof.iter().any(|attempt| {
+        let (observed, received) = attempt_times(attempt);
+        observed < confirmed_at || deadline_passed(family.deadline, received)
+    }) {
         return Err(RouterClosure::ProofBudget);
     }
     let result = verify_canonical_proof(family, hash, proof);
-    if result == Err(RouterClosure::MissingProof) && at >= end {
+    if result == Err(RouterClosure::MissingProof) && deadline_passed(family.deadline, at) {
         return Err(RouterClosure::ProofBudget);
     }
     result
@@ -653,7 +650,7 @@ async fn submit(
     journal
         .append_redemption_requested(reserved_at, audit)
         .map_err(journal_error)?;
-    let end = attempt_end(&family, (state.clock)())?;
+    let end = attempt_end(policy, &family, (state.clock)())?;
     let response = adapter
         .relayer()
         .submit_router(request, state.clock.as_ref())
@@ -678,32 +675,36 @@ pub(super) async fn reconcile(
     policy: &RelayerPollPolicy,
     family: RouterFamily,
 ) -> Result<RouterClosure, RouterClosure> {
-    let end = attempt_end(&family, (state.clock)()).unwrap_or_else(|_| tokio::time::Instant::now());
+    let end = attempt_end(policy, &family, (state.clock)())
+        .unwrap_or_else(|_| tokio::time::Instant::now());
     finish(state, adapter, policy, family, end, 1).await
 }
 
-// The POST, status reads, poll intervals and Polygon reads share one window.
-fn proof_window_end(family: &RouterFamily) -> Result<OffsetDateTime, RouterClosure> {
+// One POST, up to five polls and four intervals share the existing budget. Proof uses the
+// remainder, bounded again by the wall-clock deadline signed by the wallet.
+pub(super) fn attempt_end(
+    policy: &RelayerPollPolicy,
+    family: &RouterFamily,
+    now: OffsetDateTime,
+) -> Result<tokio::time::Instant, RouterClosure> {
     let deadline = i64::try_from(family.deadline)
         .ok()
         .and_then(|unix| OffsetDateTime::from_unix_timestamp(unix).ok())
         .ok_or(RouterRelayerError::Expired)?;
-    let policy = redemption_poll_policy();
-    let budget = policy.request_timeout * (policy.maximum_polls + 1)
-        + policy.poll_interval * (policy.maximum_polls - 1);
-    Ok((family.reservation + budget).min(deadline))
-}
-
-pub(super) fn attempt_end(
-    family: &RouterFamily,
-    now: OffsetDateTime,
-) -> Result<tokio::time::Instant, RouterClosure> {
-    if deadline_passed(family.deadline, now) {
+    let remaining = Duration::try_from(deadline - now).map_err(|_| RouterRelayerError::Expired)?;
+    if remaining.is_zero() {
         return Err(RouterRelayerError::Expired.into());
     }
-    let remaining = Duration::try_from(proof_window_end(family)? - now)
-        .map_err(|_| RouterClosure::ProofBudget)?;
-    Ok(tokio::time::Instant::now() + remaining)
+    let budget = policy
+        .request_timeout
+        .saturating_mul(policy.maximum_polls.saturating_add(1))
+        .saturating_add(
+            policy
+                .poll_interval
+                .saturating_mul(policy.maximum_polls.saturating_sub(1)),
+        );
+    let elapsed = Duration::try_from(now - family.reservation).unwrap_or(Duration::ZERO);
+    Ok(tokio::time::Instant::now() + budget.saturating_sub(elapsed).min(remaining))
 }
 
 async fn finish(
@@ -785,9 +786,6 @@ pub(super) async fn collect_proof(
     clock: &FanoutClock,
     evidence: &mut Vec<RawHttpAttempt>,
 ) {
-    let Ok(wall_end) = proof_window_end(family) else {
-        return;
-    };
     let proof = async {
         let chain = rpc.chain_id().await;
         let right_chain = response_body(&chain)
@@ -795,7 +793,7 @@ pub(super) async fn collect_proof(
             .and_then(|body| parse_chain_id_response(body).ok())
             == Some(FINALIZED_CHAIN_ID);
         evidence.push(chain);
-        if !right_chain || clock() >= wall_end {
+        if !right_chain || deadline_passed(family.deadline, clock()) {
             return;
         }
         let raw = rpc.transaction_receipt(hash).await;
@@ -807,7 +805,7 @@ pub(super) async fn collect_proof(
         let Some(receipt) = receipt else {
             return;
         };
-        if clock() >= wall_end {
+        if deadline_passed(family.deadline, clock()) {
             return;
         }
         let raw = rpc.finalized_block().await;
@@ -815,11 +813,13 @@ pub(super) async fn collect_proof(
             .ok()
             .and_then(|body| parse_finalized_block_response(body).ok());
         evidence.push(raw);
-        if head.is_some_and(|head| receipt.block_number < head.number) && clock() < wall_end {
+        if head.is_some_and(|head| receipt.block_number < head.number)
+            && !deadline_passed(family.deadline, clock())
+        {
             evidence.push(rpc.block_by_number(receipt.block_number).await);
         }
     };
-    if tokio::time::Instant::now() < end && clock() < wall_end {
+    if tokio::time::Instant::now() < end && !deadline_passed(family.deadline, clock()) {
         let _ = tokio::time::timeout_at(end, proof).await;
     }
 }

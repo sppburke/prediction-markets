@@ -61,7 +61,9 @@ the exact L2-authenticated bytes once, with redirects and retries disabled, and 
 uncertain response by the retained order hash. Fresh dispatch, recovery, and replay verify the
 prepared order against admission. A finalized fill credits only with the full signed principal,
 at least the signed quantity, and a fee within reserve. See the
-[fee bound](_GLOSSARY.md#polymarket-live-buy-routes) and the
+[fee bound](_GLOSSARY.md#polymarket-live-buy-routes). For Router redemption, the service
+collects Polygon proof using the remaining monotonic Relayer attempt budget. Strict replay
+checks the signed deadline and evidence order under the
 [settlement and custody rules](19-WINNER-FOLLOW-STRATEGY.md#live-settlement-and-custody).
 
 ### Isolated V2 canary boundary
