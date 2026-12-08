@@ -149,8 +149,19 @@ class MarketScopeError(ValueError):
 def load_market_scope(path: str) -> tuple[frozenset[str], dict]:
     """Validate a scope file, including its page proof, and return (condition ids, summary)."""
     with open(path, encoding="utf-8") as source:
-        value = json.load(source)
+        return _validate_market_scope(path, json.load(source))
 
+
+def load_market_scope_with_fees(path: str):
+    """Bind the verified membership and optional fee evidence to the exact bytes consumed."""
+    with open(path, "rb") as source:
+        raw = source.read()
+    value = json.loads(raw.decode("utf-8"), parse_float=Decimal)
+    ids, summary = _validate_market_scope(path, value)
+    return ids, summary, value.get("fee_schedules_by_condition", {}), hashlib.sha256(raw).hexdigest()
+
+
+def _validate_market_scope(path: str, value) -> tuple[frozenset[str], dict]:
     def need(ok, what: str) -> None:
         if not ok:
             raise MarketScopeError(f"market scope {path}: {what}")

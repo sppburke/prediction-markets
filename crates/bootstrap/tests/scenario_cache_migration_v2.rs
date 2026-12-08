@@ -14213,6 +14213,24 @@ fn publication_payouts(path: &std::path::Path, markets: &[Value], now: i64) {
     cache.complete_clob_payout_walk_v2(&manifest, now).unwrap();
 }
 
+fn publication_scope_events(markets: &[Value]) -> impl Iterator<Item = Value> + '_ {
+    markets
+        .iter()
+        .filter_map(|market| market["condition_id"].as_str())
+        .filter(|id| id.len() == 66)
+        .map(|id| {
+            // The wrapper fixtures place their prints relative to the current clock.
+            serde_json::json!({
+                "slug": "btc-updown-15m-event",
+                "series": [{"id": "7", "slug": "btc-up-or-down-15m", "recurrence": "15m"}],
+                "markets": [{
+                    "conditionId": id, "feesEnabled": true, "feeType": "crypto_btc_5m_15m_fees",
+                    "feeSchedule": {"rate": 0.05, "exponent": 1, "takerOnly": true},
+                }],
+            })
+        })
+}
+
 // PASS: real transition and bulk-root publications carry the AC8 mapping, raw-only and scoped-drop cases;
 // the successor reads quiet history and a token_conditions edit changes no published scope. Across the
 // transition's two cycles, a flagged wallet with retained history and a supplement wallet (#826) are
@@ -14539,12 +14557,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
     }
     let fixture_markets = markets.clone();
     // #784: one 15-minute series holds every full-length fixture market, so the scope keeps the ranking.
-    let scope_events = markets
-        .iter()
-        .filter_map(|market| market["condition_id"].as_str())
-        .filter(|id| id.len() == 66)
-        .map(|id| serde_json::json!({"slug":"btc-updown-15m-event","series":[{"id":"7","slug":"btc-up-or-down-15m","recurrence":"15m"}],"markets":[{"conditionId":id}]}))
-        .collect::<Vec<_>>();
+    let scope_events = publication_scope_events(&markets).collect::<Vec<_>>();
     let activity_rows = Arc::new(Mutex::new(rows));
     let venue = FixtureVenue::start(
         Arc::clone(&activity_rows),
@@ -23564,11 +23577,7 @@ async fn real_wrapper_seeded_publication(supersession: bool, stage2_comparison: 
     if supersession {
         admit_dataset_wallet(&fixed, WALLET_C);
     }
-    let scope_events = markets
-        .iter()
-        .filter_map(|market| market["condition_id"].as_str())
-        .filter(|id| id.len() == 66)
-        .map(|id| serde_json::json!({"slug":"btc-updown-15m-event","series":[{"id":"7","slug":"btc-up-or-down-15m","recurrence":"15m"}],"markets":[{"conditionId":id}]}))
+    let scope_events = publication_scope_events(&markets)
         .chain([serde_json::json!({"slug":"btc-updown-5m-event","series":[{"id":"8","slug":"btc-up-or-down-5m","recurrence":"5m"}],
             "markets":[{"conditionId":format!("0x{:064x}", 0x5)}]})])
         .collect::<Vec<_>>();
@@ -23742,9 +23751,14 @@ async fn real_wrapper_seeded_publication(supersession: bool, stage2_comparison: 
                 "complete"
             );
         }
-        // Materialize the already-prepared pre-release request with the actual
-        // baseline wrapper, then install the reviewed release scripts locally.
-        for file in ["rank_and_push.sh", "rank_cycle_manifest.py"] {
+        // Materialize a pre-release request with the baseline wrapper and oracle.
+        // The current publisher still accepts oracle 8 preparation.
+        let baseline_scripts = [
+            "rank_and_push.sh",
+            "rank_cycle_manifest.py",
+            "latency_shift_rerank.py",
+        ];
+        for file in baseline_scripts {
             let original = Command::new("git")
                 .current_dir(&repository)
                 .args(["show", &format!("4738962:scripts/{file}")])
@@ -23767,7 +23781,11 @@ async fn real_wrapper_seeded_publication(supersession: bool, stage2_comparison: 
             query_values(&side, "SELECT * FROM wallet_activation_batches"),
             batch_zero
         );
-        for file in ["rank_and_push.sh", "rank_cycle_manifest.py"] {
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(out.join("oracle_manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["oracle_version"], 8);
+        for file in baseline_scripts {
             std::fs::copy(
                 repository.join("scripts").join(file),
                 dir.path().join("scripts").join(file),
@@ -26482,8 +26500,6 @@ fn stage2_ready_compare_retained_cycle(
         "3.0".to_owned(),
         "--git-sha".to_owned(),
         oracle["git_sha"].as_str().unwrap().to_owned(),
-        "--before-ranking-json".to_owned(),
-        path("before_ranking.json"),
         "--cycle-manifest-file".to_owned(),
         path("candidate_cycle_manifest.json"),
         "--cache-stage-record".to_owned(),
@@ -26500,6 +26516,8 @@ fn stage2_ready_compare_retained_cycle(
         path("latency_shift_ranked.csv"),
         "--manifest-file".to_owned(),
         path("oracle_manifest.json"),
+        "--market-scope".to_owned(),
+        path("market_scope.json"),
         "--cache-stage-record".to_owned(),
         path("cache_stage_record.json"),
         "--cache-side-db".to_owned(),

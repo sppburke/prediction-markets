@@ -3418,12 +3418,11 @@ mod tests {
         }
     }
 
-    /// A covered series 1 and a newly listed series 11, swept with the given kept markets and excluded events.
-    async fn discover_with(
+    /// A covered series 1 and a newly listed series 11, swept with the given scope reader.
+    async fn discover_with<Swept: Future<Output = Result<MarketScope, BootstrapError>>>(
         cache: &mut WalletCache,
         audit: &Path,
-        covered_sweep: Sweep,
-        addition_sweep: Sweep,
+        mut sweep: impl FnMut(i64, Vec<ScopeSeries>) -> Swept,
         fetcher: TestFetcher<impl Fn(&str) -> Result<Value, SourceError> + Sync>,
     ) -> (Result<SourceDiscoveryResult, BootstrapError>, usize) {
         let covered = vec![production_series("1")];
@@ -3439,23 +3438,9 @@ mod tests {
             200,
             || Ok(fetcher),
             || async { Ok((listed.clone(), vec![gamma_page("series", None)])) },
-            |_, subset| {
+            |start, subset| {
                 sweeps.set(sweeps.get() + 1);
-                let addition = subset.iter().any(|series| series.id == "11");
-                let (markets, excluded) = if addition {
-                    addition_sweep.clone()
-                } else {
-                    covered_sweep.clone()
-                };
-                let mut scope = scope(0);
-                scope.pages = vec![gamma_page(
-                    "events",
-                    Some(if addition { "11" } else { "1" }),
-                )];
-                scope.series = subset;
-                scope.condition_ids = markets.iter().map(|n| format!("0x{n:064x}")).collect();
-                scope.excluded_events = excluded;
-                async { Ok(scope) }
+                sweep(start, subset)
             },
             Some(audit),
         )
@@ -3463,45 +3448,128 @@ mod tests {
         (result, sweeps.get())
     }
 
+    fn stub_sweeps(
+        covered: Sweep,
+        additions: Sweep,
+    ) -> impl FnMut(i64, Vec<ScopeSeries>) -> std::future::Ready<Result<MarketScope, BootstrapError>>
+    {
+        move |_, subset| {
+            let id = subset[0].id.as_str();
+            let (markets, excluded) = if id == "11" { &additions } else { &covered };
+            let mut scope = scope(0);
+            scope.pages = vec![gamma_page("events", Some(id))];
+            scope.series = subset;
+            scope.condition_ids = markets.iter().map(|n| format!("0x{n:064x}")).collect();
+            scope.excluded_events.clone_from(excluded);
+            std::future::ready(Ok(scope))
+        }
+    }
+
+    fn fee_bearing_gamma(url: &str, _: usize) -> Result<Vec<u8>, SourceError> {
+        let parsed = reqwest::Url::parse(url).unwrap();
+        let params = query(url);
+        let id = parsed.path().strip_prefix("/series/").unwrap_or_else(|| {
+            assert_eq!(parsed.path(), "/events/keyset");
+            &params["series_id"]
+        });
+        let series = json!({"id": id, "slug": format!("series-{id}"), "recurrence": "15m"});
+        let page = if parsed.path().starts_with("/series/") {
+            series
+        } else {
+            let (kept, excluded, fee_type, rate) = match id {
+                "1" => (
+                    1,
+                    excluded_event("1", "100", &[9]),
+                    "crypto_btc_5m_15m_fees",
+                    0.05,
+                ),
+                "11" => (
+                    11,
+                    excluded_event("11", "200", &[8]),
+                    "crypto_fees_v2",
+                    0.01,
+                ),
+                _ => panic!("unexpected series {id}"),
+            };
+            json!({"events": [
+                {"id": kept, "slug": format!("event-{kept}"), "series": [&series], "markets": [{
+                    "conditionId": format!("0x{kept:064x}"), "feesEnabled": true, "feeType": fee_type,
+                    "feeSchedule": {"rate": rate, "exponent": 1, "takerOnly": true},
+                }]},
+                {"id": excluded.event_id, "slug": excluded.slug, "series": [&series],
+                 "markets": [{"conditionId": excluded.condition_ids[0]}]},
+            ]})
+        };
+        Ok(serde_json::to_vec(&page).unwrap())
+    }
+
     /// FAIL (#892): a market that either sweep excludes gets a trades request, or the audit misses an excluded event
     /// or its journal count.
     #[tokio::test]
     async fn participants_request_no_trades_for_excluded_markets_and_audit_them() {
-        let (dir, mut cache) = tmp_cache();
-        let audit = audit_path(&dir);
-        let fetcher = fetcher(|_: &str| {
-            Ok(envelope(
-                json!([{"proxy_wallet": wallet(1), "timestamp": 99}]),
-                None,
-            ))
-        });
-        let urls = Arc::clone(&fetcher.urls);
-        let (result, sweeps) = discover_with(
-            &mut cache,
-            &audit,
-            (vec![1], vec![excluded_event("1", "100", &[9])]),
-            (vec![11], vec![excluded_event("11", "200", &[8])]),
-            fetcher,
-        )
-        .await;
-        result.unwrap();
-        assert_eq!(sweeps, 2);
-        let requested: BTreeSet<String> = urls
-            .lock()
-            .unwrap()
-            .iter()
-            .flat_map(|url| {
-                query(url)["condition"]
-                    .split(',')
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let mut audits = Vec::new();
+        for collect_fees in [false, true] {
+            let (dir, mut cache) = tmp_cache();
+            let audit = audit_path(&dir);
+            let fetcher = fetcher(|url: &str| {
+                let wallet_id = if query(url)["condition"] == format!("0x{:064x}", 1) {
+                    1
+                } else {
+                    2
+                };
+                Ok(envelope(
+                    json!([{"proxy_wallet": wallet(wallet_id), "timestamp": 99}]),
+                    None,
+                ))
+            });
+            let urls = Arc::clone(&fetcher.urls);
+            let (result, sweeps) = discover_with(
+                &mut cache,
+                &audit,
+                |start, subset| async move {
+                    let (scope, fees) = crate::market_scope::sweep_participant_fixture(
+                        fee_bearing_gamma,
+                        start,
+                        &subset,
+                        collect_fees,
+                    )
+                    .await?;
+                    if collect_fees {
+                        assert_eq!(fees.len(), 1);
+                        let fee = fees[&scope.condition_ids[0]].as_ref().unwrap();
+                        assert_eq!(fee["feeSchedule"]["takerOnly"], true);
+                    } else {
+                        assert!(fees.is_empty());
+                    }
+                    Ok(scope)
+                },
+                fetcher,
+            )
+            .await;
+            assert_eq!(result.unwrap().unique_wallets, 2);
+            assert_eq!(sweeps, 2);
+            let mut wallets = cache
+                .wallets_with_source_bit(SRC_MARKET_PARTICIPANT)
+                .unwrap();
+            wallets.sort();
+            assert_eq!(wallets, [wallet(1), wallet(2)]);
+            let requested: BTreeSet<_> = urls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|url| query(url)["condition"].clone())
+                .collect();
+            assert_eq!(
+                requested,
+                BTreeSet::from([format!("0x{:064x}", 1), format!("0x{:064x}", 11)])
+            );
+            audits.push(std::fs::read(&audit).unwrap());
+        }
         assert_eq!(
-            requested,
-            BTreeSet::from([format!("0x{:064x}", 1), format!("0x{:064x}", 11)])
+            audits[0], audits[1],
+            "fee collection changed the participant audit"
         );
-        let audit: Value = serde_json::from_slice(&std::fs::read(&audit).unwrap()).unwrap();
+        let audit: Value = serde_json::from_slice(&audits[0]).unwrap();
         let ids: Vec<&str> = audit["excluded_events"]
             .as_array()
             .unwrap()
@@ -3529,8 +3597,8 @@ mod tests {
             .collect();
         assert_eq!(
             ordinals,
-            [0, 1, 2],
-            "listing, covered sweep, addition sweep"
+            [0, 1, 2, 3, 4],
+            "listing, series and events for the covered and addition sweeps"
         );
     }
 
@@ -3574,8 +3642,7 @@ mod tests {
             let (result, sweeps) = discover_with(
                 &mut cache,
                 &audit,
-                covered_sweep,
-                addition_sweep,
+                stub_sweeps(covered_sweep, addition_sweep),
                 fetcher(|_: &str| -> Result<Value, SourceError> {
                     panic!("a trades request was made")
                 }),
@@ -3623,8 +3690,10 @@ mod tests {
         let (result, sweeps) = discover_with(
             &mut cache,
             &audit,
-            (vec![], vec![excluded_event("1", "500", &[9])]),
-            (vec![11], vec![]),
+            stub_sweeps(
+                (vec![], vec![excluded_event("1", "500", &[9])]),
+                (vec![11], vec![]),
+            ),
             fetcher(|_: &str| -> Result<Value, SourceError> {
                 panic!("a trades request was made")
             }),

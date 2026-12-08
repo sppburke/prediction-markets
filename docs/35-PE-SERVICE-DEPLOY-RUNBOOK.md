@@ -1195,8 +1195,9 @@ Telegram (empty output is silent).
   `shutdown signal received` is part of a coordinated stop and is silent too.
 - pe-service answers `/health/ready` with 503 while fewer than two of its live trade-feed connections are receiving
   trades. That also happens whenever Polymarket pauses trading, for example during its announced trading-engine
-  restarts, and copying continues through the 30-second polling backup meanwhile. So a not-ready episode whose answers
-  list only `activity_ws_unavailable` or `activity_ws_redundancy_degraded` stays silent until it has lasted
+  restarts, and while REST polling is healthy copying continues through the REST backstop at its configured
+  [wait between rounds](_GLOSSARY.md#trade_poll_interval_secs). So a not-ready episode whose answers list only
+  `activity_ws_unavailable` or `activity_ws_redundancy_degraded` stays silent until it has lasted
   [`watchdog_feed_quiet_window`](_GLOSSARY.md#watchdog_feed_quiet_window); any other reason, a mix of reasons, an
   unreadable reply or no reply is a problem at the second consecutive check. The message names the reasons in plain
   words and the time of the episode's first not-ready answer.
@@ -1739,7 +1740,8 @@ Hash comparisons decide what remains, but never substitute for process clearance
    the reviewed revision; `status.json.applied_config_hash` equals
    `runtime_config.applied_hash`; every critical task is running with no sticky failure; and
    `ExecStart`, `WorkingDirectory`, and the
-   `.env` / `service.toml` hashes equal step 3; clean boot (no config-parse error, pre-Start watchlist selected from
+   `.env` / `service.toml` hashes match step 3 as adjusted by the reviewed step-5 config delta;
+   clean boot (no config-parse error, pre-Start watchlist selected from
    `latest_ranking` or post-Start structural membership replayed from the Start-bound paper log,
    then fenced and deferred wallets excluded from live; `service_config poll loop started`, no poll failures; since #542 an admitting
    swap or backfill is preceded by `hot-watchlist admission state prepared`).

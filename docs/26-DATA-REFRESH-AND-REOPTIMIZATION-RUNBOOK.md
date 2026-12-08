@@ -601,17 +601,22 @@ statistical pre-gate. **Stage 2** joins candidate capture after export, then run
 post-close readiness marker and runs beside the whole-cache hash; pass two waits for both.
 Pass two prices the first eligible
 fee-paying first-entry print second on each market/outcome, using the highest price in that
-second, the canonical cushion and the 15-minute taker fee. Horizon uses the scheduled marker's next UTC
+second and the canonical cushion. The [match-time fee schedule](_GLOSSARY.md#ranker-fee-rate)
+applies only to repriced positions. Horizon uses the scheduled marker's next UTC
 midnight; band, horizon and survival limits are the [glossary contracts](_GLOSSARY.md#ranking-copy-price).
 Maker share counts the unfiltered window entries in scope markets; coverage is published rather
 than gated. Pass two refuses any row outside the scope or a scope that does not cover its entries.
 No print yields `no_print`; outside the band/horizon yields the corresponding disposition.
+Before scoring output, one fee coverage census reports required, resolved, missing, conflicting
+and unsupported conditions for the candidate and scope SHA-256. A refusal identifies the cycle,
+condition, print second and reason. Keep the installed cache and current batch serving and use
+the [unprepared-candidate recovery procedure](#recovery-and-damage-boundaries) before retrying.
 Pass two writes `hit_rate`, `maker_share`, per-position `oracle_outcomes.csv`, and the versioned
-`oracle_manifest.json` (oracle 8, recording the scope and the scope file's SHA-256) whose canonical
-hash is `ranking_batches.config_hash`; **Stage 3** record
-the exact publication request, atomically publish it through the idempotent
+`oracle_manifest.json` (oracle 9, including `fee_rate_counts` and the consumed scope SHA-256) whose
+canonical hash is `ranking_batches.config_hash`. **Stage 3** records
+the exact publication request, atomically publishes it through the idempotent
 `publish_ranking_batch_v2` RPC (classifier 6; historical requests belong to their prior release),
-verify that exact batch is `latest_ranking`, and write the
+verifies that exact batch is `latest_ranking`, and writes the
 accepted cycle record. The legacy lane captures a full watermark for its unchanged-day check;
 the fresh lane writes its configuration without scanning the installed cache. Completed-cycle
 retention deletes eligible old cycle cache files; there is no SQLite reclamation, index rebuild,
@@ -644,8 +649,11 @@ Production defaults are baked in (override via flags): `--universe-from-trades`,
 and the scoring price/band/survival limits](_GLOSSARY.md#ranking-copy-price). Pass one keeps its
 zeroed per-month gates and `--scheduled-only`; pass two has no per-month or coverage gate.
 The publisher keeps every survivor, plus non-survivor bench rows as needed to reach its
-requested minimum. Publication read-back and cycle-start snapshots pin the latest batch id
-and page its immutable entries in rank order; read-back must match the exact published batch.
+requested minimum. Publication read-back pins the latest batch id and pages its immutable entries
+in rank order. Read-back must match the exact published batch. The scheduled wrapper takes no
+prior-ranking snapshot and writes no comparison. Use the explicit `--snapshot-current` and
+`--before-ranking-json` flags only for unsealed or synthetic runs. For Polymarket
+15-minute data from 2026-10-26 UTC onward, use real data only for operational facts.
 Latency shift uses the canonical print window; deterministic first-entry order remains
 `(timestamp_unix, source_trade_id)`.
 
@@ -673,9 +681,10 @@ Latency shift uses the canonical print window; deterministic first-entry order r
 - `--skip-discovery` / `--skip-backfill` — retain the recorded lane's skip semantics.
   Both skipped is a no-op before lane dispatch; legacy refresh otherwise refuses;
   `--skip-discovery` also skips `activate-next`, so it activates no new wallet.
-- `--skip-rank` — reuse existing CSVs in `--out-dir`; just (re-)push. Preparing the request
-  refuses an oracle manifest without its market scope (15-minute series by default, #784;
-  `_GLOSSARY.md` `ranker_market_scope`).
+- `--skip-rank` — reuse the ranking in `--out-dir` for a fresh re-push. Oracle 9 preparation
+  requires that directory's retained `market_scope.json` to match the manifest's input SHA-256.
+  Oracle 8 preparation uses the manifest's existing scope binding. A prepared request resumes
+  from its saved bytes independently of the scope, manifest and ranked CSV.
 - `--skip-purge` — backward-compatible no-op; automatic wallet deletion is retired.
 - Pure re-push: `--skip-discovery --skip-backfill --skip-rank --out-dir <prior run>`.
 
@@ -779,10 +788,9 @@ Because wallet writes are atomic, completed-wallet content corruption (such as a
 group with its receipt intact) is detected at collection completion instead of restart,
 and full content validation remains mandatory at completion and first finalization.
 
-Rank and cut over through the one publication path. This snapshots the current published batch,
-exports and verifies the schema-two Parquet projection, computes the first-entry taker-print
-rerank and exact diff, durably prepares the publication request, activates the side cache, then resumes that exact
-request. The export copies the certified activity rows with eight DuckDB cursors, one key range
+Rank and cut over through the one publication path. It exports and verifies the schema-two
+Parquet projection, computes the first-entry taker-print rerank, durably prepares the publication
+request, activates the side cache and resumes that exact request. The export copies the certified activity rows with eight DuckDB cursors, one key range
 each, merged into one file, and certifies the exported projection against the finalized count and
 digest; it does not re-read SQLite's projection or assert that SQLite stays unchanged afterwards. An
 export failure stops a schema-two cutover run. The fresh lane's first finalization certifies,

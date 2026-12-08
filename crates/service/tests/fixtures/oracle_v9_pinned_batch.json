@@ -1,0 +1,35 @@
+{
+  "batch_id": 9,
+  "entries": [
+    {
+      "batch_id": 9,
+      "avg_price": null,
+      "fill_rate": 1.0,
+      "history_through_unix": 1899921610,
+      "hit_rate": 1.0,
+      "last_trade_unix": 1899921604,
+      "ls_edge": 1.525798,
+      "ls_tstat": 155.1802,
+      "n_trades": 20,
+      "rank": 1,
+      "scope_drops": [],
+      "survives": true,
+      "wallet_hex": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "batch_id": 9,
+      "avg_price": null,
+      "fill_rate": 0.0,
+      "history_through_unix": 1899921610,
+      "hit_rate": null,
+      "last_trade_unix": 1899921606,
+      "ls_edge": null,
+      "ls_tstat": null,
+      "n_trades": 0,
+      "rank": 2,
+      "scope_drops": [],
+      "survives": false,
+      "wallet_hex": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}

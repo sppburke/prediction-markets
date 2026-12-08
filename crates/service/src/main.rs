@@ -1310,7 +1310,7 @@ async fn run() -> Result<()> {
             .context("resume active-era dispatch seeds after financial recovery")?;
     }
     let poll_round_stale_secs =
-        i64::try_from(cfg.trade_poll_interval_secs.saturating_mul(3)).unwrap_or(i64::MAX);
+        pe_service::health::poll_round_stale_secs(cfg.trade_poll_interval_secs);
     let health = new_shared_health_with_ws(
         false,
         cfg.polymarket_activity_ws_enabled,
