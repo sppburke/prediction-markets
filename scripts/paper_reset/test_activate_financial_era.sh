@@ -697,7 +697,9 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
       [[ "$(systemctl is-enabled pe-service || true)" == disabled &&
          "$(sha256_file "$PROC_ROOT/$pid/exe")" == "$prior_sha256" ]] ||
         fail "disabled prior resume fixture lost its verified PID or disabled unit"
-      dark_release_resume resume-prior prior "$pid" || fail "disabled prior resume refused"
+      dark_release_resume resume-prior-disabled prior "$pid" || fail "disabled prior resume refused"
+      [[ -s "$art/census.dark.resume-prior.jsonl" && -s "$art/census.dark.resume-prior-disabled.jsonl" ]] ||
+        fail "disabled prior resume did not keep the earlier resume receipt"
     fi
     systemctl stop pe-service
     census > "$art/census.cleared.jsonl"

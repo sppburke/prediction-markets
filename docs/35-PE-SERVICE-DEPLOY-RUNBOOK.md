@@ -1927,7 +1927,7 @@ any start. Use distinct resume checkpoint names and keep the serving receipt for
   the serving receipt.
 - If the shell ended between step 4's disable and stop, read the PID with
   `pid=$(systemctl show pe-service -p MainPID --value)`. Compare the sha256 of `/proc/$pid/exe`
-  with the recorded prior sha256. Run `dark_release_resume resume-prior prior "$pid"` with the
+  with the recorded prior sha256. Run `dark_release_resume resume-prior-disabled prior "$pid"` with the
   verified PID, then finish step 4's stop. Leave the unit disabled.
 - While stopped, run `dark_release_resume resume-stopped stopped` for a clear census and direct dark check.
 - When verifying the desired invocation, run `dark_release_resume resume-desired desired "$pid"`
