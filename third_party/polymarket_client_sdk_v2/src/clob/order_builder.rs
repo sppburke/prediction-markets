@@ -54,6 +54,7 @@ pub struct OrderBuilder<OrderKind, K: AuthKind> {
     pub(crate) builder_code: Option<B256>,
     pub(crate) defer_exec: Option<bool>,
     pub(crate) user_usdc_balance: Option<Decimal>,
+    pub(crate) explicit_v2_timestamp_ms: Option<u64>,
     /// V1-only: explicit taker address. Defaults to the zero address (public order).
     pub(crate) taker: Option<Address>,
     /// V1-only: on-chain cancel nonce. Defaults to 0.
@@ -142,6 +143,13 @@ impl<OrderKind, K: AuthKind> OrderBuilder<OrderKind, K> {
         self
     }
 
+    /// Selects the shared V2 payload directly using the caller's timestamp.
+    #[must_use]
+    pub fn v2_payload(mut self, timestamp_ms: u64) -> Self {
+        self.explicit_v2_timestamp_ms = Some(timestamp_ms);
+        self
+    }
+
     /// Assembles the [`OrderPayload`] for the server's current protocol version.
     ///
     /// The caller supplies values common to both versions; V1/V2-specific fields
@@ -156,7 +164,11 @@ impl<OrderKind, K: AuthKind> OrderBuilder<OrderKind, K> {
         salt: u64,
         expiration: U256,
     ) -> Result<OrderPayload> {
-        let version = self.client.resolve_version(false).await?;
+        let version = if self.explicit_v2_timestamp_ms.is_some() {
+            2
+        } else {
+            self.client.resolve_version(false).await?
+        };
         let maker = self.funder.unwrap_or(self.signer);
         let signer = if matches!(self.signature_type, SignatureType::Poly1271) {
             self.funder.ok_or_else(|| {
@@ -195,10 +207,13 @@ impl<OrderKind, K: AuthKind> OrderBuilder<OrderKind, K> {
                 }))
             }
             2 => {
-                let timestamp_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("time went backwards")
-                    .as_millis();
+                let timestamp_ms = match self.explicit_v2_timestamp_ms {
+                    Some(timestamp_ms) => u128::from(timestamp_ms),
+                    None => SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| Error::validation("order clock precedes Unix epoch"))?
+                        .as_millis(),
+                };
                 Ok(OrderPayload::new(
                     OrderV2 {
                         salt: U256::from(salt),

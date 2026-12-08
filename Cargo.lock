@@ -3875,6 +3875,7 @@ dependencies = [
 name = "pe-source-polymarket-public"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "axum",
  "blake3",
  "futures",

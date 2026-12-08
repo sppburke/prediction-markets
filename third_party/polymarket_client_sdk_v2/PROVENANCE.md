@@ -7,7 +7,7 @@
 - Upstream commit: `222143d321eba97d5711a848265eb9aab3bc7ff4`
 - License: MIT (`LICENSE`)
 
-Repository-local delta is limited to the canary's auditable adapter seams:
+Repository-local delta is limited to the repository's auditable adapter seams:
 
 - the SDK's Alloy dependency is pinned from `^1.6.3` to exact `=1.6.3` so the reviewed transitive
   protocol/signing graph cannot drift under a lockfile refresh;
@@ -21,11 +21,14 @@ Repository-local delta is limited to the canary's auditable adapter seams:
   an optional workflow deadline at the exact built-request seam so an active timeout retains its
   request identity;
 - `post_order_once_raw` authenticates and sends the caller-supplied serialized order exactly once,
-  with no transaction-hash polling, version-mismatch retry, batching, or replacement;
+  through a dedicated HTTP client with redirects and retries disabled. Transaction-hash polling,
+  version refresh, batching, and replacement remain outside this boundary;
 - `cancel_order_once_raw` provides the same exact-response, no-retry boundary for defensive
   cancellation of an unexpected live FOK order; and
-- `standard_v2_order_hash` exposes the SDK's existing V2 EIP-712 hash derivation for adapter-side
-  reconstruction checks.
+- the ordinary-live caller selects the existing `OrderV2` payload and an explicit EIP-712 domain
+  for its admitted CTF or ExchangeV3 route. This is a narrow backport of the explicit domain
+  selection in upstream 0.9.2. The SDK's Alloy `OrderV2` hash serves signing and audit
+  reconstruction. `POLY_1271` keeps its separate wrapper digest.
 
-No local change alters signing, amount rounding, order building, protocol fields, or response
-parsing. The exact delta is mechanically compared with the registry archive during release review.
+The backport preserves amount rounding and serialized order fields. The vendor gate compares the
+local delta with the pinned registry archive.

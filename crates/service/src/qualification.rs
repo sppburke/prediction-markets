@@ -10480,6 +10480,69 @@ mod tests {
     }
 
     #[test]
+    fn paper_admission_replay_bytes() {
+        for wire_two in [false, true] {
+            let first =
+                verify_paper_wrapper_case_with_wires(PaperWrapperCase::Valid, wire_two, wire_two)
+                    .unwrap();
+            let second =
+                verify_paper_wrapper_case_with_wires(PaperWrapperCase::Valid, wire_two, wire_two)
+                    .unwrap();
+            assert_eq!(first.wrapper_facts.len(), 1);
+            assert_eq!(first.prefix_hash, second.prefix_hash);
+            assert_eq!(first.journal_hash, second.journal_hash);
+            assert_eq!(
+                serde_json::to_vec(&first.wrapper_facts).unwrap(),
+                serde_json::to_vec(&second.wrapper_facts).unwrap()
+            );
+
+            let mut economic = test_economic("paper-condition", test_receipt(31), test_receipt(32));
+            if wire_two {
+                economic.version = pe_execution_core::economic::PAPER_ECONOMIC_PREPARED_VERSION;
+                economic.balance.chase_ceiling = Price::ONE;
+            }
+            assert_eq!(
+                economic.core_hash().unwrap(),
+                first.wrapper_facts[0].economic_core_hash
+            );
+            let operation = crate::paper_recovery::PaperFillOperationIdentity {
+                leader_wallet: started("hot").membership[0],
+                source_trade_id: SourceTradeId("g2:paper-wrapper".to_owned()),
+                observed_at_bucket: 1,
+            };
+            let prepared = test_receipt(40);
+            let ledger = financial_state_at_prefix(
+                dec!(100),
+                &[CompletedFinancialFact {
+                    prepared_receipt: prepared,
+                    final_receipt: test_receipt(41),
+                    result: FinancialResult::Fill {
+                        canonical: crate::paper_recovery::CanonicalFillResult {
+                            outcome: "applied".to_owned(),
+                            bankroll: dec!(99),
+                            applied_prepared_seq: prepared.sequence,
+                            quantity: economic.sizing.expected_shares,
+                            principal: economic.sizing.principal,
+                            fee: economic.fee.expected_fee,
+                            fill_price: economic.sizing.expected_vwap,
+                        },
+                    },
+                    payload: FinancialPayload::Fill {
+                        operation,
+                        economic,
+                    },
+                }],
+                test_receipt(41),
+            )
+            .unwrap();
+            assert_eq!(ledger.cash, dec!(99));
+            assert_eq!(ledger.positions[0].shares_atomic, 2_000_000);
+            assert_eq!(ledger.fills.len(), 1);
+            assert_eq!(ledger.fills[0].principal.atomic(), 1_000_000);
+        }
+    }
+
+    #[test]
     fn qualification_compares_both_live_wires_against_paper_wire_two() {
         let historical =
             verify_paper_wrapper_case_with_wires(PaperWrapperCase::Valid, true, false).unwrap();

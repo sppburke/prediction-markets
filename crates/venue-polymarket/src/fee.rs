@@ -210,6 +210,22 @@ pub fn fee_reserve(
     CollateralAmount::from_decimal_exact(reserve).map_err(|_| FeeError::Arithmetic)
 }
 
+/// Protocol V2 can execute below the walked ask. For each leg, the fee before truncation
+/// is principal times rate times (1 - execution price). A zero floor bounds every leg.
+pub fn buy_fee_reserve(
+    route: Option<pe_core_types::PolymarketBuyRoute>,
+    schedule: CompactFeeSchedule,
+    principal: CollateralAmount,
+    best_ask: Price,
+    limit_price: Price,
+) -> Result<CollateralAmount, FeeError> {
+    if route == Some(pe_core_types::PolymarketBuyRoute::ExchangeV3) {
+        principal_fee_bound(schedule, principal, Price::ZERO)
+    } else {
+        fee_reserve(schedule, principal, best_ask, limit_price)
+    }
+}
+
 /// Exact share quantity implied by a collateral principal and worst walked ask.
 ///
 /// The ladder owns tick-aware flooring of this quotient; fee reserve deliberately keeps the exact
@@ -314,8 +330,18 @@ fn all_in_reserve(
     floor: Price,
     _ceiling: Price,
 ) -> Result<CollateralAmount, FeeError> {
+    principal
+        .checked_add(principal_fee_bound(schedule, principal, floor)?)
+        .map_err(|_| FeeError::Arithmetic)
+}
+
+fn principal_fee_bound(
+    schedule: CompactFeeSchedule,
+    principal: CollateralAmount,
+    floor: Price,
+) -> Result<CollateralAmount, FeeError> {
     let Some(rate) = validated_rate(schedule)? else {
-        return Ok(principal);
+        return Ok(CollateralAmount::ZERO);
     };
     let reserve = principal
         .to_decimal()
@@ -323,11 +349,7 @@ fn all_in_reserve(
         .and_then(|value| value.checked_mul(Decimal::ONE.checked_sub(floor.0)?))
         .ok_or(FeeError::Arithmetic)?
         .round_dp_with_strategy(5, RoundingStrategy::ToPositiveInfinity);
-    principal
-        .checked_add(
-            CollateralAmount::from_decimal_exact(reserve).map_err(|_| FeeError::Arithmetic)?,
-        )
-        .map_err(|_| FeeError::Arithmetic)
+    CollateralAmount::from_decimal_exact(reserve).map_err(|_| FeeError::Arithmetic)
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use pe_core_types::{
 use pe_event_log::AppendReceipt;
 use pe_risk_engine::{RiskBlock, RiskDecision, RiskSnapshot, evaluate_risk};
 use pe_venue_polymarket::fee::signed_price;
-use pe_venue_polymarket::{CompactFeeSchedule, FeeError, LadderPlan, fee_reserve, taker_fee};
+use pe_venue_polymarket::{CompactFeeSchedule, FeeError, LadderPlan, buy_fee_reserve, taker_fee};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -267,7 +267,8 @@ impl EconomicPrepared {
 
         let schedule = inputs.admission.fee_schedule;
         let expected_fee = taker_fee(schedule, inputs.plan.shares, actual_signed_price)?;
-        let reserve = fee_reserve(
+        let reserve = buy_fee_reserve(
+            inputs.admission.market.buy_route,
             schedule,
             inputs.plan.worst_case_debit,
             inputs.plan.best_ask,
@@ -379,6 +380,8 @@ mod tests {
                     PolymarketTokenId("22".to_owned()),
                 ],
                 neg_risk: false,
+                buy_route: None,
+                live_ordered_outcomes: None,
                 neg_risk_market_id: None,
                 series_recurrence: None,
                 series_slug: None,

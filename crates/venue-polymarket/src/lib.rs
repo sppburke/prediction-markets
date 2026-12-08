@@ -20,18 +20,18 @@ pub use canary_market::{
     ExecutableLadder, executable_ladder, parse_book, parse_compact_market, parse_market_evidence,
 };
 pub use fee::{
-    CompactFeeSchedule, FeeError, FeeScheduleError, fee_reserve, fee_within_reserve,
-    parse_compact_fee_schedule, principal_for_budget, taker_fee,
+    CompactFeeSchedule, FeeError, FeeScheduleError, buy_fee_reserve, fee_reserve,
+    fee_within_reserve, parse_compact_fee_schedule, principal_for_budget, taker_fee,
 };
 pub use ladder::{
     BuySizing, KellyAllocator, LADDER_MAX_AGE_MS, LadderError, LadderPlan, SizedBuyPlan,
-    ladder_is_stale, plan_sized_buy,
+    ladder_is_stale, plan_sized_buy, plan_sized_buy_for_route,
 };
 pub use receipt::{
-    CTF_EXCHANGE_V2, DecodedOrderFill, FINALIZED_CHAIN_ID, FinalizedBlock, MatchedReceipt,
-    NEG_RISK_CTF_EXCHANGE_V2, ReceiptError, TOPIC_ORDER_FILLED_V2, canonical_block_matches,
-    decode_order_fills, parse_chain_id_response, parse_finalized_block_response,
-    parse_receipt_response,
+    CTF_EXCHANGE_V2, DecodedOrderFill, EXCHANGE_V3, FINALIZED_CHAIN_ID, FinalizedBlock,
+    MatchedReceipt, NEG_RISK_CTF_EXCHANGE_V2, ReceiptError, TOPIC_ORDER_FILLED_V2,
+    canonical_block_matches, decode_order_fills, parse_chain_id_response,
+    parse_finalized_block_response, parse_receipt_response,
 };
 pub use redemption::{
     ApprovalCheckRequest, ApprovalEvidence, ApprovalReadError, ApprovalReader,
@@ -51,4 +51,5 @@ pub use redemption::{
 pub use v2::{
     CLOB_V2_HOST, CanaryV2Client, CanaryV2Credentials, CanaryV2Error, PostOnceResult,
     PreparedPolymarketBuy, PreparedSubmission, SDK_ARCHIVE_SHA256, SDK_VERSION, V2BuyRequest,
+    buy_exchange,
 };

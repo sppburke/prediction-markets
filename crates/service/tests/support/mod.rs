@@ -671,6 +671,8 @@ pub fn continuation_hooks(epoch: i64) -> Arc<pe_service::orchestrator::ScenarioH
                     PolymarketTokenId("sentinel-1".to_owned()),
                 ],
                 neg_risk: false,
+                buy_route: None,
+                live_ordered_outcomes: None,
                 neg_risk_market_id: None,
                 series_recurrence: Some("15m".to_owned()),
                 series_slug: Some("btc-up-or-down-15m".to_owned()),

@@ -68,7 +68,6 @@ use crate::{
 
 const ORDER_NAME: Option<Cow<'static, str>> = Some(Cow::Borrowed("Polymarket CTF Exchange"));
 const VERSION_V1: Option<Cow<'static, str>> = Some(Cow::Borrowed("1"));
-const VERSION_V2: Option<Cow<'static, str>> = Some(Cow::Borrowed("2"));
 const DEPOSIT_WALLET_NAME: &str = "DepositWallet";
 const DEPOSIT_WALLET_VERSION: &str = "1";
 const ORDER_TYPE_STRING: &str = concat!(
@@ -98,14 +97,37 @@ const RESOLVE_TRADES_POLL_INTERVAL: Duration = Duration::from_millis(250);
 #[must_use]
 pub fn standard_v2_order_hash(order: &crate::clob::types::OrderV2) -> Option<B256> {
     let verifying_contract = contract_config(POLYGON, false)?.exchange_v2?;
-    let domain = Eip712Domain {
-        name: ORDER_NAME,
-        version: VERSION_V2,
-        chain_id: Some(U256::from(POLYGON)),
-        verifying_contract: Some(verifying_contract),
-        ..Eip712Domain::default()
-    };
-    Some(order.eip712_signing_hash(&domain))
+    Some(V2OrderDomain::new(POLYGON, verifying_contract, "2").order_hash(order))
+}
+
+/// Explicit EIP-712 domain for the shared V2 order payload.
+#[derive(Clone, Copy, Debug)]
+pub struct V2OrderDomain {
+    chain_id: u64,
+    exchange: Address,
+    version: &'static str,
+}
+
+impl V2OrderDomain {
+    #[must_use]
+    pub const fn new(chain_id: u64, exchange: Address, version: &'static str) -> Self {
+        Self { chain_id, exchange, version }
+    }
+
+    fn eip712(self) -> Eip712Domain {
+        Eip712Domain {
+            name: ORDER_NAME,
+            version: Some(std::borrow::Cow::Borrowed(self.version)),
+            chain_id: Some(U256::from(self.chain_id)),
+            verifying_contract: Some(self.exchange),
+            ..Eip712Domain::default()
+        }
+    }
+
+    #[must_use]
+    pub fn order_hash(self, order: &crate::clob::types::OrderV2) -> B256 {
+        order.eip712_signing_hash(&self.eip712())
+    }
 }
 
 // A trade is resolved once execution reached a terminal outcome: it either
@@ -306,6 +328,7 @@ impl<S: Signer, K: Kind> AuthenticationBuilder<'_, S, K> {
                 host: inner.host,
                 geoblock_host: inner.geoblock_host,
                 client: inner.client,
+                order_post_client: inner.order_post_client,
                 tick_sizes: inner.tick_sizes,
                 neg_risk: inner.neg_risk,
                 fee_rate_bps: inner.fee_rate_bps,
@@ -508,6 +531,7 @@ struct ClientInner<S: State> {
     geoblock_host: Url,
     /// The inner [`ReqwestClient`] used to make requests to `host`.
     client: ReqwestClient,
+    order_post_client: ReqwestClient,
     /// Local cache of [`TickSize`] per token ID
     tick_sizes: DashMap<U256, TickSize>,
     /// Local cache representing whether this token is part of a `neg_risk` market
@@ -1552,7 +1576,12 @@ impl Client<Unauthenticated> {
         headers.insert("Connection", HeaderValue::from_static("keep-alive"));
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
 
-        let client = ReqwestClient::builder().default_headers(headers).build()?;
+        let client = ReqwestClient::builder().default_headers(headers.clone()).build()?;
+        let order_post_client = ReqwestClient::builder()
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
 
         let geoblock_host = Url::parse(
             config
@@ -1567,6 +1596,7 @@ impl Client<Unauthenticated> {
                 host: Url::parse(host)?,
                 geoblock_host,
                 client,
+                order_post_client,
                 tick_sizes: DashMap::new(),
                 neg_risk: DashMap::new(),
                 fee_rate_bps: DashMap::new(),
@@ -1683,6 +1713,7 @@ impl<K: Kind> Client<Authenticated<K>> {
                 geoblock_host: inner.geoblock_host,
                 config: inner.config,
                 client: inner.client,
+                order_post_client: inner.order_post_client,
                 tick_sizes: inner.tick_sizes,
                 neg_risk: inner.neg_risk,
                 fee_rate_bps: inner.fee_rate_bps,
@@ -1844,22 +1875,8 @@ impl<K: Kind> Client<Authenticated<K>> {
                         "No V2 exchange contract configured for chain_id={chain_id}, neg_risk={neg_risk}"
                     ))
                 })?;
-                let domain = Eip712Domain {
-                    name: ORDER_NAME,
-                    version: VERSION_V2,
-                    chain_id: Some(U256::from(chain_id)),
-                    verifying_contract: Some(exchange),
-                    ..Eip712Domain::default()
-                };
-                if p.order.signatureType == SignatureType::Poly1271 as u8 {
-                    self.sign_poly1271_order(signer, &p.order, &domain, chain_id)
-                        .await?
-                } else {
-                    signer
-                        .sign_hash(&p.order.eip712_signing_hash(&domain))
-                        .await?
-                        .into()
-                }
+                self.sign_v2_payload(signer, &p.order, V2OrderDomain::new(chain_id, exchange, "2"))
+                    .await?
             }
             OrderPayload::V1(p) => {
                 let domain = Eip712Domain {
@@ -1884,6 +1901,43 @@ impl<K: Kind> Client<Authenticated<K>> {
             post_only,
             defer_exec,
         })
+    }
+
+    /// Sign a shared V2 payload for a caller-admitted domain without market discovery.
+    pub async fn sign_v2_for_domain<S: Signer>(
+        &self,
+        signer: &S,
+        order: SignableOrder,
+        domain: V2OrderDomain,
+    ) -> Result<SignedOrder> {
+        let OrderPayload::V2(payload) = &order.payload else {
+            return Err(Error::validation("explicit domain requires a V2 order payload"));
+        };
+        if signer.chain_id() != Some(domain.chain_id) {
+            return Err(Error::validation("signer chain does not match admitted order domain"));
+        }
+        let signature = self.sign_v2_payload(signer, &payload.order, domain).await?;
+        Ok(SignedOrder {
+            payload: order.payload,
+            signature,
+            order_type: order.order_type,
+            owner: self.state().credentials.key,
+            post_only: order.post_only,
+            defer_exec: order.defer_exec,
+        })
+    }
+
+    async fn sign_v2_payload<S: Signer>(
+        &self,
+        signer: &S,
+        order: &crate::clob::types::OrderV2,
+        domain: V2OrderDomain,
+    ) -> Result<OrderSignature> {
+        if order.signatureType == SignatureType::Poly1271 as u8 {
+            self.sign_poly1271_order(signer, order, &domain.eip712(), domain.chain_id).await
+        } else {
+            Ok(signer.sign_hash(&domain.order_hash(order)).await?.into())
+        }
     }
 
     async fn sign_poly1271_order<S: Signer>(
@@ -1978,14 +2032,14 @@ impl<K: Kind> Client<Authenticated<K>> {
         serialized_body: Vec<u8>,
         wall_clock_deadline: Option<std::time::SystemTime>,
     ) -> Result<crate::RawOnceOutcome> {
-        let request = self
-            .client()
+        let client = &self.inner.order_post_client;
+        let request = client
             .request(Method::POST, format!("{}order", self.host()))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serialized_body)
             .build()?;
         let headers = self.create_headers(&request).await?;
-        crate::request_raw_once(&self.inner.client, request, Some(headers), None, wall_clock_deadline)
+        crate::request_raw_once(client, request, Some(headers), None, wall_clock_deadline)
             .await
     }
 
@@ -3208,6 +3262,7 @@ impl<K: Kind> Client<Authenticated<K>> {
             builder_code: self.inner.config.builder_code,
             defer_exec: None,
             user_usdc_balance: None,
+            explicit_v2_timestamp_ms: None,
             taker: None,
             nonce: None,
             fee_rate_bps: None,

@@ -159,4 +159,4 @@ pub mod utilities;
 #[cfg(feature = "ws")]
 pub mod ws;
 
-pub use client::{Client, Config, standard_v2_order_hash};
+pub use client::{Client, Config, V2OrderDomain, standard_v2_order_hash};

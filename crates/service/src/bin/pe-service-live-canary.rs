@@ -45,7 +45,7 @@ const RECONCILIATION_INTERVAL_SECS: u64 = 30;
 const SHUTDOWN_DEADLINE_SECS: u64 = 45;
 const SHUTDOWN_WORK_DEADLINE_SECS: u64 = 40;
 const SDK_EFFECTIVE_VENDOR_TREE_SHA256: &str =
-    "46386f697c128d0245406aa90c00e7cd00e4172d3e4d3f4d9a0836a70fc0ddbb";
+    "1fe9a08b46d17995b8392f9b150b7c94ad37849cef80d02b3693b83820ee04a6";
 
 fn minimum_fill_price() -> Price {
     Price(Decimal::new(15, 2))

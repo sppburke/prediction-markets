@@ -2384,6 +2384,7 @@ impl LiveRecoveryFold {
                         admission,
                         event.timestamp,
                         account_bindings.get(&event.account_id),
+                        None,
                     )
                     .map_err(|error| match error {
                         LiveAdmissionEvaluationError::Journal(error) => error,

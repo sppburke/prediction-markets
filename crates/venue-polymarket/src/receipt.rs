@@ -22,6 +22,9 @@ pub const CTF_EXCHANGE_V2: Address = address!("E111180000d2663C0091e4f400237545B
 /// Current NegRisk V2 exchange selected by ordinary preparation.
 pub const NEG_RISK_CTF_EXCHANGE_V2: Address = address!("e2222d279d744050d28e00520010520000310F59");
 
+/// PositionManager exchange for Polymarket Protocol V2 markets.
+pub const EXCHANGE_V3: Address = address!("e3333700cA9d93003F00f0F71f8515005F6c00Aa");
+
 /// `keccak256("OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)")`.
 pub const TOPIC_ORDER_FILLED_V2: B256 =
     b256!("d543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee");
@@ -226,15 +229,13 @@ pub fn decode_order_fills(
 ) -> Result<Vec<DecodedOrderFill>, ReceiptError> {
     let expected_exchange = Address::from_str(&prepared.verifying_contract)
         .map_err(|_| ReceiptError::OrderIdentityMismatch)?;
-    let supported_exchange = if prepared.neg_risk {
-        NEG_RISK_CTF_EXCHANGE_V2
-    } else {
-        CTF_EXCHANGE_V2
+    let supported_exchange = match (prepared.exchange_domain_version, prepared.neg_risk) {
+        (2, false) => CTF_EXCHANGE_V2,
+        (2, true) => NEG_RISK_CTF_EXCHANGE_V2,
+        (3, false) => EXCHANGE_V3,
+        _ => return Err(ReceiptError::OrderIdentityMismatch),
     };
-    if prepared.exchange_domain_version != 2
-        || expected_exchange != supported_exchange
-        || prepared.side != "BUY"
-    {
+    if expected_exchange != supported_exchange || prepared.side != "BUY" {
         return Err(ReceiptError::OrderIdentityMismatch);
     }
     let expected_order_hash =

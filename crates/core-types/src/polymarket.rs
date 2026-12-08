@@ -26,6 +26,38 @@ impl fmt::Display for PolymarketTokenId {
     }
 }
 
+/// Ordinary-live BUY route admitted by the market's Gamma and CLOB evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolymarketBuyRoute {
+    Ctf,
+    NegRiskCtf,
+    ExchangeV3,
+}
+
+impl PolymarketBuyRoute {
+    pub const fn ctf(neg_risk: bool) -> Self {
+        if neg_risk {
+            Self::NegRiskCtf
+        } else {
+            Self::Ctf
+        }
+    }
+
+    pub const fn gamma_version(self) -> &'static str {
+        match self {
+            Self::Ctf | Self::NegRiskCtf => "v1",
+            Self::ExchangeV3 => "v2",
+        }
+    }
+
+    pub const fn domain_version(self) -> u8 {
+        match self {
+            Self::Ctf | Self::NegRiskCtf => 2,
+            Self::ExchangeV3 => 3,
+        }
+    }
+}
+
 /// Polymarket CLOB order ID — assigned by the CLOB after order submission.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

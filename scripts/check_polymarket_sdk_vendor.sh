@@ -51,7 +51,7 @@ download_and_extract polymarket_client_sdk_v2 0.7.0 \
     ba212e0641f178c274af266772de15962ac7e76da550a0f79f47b49349b1138a \
     "$sdk_upstream"
 
-expected_sdk_delta=$'added PROVENANCE.md\nchanged Cargo.lock\nchanged Cargo.toml\nchanged Cargo.toml.orig\nchanged src/auth.rs\nchanged src/clob/client.rs\nchanged src/clob/mod.rs\nchanged src/lib.rs'
+expected_sdk_delta=$'added PROVENANCE.md\nchanged Cargo.lock\nchanged Cargo.toml\nchanged Cargo.toml.orig\nchanged src/auth.rs\nchanged src/clob/client.rs\nchanged src/clob/mod.rs\nchanged src/clob/order_builder.rs\nchanged src/lib.rs'
 actual_sdk_delta=$(collect_delta \
     "$sdk_upstream" "$repo_root/third_party/polymarket_client_sdk_v2" | LC_ALL=C sort)
 [[ $actual_sdk_delta == "$expected_sdk_delta" ]] || {
