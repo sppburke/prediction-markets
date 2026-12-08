@@ -159,7 +159,7 @@ def build_parity_cache(path: str) -> None:
 
 
 
-def write_market_scope(path, condition_ids, *, end_date_min=0, completed_at=2**62) -> str:
+def write_market_scope(path, condition_ids, *, end_date_min=0, completed_at=2**62, fees=None) -> str:
     """A minimal valid `pe-bootstrap market-scope` file (#784) listing `condition_ids`."""
     ids = sorted(set(condition_ids))
     proof = {"request_cursor": None, "returned_next_cursor": None, "raw_sha256": "0" * 64,
@@ -175,8 +175,15 @@ def write_market_scope(path, condition_ids, *, end_date_min=0, completed_at=2**6
         "condition_ids": ids, "count": len(ids),
         "digest": hashlib.sha256("\n".join(ids).encode()).hexdigest(),
     }
+    if fees is not None:
+        value["fee_schedules_by_condition"] = fees
     Path(path).write_text(json.dumps(value))
     return str(path)
+
+
+def fee_evidence(rate=0.01, family="crypto_fees_v2"):
+    return {"feesEnabled": True, "feeType": family,
+            "feeSchedule": {"rate": rate, "exponent": 1, "takerOnly": True}}
 
 
 def all_markets_scope(db: str, path) -> str:
@@ -376,7 +383,7 @@ def payout_tokens(asset: str, outcome: int) -> str:
                        for index in range(2)])
 
 
-def build_certified_cache(db: str) -> tuple[list[dict], int, str]:
+def build_certified_cache(db: str, *, entry=ts(2026, 2, 5)) -> tuple[list[dict], int, str]:
     conn = sqlite3.connect(db)
     conn.execute("PRAGMA user_version=2")
     conn.execute(
@@ -413,7 +420,6 @@ def build_certified_cache(db: str) -> tuple[list[dict], int, str]:
         "ranker_classifier_version INTEGER, fresh_collection_json TEXT)"
     )
     gid = "g2:" + "a" * 64
-    entry = ts(2026, 2, 5)
     conn.execute("INSERT INTO ranker_entries_v2 VALUES (?,?,?)", (gid, 7, 1))
     conn.execute(
         "INSERT INTO activity_groups_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -477,25 +483,44 @@ def build_certified_cache(db: str) -> tuple[list[dict], int, str]:
     return rows, entry, marker
 
 
-def build_format_three_cache(db: str, *, identity_version=4, classifier_version=6, asset_suffix=""):
+def build_format_three_cache(db: str, *, identity_version=4, classifier_version=6, asset_suffix="",
+                             with_prints=False):
     """Python-built C2-C5 fixture; activity mirrors deliberately disagree."""
     import rank_cycle_manifest as cycle
 
-    rows, entry, _ = build_certified_cache(db)
+    rows, entry, _ = build_certified_cache(
+        db, entry=(ts(2030, 3, 16, 20) if with_prints else ts(2026, 2, 5)))
     rows = [{**row, "classifier_version": classifier_version} for row in rows]
     rows.sort(key=lambda row: (row["wallet_hex"], row["source_time_unix"], row["source_trade_id"]))
     for index, row in enumerate(rows):
         row["condition_id"] = f"0x{index + 1:064x}"
         row["asset"] = ("tökén雪" if row["wallet_hex"] == W("a") else f"{ESCAPED_ASSET}-{index}") + asset_suffix
         row["price_weighted_share_amount_str"] = f"{Decimal('0.35') + Decimal(index) * Decimal('0.04'):.12f}"
+    if with_prints:
+        # Two BUY positions per day for ten days, with certified prints from another wallet.
+        template = rows[0]
+        rows = []
+        for wallet, delay in ((W("a"), 0), (W("b"), 2)):
+            for index in range(20):
+                second = entry - (9 - index // 2) * 86400 + (index % 2) * 4 + delay
+                notional = Decimal("0.45") + Decimal(index) * Decimal("0.001") + Decimal(delay) / 100
+                rows.append({**template,
+                             "source_trade_id": f"g2:{len(rows) + 1:064x}", "wallet_hex": wallet,
+                             "condition_id": f"0x{index + 1:064x}", "asset": f"token-{index}",
+                             "outcome_id": 1, "source_time_unix": second,
+                             "price_weighted_share_amount_str": f"{notional:.12f}",
+                             "source_usdc_amount_str": "0.60", "payout_vector_json": '["0","1"]',
+                             "end_date_unix": second - delay + 3600})
     drops = [{"cause": "conversion", "dropped_at_unix": entry - 60,
               "scope_id": "0xa", "scope_kind": "event"},
              {"cause": "underflow", "dropped_at_unix": entry,
               "scope_id": "0xb", "scope_kind": "market"}]
     encoded_drops = json.dumps(drops, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     certificates = [dict(zip(cycle.CERTIFICATE_COLUMNS, values, strict=True)) for values in (
-        (W("a"), 7, entry, entry, 100, 200, "a" * 64, encoded_drops),
-        (W("b"), 7, entry, entry - 3600, 400, 800, "b" * 64, "[]"),
+        (W("a"), 7, entry + (4 if with_prints else 0), entry + (4 if with_prints else 0),
+         100, 200, "a" * 64, "[]" if with_prints else encoded_drops),
+        (W("b"), 7, entry + (6 if with_prints else 0), entry + (6 if with_prints else -3600),
+         400, 800, "b" * 64, "[]"),
         (W("f"), 6, entry + 999, entry + 999, 900, 1800, "f" * 64, encoded_drops),
     )]
     identity = {"version": identity_version, "generation": 7, "base_generation": None,
@@ -518,15 +543,17 @@ def build_format_three_cache(db: str, *, identity_version=4, classifier_version=
     with sqlite3.connect(db) as conn:
         conn.execute("ALTER TABLE cache_v2_migration_state ADD COLUMN ranker_projection_inputs_json TEXT")
         conn.execute("UPDATE cache_v2_migration_state SET ranker_classifier_version=?, fresh_collection_json=?, "
-                     "ranker_projection_inputs_json=?, ranker_projection_digest=?",
-                     (classifier_version, json.dumps(identity), json.dumps(inputs), whole_projection_digest(rows)))
+                     "ranker_projection_inputs_json=?, ranker_projection_digest=?, ranker_projection_count=?",
+                     (classifier_version, json.dumps(identity), json.dumps(inputs),
+                      whole_projection_digest(rows), len(rows)))
         conn.execute("ALTER TABLE clob_payout_evidence_v2 ADD COLUMN raw_page_sha256 TEXT")
         conn.execute("ALTER TABLE clob_payout_evidence_v2 ADD COLUMN neg_risk_market_id TEXT")
         conn.execute("DELETE FROM clob_payout_evidence_v2")
+        markets = {row["condition_id"]: row for row in rows}
         conn.executemany("INSERT INTO clob_payout_evidence_v2 VALUES (?,?,?,?,?,?,?,?,?)",
                          [(row["condition_id"], row["payout_vector_json"], row["end_date_unix"], "resolved",
                            payout_tokens(row["asset"], row["outcome_id"]), 8, 1, "a" * 64,
-                           "0xa" if row["wallet_hex"] == W("a") else None) for row in rows])
+                           "0xa" if row["wallet_hex"] == W("a") else None) for row in markets.values()])
         conn.execute("CREATE TABLE activity_wallet_history_v3 (wallet_hex TEXT PRIMARY KEY, generation INTEGER NOT NULL, "
                      "newest_source_unix INTEGER, newest_trade_unix INTEGER, aggregate_count INTEGER NOT NULL, "
                      "source_row_count INTEGER NOT NULL, ordered_digest TEXT NOT NULL, scope_drops_json TEXT NOT NULL)")
@@ -699,7 +726,7 @@ def _certified_publication(db: str, record: str, root: Path, index: int, process
     manifest_path = out / "oracle_manifest.json"
     with mock.patch.object(sys, "argv", ["push", "--db", db,
             "--ranked-csv", str(out / "latency_shift_ranked.csv"),
-            "--manifest-file", str(manifest_path), "--cache-stage-record", record,
+            "--manifest-file", str(manifest_path), "--market-scope", scope, "--cache-stage-record", record,
             "--cache-side-db", db, "--cache-fixed-db", str(root / f"fixed-{index}.db"),
             "--prior-cache-backup", str(root / f"prior-{index}.db")]):
         args = publisher.build_parser().parse_args()
@@ -780,9 +807,15 @@ def assert_certified_seeded_publication_equivalence(
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         # Production takes the scope from Gamma: the ranked markets, none of the extra wallets' markets.
-        scope = all_markets_scope(seeded, root / "scope.json")
+        scope = Path(all_markets_scope(seeded, root / "scope.json"))
+        evidence = json.loads(scope.read_text())
+        evidence["fee_schedules_by_condition"] = {
+            condition: fee_evidence(.05, "crypto_btc_5m_15m_fees")
+            for condition in evidence["condition_ids"]
+        }
+        scope.write_text(json.dumps(evidence, sort_keys=True))
         (a, a_out), (b, b_out) = (
-            _certified_publication(db, record, root, index, process_now, scope)
+            _certified_publication(db, record, root, index, process_now, str(scope))
             for index, (db, record) in enumerate(((complete, complete_record), (seeded, seeded_record))))
         for name in ("ranked_72hr_buyandhold.csv", "latency_shift_ranked.csv", "oracle_outcomes.csv"):
             assert (a_out / name).read_bytes() == (b_out / name).read_bytes(), name
@@ -980,7 +1013,8 @@ class DuckParityTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"PE_RANKER_PARQUET_DIR": str(pq)}), mock.patch.object(sys, "argv", argv):
                     self.assertEqual(latency.main(), 0)
                 with mock.patch.object(sys, "argv", ["push", "--ranked-csv", str(out / "latency_shift_ranked.csv"),
-                                                     "--db", db, "--manifest-file", str(out / "oracle_manifest.json")]):
+                                                     "--db", db, "--manifest-file", str(out / "oracle_manifest.json"),
+                                                     "--market-scope", str(out / "market_scope.json")]):
                     args = publisher.build_parser().parse_args()
                 with mock.patch.object(publisher, "_request_once") as network:
                     prepared = publisher.prepare_publish_request(args, now)
@@ -2122,6 +2156,12 @@ class MarketScopeLoad(unittest.TestCase):
     def load(self, value: dict):
         self.path.write_text(json.dumps(value))
         return ranker_duck.load_market_scope(str(self.path))
+
+    def test_v1_membership_reader_ignores_fee_evidence(self):
+        scope = self.two_series()
+        legacy = self.load(scope)
+        scope["fee_schedules_by_condition"] = ["invalid", "fee", "evidence"]
+        self.assertEqual(self.load(scope), legacy)
 
     def test_valid_scope_returns_ids_and_summary(self):
         ids, summary = self.load(self.two_series())

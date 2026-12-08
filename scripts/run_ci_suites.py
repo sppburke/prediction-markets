@@ -36,6 +36,7 @@ DRIFT_SUITES = (
     "test_ranker_duck_parity.py",
     "test_latency_shift_ref_oracle.py",
     "test_probe_gamma_ua.py",
+    "test_copy_cohort_report.py",
     "test_ranker_interfaces.py",
     "test_ranker_suff_stats.py",
     "test_ranker_estimators.py",

@@ -5199,6 +5199,32 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn oracle_v9_export_to_publish_request_applies_pinned_batch() {
+            // The wrapper scenario verifies these exact rows against its fake publication.
+            let published: serde_json::Value = serde_json::from_str(include_str!(
+                "../tests/fixtures/oracle_v9_pinned_batch.json"
+            ))
+            .unwrap();
+            let batch_id = published["batch_id"].as_i64().unwrap();
+            let mut fake = Fake::new(Some(batch_id));
+            fake.ranking_entries = published["entries"].as_array().unwrap().clone();
+            fake.latest_ranking = vec![row(batch_id + 1, 1, wallet(3))];
+            let incumbent = wallet(1);
+            let expected = wallet(0xaa);
+            let pinned_reads = Arc::clone(&fake.pinned_ranking_hits);
+            let h = harness(fake, &[incumbent]).await;
+            let (mut evicted, mut marker) = (HashSet::new(), Some(batch_id - 1));
+
+            h.tick(MembershipMode::FullRerank, &mut evicted, &mut marker)
+                .await;
+
+            assert_eq!(pinned_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(marker, Some(batch_id));
+            assert_eq!(members(&h.live), set(&[expected]));
+            assert_eq!(h.controls(), vec![(set(&[expected]), set(&[incumbent]))]);
+        }
+
+        #[tokio::test]
         async fn full_rerank_applies_the_triggering_batch_not_a_newer_one() {
             // Batch 3 is published between the trigger read (batch 2) and the row read. The
             // moving `latest_ranking` view would serve batch 3; the pinned read serves batch 2

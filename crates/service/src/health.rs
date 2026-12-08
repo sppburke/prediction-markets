@@ -106,13 +106,22 @@ pub struct HealthState {
     /// Consecutive failed poll rounds.
     pub poll_error_streak: u32,
     /// Poll round age beyond which the poll source counts unhealthy
-    /// (3 × the configured poll interval, resolved at boot).
+    /// (shared with frame admission and resolved at boot).
     pub poll_round_stale_secs: i64,
 }
 
 /// Consecutive failed poll rounds at which the REST source counts unhealthy.
 /// Canonical home: `docs/_GLOSSARY.md` (`poll_unhealthy_error_streak`).
 pub const POLL_UNHEALTHY_ERROR_STREAK: u32 = 3;
+
+const POLL_FRESHNESS_FLOOR_SECS: i64 = 90;
+
+/// Resolve the shared REST health and frame admission bound from the boot config.
+pub fn poll_round_stale_secs(poll_interval_secs: u64) -> i64 {
+    i64::try_from(poll_interval_secs.saturating_mul(3))
+        .unwrap_or(i64::MAX)
+        .max(POLL_FRESHNESS_FLOOR_SECS)
+}
 
 impl HealthState {
     /// Recompute the compatibility aggregate after any typed writer state changes.
@@ -164,7 +173,7 @@ impl HealthState {
 pub type SharedHealth = Arc<Mutex<HealthState>>;
 
 pub fn new_shared_health(polygon_enabled: bool) -> SharedHealth {
-    new_shared_health_with_ws(polygon_enabled, false, 90)
+    new_shared_health_with_ws(polygon_enabled, false, POLL_FRESHNESS_FLOOR_SECS)
 }
 
 /// [`new_shared_health`] with the #530 websocket/poll-split posture.

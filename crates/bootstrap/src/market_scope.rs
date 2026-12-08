@@ -302,7 +302,7 @@ pub struct ScopePage {
     pub source_at_unix: Option<i64>,
 }
 
-/// The scope file `scripts/ranker_duck.py` `load_market_scope` reads.
+/// Shared membership and page provenance for ranking and participant discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MarketScope {
     pub version: u32,
@@ -324,6 +324,44 @@ pub struct MarketScope {
     pub condition_ids: Vec<String>,
     pub count: u64,
     pub digest: String,
+}
+
+// A null entry marks disagreeing observations. An object carries the optional wire fields.
+type FeeSchedules = BTreeMap<String, Option<Value>>;
+
+#[derive(Serialize)]
+struct RankingMarketScope<'a> {
+    #[serde(flatten)]
+    membership: &'a MarketScope,
+    fee_schedules_by_condition: &'a FeeSchedules,
+}
+
+fn collect_fee_schedule(schedules: &mut FeeSchedules, condition_id: &str, market: &Value) {
+    fn fields(value: &Value, keys: &[&str]) -> serde_json::Map<String, Value> {
+        keys.iter()
+            .filter_map(|&key| value.get(key).map(|field| (key.to_owned(), field.clone())))
+            .collect()
+    }
+
+    let mut evidence = fields(market, &["feesEnabled", "feeType"]);
+    // Carry the venue's fee fields as parsed; pass two compares the rate with its pinned value exactly.
+    if let Some(schedule) = market.get("feeSchedule") {
+        let schedule = if schedule.is_object() {
+            Value::Object(fields(schedule, &["rate", "exponent", "takerOnly"]))
+        } else {
+            schedule.clone()
+        };
+        evidence.insert("feeSchedule".to_owned(), schedule);
+    }
+    let evidence = Value::Object(evidence);
+    schedules
+        .entry(condition_id.to_owned())
+        .and_modify(|seen| {
+            if seen.as_ref() != Some(&evidence) {
+                *seen = None;
+            }
+        })
+        .or_insert(Some(evidence));
 }
 
 pub(crate) fn canonical_recurrences(recurrences: &[String]) -> Result<Vec<String>, BootstrapError> {
@@ -354,14 +392,32 @@ pub async fn run_market_scope(
     recurrences: &[String],
     pinned: Option<&[ScopeSeries]>,
 ) -> Result<MarketScope, BootstrapError> {
-    let scope = recent_market_scope(config, end_date_min_unix, recurrences, pinned).await?;
-    write_market_scope(out, scope)
+    let mut fees = FeeSchedules::new();
+    let scope = fetch_market_scope(
+        config,
+        end_date_min_unix,
+        recurrences,
+        pinned,
+        Some(&mut fees),
+    )
+    .await?;
+    write_market_scope(out, scope, &fees)
 }
 
 /// The stage's ranking list must hold markets: an empty scope fails before anything is written.
-fn write_market_scope(out: &Path, scope: MarketScope) -> Result<MarketScope, BootstrapError> {
+fn write_market_scope(
+    out: &Path,
+    scope: MarketScope,
+    fees: &FeeSchedules,
+) -> Result<MarketScope, BootstrapError> {
     require_markets(&scope)?;
-    crate::cache_migration::atomic_write_json(out, &scope)?;
+    crate::cache_migration::atomic_write_json(
+        out,
+        &RankingMarketScope {
+            membership: &scope,
+            fee_schedules_by_condition: fees,
+        },
+    )?;
     Ok(scope)
 }
 
@@ -386,6 +442,16 @@ pub(crate) async fn recent_market_scope(
     recurrences: &[String],
     pinned: Option<&[ScopeSeries]>,
 ) -> Result<MarketScope, BootstrapError> {
+    fetch_market_scope(config, end_date_min_unix, recurrences, pinned, None).await
+}
+
+async fn fetch_market_scope(
+    config: &BootstrapConfig,
+    end_date_min_unix: i64,
+    recurrences: &[String],
+    pinned: Option<&[ScopeSeries]>,
+    fees: Option<&mut FeeSchedules>,
+) -> Result<MarketScope, BootstrapError> {
     let client = reqwest::Client::builder()
         .pool_idle_timeout(Duration::from_secs(15))
         .build()
@@ -398,6 +464,7 @@ pub(crate) async fn recent_market_scope(
         recurrences,
         pinned,
         PAGE_RETRY_BASE,
+        fees,
     )
     .await
 }
@@ -460,6 +527,7 @@ async fn sweep_market_scope<F: ScopeFetcher + Sync>(
     recurrences: &[String],
     pinned: Option<&[ScopeSeries]>,
     retry_base: Duration,
+    mut fees: Option<&mut FeeSchedules>,
 ) -> Result<MarketScope, BootstrapError> {
     let recurrences = canonical_recurrences(recurrences)?;
     let started_at_unix = OffsetDateTime::now_utc().unix_timestamp();
@@ -530,6 +598,7 @@ async fn sweep_market_scope<F: ScopeFetcher + Sync>(
                     event,
                     &recurrences,
                     &mut membership,
+                    fees.as_deref_mut(),
                 )?;
             }
             pages.push(page_record(
@@ -695,6 +764,7 @@ fn collect_event(
     event: &Value,
     recurrences: &[String],
     membership: &mut ScopeMembership,
+    mut fees: Option<&mut FeeSchedules>,
 ) -> Result<(), BootstrapError> {
     let first_series = event
         .get("series")
@@ -752,7 +822,10 @@ fn collect_event(
             },
             |(number, _)| number.to_string(),
         );
-        for condition_id in condition_ids {
+        for (condition_id, market) in condition_ids.into_iter().zip(markets) {
+            if let Some(schedules) = fees.as_deref_mut() {
+                collect_fee_schedule(schedules, &condition_id, market);
+            }
             membership.keep(condition_id, &kept_event, url)?;
         }
         return Ok(());
@@ -899,6 +972,9 @@ fn anomaly<T>(url: &str, message: &str) -> Result<T, BootstrapError> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::sweep_participant_fixture;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -936,6 +1012,28 @@ mod tests {
         serve: G,
     ) -> FnFetcher<G> {
         FnFetcher(serve, AtomicUsize::new(0))
+    }
+
+    pub(crate) async fn sweep_participant_fixture(
+        serve: impl Fn(&str, usize) -> Result<Vec<u8>, SourceError> + Sync,
+        floor: i64,
+        subset: &[ScopeSeries],
+        collect_fees: bool,
+    ) -> Result<(MarketScope, FeeSchedules), BootstrapError> {
+        let mut fees = FeeSchedules::new();
+        let mut scope = sweep_market_scope(
+            &fetcher(serve),
+            BASE,
+            floor,
+            &["15m".into()],
+            Some(subset),
+            Duration::ZERO,
+            collect_fees.then_some(&mut fees),
+        )
+        .await?;
+        scope.started_at_unix = 100;
+        scope.completed_at_unix = 110;
+        Ok((scope, fees))
     }
 
     fn condition(n: u8) -> String {
@@ -991,6 +1089,7 @@ mod tests {
             &BootstrapConfig::default().market_recurrences,
             None,
             Duration::ZERO,
+            None,
         )
         .await
     }
@@ -1016,6 +1115,7 @@ mod tests {
             recurrences,
             Some(&pinned),
             Duration::ZERO,
+            None,
         )
         .await;
         (scope, fetcher.1.load(Ordering::SeqCst))
@@ -1288,6 +1388,7 @@ mod tests {
                         &config.market_recurrences,
                         None,
                         Duration::ZERO,
+                        None,
                     ))
                     .unwrap();
                 let both = requested.len() == 2;
@@ -1319,9 +1420,17 @@ mod tests {
         let calls = fetcher(|_: &str, _| panic!("invalid recurrences must not fetch"));
         for requested in [vec![], vec!["hourly"], vec!["15m", "15m"], vec![""]] {
             let recurrences: Vec<String> = requested.into_iter().map(str::to_owned).collect();
-            let error = sweep_market_scope(&calls, BASE, FLOOR, &recurrences, None, Duration::ZERO)
-                .await
-                .unwrap_err();
+            let error = sweep_market_scope(
+                &calls,
+                BASE,
+                FLOOR,
+                &recurrences,
+                None,
+                Duration::ZERO,
+                None,
+            )
+            .await
+            .unwrap_err();
             assert!(matches!(error, BootstrapError::Invalid { .. }));
         }
         assert_eq!(calls.1.load(Ordering::SeqCst), 0);
@@ -1444,7 +1553,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fresh = dir.path().join("fresh.json");
         assert_eq!(
-            write_market_scope(&fresh, scope.clone())
+            write_market_scope(&fresh, scope.clone(), &FeeSchedules::new())
                 .unwrap_err()
                 .exit_code(),
             1
@@ -1453,7 +1562,7 @@ mod tests {
         let existing = dir.path().join("market_scope.json");
         std::fs::write(&existing, b"prior scope").unwrap();
         assert_eq!(
-            write_market_scope(&existing, scope.clone())
+            write_market_scope(&existing, scope.clone(), &FeeSchedules::new())
                 .unwrap_err()
                 .exit_code(),
             1
@@ -1461,7 +1570,7 @@ mod tests {
         assert_eq!(std::fs::read(&existing).unwrap(), b"prior scope");
         let mut listed = scope;
         listed.condition_ids = vec![condition(1)];
-        write_market_scope(&existing, listed.clone()).unwrap();
+        write_market_scope(&existing, listed.clone(), &FeeSchedules::new()).unwrap();
         let written: Value = serde_json::from_slice(&std::fs::read(&existing).unwrap()).unwrap();
         assert_eq!(written["condition_ids"], json!(listed.condition_ids));
     }
@@ -1495,6 +1604,7 @@ mod tests {
             &BootstrapConfig::default().market_recurrences,
             None,
             Duration::ZERO,
+            None,
         )
         .await
         .unwrap_err();
@@ -1845,6 +1955,85 @@ mod tests {
             Ok(serde_json::to_vec(body).unwrap())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn scope_fee_evidence_is_ranking_only() {
+        let valid = json!({
+            "feesEnabled": true, "feeType": "crypto_btc_5m_15m_fees",
+            "feeSchedule": {"rate": 0.05, "exponent": 1, "takerOnly": true, "rebateRate": 0.2},
+        });
+        let mut first = named_event(
+            "2",
+            json!(4),
+            json!("kept"),
+            &[condition(4), condition(3), condition(2), condition(1)],
+        );
+        for index in [0, 3] {
+            first["markets"][index]
+                .as_object_mut()
+                .unwrap()
+                .extend(valid.as_object().unwrap().clone());
+        }
+        first["markets"][1]["feeSchedule"] = json!("malformed");
+        let mut second = first.clone();
+        second["markets"][0]["feeSchedule"]["rate"] = json!(0.050_000_1);
+        let excluded = named_event("2", json!(5), json!("polyv2-test"), &[condition(5)]);
+        let serve = |url: &str, _| {
+            let value = if url == series_url(0) {
+                json!([{"id": "2", "slug": "series-2", "recurrence": "15m"}])
+            } else if url == events_url(BASE, "2", FLOOR_ISO, None).unwrap() {
+                json!({"events": [first, excluded], "next_cursor": "next"})
+            } else {
+                assert_eq!(url, events_url(BASE, "2", FLOOR_ISO, Some("next")).unwrap());
+                json!({"events": [second]})
+            };
+            Ok(serde_json::to_vec(&value).unwrap())
+        };
+        let mut fees = FeeSchedules::new();
+        let mut participant = sweep(&serve).await.unwrap();
+        let mut ranking = sweep_market_scope(
+            &fetcher(&serve),
+            BASE,
+            FLOOR,
+            &BootstrapConfig::default().market_recurrences,
+            None,
+            Duration::ZERO,
+            Some(&mut fees),
+        )
+        .await
+        .unwrap();
+        participant.started_at_unix = 1;
+        participant.completed_at_unix = 2;
+        ranking.started_at_unix = 1;
+        ranking.completed_at_unix = 2;
+        assert_eq!(ranking, participant);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("market_scope.json");
+        write_market_scope(&out, ranking, &fees).unwrap();
+        let bytes = std::fs::read_to_string(out).unwrap();
+        let mut artifact: Value = serde_json::from_str(&bytes).unwrap();
+        let schedules = artifact
+            .as_object_mut()
+            .unwrap()
+            .remove("fee_schedules_by_condition")
+            .unwrap();
+        assert_eq!(artifact, serde_json::to_value(&participant).unwrap());
+        let offsets: Vec<_> = (1..=4)
+            .map(|index| bytes.rfind(&condition(index)).unwrap())
+            .collect();
+        assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            schedules[condition(1)],
+            json!({
+                "feesEnabled": true, "feeType": "crypto_btc_5m_15m_fees",
+                "feeSchedule": {"rate": 0.05, "exponent": 1, "takerOnly": true},
+            }),
+        );
+        assert_eq!(schedules[condition(2)], json!({}));
+        assert_eq!(schedules[condition(3)], json!({"feeSchedule": "malformed"}));
+        assert!(schedules[condition(4)].is_null());
+        assert!(!schedules.as_object().unwrap().contains_key(&condition(5)));
     }
 
     /// FAIL (#892): an event of a kept series whose own slug starts with `polyv2`, or is absent, null, not a string or

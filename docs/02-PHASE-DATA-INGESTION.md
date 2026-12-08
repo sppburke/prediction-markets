@@ -163,7 +163,7 @@ Before specialized weather/crypto/sports/macro source gateways, build the trader
 
 ### Polling and streaming discipline
 
-- Primary trade observation is the attributed live-data activity websocket (#530): one platform-wide subscription, watchlist filtering by hash lookup — observation cost is flat in watchlist size, so no adaptive per-wallet polling tiers are needed. The REST `/activity` poll runs always-on at `trade_poll_interval_secs` as the correctness backstop.
+- Primary trade observation is the attributed live-data activity websocket (#530): one platform-wide subscription, watchlist filtering by hash lookup — observation cost is flat in watchlist size, so no adaptive per-wallet polling tiers are needed. The always-on REST `/v2/activity` backstop visits wallets serially, then waits the configured [`trade_poll_interval_secs`](_GLOSSARY.md#trade_poll_interval_secs) before starting the next round. The glossary records the installed wait and Rust default. REST health and frame admission share the boot-resolved [`poll_round_stale_secs`](_GLOSSARY.md#poll_round_stale_secs).
 - Every poll result is diffed against the last event hash; duplicate trade events are ignored by the deterministic idempotency key in `_GLOSSARY.md` ("Idempotency").
 - The CLOB market websocket remains wallet-anonymous (market-state only); attributed trader identity comes from the live-data activity feed's `proxyWallet` (#530) with the Data API as the polled backstop.
 - All scanner loops respect the budgets in `_GLOSSARY.md` ("Venue rate limits"); rate-limit handling is a first-class event, not an exception swallowed by retry logic.

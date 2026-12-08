@@ -61,6 +61,20 @@
 > and offset contracts below are historical. These dates retain the supplied source-pass and live
 > check provenance; this documentation pass read the local spec and made no network requests.
 
+> **Paper-copy and ranker fee source check (2026-12-07).** The Data API v2 activity
+> feed uses a wallet, time bounds and cursors. The rate-limit reference lists 200 requests
+> per 10 seconds for v2 activity and 300 for v2 trades. Seven sampled RTDS subscriptions
+> returned no confirmed Protocol V2 trades in the capture window. Gamma keyset pages carried
+> fee evidence for the scoped series, including non-crypto markets. Archived and current
+> Gamma values differ for the same closed June BTC condition. The venue fee page describes
+> match-time application. Builder fees and split fills make grouped surcharges unreliable
+> as platform-rate evidence. The [ranker schedule](_GLOSSARY.md#ranker-fee-rate) uses the
+> receipt-linked BTC transition and the bracketed 100 bps-family evidence. The latter has
+> no independent exact-second witness.
+>
+> The checked dates below record the December 7 discovery pass. The earlier route probes
+> retain their original dates.
+
 > **Ranker v1 caller retirement (#842).** The legacy bulk fetch/backfill/all pipeline,
 > cold density probe, leaderboard HTTP acquisition, trader-index auto-fetcher, wallet-history
 > auditor and activity-latency harness are retired. Production schema-two collection and
@@ -419,17 +433,17 @@ earliest time's rows as that earliest listing and still refuses any other mixed-
 | https://docs.polymarket.com/market-data/prices-order-books | 2026-10-03 | 2026-12-02 |
 | https://docs.polymarket.com/trading/place-orders | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/resources/error-codes | 2026-11-13 | 2027-01-12 |
-| https://docs.polymarket.com/api-reference/rate-limits | 2026-09-17 | 2026-11-16 |
+| https://docs.polymarket.com/api-reference/rate-limits | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/market-data/websocket/overview | 2026-05-02 | 2026-07-01 |
 | https://docs.polymarket.com/market-data/websocket/market-channel | 2026-06-09 | 2026-09-01 |
 | https://docs.polymarket.com/market-data/websocket/user-channel | 2026-06-03 | 2026-09-01 |
 | https://docs.polymarket.com/market-data/websocket/sports | — | — |
-| https://docs.polymarket.com/market-data/websocket/rtds | 2026-06-03 | 2026-09-01 |
+| https://docs.polymarket.com/market-data/realtime-data.md (RTDS guide) | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/v2-migration | 2026-10-26 | 2026-12-25 |
 | https://docs.polymarket.com/trading/overview | 2026-07-17 | 2026-09-15 |
 | https://docs.polymarket.com/trading/orders/create | 2026-08-11 | 2026-10-10 |
-| https://docs.polymarket.com/trading/fees | 2026-12-07 | 2027-02-05 |
-| https://docs.polymarket.com/builders/fees | 2026-09-05 | 2026-11-04 |
+| https://docs.polymarket.com/trading/fees.md | 2026-12-07 | 2027-02-05 |
+| https://docs.polymarket.com/programs/builders/fees.md | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/trading/deposit-wallets | 2026-07-17 | 2026-09-15 |
 | https://docs.polymarket.com/trading/wallets-auth | 2026-10-27 | 2026-12-26 |
 | https://docs.polymarket.com/resources/onchain-position-data | 2026-12-07 | 2027-02-05 |
@@ -454,13 +468,13 @@ earliest time's rows as that earliest listing and still refuses any other mixed-
 | https://docs.polymarket.com/api-reference/core/get-trader-leaderboard-rankings (v1 route retired, HTTP 410) | 2026-11-02 | 2027-01-01 |
 | https://docs.polymarket.com/api-reference/core/get-trades-for-a-user-or-markets (v1 route retired, HTTP 410) | 2026-11-02 | 2027-01-01 |
 | https://docs.polymarket.com/api-reference/core/get-user-activity (v1 route retired, HTTP 410; historical `TAKER_REBATE` check above) | 2026-11-02 | 2027-01-01 |
-| https://docs.polymarket.com/api-reference/data-api/overview (linked by the v1 HTTP 410 body) | 2026-11-02 | 2027-01-01 |
+| https://docs.polymarket.com/api-reference/data-api/overview.md (linked by the v1 HTTP 410 body) | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/migrate/data-api-v1-to-v2.md | 2026-11-02 | 2027-01-01 |
-| https://data-api.polymarket.com/v2/openapi.json (official spec, version 0.1.0) | 2026-11-03 | 2027-01-02 |
+| https://data-api.polymarket.com/v2/openapi.json (official spec) | 2026-12-07 | 2027-02-05 |
 | https://data-api.polymarket.com/v2/activity (bootstrap ASC cursor contract above) | 2026-11-03 | 2027-01-02 |
 | https://data-api.polymarket.com/v2/positions | 2026-11-02 | 2027-01-01 |
 | https://data-api.polymarket.com/v2/trades (condition-feed participant contract above) | 2026-11-03 | 2027-01-02 |
-| https://docs.polymarket.com/api-reference/feeds/list-account-activity (v2 contract checked against captured OpenAPI) | 2026-11-02 | 2027-01-01 |
+| https://docs.polymarket.com/api-reference/feeds/list-account-activity.md (v2 wallet activity) | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/api-reference/service/get-data-freshness | 2026-09-10 | 2026-11-09 |
 | https://docs.polymarket.com/api-reference/data-api/migrating-from-v1 (historical capture; availability claim superseded above) | 2026-09-10 | 2026-11-09 |
 | https://clob.polymarket.com/markets?closed=true | 2026-10-09 | 2026-12-08 |
@@ -492,7 +506,8 @@ earliest time's rows as that earliest listing and still refuses any other mixed-
 | https://docs.polymarket.com/api-spec/gamma-openapi.yaml (`Market.events`, `Event.series`, `Series.recurrence`, `Series.slug`) | 2026-11-08 | 2027-01-07 |
 | https://gamma-api.polymarket.com/series?exclude_events=true&limit=50&offset={k} (discover additions to the covered set) | 2026-11-08 | 2027-01-07 |
 | https://gamma-api.polymarket.com/series/{id} (read each covered series by id; verify its slug and recurrence for discovery and ranking) | 2026-11-08 | 2027-01-07 |
-| https://gamma-api.polymarket.com/events/keyset?series_id={id}&end_date_min={iso}&limit=50&after_cursor={cursor} (documented in gamma-openapi.yaml; pages above 50 are gzip-only) | 2026-11-23 | 2027-01-22 |
+| https://gamma-api.polymarket.com/events/keyset?series_id={id}&end_date_min={iso}&limit=50&after_cursor={cursor} (documented in gamma-openapi.yaml; pages above 50 are gzip-only) | 2026-12-07 | 2027-02-05 |
+| https://docs.polymarket.com/api-reference/events/list-events-keyset-pagination.md | 2026-12-07 | 2027-02-05 |
 | https://gamma-api.polymarket.com/markets?clob_token_ids={token}&closed=true | 2026-09-02 | 2026-11-01 |
 | https://docs.polymarket.com/developers/clob/markets | 2026-05-12 | 2026-07-11 |
 | https://raw.githubusercontent.com/Polymarket/agent-skills/91ee44ae113e958affd20cd505c6e9d9d6100e0b/websocket.md (`tick_size_change` trigger) | 2026-11-13 | 2027-01-12 |

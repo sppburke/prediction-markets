@@ -577,6 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--manifest-file", default=None,
                     help="pass-2 oracle_manifest.json; its canonical sha256 is stored as "
                          "ranking_batches.config_hash (#536 replay binding)")
+    ap.add_argument("--market-scope", help="exact market_scope.json consumed by oracle 9")
     ap.add_argument("--universe-size", type=int, default=0)
     ap.add_argument("--git-sha", default="")
     ap.add_argument("--notes", default="")
@@ -709,6 +710,13 @@ def prepare_publish_request(a: argparse.Namespace, process_now: int) -> dict:
             and _is_sha256_hex(manifest.get("inputs", {}).get("market_scope_sha256"))):
         raise ValueError("oracle manifest lacks the market scope (oracle 8, #784); "
                          "refusing to publish")
+    if manifest["oracle_version"] >= 9:
+        scope_path = getattr(a, "market_scope", None)
+        if not scope_path:
+            raise ValueError("oracle 9 publication requires --market-scope")
+        scope_sha256 = hashlib.sha256(Path(scope_path).read_bytes()).hexdigest()
+        if scope_sha256 != manifest["inputs"]["market_scope_sha256"]:
+            raise ValueError("market scope SHA-256 differs from the oracle manifest; refusing to publish")
     config_hash = hashlib.sha256(
         json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -911,7 +919,7 @@ def main() -> int:
 
     if a.validate_request:
         if any((a.ranked_csv, a.request_file, a.pending_file, a.resume_request,
-                a.prepare_only, a.snapshot_current, a.manifest_file is not None,
+                a.prepare_only, a.snapshot_current, a.manifest_file is not None, a.market_scope,
                 a.cache_stage_record, a.cache_side_db, a.cache_fixed_db,
                 a.prior_cache_backup)):
             print("FATAL: --validate-request cannot be combined with other modes",
@@ -939,7 +947,7 @@ def main() -> int:
 
     if a.snapshot_current:
         if any((a.ranked_csv, a.request_file, a.pending_file, a.resume_request,
-                a.prepare_only, a.manifest_file is not None, a.cache_stage_record,
+                a.prepare_only, a.manifest_file is not None, a.market_scope, a.cache_stage_record,
                 a.cache_side_db, a.cache_fixed_db, a.prior_cache_backup,
                 a.validate_request)):
             print("FATAL: --snapshot-current cannot be combined with publication arguments",
@@ -980,7 +988,7 @@ def main() -> int:
     try:
         if a.resume_request:
             if (a.ranked_csv or a.request_file or a.pending_file or a.prepare_only
-                    or a.manifest_file is not None or a.cache_stage_record
+                    or a.manifest_file is not None or a.market_scope or a.cache_stage_record
                     or a.cache_side_db or a.cache_fixed_db or a.prior_cache_backup):
                 raise ValueError(
                     "--resume-request cannot be combined with ranking preparation arguments"

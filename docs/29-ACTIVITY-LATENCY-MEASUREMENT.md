@@ -55,10 +55,13 @@ to ~23s).**
 
 ## Implication for the copy-trade TTR floor
 
-End-to-end observe→act latency on the POLL path = `/activity` indexing (~1–4s, p99 5s)
-+ the poller's revisit time (round duration + `trade_poll_interval_secs`, 30s in
-production) + order placement ≈ **~20–35s typical**. This is the fallback path's
-budget; the websocket path below is the primary (#530).
+The historical REST fallback estimate of **~20–35s typical** combined `/activity` indexing
+(~1–4s, p99 5s), the wallet revisit time at the Rust default wait, and order placement.
+For the installed V2 backstop, revisit time is the serial round duration plus the configured
+[`trade_poll_interval_secs`](_GLOSSARY.md#trade_poll_interval_secs). The glossary records the
+installed wait and Rust default. REST health and frame admission share the boot-resolved
+[`poll_round_stale_secs`](_GLOSSARY.md#poll_round_stale_secs). The websocket path below
+is the primary (#530).
 
 - A **1-minute TTR floor is reliably copyable** (≥ ~40s of margin after worst-case latency).
 - Sub-minute breaks down (a 30s-TTR trade observed at +15–20s leaves too little to fill).
@@ -113,6 +116,105 @@ Harnesses: `scripts/probe_activity_ws.py` (feed discovery/attribution re-check),
 (continuity + bench-wallet reaction capture). Re-run the probe before each deploy
 relying on the feed (officially listed endpoint; the first-party client publishes
 the subscription/payload contract; no published continuity guarantee — `docs/15`).
+
+## V2 paper-copy rollout report
+
+Run `vps_v2_first_copies` from the reviewed release checkout. Set `evidence` to an
+off-server rollout evidence directory, `invocation` and `readiness` to the verified
+systemd invocation ID and readiness Unix second, and `vps` and `paper_db` to the SSH
+target and installed serving SQLite path. Use your configured read-only Postgres client
+connection for the candidate query.
+
+```bash
+tool=scripts/copy_cohort_report.py
+attempt=01
+cohort="$evidence/cohort-$attempt.json"
+```
+
+Run that setup in every shell, new read or resume. Every new read takes the next unused
+`attempt` number. On resume, use the frozen cohort's `attempt` number and skip the candidate
+read below, which refuses to overwrite a saved file.
+
+```bash
+(
+  set -eC
+  python3 "$tool" sql "$readiness" > "$evidence/candidates-$attempt.sql"
+  psql -XAt -v ON_ERROR_STOP=1 -f "$evidence/candidates-$attempt.sql" > "$evidence/candidates-$attempt.json"
+  python3 "$tool" gamma "$evidence/candidates-$attempt.json" > "$evidence/gamma-$attempt.json"
+  python3 "$tool" freeze "$invocation" "$evidence/candidates-$attempt.json" "$evidence/gamma-$attempt.json" \
+    > "$cohort"
+)
+```
+
+Save each attempt. The Gamma evidence records each open and closed page's requested
+`condition_ids`, `limit` and `closed` when sent. Each returned row keeps only the
+`conditionId` and `version` fields as decoded from the response: a missing key stays
+missing and a malformed value stays as decoded. A failed page records `rows: null`. Classification uses this saved evidence
+and requires an exact version string of `v1` or `v2` for the requested condition.
+For an open or pending selection, increment `attempt` and take a fresh
+candidate read with the same SQL and new Gamma evidence. Once `selection` is `frozen`,
+keep that file and its inputs. Wait at least 90 seconds after the upper window bound and
+capture before evidence leaves retention. Only the streamed Python process runs on the
+server, with standard output redirected to the evidence directory on your machine.
+
+```bash
+(
+  set -e
+  exec 8> "$evidence/.capture.lock"
+  flock -n 8
+  snapshot="$evidence/snapshot.json"
+  present="$evidence/presence.json"
+  gates="$evidence/report.json"
+  if [[ ! -e "$snapshot" ]]; then
+    window=$(jq -r '.window | @tsv' "$cohort")
+    list=$(jq -r '[.fills[].source_trade_id] | unique[]' "$cohort")
+    read -r lo hi <<< "$window"
+    ids=()
+    [[ -z "$list" ]] || mapfile -t ids <<< "$list"
+    ssh "$vps" "$(printf '%q ' python3 - snapshot "$paper_db" "$lo" "$hi" "${ids[@]}")" < "$tool" > "$snapshot.pending"
+    mv "$snapshot.pending" "$snapshot"
+  fi
+  if [[ ! -e "$gates" ]]; then
+    python3 "$tool" report "$cohort" "$snapshot" > "$gates.pending"
+    mv "$gates.pending" "$gates"
+  fi
+  if [[ ! -e "$present" ]]; then
+    python3 "$tool" presence "$snapshot" > "$present.pending"
+    mv "$present.pending" "$present"
+  fi
+)
+```
+
+Save the snapshot, gate report and presence report. Post the presence result on the issue and
+investigate its unmatched keys before closing. Follow the guarded return procedure in the
+[deploy runbook](35-PE-SERVICE-DEPLOY-RUNBOOK.md) when the gate report sets `return_to_30s`.
+
+The block holds a lock on the evidence directory, so a second run started while one is still
+writing stops at once. On resume, rerun the capture block to reuse the completed snapshot and
+fill in a missing presence report from it. Use the frozen cohort and a fresh
+zero-padded `retry` number for each check. Reevaluate the gates with saved clock
+supplements in capture order.
+
+```bash
+retry=01
+shopt -s nullglob
+supplements=("$evidence"/clocks-*.json)
+latest="$evidence/report-resume-$retry.json"
+python3 "$tool" report "$cohort" "$evidence/snapshot.json" "${supplements[@]}" > "$latest"
+jq -r '.latency.clock_retry // empty' "$latest"
+```
+
+Take the clock-only read below after financial recovery if the report requests
+`after_recovery`, or immediately if it requests `final`. Reuse the saved final read
+on subsequent checks.
+
+```bash
+mapfile -t unresolved < <(jq -r '.latency.unresolved_source_trade_ids[]' "$latest")
+supplement="$evidence/clocks-$retry.json"
+ssh "$vps" "$(printf '%q ' python3 - clocks "$paper_db" "${unresolved[@]}")" < "$tool" > "$supplement.pending" &&
+  mv "$supplement.pending" "$supplement" &&
+  python3 "$tool" report "$cohort" "$evidence/snapshot.json" "${supplements[@]}" "$supplement" > "$evidence/report-$retry.json"
+```
 
 ## #730 acceptance measurement
 
