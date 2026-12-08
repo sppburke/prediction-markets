@@ -55,10 +55,13 @@ to ~23s).**
 
 ## Implication for the copy-trade TTR floor
 
-End-to-end observe→act latency on the POLL path = `/activity` indexing (~1–4s, p99 5s)
-+ the poller's revisit time (round duration + `trade_poll_interval_secs`, 30s in
-production) + order placement ≈ **~20–35s typical**. This is the fallback path's
-budget; the websocket path below is the primary (#530).
+The historical REST fallback estimate of **~20–35s typical** combined `/activity` indexing
+(~1–4s, p99 5s), the wallet revisit time at the Rust default wait, and order placement.
+For the installed V2 backstop, revisit time is the serial round duration plus the configured
+[`trade_poll_interval_secs`](_GLOSSARY.md#trade_poll_interval_secs). The glossary records the
+installed wait and Rust default. REST health and frame admission share the boot-resolved
+[`poll_round_stale_secs`](_GLOSSARY.md#poll_round_stale_secs). The websocket path below
+is the primary (#530).
 
 - A **1-minute TTR floor is reliably copyable** (≥ ~40s of margin after worst-case latency).
 - Sub-minute breaks down (a 30s-TTR trade observed at +15–20s leaves too little to fill).

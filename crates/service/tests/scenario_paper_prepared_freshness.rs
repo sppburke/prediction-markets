@@ -38,7 +38,7 @@ use pe_service::decision_replay::{
     DecisionClockEvidence, DecisionPostBoundaryEvidence, replay_decision_pending,
 };
 use pe_service::entry_gate::CopyEntryGateConfig;
-use pe_service::health::new_shared_health_with_ws;
+use pe_service::health::{new_shared_health_with_ws, poll_round_stale_secs};
 use pe_service::live_accounts::{AccountContext, LiveAccounts, LiveAccountsSnapshot};
 use pe_service::live_venue_adapter::LiveAdmissionBuilder;
 use pe_service::live_watchlist::LiveWatchlist;
@@ -59,8 +59,10 @@ use pe_service::supabase_state::{
     FillV2Outcome, PreparedFillRequest, SourceEvidence, SupabaseStateError, SupabaseStateTrait,
     reconcile_active_financial_frames,
 };
-use pe_service::trade_poller::{TradePoller, TradePollerConfig};
-use pe_source_polymarket_public::{GAMMA_BATCH_SIZE, validate_live_market, validate_paper_market};
+use pe_service::trade_poller::{PollerProgress, TradePoller, TradePollerConfig};
+use pe_source_polymarket_public::{
+    GAMMA_BATCH_SIZE, ReconciliationFetcher, validate_live_market, validate_paper_market,
+};
 use pe_strategy_winner_follow::{ExecutionMode, PerTradeCap, SizingMode, WinnerFollowStrategy};
 use pe_trader_index::{Watchlist, WatchlistEntry, WatchlistTier};
 use pe_venue_polymarket::{AskLevel, LadderPlan, PreparedPolymarketBuy, parse_compact_market};
@@ -858,9 +860,10 @@ impl Harness {
         .unwrap();
         let started = self.paper.financial_start().unwrap().is_some();
         if started {
+            let stale_secs = self.health.lock().unwrap().poll_round_stale_secs;
             owner = owner.with_activity_frames(
                 self.source.clone(),
-                90,
+                stale_secs,
                 Arc::new(AssetIdentityResolver::new_runtime(
                     Arc::new(FrameIdentityPages {
                         prices: self.prices.clone(),
@@ -6611,7 +6614,7 @@ impl Harness {
 }
 
 struct HeldPoll {
-    _triggers: mpsc::Sender<pe_service::activity_ingest::ReconciliationTrigger>,
+    triggers: mpsc::Sender<pe_service::activity_ingest::ReconciliationTrigger>,
     pages: mpsc::Receiver<support::RequestedPage>,
     progress: mpsc::Receiver<pe_service::trade_poller::PollerProgress>,
     stop: tokio::sync::oneshot::Sender<()>,
@@ -6619,6 +6622,60 @@ struct HeldPoll {
     clock: Arc<AtomicI64>,
 }
 impl HeldPoll {
+    fn start(
+        poller: TradePoller,
+        triggers: mpsc::Sender<pe_service::activity_ingest::ReconciliationTrigger>,
+        pages: mpsc::Receiver<support::RequestedPage>,
+        clock: Arc<AtomicI64>,
+    ) -> Self {
+        let (progress, completion) = mpsc::channel(8);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let result = poller
+                .with_progress(progress)
+                .run_until(async move {
+                    let _ = stopped.await;
+                })
+                .await;
+            if let Err(error) = &result {
+                eprintln!("poller failed: {error}");
+            }
+            result
+        });
+        Self {
+            triggers,
+            pages,
+            progress: completion,
+            stop,
+            task,
+            clock,
+        }
+    }
+
+    async fn advance(&self, seconds: u64) {
+        self.clock
+            .fetch_add(i64::try_from(seconds).unwrap(), Ordering::SeqCst);
+        tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+    }
+
+    async fn round_completed(&mut self) {
+        loop {
+            tokio::select! {
+                progress = self.progress.recv() => {
+                    if matches!(progress.unwrap(), PollerProgress::RoundCompleted) {
+                        return;
+                    }
+                }
+                page = self.pages.recv() => panic!("unexpected page {}", page.unwrap().url),
+            }
+        }
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        self.task.await.unwrap().unwrap();
+    }
+
     async fn finish(mut self, response: support::RequestedPage, payload: Vec<u8>) {
         response.respond.send(payload).unwrap();
         while let Some(progress) = self.progress.recv().await {
@@ -6629,8 +6686,7 @@ impl HeldPoll {
                 break;
             }
         }
-        let _ = self.stop.send(());
-        self.task.await.unwrap().unwrap();
+        self.stop().await;
     }
 }
 impl Harness {
@@ -6663,7 +6719,6 @@ impl Harness {
         watchlist: LiveWatchlist,
     ) -> HeldPoll {
         let (requests, pages) = mpsc::channel(4);
-        let (progress, completion) = mpsc::channel(8);
         let (triggers, receiver) = mpsc::channel(1);
         let mut obligations = pe_service::trade_poller::ReconciliationObligations::default();
         if let Some(receipt) = receipt {
@@ -6719,29 +6774,525 @@ impl Harness {
         )
         .with_source_receipt_index(self.index.clone())
         .with_crash_boundary(self.poller_crash.clone())
-        .with_progress(progress)
         .with_clock(Arc::new(move || {
             OffsetDateTime::from_unix_timestamp(poll_clock.load(Ordering::SeqCst)).unwrap()
         }));
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            let result = poller
-                .run_until(async move {
-                    let _ = stopped.await;
-                })
-                .await;
-            if let Err(error) = &result {
-                eprintln!("poller failed: {error}");
+        HeldPoll::start(poller, triggers, pages, clock)
+    }
+}
+
+struct TimedPages {
+    inner: support::GatedFetcher,
+    clock: Arc<AtomicI64>,
+    requested_at: Arc<Mutex<Vec<i64>>>,
+}
+
+impl ReconciliationFetcher for TimedPages {
+    fn fetch<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, pe_source_core::SourceError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.requested_at
+                .lock()
+                .unwrap()
+                .push(self.clock.load(Ordering::SeqCst));
+            self.inner.fetch(url).await
+        })
+    }
+}
+
+impl Harness {
+    fn cadence_poll(
+        &self,
+        epoch: i64,
+        gamma: Vec<u8>,
+        requested_at: Arc<Mutex<Vec<i64>>>,
+        health: pe_service::health::SharedHealth,
+    ) -> HeldPoll {
+        let (requests, pages) = mpsc::channel(4);
+        let (triggers, receiver) = mpsc::channel(1);
+        let clock = Arc::new(AtomicI64::new(epoch));
+        let poll_clock = clock.clone();
+        let obligations = pe_service::trade_poller::rebuild_reconciliation_obligations_with_index(
+            &self.dir.path().join("source.log"),
+            &self.paper,
+            &self.index,
+        )
+        .unwrap();
+        let poller = TradePoller::new(
+            TradePollerConfig {
+                base_url: "fixture://activity".to_owned(),
+                poll_interval_secs: 5,
+                activity_ws_enabled: true,
+                copy_latency_budget_secs: self.copy_budget_secs,
+            },
+            self.watchlist.clone(),
+            Arc::new(TimedPages {
+                inner: support::GatedFetcher { requests },
+                clock: clock.clone(),
+                requested_at,
+            }),
+            Arc::new(AssetIdentityResolver::new_runtime(
+                Arc::new(Page(gamma)),
+                "fixture://gamma".to_owned(),
+                GAMMA_BATCH_SIZE,
+                self.source.clone(),
+            )),
+            self.source.clone(),
+            receiver,
+            self.control.as_ref().unwrap().clone(),
+            self.paper.clone(),
+            health,
+            SignalConfig::default(),
+            LiveRuntimeConfig::new(self.config.clone()),
+            obligations,
+            None,
+        )
+        .with_source_receipt_index(self.index.clone())
+        .with_clock(Arc::new(move || {
+            OffsetDateTime::from_unix_timestamp(poll_clock.load(Ordering::SeqCst)).unwrap()
+        }));
+        HeldPoll::start(poller, triggers, pages, clock)
+    }
+}
+
+fn activity_query(page: &support::RequestedPage) -> HashMap<String, String> {
+    let url = reqwest::Url::parse(&page.url).unwrap();
+    assert_eq!(url.path(), "/v2/activity");
+    url.query_pairs().into_owned().collect()
+}
+
+fn replay_cadence_read(h: &Harness) -> Vec<SourceTradeId> {
+    use pe_service::frame_admission::FrontierCollection;
+    use pe_source_polymarket_public::{
+        ActivityRowAcceptance, V2ActivityRequest, V2RawPage, reauthenticate_activity_v2,
+    };
+
+    let stored: FrontierCollection =
+        serde_json::from_value(h.paper.feed_history_frontiers().unwrap()).unwrap();
+    let frontier = stored
+        .frontiers
+        .iter()
+        .find(|f| f.wallet == wallet())
+        .unwrap();
+    let envelopes = frontier
+        .page_occurrences
+        .iter()
+        .map(|occurrence| source_envelope(h, occurrence.receipt))
+        .collect::<Vec<_>>();
+    let pages = frontier
+        .page_occurrences
+        .iter()
+        .zip(&envelopes)
+        .map(|(occurrence, envelope)| V2RawPage {
+            request_url: &occurrence.request_url,
+            body: &envelope.payload,
+        })
+        .collect::<Vec<_>>();
+    let bounds = frontier.pages[0].bounds.unwrap();
+    let read = reauthenticate_activity_v2(
+        "fixture://activity",
+        &V2ActivityRequest::position_changes(
+            wallet(),
+            bounds.start,
+            bounds.end,
+            ActivityRowAcceptance::StrictWithAnomalies,
+        ),
+        &pages,
+        &frontier.pages,
+    )
+    .unwrap();
+    read.buckets()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .map(|aggregate| aggregate.group_id.key().clone())
+        .collect()
+}
+
+impl HeldPoll {
+    async fn backstop_round(
+        &mut self,
+        wallets: usize,
+        visible: &[Value],
+        expected_start: Option<i64>,
+    ) {
+        let mut api = support::data_api_v2::DataApiV2::default();
+        let mut visited = Vec::new();
+        let round_start = self.clock.load(Ordering::SeqCst);
+        let round_start_mono = tokio::time::Instant::now();
+        while visited.len() < wallets {
+            let page = self.pages.recv().await.unwrap();
+            while self.progress.try_recv().is_ok() {}
+            let query = activity_query(&page);
+            let end = query["end"].parse::<i64>().unwrap();
+            let now = self.clock.load(Ordering::SeqCst);
+            assert!((round_start..=now).contains(&end));
+            if now == round_start {
+                assert_eq!(tokio::time::Instant::now(), round_start_mono);
+                // Keep round duration nonzero so a start-to-start timer would fail the wait check.
+                self.advance(1).await;
             }
-            result
-        });
-        HeldPoll {
-            _triggers: triggers,
-            pages,
-            progress: completion,
-            stop,
-            task,
-            clock,
+            if query["user"] == WALLET
+                && let Some(start) = expected_start
+            {
+                assert_eq!(query["start"].parse::<i64>().unwrap(), start);
+            }
+            let reply = api.reply("/v2/activity", visible, &query, Some(1)).unwrap();
+            if reply["pagination"]["has_more"] == false {
+                assert!(!visited.contains(&query["user"]));
+                visited.push(query["user"].clone());
+            }
+            page.respond
+                .send(serde_json::to_vec(&reply).unwrap())
+                .unwrap();
+        }
+        self.round_completed().await;
+    }
+
+    async fn wait_backstop(&mut self) {
+        self.advance(4).await;
+        tokio::task::yield_now().await;
+        assert!(
+            self.pages.try_recv().is_err(),
+            "request before the 5 s wait"
+        );
+        self.advance(1).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn backstop_5s_rest_only_copy_replays_once() {
+    for wallets in [8, 27] {
+        for outcome_correction in [true, false] {
+            let leaders = std::iter::once(wallet())
+                .chain((1..wallets).map(|byte| WalletAddress([byte; 20])))
+                .collect::<Vec<_>>();
+            let mut h = Harness::new_with_leaders(
+                pe_service::paper_recovery::FINANCIAL_SEMANTIC_VERSION,
+                runtime(),
+                leaders,
+            )
+            .await;
+            h.copy_budget_secs = 120;
+            h.terminal_clock = at() + time::Duration::seconds(7);
+            let older = h.record(1).await;
+            let corrected = h.record(2).await;
+            let late = h.rest_counterpart(&h.record(3).await, |row| {
+                row["timestamp"] = json!(corrected.epoch);
+            });
+            let original = h.rest_counterpart(&corrected, |row| {
+                if outcome_correction {
+                    row["outcomeIndex"] = json!(999);
+                }
+            });
+            let mut gamma = Vec::new();
+            for fixture in [&original, &late, &older] {
+                gamma.extend(serde_json::from_slice::<Vec<Value>>(&fixture.gamma).unwrap());
+                h.paper
+                    .record_market_group(&fixture.admission.market.condition_id.0, "")
+                    .unwrap();
+            }
+            let gamma = serde_json::to_vec(&gamma).unwrap();
+            let requested_at = Arc::new(Mutex::new(Vec::new()));
+            let poll_health = || new_shared_health_with_ws(false, true, poll_round_stale_secs(5));
+            h.start_frames();
+            let mut poll =
+                h.cadence_poll(EPOCH, gamma.clone(), requested_at.clone(), poll_health());
+            let wallets = usize::from(wallets);
+            poll.backstop_round(wallets, &[], None).await;
+            assert!(h.paper.decision_pending_history().unwrap().is_empty());
+            assert_eq!(poll.clock.load(Ordering::SeqCst), EPOCH + 1);
+            let mut visible = serde_json::from_slice::<Vec<Value>>(&original.activity).unwrap();
+            poll.wait_backstop().await;
+            h.hooks
+                .financial_clock_unix
+                .store(EPOCH + 7, Ordering::SeqCst);
+            h.books
+                .values
+                .lock()
+                .unwrap()
+                .get_mut(&original.admission.market.ordered_outcome_token_ids[0].0)
+                .unwrap()
+                .fetched_at_ms = u64::try_from((EPOCH + 7) * 1000).unwrap();
+            h.attempt(&original, at() + time::Duration::seconds(7));
+            poll.backstop_round(wallets, &visible, None).await;
+            assert_eq!(poll.clock.load(Ordering::SeqCst), EPOCH + 7);
+            let first = h.terminal(&original);
+            let continuation =
+                pe_service::bucket_commit::DecisionContinuationV3::from_durable(&first).unwrap();
+            assert_eq!(
+                continuation.facts.provenance,
+                pe_copy_signal_engine::TradeProvenance::RestPoll
+            );
+            assert_eq!(continuation.facts.outcome_id.0, 0);
+            assert_eq!(
+                first.terminal_disposition.as_deref(),
+                Some("fill"),
+                "{}",
+                first.post_commit_inputs_json
+            );
+            assert_eq!(
+                h.paper
+                    .activity_group_state(&original.id)
+                    .unwrap()
+                    .unwrap()
+                    .disposition,
+                "decision_pending"
+            );
+            assert_eq!(h.paper.cursor(&wallet()).unwrap(), Some(corrected.epoch));
+            let fills = h.paper.list_fills().unwrap();
+            assert_eq!(fills.len(), 1);
+
+            visible = serde_json::from_slice(&corrected.activity).unwrap();
+            if !outcome_correction {
+                visible.extend(serde_json::from_slice::<Vec<Value>>(&late.activity).unwrap());
+                visible.extend(serde_json::from_slice::<Vec<Value>>(&older.activity).unwrap());
+            }
+            poll.wait_backstop().await;
+            poll.backstop_round(wallets, &visible, Some(corrected.epoch))
+                .await;
+            assert_eq!(poll.clock.load(Ordering::SeqCst), EPOCH + 13);
+            poll.stop().await;
+
+            let groups = h.paper.activity_groups_after(&wallet(), 0).unwrap();
+            let drops = h
+                .paper
+                .wallet_scope_drops(&wallet(), corrected.epoch)
+                .unwrap();
+            if outcome_correction {
+                assert_ne!(original.id, corrected.id);
+                assert!(groups.iter().any(|group| {
+                    group.source_trade_id == corrected.id && group.disposition == "raw_only"
+                }));
+                assert!(drops.is_empty());
+            } else {
+                assert!(groups.iter().any(|group| {
+                    group.source_trade_id == late.id && group.disposition == "scope_dropped"
+                }));
+                assert_eq!(drops.len(), 1);
+                assert_eq!(drops[0].cause, "late_group_after_bucket_commit");
+                assert_eq!(drops[0].scope_kind, "market");
+                assert_eq!(drops[0].scope_id, late.admission.market.condition_id.0);
+                assert_eq!(drops[0].source_trade_id.as_ref(), Some(&late.id));
+            }
+            assert_eq!(groups.len(), 2);
+            assert!(h.paper.activity_group_state(&older.id).unwrap().is_none());
+            assert_eq!(
+                h.paper.decision_pending_history().unwrap().as_slice(),
+                std::slice::from_ref(&first)
+            );
+            assert_eq!(h.paper.list_fills().unwrap(), fills);
+
+            h.stop().await;
+            h.paper = Arc::new(PaperStateDb::open(&h.dir.path().join("paper.db")).unwrap());
+            h.restart_frames().await;
+            let mut read_ids = replay_cadence_read(&h);
+            read_ids.sort_by(|left, right| left.0.cmp(&right.0));
+            let mut expected_ids = vec![corrected.id.clone()];
+            if !outcome_correction {
+                expected_ids.push(late.id.clone());
+                expected_ids.sort_by(|left, right| left.0.cmp(&right.0));
+            }
+            assert_eq!(read_ids, expected_ids);
+            h.hooks
+                .financial_clock_unix
+                .store(EPOCH + 18, Ordering::SeqCst);
+            let receipt = h.deliver_frame(&corrected, |_| {}).await;
+            let mut poll = h.cadence_poll(EPOCH + 18, gamma, requested_at.clone(), poll_health());
+            // The restart scan coalesces disposed groups. The live handoff still carries
+            // this exact redelivered receipt to the poller for retirement.
+            poll.triggers
+                .try_send(pe_service::activity_ingest::ReconciliationTrigger {
+                    qualifying_buy: true,
+                    wallet: wallet(),
+                    source_time: OffsetDateTime::from_unix_timestamp(corrected.epoch).unwrap(),
+                    source_trade_id: corrected.id.clone(),
+                    provenance: pe_copy_signal_engine::TradeProvenance::ActivityWs,
+                    received_at: at() + time::Duration::seconds(18),
+                    receipt,
+                })
+                .unwrap();
+            assert!(matches!(
+                poll.progress.recv().await.unwrap(),
+                PollerProgress::Started { wallet: leader, urgent: true, .. } if leader == wallet()
+            ));
+            let page = poll.pages.recv().await.unwrap();
+            assert_eq!(activity_query(&page)["user"], WALLET);
+            page.respond.fail();
+            // Re-serve the same page contents. Only the prior cursor-bounded case serves the
+            // older row, which a fallback triggered by the late frame could request.
+            visible.retain(|row| row["timestamp"] == corrected.epoch);
+            poll.backstop_round(wallets, &visible, None).await;
+            poll.stop().await;
+            h.assert_frame_barrier(Some(&[])).await;
+            assert_eq!(h.paper.activity_groups_after(&wallet(), 0).unwrap(), groups);
+            assert_eq!(
+                h.paper
+                    .wallet_scope_drops(&wallet(), corrected.epoch)
+                    .unwrap(),
+                drops
+            );
+            assert_eq!(h.paper.decision_pending_history().unwrap(), [first]);
+            assert_eq!(h.paper.list_fills().unwrap(), fills);
+            assert_eq!(h.prepared_count(), 1);
+            let ledger =
+                pe_service::paper_recovery::replay_wallet_ledger(&h.paper, wallet()).unwrap();
+            assert_eq!(
+                ledger.position(&wallet()),
+                build_leader_ledger(&h.paper).unwrap().position(&wallet())
+            );
+            let report = h.qualify_one_fill().await;
+            assert!(report.replay.exact, "{report:?}");
+            assert_eq!(report.replay.fills, 1);
+
+            let requests = requested_at.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                4 * wallets + 1 + 2 * usize::from(!outcome_correction)
+            );
+            assert!(requests.is_sorted(), "{requests:?}");
+            for (index, start) in requests.iter().enumerate() {
+                let end = requests.partition_point(|time| *time < start + 10);
+                assert!(end - index <= 200, "{requests:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn boot_poll_freshness_floor() {
+    // Exercise the actual environment provider in an isolated process.
+    if let Ok(expected) = std::env::var("PE_SCENARIO_POLL_INTERVAL_EXPECTED") {
+        let expected: u64 = expected.parse().unwrap();
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../smoke-test/service.toml");
+        let default = pe_service::config::load(None)
+            .unwrap()
+            .trade_poll_interval_secs;
+        assert_eq!(default, if expected == 5 { 30 } else { expected });
+        assert_eq!(
+            poll_round_stale_secs(default),
+            if expected == 5 { 90 } else { 135 }
+        );
+        let config = pe_service::config::load(Some(&path)).unwrap();
+        assert_eq!(config.trade_poll_interval_secs, expected);
+        assert_eq!(
+            poll_round_stale_secs(config.trade_poll_interval_secs),
+            if expected == 5 { 90 } else { 135 }
+        );
+        return;
+    }
+    for (expected, override_value) in [("5", None), ("45", Some("45"))] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "boot_poll_freshness_floor",
+                "--test-threads",
+                "4",
+            ])
+            .env_clear()
+            .env("PE_SCENARIO_POLL_INTERVAL_EXPECTED", expected);
+        if let Some(value) = override_value {
+            command.env("PE_TRADE_POLL_INTERVAL_SECS", value);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(poll_round_stale_secs(u64::MAX / 3), i64::MAX);
+    assert_eq!(poll_round_stale_secs(u64::MAX), i64::MAX);
+
+    let mut h = Harness::new().await;
+    h.health = new_shared_health_with_ws(false, true, poll_round_stale_secs(5));
+    h.start_frames();
+    assert!(!h.health.lock().unwrap().poll_unhealthy(at()));
+    let mut poll = h.cadence_poll(EPOCH, b"[]".to_vec(), Default::default(), h.health.clone());
+    let mut page = poll.pages.recv().await.unwrap();
+    {
+        let health = h.health.lock().unwrap();
+        assert_eq!(health.poll_started_at, Some(at()));
+        assert_eq!(health.poll_last_round_at, None);
+        assert!(!health.poll_unhealthy(at() + time::Duration::seconds(90)));
+        assert!(health.poll_unhealthy(at() + time::Duration::seconds(91)));
+    }
+    for streak in 1..=3 {
+        page.respond.fail();
+        poll.round_completed().await;
+        {
+            let health = h.health.lock().unwrap();
+            let now = at() + time::Duration::seconds(5 * (i64::from(streak) - 1));
+            assert_eq!(health.poll_error_streak, streak);
+            assert_eq!(health.poll_last_round_at, None);
+            assert_eq!(
+                health.copy_admission_blocked(now, tokio::time::Instant::now()),
+                streak == 3
+            );
+        }
+        poll.wait_backstop().await;
+        page = poll.pages.recv().await.unwrap();
+    }
+    page.respond.send(b"[]".to_vec()).unwrap();
+    poll.round_completed().await;
+    {
+        let health = h.health.lock().unwrap();
+        let recovered = at() + time::Duration::seconds(15);
+        assert_eq!(health.poll_last_round_at, Some(recovered));
+        assert_eq!(health.poll_error_streak, 0);
+        assert!(!health.copy_admission_blocked(recovered, tokio::time::Instant::now()));
+        assert!(!health.poll_unhealthy(recovered + time::Duration::seconds(90)));
+        assert!(health.poll_unhealthy(recovered + time::Duration::seconds(91)));
+    }
+    poll.stop().await;
+    h.stop().await;
+
+    for (interval, age, admitted) in [(5, 90, true), (5, 91, false), (45, 135, true)] {
+        let mut h = Harness::new().await;
+        let bound = poll_round_stale_secs(interval);
+        h.health = new_shared_health_with_ws(false, true, bound);
+        let recorded = h.record(1).await;
+        h.attempt(&recorded, at());
+        h.start_frames();
+        h.empty_frontier(EPOCH - age).await;
+        h.deliver_frame(&recorded, |_| {}).await;
+        if admitted {
+            let terminal = h.terminal(&recorded);
+            let continuation =
+                pe_service::bucket_commit::DecisionContinuationV3::from_durable(&terminal).unwrap();
+            assert!(continuation.is_activity_frame());
+            let proof: pe_service::frame_admission::FrameDecisionProof =
+                serde_json::from_value(continuation.facts.decision_inputs).unwrap();
+            assert_eq!(proof.inputs.poll_round_stale_secs, bound);
+            assert_eq!(
+                proof.inputs.admitted_at.unix_timestamp() - proof.inputs.frontier.fixed_end,
+                age
+            );
+            // The 135 s admission would fail under the bound on this boot.
+            h.health = new_shared_health_with_ws(false, true, poll_round_stale_secs(5));
+            h.restart_frames().await;
+            assert_eq!(h.terminal(&recorded), terminal);
+            let report = h.qualify_one_fill().await;
+            assert!(report.replay.exact, "{report:?}");
+            assert_eq!(report.replay.fills, 1);
+        } else {
+            use pe_service::frame_admission::{
+                FRAME_FALLBACK_SOURCE_ID, FrameFallbackArtifact, FrameFallbackReason,
+            };
+            assert!(h.paper.decision_pending_history().unwrap().is_empty());
+            let fallback: FrameFallbackArtifact = Reader::replay(h.dir.path().join("source.log"))
+                .unwrap()
+                .map(|frame| frame.unwrap().1)
+                .find(|frame| frame.source_id.0 == FRAME_FALLBACK_SOURCE_ID)
+                .map(|frame| serde_json::from_slice(&frame.payload).unwrap())
+                .unwrap();
+            assert_eq!(fallback.reason, FrameFallbackReason::HistoryBehind);
         }
     }
 }

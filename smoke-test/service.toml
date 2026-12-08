@@ -7,7 +7,7 @@ bind                             = "0.0.0.0:8080"
 polymarket_base_url              = "https://data-api.polymarket.com"
 polymarket_channel_capacity      = 256
 
-trade_poll_interval_secs         = 30
+trade_poll_interval_secs         = 5
 
 event_log_path                   = "smoke-test/paper.log"
 jsonl_log_path                   = "smoke-test/paper.jsonl"
