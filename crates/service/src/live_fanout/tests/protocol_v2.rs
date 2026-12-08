@@ -747,3 +747,1010 @@ async fn live_protocol_fill_and_reserve() {
     assert_eq!(derived.fills[0].contracts, dec!(10));
     assert_eq!(dec!(10) - derived.economic_cash.unwrap(), dec!(5.12498));
 }
+
+const CLOSED: &[u8] =
+    include_bytes!("../../../../venue-polymarket/tests/fixtures/protocol_v2/clob-closed.json");
+
+fn v2_tokens() -> [pe_core_types::PolymarketTokenId; 2] {
+    let payload = protocol_payloads();
+    [0, 1].map(|index| {
+        pe_core_types::PolymarketTokenId(
+            payload[0][0]["positionIds"][index]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    })
+}
+
+fn v2_fill_stream(
+    account: &AccountId,
+    at: OffsetDateTime,
+    outcomes: &[u8],
+) -> (Vec<LiveJournalEvent>, Vec<EventEnvelope>) {
+    let binding = account_binding_fixture(account, "0x1111111111111111111111111111111111111111");
+    let mut events = vec![baseline_event(account, 1)];
+    let mut sources = baseline_sources(account);
+    for &outcome in outcomes {
+        let tokens = v2_tokens();
+        let token = tokens[usize::from(outcome)].clone();
+        let mut order = finality_prepared();
+        order.identity = projection_identity(&format!("v2-outcome-{outcome}"));
+        order.identity.idempotency_key =
+            LiveOrderIdentity::idempotency_key_for(&order.identity.dispatch_id, account);
+        let projection = order.identity.fill_projection.as_mut().unwrap();
+        projection.market_id = condition().0;
+        projection.outcome_id = i64::from(outcome);
+        order.economic.market.condition_id = condition();
+        order.economic.market.market_id = condition().0;
+        order.economic.market.outcome_index = outcome;
+        order.economic.market.token_id = token.clone();
+        order.economic.admission.market.condition_id = condition();
+        order.economic.admission.market.ordered_outcome_token_ids = tokens;
+        order.economic.admission.market.observed_at_unix = at.unix_timestamp();
+        order.economic.admission.settlement.condition_id = condition();
+        order.economic.admission.settlement.observed_at_unix = at.unix_timestamp();
+        order.economic.applied_configuration_hash = order.identity.config_hash.clone();
+        order.economic.fee.reserve = CollateralAmount::from_atomic(600);
+        order.economic.balance.worst_case_debit = CollateralAmount::from_atomic(2_500_600);
+        order.prepared.condition_id = condition();
+        order.prepared.outcome_id = OutcomeId(u16::from(outcome));
+        order.prepared.token_id = token;
+        order.prepared.exchange_domain_version = 3;
+        order.prepared.spender = EXCHANGE_V3.to_string();
+        order.prepared.verifying_contract = EXCHANGE_V3.to_string();
+        order.prepared.worst_case_debit = order.economic.balance.worst_case_debit;
+        order.prepared.order_hash = order
+            .prepared
+            .recompute_buy_hash(PolymarketBuyRoute::ExchangeV3)
+            .unwrap();
+        order.account_state = account_with_allowance(
+            &binding,
+            10_000_000,
+            json!({EXCHANGE_V3.to_string(): "10000000"}),
+        );
+        if sources
+            .iter()
+            .all(|source| source.source_id.0 != GAMMA_MARKETS_SOURCE_ID)
+        {
+            let mut source = source_envelope(
+                order.economic.admission.receipts.gamma,
+                GAMMA_MARKETS_SOURCE_ID,
+                GAMMA.to_vec(),
+                at,
+            );
+            source.schema_version = GAMMA_MARKETS_SCHEMA_VERSION;
+            source.parser_version = GAMMA_MARKETS_PARSER_VERSION;
+            sources.push(source);
+        }
+        let next = u64::try_from(events.len()).unwrap() + 1;
+        let event = |seq, payload| LiveJournalEvent {
+            account_id: account.clone(),
+            seq,
+            timestamp: at,
+            payload,
+        };
+        events.push(approved_admission_event(account, &order, next, at));
+        events.push(event(
+            next + 1,
+            LiveJournalPayload::OrderPrepared(order.clone().into()),
+        ));
+        let tx = format!("0x{}", format!("{:02x}", 0x51 + outcome).repeat(32));
+        let mut matched = finality_matched_event(account, &order, next + 2, at);
+        let LiveJournalPayload::OrderReconciled(matched_audit) = &mut matched.payload else {
+            unreachable!()
+        };
+        let LiveJournalOrderOutcome::Matched {
+            transaction_hashes, ..
+        } = &mut Arc::make_mut(matched_audit).outcome
+        else {
+            unreachable!()
+        };
+        *transaction_hashes = vec![tx.clone()];
+        events.push(matched);
+
+        let mut finalized = finalized_fill_event(account, &order, next + 3, next + 1);
+        finalized.timestamp = at;
+        let LiveJournalPayload::OrderFillFinalized(audit) = &mut finalized.payload else {
+            unreachable!()
+        };
+        let audit = Arc::make_mut(audit);
+        audit.quantity = ShareAmount::from_atomic(3_125_001);
+        audit.matched_logs[0].transaction_hash.clone_from(&tx);
+        let RawHttpAttempt::Response(response) = &mut audit.receipts[1] else {
+            unreachable!()
+        };
+        let mut receipt: Value = serde_json::from_slice(&receipt_for_transaction(
+            &tx,
+            7,
+            2_500_000,
+            audit.quantity.atomic(),
+            120,
+        ))
+        .unwrap();
+        let log = &mut receipt["result"]["logs"][0];
+        log["address"] = json!(EXCHANGE_V3.to_string());
+        log["topics"][1] = json!(order.prepared.order_hash);
+        let mut data = log["data"].as_str().unwrap().to_owned();
+        let mut packed = condition().0;
+        packed.replace_range(64.., &format!("{outcome:02x}"));
+        data.replace_range(66..130, packed.trim_start_matches("0x"));
+        log["data"] = json!(data);
+        response.body = serde_json::to_vec(&receipt).unwrap();
+        response.ordered_query[1].1 = json!([tx]).to_string();
+        events.push(finalized);
+    }
+    (events, sources)
+}
+
+fn resolution_case(
+    account: &AccountId,
+    stamp: OffsetDateTime,
+    payout: BinaryPayoutVector,
+    body: Vec<u8>,
+) -> (LiveJournalPayload, EventEnvelope) {
+    let receipt = fixture_receipt(85);
+    let mut source = source_envelope(receipt, "polymarket.clob.resolution", body, stamp);
+    source.schema_version = pe_source_polymarket_public::CLOB_RESOLUTION_SCHEMA_VERSION;
+    source.parser_version = pe_source_polymarket_public::CLOB_RESOLUTION_PARSER_VERSION;
+    let payload = LiveJournalPayload::ResolutionFinalized(Arc::new(
+        pe_execution_core::ResolutionFinalizedAudit {
+            condition_id: condition(),
+            payout_by_outcome_index_json: payout.canonical_json(),
+            source_append_receipt: receipt,
+        },
+    ));
+    assert_eq!(account.as_str(), "account");
+    (payload, source)
+}
+
+#[test]
+fn protocol_v2_clob_resolution() {
+    let account = AccountId::new("account").unwrap();
+    let stamp = now();
+    let (events, sources) = v2_fill_stream(&account, stamp, &[0, 1]);
+    let payout_for_winner = BinaryPayoutVector::winner(0).unwrap();
+    let half = BinaryPayoutVector::from_canonical_json(r#"["0.5","0.5"]"#).unwrap();
+    let mut half_body = serde_json::from_slice::<Value>(CLOSED).unwrap();
+    half_body["is_50_50_outcome"] = json!(true);
+    for token in half_body["tokens"].as_array_mut().unwrap() {
+        token["winner"] = json!(false);
+        token["price"] = json!("0.5");
+    }
+    let mut reversed = serde_json::from_slice::<Value>(CLOSED).unwrap();
+    reversed["tokens"].as_array_mut().unwrap().reverse();
+    let mut unexpected = half_body.clone();
+    unexpected["is_50_50_outcome"] = json!(false);
+    unexpected["tokens"][0]["price"] = json!("0.25");
+    unexpected["tokens"][1]["price"] = json!("0.75");
+    for (body, payout, expected, pending) in [
+        (
+            CLOSED.to_vec(),
+            payout_for_winner.clone(),
+            Ok(3_125_001),
+            false,
+        ),
+        (
+            serde_json::to_vec(&half_body).unwrap(),
+            half,
+            Ok(3_125_000),
+            false,
+        ),
+        (
+            serde_json::to_vec(&reversed).unwrap(),
+            payout_for_winner.clone(),
+            Err("mapping"),
+            false,
+        ),
+        (
+            serde_json::to_vec(&unexpected).unwrap(),
+            payout_for_winner.clone(),
+            Err("payout"),
+            false,
+        ),
+        (CLOSED.to_vec(), payout_for_winner, Err("pending"), true),
+    ] {
+        let mut history = events.clone();
+        if pending {
+            history.truncate(history.len() - 2);
+        }
+        let (payload, source) = resolution_case(&account, stamp, payout, body);
+        let mut retained = sources.clone();
+        retained.push(source);
+        history.push(LiveJournalEvent {
+            seq: u64::try_from(history.len()).unwrap() + 1,
+            account_id: account.clone(),
+            timestamp: stamp,
+            payload,
+        });
+        let result = derive_projection_rows_with_sources(&account, &history, &retained);
+        match expected {
+            Ok(credit) => {
+                let derived = result.unwrap();
+                assert_eq!(
+                    derived.receivable_by_condition[&condition().0].atomic(),
+                    credit
+                );
+                assert_eq!(derived.custody_positions.len(), 2);
+                assert!(derived.positions.is_empty());
+            }
+            Err("pending") => assert!(matches!(
+                result,
+                Err(ProjectionReducerError::ResolutionWithPendingOrder)
+            )),
+            Err(_) => assert!(matches!(
+                result,
+                Err(ProjectionReducerError::InvalidResolutionEvidence)
+            )),
+        }
+    }
+}
+
+const ROUTER_WALLET: &str = "0x1111111111111111111111111111111111111111";
+const ROUTER_ID: &str = "router-id";
+const ROUTER_ADDRESS: &str = "0x12121212006e4CD160D18e3f00711DA5c3372600";
+const ROUTER_LOG: &str = "0x81b466b1b365aea7f5664f9a2d8b3a8591d3244acffb5134355ad4da7fe2366a";
+const PUBLIC_ROUTER: &[u8] = include_bytes!(
+    "../../../../venue-polymarket/tests/fixtures/protocol_v2/polygon-router-receipt.json"
+);
+
+fn rpc_or_relayer(
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    query: Vec<(String, String)>,
+    value: Value,
+    observed_at: OffsetDateTime,
+    received_at: OffsetDateTime,
+) -> RawHttpAttempt {
+    let polygon = endpoint.starts_with("polygon-");
+    RawHttpAttempt::Response(pe_core_types::RawHttpResponse {
+        source_id: if polygon {
+            "polygon-receipt-rpc"
+        } else {
+            "polymarket-relayer-v2"
+        }
+        .to_owned(),
+        endpoint_kind: endpoint.to_owned(),
+        method: method.to_owned(),
+        path: path.to_owned(),
+        ordered_query: query,
+        status: 200,
+        headers: Vec::new(),
+        body: serde_json::to_vec(&value).unwrap(),
+        attempt_ordinal: 1,
+        source_at: None,
+        observed_at,
+        received_at,
+        schema_version: 1,
+        parser_version: 1,
+        adapter_version: if polygon {
+            "fixture"
+        } else {
+            pe_venue_polymarket::REDEMPTION_ADAPTER_VERSION
+        }
+        .to_owned(),
+    })
+}
+
+fn router_evidence(
+    reserved: OffsetDateTime,
+    received: OffsetDateTime,
+    hash: &str,
+) -> Vec<RawHttpAttempt> {
+    let mut receipt: Value = serde_json::from_slice(PUBLIC_ROUTER).unwrap();
+    let result = &mut receipt["result"];
+    let public_log = result["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|log| {
+            log["address"]
+                .as_str()
+                .unwrap()
+                .eq_ignore_ascii_case(ROUTER_ADDRESS)
+        })
+        .unwrap()
+        .clone();
+    let mut logs = vec![];
+    let mut canonical = condition().0;
+    for i in [0, 1] {
+        let mut log = public_log.clone();
+        canonical.replace_range(64.., &format!("{i:02x}"));
+        log["topics"][1] = json!(format!("0x{:0>64}", ROUTER_WALLET.trim_start_matches("0x")));
+        log["topics"][2] = json!(canonical);
+        log["data"] = json!(format!("0x{:064x}", 3_125_001));
+        log["transactionHash"] = json!(hash);
+        log["logIndex"] = json!(format!("0x{i:x}"));
+        logs.push(log);
+    }
+    let mut sibling = public_log;
+    sibling["transactionHash"] = json!(hash);
+    logs.push(sibling);
+    result["logs"] = json!(logs);
+    result["transactionHash"] = json!(hash);
+    let block = json!({
+        "number": result["blockNumber"],
+        "hash": result["blockHash"],
+        "timestamp": format!("0x{:x}", reserved.unix_timestamp())
+    });
+    let rpc = |endpoint, method: &str, params: Value, body| {
+        rpc_or_relayer(
+            endpoint,
+            "POST",
+            "http://127.0.0.1:9",
+            vec![
+                ("rpc_method".to_owned(), method.to_owned()),
+                ("rpc_params".to_owned(), params.to_string()),
+            ],
+            body,
+            received,
+            received,
+        )
+    };
+    vec![
+        rpc_or_relayer(
+            "redemption-status",
+            "GET",
+            &format!("/v1/account/transactions/{ROUTER_ID}"),
+            vec![],
+            json!({"transaction_id": ROUTER_ID, "transaction_hash": hash, "state": "STATE_CONFIRMED"}),
+            reserved,
+            received,
+        ),
+        rpc(
+            "polygon-chain-id",
+            "eth_chainId",
+            json!([]),
+            json!({"jsonrpc":"2.0","id":1,"result":"0x89"}),
+        ),
+        rpc(
+            "polygon-transaction-receipt",
+            "eth_getTransactionReceipt",
+            json!([hash]),
+            receipt,
+        ),
+        rpc(
+            "polygon-finalized-block",
+            "eth_getBlockByNumber",
+            json!(["finalized", false]),
+            json!({"jsonrpc":"2.0","id":1,"result":{"number":"0x5e16d75","hash":format!("0x{}", "aa".repeat(32))}}),
+        ),
+        rpc(
+            "polygon-canonical-block",
+            "eth_getBlockByNumber",
+            json!([block["number"], false]),
+            json!({"jsonrpc":"2.0","id":1,"result":block}),
+        ),
+    ]
+}
+
+fn v2_record(
+    account: &AccountId,
+    events: &mut Vec<LiveJournalEvent>,
+    at: OffsetDateTime,
+    payload: LiveJournalPayload,
+) {
+    events.push(LiveJournalEvent {
+        account_id: account.clone(),
+        seq: u64::try_from(events.len()).unwrap() + 1,
+        timestamp: at,
+        payload,
+    });
+}
+
+fn router_reservation(
+    account: &AccountId,
+    events: &mut Vec<LiveJournalEvent>,
+    at: OffsetDateTime,
+) -> (RedemptionAttemptIdentity, String) {
+    use pe_venue_polymarket::redemption::*;
+    let call =
+        build_router_redemption(condition(), [ShareAmount::from_atomic(3_125_001); 2]).unwrap();
+    let identity = RedemptionAttemptIdentity {
+        account_id: account.clone(),
+        condition_id: condition(),
+        adapter: call.to.clone(),
+        custody_wallet: ROUTER_WALLET.to_owned(),
+    };
+    let hash = blake3::hash(b"fixture signed body").to_hex().to_string();
+    v2_record(
+        account,
+        events,
+        at,
+        LiveJournalPayload::RedemptionRequested(Box::new(
+            pe_execution_core::RedemptionRequestedAudit {
+                identity: identity.clone(),
+                attempt_count: 1,
+                redeemable_balance: CollateralAmount::from_atomic(6_250_002),
+                request: pe_execution_core::RedemptionRequestAudit {
+                    call_to: call.to,
+                    condition_id: call.condition_id,
+                    calldata: call.calldata,
+                    neg_risk: false,
+                    custody: pe_execution_core::RedemptionCustodyAudit::DepositWallet,
+                    signer_address: "0x2222222222222222222222222222222222222222".to_owned(),
+                    custody_wallet: ROUTER_WALLET.to_owned(),
+                    deadline_unix: router_redemption::router_deadline(at),
+                    metadata_hash: blake3::hash(b"Redeem positions").to_hex().to_string(),
+                    request_hash: hash.clone(),
+                    schema_version: REDEMPTION_SCHEMA_VERSION,
+                    parser_version: REDEMPTION_PARSER_VERSION,
+                    adapter_version: REDEMPTION_ADAPTER_VERSION.to_owned(),
+                },
+            },
+        )),
+    );
+    (identity, hash)
+}
+
+fn router_identification(
+    events: &mut Vec<LiveJournalEvent>,
+    identity: &RedemptionAttemptIdentity,
+    body_hash: String,
+    reserved: OffsetDateTime,
+    received: OffsetDateTime,
+    state: &str,
+) {
+    let evidence = vec![rpc_or_relayer(
+        "redemption-submit",
+        "POST",
+        "/submit",
+        vec![],
+        json!({"transactionID": ROUTER_ID, "state": state}),
+        reserved,
+        received,
+    )];
+    v2_record(
+        &identity.account_id,
+        events,
+        received,
+        LiveJournalPayload::RedemptionTransactionIdentified(Box::new(
+            pe_execution_core::RedemptionTransactionAudit {
+                identity: identity.clone(),
+                attempt_count: 1,
+                transaction_id: ROUTER_ID.to_owned(),
+                submit_body_hash: body_hash,
+                evidence_hashes: http_attempt_hashes(&evidence).unwrap(),
+                evidence,
+            },
+        )),
+    );
+}
+
+fn router_transition(
+    events: &mut Vec<LiveJournalEvent>,
+    identity: &RedemptionAttemptIdentity,
+    at: OffsetDateTime,
+    status: pe_execution_core::RedemptionReceiptStatusAudit,
+    hash: Option<String>,
+    evidence: Vec<RawHttpAttempt>,
+) {
+    v2_record(
+        &identity.account_id,
+        events,
+        at,
+        LiveJournalPayload::RedemptionReceiptTransition(Box::new(
+            pe_execution_core::RedemptionReceiptAudit {
+                identity: identity.clone(),
+                attempt_count: 1,
+                transaction_id: ROUTER_ID.to_owned(),
+                transaction_hash: hash,
+                status,
+                evidence_hashes: http_attempt_hashes(&evidence).unwrap(),
+                evidence,
+            },
+        )),
+    );
+}
+
+fn router_resolved_history(
+    stamp: OffsetDateTime,
+) -> (AccountId, Vec<LiveJournalEvent>, Vec<EventEnvelope>) {
+    let account = AccountId::new("account").unwrap();
+    let (mut events, mut sources) = v2_fill_stream(&account, stamp, &[0, 1]);
+    let (payload, source) = resolution_case(
+        &account,
+        stamp,
+        BinaryPayoutVector::winner(0).unwrap(),
+        CLOSED.to_vec(),
+    );
+    sources.push(source);
+    v2_record(&account, &mut events, stamp, payload);
+    (account, events, sources)
+}
+
+fn router_fold(
+    account: &AccountId,
+    events: &[LiveJournalEvent],
+    sources: &[EventEnvelope],
+) -> Result<ProjectionFold, ProjectionReducerError> {
+    let mut fold = ProjectionFold::new(account.clone());
+    for event in events {
+        fold.apply(event, sources)?;
+    }
+    Ok(fold)
+}
+
+fn mutate_router_response(evidence: &mut [RawHttpAttempt], index: usize, path: &str, value: Value) {
+    let RawHttpAttempt::Response(raw) = &mut evidence[index] else {
+        unreachable!()
+    };
+    let mut body = serde_json::from_slice::<Value>(&raw.body).unwrap();
+    *body.pointer_mut(path).unwrap() = value;
+    raw.body = serde_json::to_vec(&body).unwrap();
+}
+
+#[tokio::test]
+async fn protocol_v2_router_one_attempt() {
+    use pe_execution_core::RedemptionReceiptStatusAudit::{Ambiguous, Confirmed};
+    use pe_venue_polymarket::redemption::build_router_redemption;
+
+    let midnight = time::macros::datetime!(2026-12-08 0:00 UTC);
+    let reserved = midnight - time::Duration::seconds(5);
+    let after = midnight + time::Duration::seconds(1);
+    let tx = format!("0x{}", "93".repeat(32));
+    let (account, mut events, mut sources) = router_resolved_history(reserved);
+    let (identity, body_hash) = router_reservation(&account, &mut events, reserved);
+
+    let call =
+        build_router_redemption(condition(), [ShareAmount::from_atomic(3_125_001); 2]).unwrap();
+    // Keccak-256 selector independently checked with libnettle.
+    let selector = "d217a3cc";
+    let expected = [0, 1]
+        .map(|outcome| {
+            format!(
+                "{}{}{:064x}{:064x}",
+                selector,
+                condition().0.trim_start_matches("0x"),
+                outcome,
+                3_125_001,
+            )
+        })
+        .concat();
+    let calldata: String = call
+        .calldata
+        .into_iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(calldata, expected);
+
+    let mut late_id = events.clone();
+    router_identification(
+        &mut late_id,
+        &identity,
+        body_hash.clone(),
+        reserved,
+        after,
+        "STATE_NEW",
+    );
+    let fold = router_fold(&account, &late_id, &sources).unwrap();
+    assert!(matches!(
+        fold.cutoffs[&midnight.unix_timestamp()]
+            .as_ref()
+            .unwrap()
+            .redemption_attempts
+            .get(&identity)
+            .unwrap()
+            .state,
+        RedemptionAttemptState::SubmissionReserved { .. }
+    ));
+    late_id.last_mut().unwrap().timestamp = reserved;
+    assert!(matches!(
+        router_fold(&account, &late_id, &sources),
+        Err(ProjectionReducerError::EvidenceAfterStamp)
+    ));
+
+    router_identification(
+        &mut events,
+        &identity,
+        body_hash,
+        reserved,
+        reserved,
+        "STATE_NEW",
+    );
+    let mut backdated = events.clone();
+    backdated.last_mut().unwrap().timestamp = reserved + time::Duration::SECOND;
+    router_transition(
+        &mut backdated,
+        &identity,
+        reserved,
+        Confirmed,
+        Some(tx.clone()),
+        router_evidence(reserved, reserved, &tx),
+    );
+    assert!(matches!(
+        router_fold(&account, &backdated, &sources),
+        Err(ProjectionReducerError::RouterPredecessorAfterStamp)
+    ));
+    let evidence = router_evidence(reserved, after, &tx);
+    for (index, path, value) in [
+        (1, "/result", json!(null)),
+        (1, "/result", json!("0x88")),
+        (2, "/result", json!(null)),
+        (
+            2,
+            "/result/transactionHash",
+            json!(format!("0x{}", "75".repeat(32))),
+        ),
+        (2, "/result/status", json!("0x0")),
+        (2, "/result/status", json!(null)),
+        (3, "/result/number", json!("0x1")),
+        (3, "/result", json!(null)),
+        (2, "/result/logs/0/address", json!(ROUTER_WALLET)),
+        (2, "/result/logs/0/topics/1", json!(ROUTER_LOG)),
+        (2, "/result/logs/0/topics/2", json!(ROUTER_LOG)),
+        (2, "/result/logs/0/data", json!(ROUTER_LOG)),
+        (2, "/result/logs/0/removed", json!(true)),
+        (4, "/result/timestamp", json!(null)),
+        (
+            4,
+            "/result/timestamp",
+            json!(format!("0x{:x}", reserved.unix_timestamp() - 1)),
+        ),
+        (
+            4,
+            "/result/timestamp",
+            json!(format!(
+                "0x{:x}",
+                router_redemption::router_deadline(reserved).unwrap() + 1
+            )),
+        ),
+    ] {
+        let mut wrong = evidence.clone();
+        mutate_router_response(&mut wrong, index, path, value);
+        let mut invalid = events.clone();
+        router_transition(
+            &mut invalid,
+            &identity,
+            after,
+            Confirmed,
+            Some(tx.clone()),
+            wrong.clone(),
+        );
+        assert!(
+            matches!(
+                router_fold(&account, &invalid, &sources),
+                Err(ProjectionReducerError::InvalidRouterRedemption)
+            ),
+            "{path}"
+        );
+        if index != 3 {
+            // The recorded runtime decision leaves the receivable and reconstructs a typed reason.
+            let mut unresolved = events.clone();
+            router_transition(&mut unresolved, &identity, after, Ambiguous, None, wrong);
+            if let Ok(fold) = router_fold(&account, &unresolved, &sources) {
+                assert_ne!(
+                    fold.main.router_redemptions[&condition().0].closure,
+                    Some(RouterClosure::AwaitingCustody)
+                );
+            }
+        }
+    }
+    let mut proven = events.clone();
+    router_transition(
+        &mut proven,
+        &identity,
+        after,
+        Confirmed,
+        Some(tx.clone()),
+        evidence.clone(),
+    );
+    let fold = router_fold(&account, &proven, &sources).unwrap();
+    assert!(matches!(
+        fold.cutoffs[&midnight.unix_timestamp()]
+            .as_ref()
+            .unwrap()
+            .redemption_attempts
+            .get(&identity)
+            .unwrap()
+            .state,
+        RedemptionAttemptState::InFlight { .. }
+    ));
+    let stamp = proven.last_mut().unwrap();
+    stamp.timestamp = reserved;
+    assert!(matches!(
+        router_fold(&account, &proven, &sources),
+        Err(ProjectionReducerError::EvidenceAfterStamp)
+    ));
+    proven.last_mut().unwrap().timestamp = after;
+    let cash = router_fold(&account, &proven, &sources)
+        .unwrap()
+        .main
+        .summary()
+        .unwrap()
+        .economic_cash
+        .unwrap();
+    super::resolution_and_cutoffs::push_custody(
+        &mut proven,
+        &mut sources,
+        identity.clone(),
+        cash,
+        &[],
+        after,
+        92,
+    );
+    let fold = router_fold(&account, &proven, &sources).unwrap();
+    assert!(
+        fold.main
+            .summary()
+            .unwrap()
+            .receivable_by_condition
+            .is_empty()
+    );
+    assert!(matches!(
+        fold.main.redemption_attempts.get(&identity).unwrap().state,
+        RedemptionAttemptState::Complete { .. }
+    ));
+    proven.last_mut().unwrap().timestamp = reserved;
+    assert!(matches!(
+        router_fold(&account, &proven, &sources),
+        Err(ProjectionReducerError::RouterPredecessorAfterStamp)
+    ));
+    let mut earlier = events.clone();
+    let early_proof = router_evidence(reserved, reserved, &tx);
+    router_transition(
+        &mut earlier,
+        &identity,
+        reserved,
+        Confirmed,
+        Some(tx),
+        early_proof,
+    );
+    super::resolution_and_cutoffs::push_custody(
+        &mut earlier,
+        &mut sources,
+        identity.clone(),
+        cash,
+        &[],
+        after,
+        94,
+    );
+    let LiveJournalPayload::RedemptionCustodyReconciled(custody) =
+        &mut earlier.last_mut().unwrap().payload
+    else {
+        unreachable!()
+    };
+    // Simulate an inventory reply before midnight, while retaining the authenticated cash reply.
+    for receipt in &custody.venue_position_receipts {
+        sources
+            .iter_mut()
+            .find(|source| source.seq == receipt.sequence)
+            .unwrap()
+            .received_at = ReceivedAt(reserved);
+    }
+    let fold = router_fold(&account, &earlier, &sources).unwrap();
+    assert!(
+        fold.main
+            .summary()
+            .unwrap()
+            .receivable_by_condition
+            .is_empty()
+    );
+    assert!(
+        !fold.cutoffs[&midnight.unix_timestamp()]
+            .as_ref()
+            .unwrap()
+            .summary()
+            .unwrap()
+            .receivable_by_condition
+            .is_empty()
+    );
+    earlier.last_mut().unwrap().timestamp = reserved;
+    assert!(matches!(
+        router_fold(&account, &earlier, &sources),
+        Err(ProjectionReducerError::EvidenceAfterStamp)
+    ));
+
+    router_transport_checks(reserved, after, &events, &sources, &identity).await;
+    super::unattended_scenario::successful_redemption_request_counts().await;
+    let family = router_fold(&account, &events, &sources)
+        .unwrap()
+        .main
+        .router_redemptions[&condition().0]
+        .clone();
+    router_budget_check(family, reserved).await;
+}
+
+async fn router_transport_checks(
+    before: OffsetDateTime,
+    after: OffsetDateTime,
+    events: &[LiveJournalEvent],
+    sources: &[EventEnvelope],
+    identity: &RedemptionAttemptIdentity,
+) {
+    use pe_core_types::TransportErrorClass;
+    use pe_execution_core::RedemptionReceiptStatusAudit::Ambiguous;
+    use pe_venue_polymarket::redemption::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let key = format!("0x{:064x}", 1);
+    let signed = sign_deposit_wallet_redemption(
+        &key,
+        &build_router_redemption(condition(), [ShareAmount::from_atomic(3_125_001); 2]).unwrap(),
+        ROUTER_WALLET,
+        "9",
+        router_redemption::router_deadline(before).unwrap(),
+    )
+    .unwrap();
+    let creds = RelayerCredentials::RelayerApiKey(RelayerApiKeyCredentials {
+        api_key: "synthetic".to_owned(),
+        address: signed.signer_address.clone(),
+    });
+    let policy = RelayerPollPolicy {
+        request_timeout: Duration::from_millis(250),
+        poll_interval: Duration::ZERO,
+        maximum_polls: 1,
+    };
+    for (truncated, error_class) in [
+        (false, TransportErrorClass::Timeout),
+        (true, TransportErrorClass::BodyRead),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let clock = Arc::new(AtomicI64::new(before.unix_timestamp()));
+        let server_clock = clock.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![0; 4096];
+            let length = socket.read(&mut bytes).await.unwrap();
+            assert!(
+                std::str::from_utf8(&bytes[..length])
+                    .unwrap()
+                    .starts_with("GET /v1/account/transactions/router-id ")
+            );
+            server_clock.store(after.unix_timestamp(), Ordering::SeqCst);
+            if truncated {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{",
+                    )
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
+            } else {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        let client = RelayerTransportClient::new(base, creds.clone(), policy.clone()).unwrap();
+        let read_clock =
+            move || OffsetDateTime::from_unix_timestamp(clock.load(Ordering::SeqCst)).unwrap();
+        let raw = client
+            .router_status(ROUTER_ID, &signed.signer_address, &read_clock)
+            .await
+            .unwrap();
+        server.abort();
+        let RawHttpAttempt::TransportFailure(failure) = &raw else {
+            unreachable!()
+        };
+        assert_eq!(failure.error_class, error_class);
+        assert_eq!(failure.received_at, after);
+        let mut history = events.to_vec();
+        router_transition(&mut history, identity, after, Ambiguous, None, vec![raw]);
+        let fold = router_fold(&identity.account_id, &history, sources).unwrap();
+        assert!(matches!(
+            fold.cutoffs[&(after.unix_timestamp() - 1)]
+                .as_ref()
+                .unwrap()
+                .redemption_attempts
+                .get(identity)
+                .unwrap()
+                .state,
+            RedemptionAttemptState::InFlight { .. }
+        ));
+        assert_eq!(
+            fold.main.router_redemptions[&condition().0].closure,
+            Some(RouterClosure::Relayer(RouterRelayerError::StatusTransport(
+                error_class
+            )))
+        );
+        history.last_mut().unwrap().timestamp = before;
+        assert!(matches!(
+            router_fold(&identity.account_id, &history, sources),
+            Err(ProjectionReducerError::EvidenceAfterStamp)
+        ));
+    }
+
+    let legacy = sign_deposit_wallet_redemption(
+        &key,
+        &build_redemption_call(condition(), false).unwrap(),
+        ROUTER_WALLET,
+        "9",
+        router_redemption::router_deadline(before).unwrap(),
+    )
+    .unwrap();
+    for code in [
+        axum::http::StatusCode::TEMPORARY_REDIRECT,
+        axum::http::StatusCode::PERMANENT_REDIRECT,
+    ] {
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_paths = paths.clone();
+        let app = Router::new().fallback(move |uri: Uri| {
+            let paths = server_paths.clone();
+            async move {
+                paths.lock().unwrap().push(uri.path().to_owned());
+                (
+                    code,
+                    [(axum::http::header::LOCATION, "/redirect-target")],
+                    "redirect",
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = RelayerTransportClient::new(base, creds.clone(), policy.clone()).unwrap();
+        let deadline = OffsetDateTime::from_unix_timestamp(
+            i64::try_from(signed.deadline_unix.unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            client.submit_router(&signed, &|| deadline).await,
+            Err(RouterRelayerError::Expired)
+        );
+        assert!(paths.lock().unwrap().is_empty());
+        let response = client.submit_router(&signed, &|| before).await.unwrap();
+        assert_eq!(
+            router_submit_identity(&response),
+            Err(RouterRelayerError::Rejected(code.as_u16()))
+        );
+        assert!(matches!(
+            client.submit_and_confirm(&legacy).await,
+            Err(RedemptionTransportError::Rejected { status, .. }) if status == code.as_u16()
+        ));
+        assert_eq!(*paths.lock().unwrap(), ["/submit", "/submit"]);
+        server.abort();
+    }
+}
+
+async fn router_budget_check(family: RouterFamily, reserved: OffsetDateTime) {
+    struct SlowReceipt(RawHttpAttempt);
+    impl PolygonReceiptReader for SlowReceipt {
+        fn chain_id(&self) -> Pin<Box<dyn Future<Output = RawHttpAttempt> + Send + '_>> {
+            Box::pin(async { self.0.clone() })
+        }
+
+        fn transaction_receipt<'a>(
+            &'a self,
+            _hash: &'a str,
+        ) -> Pin<Box<dyn Future<Output = RawHttpAttempt> + Send + 'a>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                unreachable!("receipt read outlasts the remaining budget")
+            })
+        }
+
+        fn finalized_block(&self) -> Pin<Box<dyn Future<Output = RawHttpAttempt> + Send + '_>> {
+            unreachable!("the partial proof cannot read a finalized head");
+        }
+
+        fn block_by_number(
+            &self,
+            _: u64,
+        ) -> Pin<Box<dyn Future<Output = RawHttpAttempt> + Send + '_>> {
+            unreachable!("the partial proof cannot read a canonical block");
+        }
+    }
+
+    tokio::time::pause();
+    let clock_at = reserved + time::Duration::seconds(67);
+    let clock: FanoutClock = Arc::new(move || clock_at);
+    let policy = RelayerPollPolicy {
+        request_timeout: Duration::from_secs(10),
+        poll_interval: Duration::from_secs(2),
+        maximum_polls: 5,
+    };
+    let started = tokio::time::Instant::now();
+    let end = router_redemption::attempt_end(&policy, &family, clock_at).unwrap();
+    assert_eq!(end.duration_since(started), Duration::from_secs(1));
+    let hash = format!("0x{}", "93".repeat(32));
+    let attempts = router_evidence(reserved, clock_at, &hash);
+    let rpc = SlowReceipt(attempts[1].clone());
+    let mut retained = Vec::new();
+    router_redemption::collect_proof(&rpc, &family, &hash, end, &clock, &mut retained).await;
+    // Tokio's timer wheel can round the scheduled instant up by one millisecond.
+    let completed = tokio::time::Instant::now();
+    assert!((end..=end + Duration::from_millis(1)).contains(&completed));
+    assert_eq!(retained, [attempts[1].clone()]);
+    tokio::time::resume();
+}

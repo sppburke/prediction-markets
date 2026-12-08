@@ -1589,7 +1589,7 @@ fn unavailable_polygon_error(error: &ReceiptError) -> bool {
     )
 }
 
-fn verified_rpc_body<'a>(
+pub fn verified_rpc_body<'a>(
     attempt: &'a RawHttpAttempt,
     endpoint_kind: &str,
     method: &str,

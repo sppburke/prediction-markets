@@ -764,6 +764,8 @@ pub enum RedemptionDriverError {
     MissingRequest,
     #[error("signed request does not match the durable attempt identity")]
     IdentityMismatch,
+    #[error("Router redemption requires the one-attempt Polygon proof path")]
+    RouterRequiresProof,
 }
 
 /// Run at most one external reconciliation or one new submission pass.
@@ -773,6 +775,9 @@ pub async fn run_redemption_pass<T: RedemptionTransport, R: RedemptionStatusRead
     journal: &LiveJournal,
     input: RedemptionPassInput<'_>,
 ) -> Result<RedemptionPassResult, RedemptionDriverError> {
+    if pe_venue_polymarket::redemption::is_position_router(&input.attempt.identity.adapter) {
+        return Err(RedemptionDriverError::RouterRequiresProof);
+    }
     let request_hash = input.request_hash.unwrap_or_default().to_owned();
     let (state, actions) = advance(
         input.attempt.state.clone(),
@@ -1091,7 +1096,7 @@ fn validate_request_identity(
     Ok(())
 }
 
-fn redemption_request_audit(
+pub fn redemption_request_audit(
     request: &SignedRedemptionRequest,
     request_hash: String,
 ) -> RedemptionRequestAudit {

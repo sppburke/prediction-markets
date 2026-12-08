@@ -6093,7 +6093,7 @@ fn verify_live_status_posture(
     Ok(account_ids)
 }
 
-fn verify_live_preparation_posture(
+pub(crate) fn verify_live_preparation_posture(
     live_path: &Path,
     source_log_path: &Path,
     status_path: &Path,

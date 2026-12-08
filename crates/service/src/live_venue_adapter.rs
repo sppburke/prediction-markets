@@ -69,6 +69,7 @@ const POLYGON_RECEIPT_RPC_PARSER_VERSION: u16 = 1;
 pub struct PolygonReceiptRpc {
     http: reqwest::Client,
     url: String,
+    clock: std::sync::Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
 }
 
 /// Narrow read-only seam used by the existing recovery pass and deterministic receipt fixtures.
@@ -91,6 +92,17 @@ impl PolygonReceiptRpc {
         Self {
             http,
             url: url.into(),
+            clock: std::sync::Arc::new(OffsetDateTime::now_utc),
+        }
+    }
+
+    pub(crate) fn with_clock(
+        &self,
+        clock: std::sync::Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+    ) -> Self {
+        Self {
+            clock,
+            ..self.clone()
         }
     }
 
@@ -127,7 +139,7 @@ impl PolygonReceiptRpc {
     }
 
     async fn call(&self, endpoint_kind: &str, method: &str, params: Value) -> RawHttpAttempt {
-        let observed_at = OffsetDateTime::now_utc();
+        let observed_at = (self.clock)();
         let ordered_query = vec![
             ("rpc_method".to_owned(), method.to_owned()),
             ("rpc_params".to_owned(), params.to_string()),
@@ -154,7 +166,7 @@ impl PolygonReceiptRpc {
                     ordered_query,
                     attempt_ordinal: 1,
                     observed_at,
-                    received_at: OffsetDateTime::now_utc(),
+                    received_at: (self.clock)(),
                     error_class: classify_reqwest_error(&error),
                     schema_version: POLYGON_RECEIPT_RPC_SCHEMA_VERSION,
                     parser_version: POLYGON_RECEIPT_RPC_PARSER_VERSION,
@@ -185,7 +197,7 @@ impl PolygonReceiptRpc {
                     ordered_query,
                     attempt_ordinal: 1,
                     observed_at,
-                    received_at: OffsetDateTime::now_utc(),
+                    received_at: (self.clock)(),
                     error_class: TransportErrorClass::BodyRead,
                     schema_version: POLYGON_RECEIPT_RPC_SCHEMA_VERSION,
                     parser_version: POLYGON_RECEIPT_RPC_PARSER_VERSION,
@@ -205,7 +217,7 @@ impl PolygonReceiptRpc {
             attempt_ordinal: 1,
             source_at: None,
             observed_at,
-            received_at: OffsetDateTime::now_utc(),
+            received_at: (self.clock)(),
             schema_version: POLYGON_RECEIPT_RPC_SCHEMA_VERSION,
             parser_version: POLYGON_RECEIPT_RPC_PARSER_VERSION,
             adapter_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -281,18 +293,22 @@ impl PolymarketLiveVenue {
         credentials: &LiveAccountCredentials,
         host: &str,
     ) -> Result<Self, LiveVenueAdapterError> {
-        let client = CanaryV2Client::new(
-            CanaryV2Credentials {
-                private_key: credentials.private_key.clone(),
-                api_key: credentials.api_key.clone(),
-                api_secret: credentials.api_secret.clone(),
-                api_passphrase: credentials.api_passphrase.clone(),
-                deposit_wallet: credentials.deposit_wallet.clone(),
-            },
-            host,
-        )
-        .await
-        .map_err(|error| LiveVenueAdapterError::Client(error.to_string()))?;
+        let clob_credentials = CanaryV2Credentials {
+            private_key: credentials.private_key.clone(),
+            api_key: credentials.api_key.clone(),
+            api_secret: credentials.api_secret.clone(),
+            api_passphrase: credentials.api_passphrase.clone(),
+            deposit_wallet: credentials.deposit_wallet.clone(),
+        };
+        #[cfg(all(test, feature = "scenario"))]
+        let client = if host.starts_with("http://127.0.0.1:") {
+            CanaryV2Client::new_for_scenario(clob_credentials, host, || 42).await
+        } else {
+            CanaryV2Client::new(clob_credentials, host).await
+        };
+        #[cfg(not(all(test, feature = "scenario")))]
+        let client = CanaryV2Client::new(clob_credentials, host).await;
+        let client = client.map_err(|error| LiveVenueAdapterError::Client(error.to_string()))?;
         // Authentication/version observations belong to the first real read, not to a later
         // unrelated operation. The composite reconciliation call captures its own responses.
         let _ = client.take_observations();
@@ -1098,6 +1114,10 @@ pub struct LiveRedemptionAdapter {
 }
 
 impl LiveRedemptionAdapter {
+    pub(crate) fn relayer(&self) -> &RelayerTransportClient {
+        &self.transport
+    }
+
     pub fn new(
         credentials: RelayerApiKeyCredentials,
         base_url: &str,

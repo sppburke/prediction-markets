@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 const WALLET: &str = "0x1111111111111111111111111111111111111111";
 const START: i64 = 2_000_000_000;
 const FILL_DEBIT: Decimal = dec!(2.500120);
+const ROUTER_TX: &str = "0x9b9eb52c4d7e8103e9ea9cfaeb2bc63731265acb57c020cc2757b52e9cb961d7";
 /// `2^256 - 1`: the pUSD allowance a polymarket.com Deposit Wallet grants each exchange.
 const UNLIMITED: &str =
     "115792089237316195423570985008687907853269984665640564039457584007913129639935";
@@ -31,6 +32,7 @@ struct Market {
     redeemable: bool,
     /// CLOB answers this market's resolution lookup with 503.
     lookup_down: bool,
+    router: bool,
 }
 
 impl Market {
@@ -46,7 +48,21 @@ impl Market {
             held: false,
             redeemable: false,
             lookup_down: false,
+            router: false,
         }
+    }
+
+    fn protocol_v2(winner: u8) -> Self {
+        let mut market = Self::new(0, winner);
+        let gamma: Value = serde_json::from_slice(include_bytes!(
+            "../../../../venue-polymarket/tests/fixtures/protocol_v2/gamma-active-admission.json"
+        ))
+        .unwrap();
+        market.condition = gamma[0]["conditionId"].as_str().unwrap().to_owned();
+        market.tokens =
+            [0, 1].map(|index| gamma[0]["positionIds"][index].as_str().unwrap().to_owned());
+        market.router = true;
+        market
     }
 
     fn row(&self) -> Value {
@@ -64,6 +80,8 @@ enum Submission {
     Confirm,
     LostAfterExecution,
     KnownPending,
+    Rejected,
+    FailedWithId,
 }
 
 struct Script {
@@ -77,6 +95,11 @@ struct Script {
     pending_first_poll: BTreeSet<String>,
     late_execution: Option<String>,
     custody_bonus: Decimal,
+    router_requests: Vec<Value>,
+    order_arrived: Option<Arc<tokio::sync::Notify>>,
+    pause_reply: Option<(String, Arc<tokio::sync::Notify>)>,
+    legacy_clob_ids: bool,
+    clock_after_earlier_account: Option<Arc<AtomicI64>>,
 }
 
 impl Script {
@@ -104,6 +127,41 @@ async fn response(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let pause = script
+        .lock()
+        .unwrap()
+        .pause_reply
+        .as_ref()
+        .filter(|(path, _)| path == uri.path())
+        .map(|(_, notify)| notify.clone());
+    let response = respond(script, method, uri, headers, body).await;
+    if let Some(notify) = pause {
+        notify.notify_one();
+        return std::future::pending().await;
+    }
+    response
+}
+
+async fn respond(
+    script: Arc<Mutex<Script>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if method == Method::POST && uri.path() == "/order" {
+        let posted = {
+            let mut script = script.lock().unwrap();
+            *script
+                .requests
+                .entry(("POST".to_owned(), "/order".to_owned()))
+                .or_default() += 1;
+            script.order_arrived.clone().unwrap()
+        };
+        posted.notify_one();
+        // Wait for the connection to close when the scenario drops the dispatch future.
+        return std::future::pending().await;
+    }
     let mut script = script.lock().unwrap();
     assert!(headers["host"].to_str().unwrap().starts_with("127.0.0.1:"));
     *script
@@ -112,10 +170,52 @@ async fn response(
         .or_default() += 1;
     let path = uri.path();
     let payload = match path {
-        "/rest/v1/account_credentials" => json!([{
-            "account_id": "acct", "bundle_version": 1, "key_id": "key",
-            "sealed_bundle": script.sealed_bundle,
+        "/rest/v1/account_credentials" => {
+            if uri
+                .query()
+                .is_some_and(|query| query.ends_with("account_id=eq.a"))
+                && let Some(clock) = script.clock_after_earlier_account.take()
+            {
+                clock.store(START + 241, Ordering::SeqCst);
+                json!([])
+            } else {
+                json!([{
+                    "account_id": "acct", "bundle_version": 1, "key_id": "key",
+                    "sealed_bundle": script.sealed_bundle,
+                }])
+            }
+        }
+        "/rest/v1/accounts" => json!([{
+            "account_id":"acct", "live_sizing_mode":"dollar", "live_sizing_dollar_usd":"2.5",
         }]),
+        "/markets" => {
+            let market = &script.markets[0];
+            let mut gamma: Value =
+                serde_json::from_slice(&economic_source_payloads(&market.condition)[0]).unwrap();
+            gamma[0]["clobTokenIds"] = json!(serde_json::to_string(&market.tokens).unwrap());
+            if market.router {
+                gamma[0]["version"] = json!("v2");
+                gamma[0]["positionIds"] = json!(market.tokens);
+            }
+            gamma
+        }
+        "/book" => {
+            let market = &script.markets[0];
+            json!({"market":market.condition,"asset_id":market.tokens[0],"tick_size":"0.01",
+                "asks":[{"price":"0.8","size":"10"}]})
+        }
+        "/data/orders" | "/data/trades" => {
+            json!({"data":[],"next_cursor":"LTE=","limit":100,"count":0})
+        }
+        path if path.starts_with("/data/order/") => return StatusCode::NOT_FOUND.into_response(),
+        path if path.starts_with("/clob-markets/") => {
+            let market = &script.markets[0];
+            let mut compact: Value =
+                serde_json::from_slice(&economic_source_payloads(&market.condition)[2]).unwrap();
+            compact["t"][0]["t"] = json!(market.tokens[0]);
+            compact["t"][1]["t"] = json!(market.tokens[1]);
+            compact
+        }
         "/version" => json!({"version": 2}),
         "/api/geoblock" => json!({"blocked": false, "country": "US"}),
         "/auth/ban-status/closed-only" => json!({"closed_only": false}),
@@ -124,6 +224,7 @@ async fn response(
             "allowances": {
                 pe_venue_polymarket::CanaryV2Client::standard_spender().unwrap(): UNLIMITED,
                 pe_venue_polymarket::CanaryV2Client::negrisk_spender().unwrap(): UNLIMITED,
+                pe_venue_polymarket::EXCHANGE_V3.to_string(): UNLIMITED,
             },
         }),
         "/v2/positions" => {
@@ -136,6 +237,54 @@ async fn response(
                 .map(Market::row)
                 .collect::<Vec<_>>();
             positions_v2_page(rows)
+        }
+        "/polygon" => {
+            let rpc: Value = serde_json::from_slice(&body).unwrap();
+            let market = script.markets.iter().find(|market| market.router).unwrap();
+            let request = script.router_requests.last().unwrap();
+            let deadline: u64 = request["depositWalletParams"]["deadline"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let receipt: Value = serde_json::from_slice(include_bytes!(
+                "../../../../venue-polymarket/tests/fixtures/protocol_v2/polygon-router-receipt.json"
+            )).unwrap();
+            let result = &receipt["result"];
+            let block = json!({
+                "number": result["blockNumber"],
+                "hash": result["blockHash"],
+                "timestamp": format!("0x{:x}", deadline - DEPOSIT_WALLET_REDEMPTION_DEADLINE_SECS),
+            });
+            let result = match rpc["method"].as_str().unwrap() {
+                "eth_chainId" => json!("0x89"),
+                "eth_getTransactionReceipt" => {
+                    assert_eq!(rpc["params"], json!([ROUTER_TX]));
+                    let mut retained = result.clone();
+                    let mut log = retained["logs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|log| {
+                            log["address"]
+                                .as_str()
+                                .is_some_and(pe_venue_polymarket::redemption::is_position_router)
+                        })
+                        .unwrap()
+                        .clone();
+                    log["topics"][1] = json!(format!("0x{:0>64}", WALLET.trim_start_matches("0x")));
+                    log["topics"][2] = json!(market.condition);
+                    log["data"] = json!(format!("0x{:064x}", 3_125_000));
+                    retained["logs"] = json!([log]);
+                    retained
+                }
+                "eth_getBlockByNumber" => {
+                    assert_eq!(rpc["params"], json!(["finalized", false]));
+                    block
+                }
+                method => panic!("unexpected loopback RPC: {method}"),
+            };
+            json!({"jsonrpc":"2.0","id":1,"result":result})
         }
         RELAYER_DEPOSIT_WALLET_NONCE_PATH => {
             assert_eq!(headers["RELAYER_API_KEY"], "scenario-key");
@@ -169,6 +318,12 @@ async fn response(
                 .unwrap()
                 .condition
                 .clone();
+            if request["depositWalletParams"]["calls"][0]["target"]
+                .as_str()
+                .is_some_and(pe_venue_polymarket::redemption::is_position_router)
+            {
+                script.router_requests.push(request);
+            }
             script.submitted.push(condition.clone());
             let transaction = format!("tx-{}", script.submitted.len());
             match script.next.pop_front().unwrap_or(Submission::Confirm) {
@@ -192,6 +347,13 @@ async fn response(
                         .transactions
                         .insert(transaction.clone(), (condition, false));
                 }
+                Submission::Rejected => {
+                    return (StatusCode::BAD_REQUEST, "rejected").into_response();
+                }
+                Submission::FailedWithId => {
+                    return Json(json!({"transactionID": transaction, "state": "STATE_FAILED"}))
+                        .into_response();
+                }
             }
             json!({"transactionID": transaction, "state": "STATE_NEW"})
         }
@@ -202,8 +364,12 @@ async fn response(
             if script.pending_first_poll.remove(transaction) {
                 return StatusCode::BAD_GATEWAY.into_response();
             }
-            let (_, confirmed) = script.transactions.get(transaction).unwrap();
-            json!({"transaction_id": transaction, "transaction_hash": if *confirmed { Some("0xconfirmed") } else { None }, "state": if *confirmed { "STATE_CONFIRMED" } else { "STATE_MINED" }})
+            let (condition, confirmed) = script.transactions.get(transaction).unwrap();
+            let is_router = script
+                .markets
+                .iter()
+                .any(|m| &m.condition == condition && m.router);
+            json!({"transaction_id": transaction, "transaction_hash": if *confirmed { Some(if is_router { ROUTER_TX } else { "0xconfirmed" }) } else { None }, "state": if *confirmed { "STATE_CONFIRMED" } else { "STATE_MINED" }})
         }
         path if path.starts_with("/markets/") => {
             let condition = path.trim_start_matches("/markets/");
@@ -220,10 +386,23 @@ async fn response(
             payload["is_50_50_outcome"] = json!(false);
             payload["closed"] = json!(market.closed);
             payload["active"] = json!(!market.closed);
+            payload["neg_risk_market_id"] = json!("0xee");
+            if script.order_arrived.is_some() {
+                payload["end_date_iso"] = json!(
+                    OffsetDateTime::from_unix_timestamp(START + 300)
+                        .unwrap()
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap()
+                );
+            }
             payload["tokens"] = json!([
                 {"token_id": market.tokens[0], "outcome": "Yes", "price": if market.winner == 0 { "1" } else { "0" }, "winner": market.closed && market.winner == 0},
                 {"token_id": market.tokens[1], "outcome": "No", "price": if market.winner == 1 { "1" } else { "0" }, "winner": market.closed && market.winner == 1},
             ]);
+            if script.legacy_clob_ids {
+                payload["tokens"][0]["token_id"] = json!("123");
+                payload["tokens"][1]["token_id"] = json!("124");
+            }
             payload
         }
         _ => panic!("unexpected loopback request: {method} {uri}"),
@@ -312,6 +491,11 @@ impl Harness {
             pending_first_poll: BTreeSet::new(),
             late_execution: None,
             custody_bonus: Decimal::ZERO,
+            router_requests: Vec::new(),
+            order_arrived: None,
+            pause_reply: None,
+            legacy_clob_ids: false,
+            clock_after_earlier_account: None,
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -333,6 +517,8 @@ impl Harness {
         let mut state = fanout_state(&dir, db, snapshot, &base, Some(identity));
         state.config.clob_base_url = base.clone();
         state.config.data_base_url = base.clone();
+        state.polygon_receipt_rpc =
+            PolygonReceiptRpc::new(state.config.http.clone(), format!("{base}/polygon"));
         state.config.relayer_base_url = base;
         let clock = Arc::new(AtomicI64::new(START));
         let read_clock = clock.clone();
@@ -533,7 +719,7 @@ impl Harness {
         index: u8,
         dispatch: &str,
     ) -> Box<pe_execution_core::LiveOrderPreparedAudit> {
-        let market = Market::new(index, 0);
+        let market = self.script.lock().unwrap().markets[usize::from(index)].clone();
         let mut prepared = finality_prepared();
         prepared.identity = projection_identity(dispatch);
         prepared.identity.idempotency_key =
@@ -556,10 +742,34 @@ impl Harness {
             prepared.economic.market.condition_id.clone();
         prepared.prepared.condition_id = prepared.economic.market.condition_id.clone();
         prepared.prepared.token_id = prepared.economic.market.token_id.clone();
-        prepared.prepared.order_hash = format!("0x{}", format!("{:02x}", 0x22 + index).repeat(32));
+        let route = if market.router {
+            PolymarketBuyRoute::ExchangeV3
+        } else {
+            PolymarketBuyRoute::Ctf
+        };
+        if market.router {
+            prepared.prepared.exchange_domain_version = route.domain_version();
+            prepared.prepared.verifying_contract = pe_venue_polymarket::EXCHANGE_V3.to_string();
+            prepared
+                .prepared
+                .spender
+                .clone_from(&prepared.prepared.verifying_contract);
+            prepared.economic.sizing.mode = SizingModeAudit::Dollar {
+                usd: dec!(2.500601),
+            };
+            prepared.economic.sizing.budget = CollateralAmount::from_atomic(2_500_601);
+            prepared.economic.fee.reserve = CollateralAmount::from_atomic(600);
+            prepared.economic.balance.worst_case_debit = CollateralAmount::from_atomic(2_500_600);
+            prepared.prepared.worst_case_debit = prepared.economic.balance.worst_case_debit;
+        }
+        prepared.prepared.order_hash = prepared.prepared.recompute_buy_hash(route).unwrap();
         prepared.economic.balance.cash_before = self.cash();
-        prepared.account_state =
-            unlimited_account_state(self.cash(), self.now, self.venue.account_binding());
+        prepared.account_state = unlimited_account_state_for_route(
+            self.cash(),
+            self.now,
+            self.venue.account_binding(),
+            route,
+        );
         assert_eq!(
             prepared.account_state.allowance,
             CollateralAmount::from_atomic(u64::MAX)
@@ -587,11 +797,29 @@ impl Harness {
         .into_iter()
         .zip(payloads)
         {
-            let payload = String::from_utf8(payload)
-                .unwrap()
-                .replace("123", &market.tokens[0])
-                .replace("124", &market.tokens[1])
-                .into_bytes();
+            let mut payload: Value = serde_json::from_slice(&payload).unwrap();
+            match source {
+                GAMMA_MARKETS_SOURCE_ID => {
+                    payload[0]["clobTokenIds"] =
+                        json!(serde_json::to_string(&market.tokens).unwrap());
+                    if market.router {
+                        payload[0]["positionIds"] = json!(market.tokens);
+                        payload[0]["version"] = json!("v2");
+                    }
+                }
+                CLOB_LONG_MARKET_SOURCE_ID => {
+                    for i in [0, 1] {
+                        payload["tokens"][i]["token_id"] = json!(market.tokens[i]);
+                    }
+                }
+                CLOB_COMPACT_MARKET_SOURCE_ID => {
+                    for i in [0, 1] {
+                        payload["t"][i]["t"] = json!(market.tokens[i]);
+                    }
+                }
+                _ => payload["asset_id"] = json!(market.tokens[0]),
+            }
+            let payload = serde_json::to_vec(&payload).unwrap();
             if source == CLOB_LONG_MARKET_SOURCE_ID {
                 payload_hash = blake3::hash(&payload).to_hex().to_string();
             }
@@ -715,16 +943,28 @@ impl Harness {
             unreachable!()
         };
         receipt.ordered_query[1].1 = json!([transaction.clone()]).to_string();
-        let token = 123 + u16::from(index) * 2;
-        receipt.body = String::from_utf8(receipt.body.clone())
-            .unwrap()
-            .replace(&format!("0x{}", "11".repeat(32)), &transaction)
-            .replace(
-                &format!("0x{}", "22".repeat(32)),
-                &prepared.prepared.order_hash,
+        let token_word = if prepared.prepared.exchange_domain_version == 3 {
+            prepared
+                .prepared
+                .condition_id
+                .0
+                .trim_start_matches("0x")
+                .to_owned()
+        } else {
+            format!(
+                "{:064x}",
+                prepared.prepared.token_id.0.parse::<u64>().unwrap()
             )
-            .replace(&format!("{:064x}", 123), &format!("{token:064x}"))
-            .into_bytes();
+        };
+        let mut raw: Value = serde_json::from_slice(&receipt.body).unwrap();
+        raw["result"]["transactionHash"] = json!(transaction);
+        let log = &mut raw["result"]["logs"][0];
+        log["transactionHash"] = json!(transaction);
+        log["address"] = json!(prepared.prepared.verifying_contract);
+        let mut data = log["data"].as_str().unwrap().to_owned();
+        data.replace_range(66..130, &token_word);
+        log["data"] = json!(data);
+        receipt.body = serde_json::to_vec(&raw).unwrap();
         self.state
             .config
             .journal
@@ -741,10 +981,11 @@ impl Harness {
 
 /// The account audit the production classifier derives from a Deposit Wallet's answer: the
 /// fixture's evidence carrying the wallet's unlimited allowances.
-fn unlimited_account_state(
+fn unlimited_account_state_for_route(
     cash: CollateralAmount,
     observed_at: OffsetDateTime,
     binding: &LiveAccountBindingAudit,
+    route: PolymarketBuyRoute,
 ) -> pe_execution_core::LiveAccountStateAudit {
     let mut evidence = account_state_fixture_for_binding(cash, observed_at, binding).evidence;
     for attempt in &mut evidence {
@@ -756,12 +997,13 @@ fn unlimited_account_state(
                 "allowances": {
                     pe_venue_polymarket::CanaryV2Client::standard_spender().unwrap(): UNLIMITED,
                     pe_venue_polymarket::CanaryV2Client::negrisk_spender().unwrap(): UNLIMITED,
+                    pe_venue_polymarket::EXCHANGE_V3.to_string(): UNLIMITED,
                 },
             }))
             .unwrap();
         }
     }
-    let spender = pe_venue_polymarket::CanaryV2Client::standard_spender().unwrap();
+    let spender = pe_venue_polymarket::buy_exchange(route).to_string();
     let request_descriptor_hashes = account_request_descriptor_hashes(&evidence, binding);
     let LiveAccountResponseClassification::State(state) = classify_live_account_responses(
         &evidence,
@@ -950,7 +1192,7 @@ async fn redemption_driver_one_family_before_the_next() {
                 }
                 h.pass().await;
             }
-            Submission::Confirm => unreachable!(),
+            Submission::Confirm | Submission::Rejected | Submission::FailedWithId => unreachable!(),
         }
         h.pass().await;
         assert_eq!(h.custody_count(&h.condition(0)), 1);
@@ -1276,4 +1518,603 @@ async fn redemption_driver_unattended_end_to_end() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&reopened.stderr)
     );
+}
+
+fn restart_redemption_harness(h: &mut Harness) {
+    let records = h.records();
+    let before = complete_snapshot(&h.state, &h.account.account_id);
+    h.state.live = Mutex::default();
+    let spare = LiveJournal::open(h.dir.path().join("restart-spare.journal")).unwrap();
+    drop(std::mem::replace(
+        &mut h.state.config.journal,
+        Arc::new(spare),
+    ));
+    h.state.config.journal = Arc::new(LiveJournal::open(&h.state.config.journal_path).unwrap());
+    let rebuilt = SourceReceiptIndex::replay(&h.dir.path().join("live-source.log")).unwrap();
+    let append_index = std::mem::replace(&mut h.state.config.source_receipts, rebuilt);
+    h.state.closures = AdmissionClosures::default();
+    assert_eq!(complete_snapshot(&h.state, &h.account.account_id), before);
+    let attempts = pe_execution_core::reconstruct_redemption_attempts(&records);
+    let live = sync_live(&h.state).unwrap();
+    let view = live.view(&h.account.account_id).unwrap().unwrap();
+    assert_eq!(
+        view.financial.main.redemption_attempts.clone().into_inner(),
+        attempts
+    );
+    assert_eq!(
+        view.recovery.inventory().open_orders,
+        recovery_inventory(h.state.config.journal.path(), None)
+            .unwrap()
+            .open_orders
+    );
+    assert_eq!(
+        view.recovery.inventory().approved_admissions,
+        recovery_inventory(h.state.config.journal.path(), None)
+            .unwrap()
+            .approved_admissions
+    );
+    drop(live);
+    h.assert_oracle();
+    // The retained prefix has been verified from disk. Restore the index the still-running
+    // source writer extends, so the resumed fan-out can cite newly appended receipts.
+    h.state.config.source_receipts = append_index;
+}
+
+#[tokio::test]
+async fn mixed_protocol_live_restart() {
+    for (route, mismatched) in [
+        (PolymarketBuyRoute::Ctf, false),
+        (PolymarketBuyRoute::ExchangeV3, false),
+        (PolymarketBuyRoute::ExchangeV3, true),
+    ] {
+        crash_after_order_post(route, mismatched).await;
+    }
+    for (path, identified) in [("/submit", false), ("/v1/account/transactions/tx-1", true)] {
+        let mut h = Harness::new(None, &[1]).await;
+        h.script.lock().unwrap().markets[0] = Market::protocol_v2(1);
+        h.fill(0).await;
+        h.close();
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        h.script.lock().unwrap().pause_reply = Some((path.to_owned(), arrived.clone()));
+        {
+            let pass = drive_redemptions(&mut h.state, h.now);
+            tokio::pin!(pass);
+            tokio::select! {
+                () = arrived.notified() => {}
+                () = &mut pass => panic!("redemption returned before {path}"),
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("loopback did not reach {path}"),
+            }
+        }
+        let condition = h.condition(0);
+        if identified {
+            assert!(matches!(
+                h.attempts()[&condition],
+                RedemptionAttemptState::InFlight { .. }
+            ));
+        } else {
+            assert!(matches!(
+                h.attempts()[&condition],
+                RedemptionAttemptState::SubmissionReserved { .. }
+            ));
+        }
+        h.script.lock().unwrap().pause_reply = None;
+        restart_redemption_harness(&mut h);
+        h.pass().await;
+        h.pass().await;
+        assert_eq!(h.submissions().as_slice(), std::slice::from_ref(&condition));
+        assert_eq!(
+            h.custody_count(&condition),
+            usize::from(identified),
+            "{path}: attempts {:?}, closure {:?}, requests {:?}",
+            h.attempts(),
+            h.state.closures.reason("acct"),
+            h.script.lock().unwrap().requests
+        );
+        assert_eq!(h.dispatches(), identified);
+        if identified {
+            check_protocol_v2_preparation(&h);
+        }
+    }
+    for (fault, immediate, restarted) in [
+        (
+            Submission::LostAfterExecution,
+            "Router submission response was lost",
+            "Router redemption has no durable Relayer transaction ID",
+        ),
+        (
+            Submission::Rejected,
+            "Relayer rejected Router submission with HTTP 400",
+            "Router redemption has no durable Relayer transaction ID",
+        ),
+        (
+            Submission::FailedWithId,
+            "Relayer Router transaction terminated as Failed",
+            "Relayer Router transaction terminated as Failed",
+        ),
+        (
+            Submission::KnownPending,
+            "Relayer returned an invalid Router transaction result",
+            "Relayer returned an invalid Router transaction result",
+        ),
+    ] {
+        let mut h = Harness::new(None, &[0, 1]).await;
+        h.script.lock().unwrap().markets[1] = Market::protocol_v2(1);
+
+        h.fill(0).await;
+        h.close();
+        h.script
+            .lock()
+            .unwrap()
+            .next
+            .push_back(Submission::LostAfterExecution);
+        h.pass().await;
+        let deadline = h.deadline();
+        restart_redemption_harness(&mut h);
+        h.at(deadline + 1);
+        h.pass().await;
+        h.pass().await;
+        assert_eq!(h.submissions(), [h.condition(0), h.condition(0)]);
+        assert_eq!(h.custody_count(&h.condition(0)), 1);
+
+        {
+            let mut script = h.script.lock().unwrap();
+            script.markets[1].closed = false;
+            script.markets[1].redeemable = false;
+        }
+        h.fill(1).await;
+        h.close();
+        h.script.lock().unwrap().next.push_back(fault);
+        h.pass().await;
+        assert_eq!(h.state.closures.reason("acct"), Some(immediate));
+        assert!(!h.dispatches());
+
+        restart_redemption_harness(&mut h);
+        h.at(deadline + 500);
+        h.pass().await;
+        assert_eq!(h.state.closures.reason("acct"), Some(restarted));
+        assert!(!h.dispatches());
+        assert_eq!(
+            h.submissions(),
+            [h.condition(0), h.condition(0), h.condition(1)]
+        );
+        assert_eq!(h.custody_count(&h.condition(1)), 0);
+        assert!(
+            h.summary()
+                .receivable_by_condition
+                .contains_key(&h.condition(1))
+        );
+        assert_eq!(h.script.lock().unwrap().router_requests.len(), 1);
+    }
+
+    let mut h = Harness::new(None, &[1]).await;
+    h.script.lock().unwrap().markets[0] = Market::protocol_v2(1);
+    h.fill(0).await;
+    h.close();
+    let old_time = h.now;
+    let mut snapshot = h.state.config.live_accounts.snapshot().as_ref().clone();
+    let mut earlier = h.account.clone();
+    earlier.account_id = AccountId::new("a").unwrap();
+    snapshot.accounts.push(earlier);
+    h.state.config.live_accounts.store(snapshot);
+    h.script.lock().unwrap().clock_after_earlier_account = Some(h.clock.clone());
+    drive_redemptions(&mut h.state, old_time).await;
+    assert_eq!(h.clock.load(Ordering::SeqCst), START + 241);
+    h.at(START + 241);
+    h.assert_oracle();
+    let reserved = h
+        .records()
+        .into_iter()
+        .find(|event| matches!(event.payload, LiveJournalPayload::RedemptionRequested(_)))
+        .unwrap();
+    assert_eq!(reserved.timestamp, h.now);
+    let LiveJournalPayload::RedemptionRequested(audit) = reserved.payload else {
+        unreachable!()
+    };
+    assert_eq!(
+        audit.request.deadline_unix,
+        router_redemption::router_deadline(h.now)
+    );
+    assert!(matches!(
+        h.attempts()[&h.condition(0)],
+        RedemptionAttemptState::ConfirmedAwaitingBalance { .. }
+    ));
+    restart_redemption_harness(&mut h);
+    h.pass().await;
+    h.pass().await;
+    assert_eq!(h.submissions(), [h.condition(0)]);
+    assert_eq!(h.custody_count(&h.condition(0)), 1);
+    assert!(h.dispatches());
+    check_protocol_v2_preparation(&h);
+
+    let mut legacy = Harness::new(None, &[1]).await;
+    legacy.fill(0).await;
+    legacy.close();
+    legacy
+        .script
+        .lock()
+        .unwrap()
+        .next
+        .push_back(Submission::FailedWithId);
+    legacy.pass().await;
+    assert!(matches!(
+        legacy.attempts()[&legacy.condition(0)],
+        RedemptionAttemptState::Failed { .. }
+    ));
+    restart_redemption_harness(&mut legacy);
+    legacy.at(START + REDEMPTION_RETRY_SECS + 1);
+    legacy.pass().await;
+    legacy.pass().await;
+    assert_eq!(
+        legacy.submissions(),
+        [legacy.condition(0), legacy.condition(0)]
+    );
+    assert_eq!(legacy.custody_count(&legacy.condition(0)), 1);
+}
+
+fn check_protocol_v2_preparation(h: &Harness) {
+    use crate::qualification::verify_live_preparation_posture;
+    use pe_event_log::Reader;
+
+    let live = h.state.config.journal.path();
+    let source = h.dir.path().join("live-source.log");
+    let status = h.dir.path().join("status-fixture.json");
+    std::fs::write(&status, json!({"live": {
+        "stale":false, "pending_dispatch_seeds":0, "ready_dispatch_seeds":0,
+        "accounts":[{"account_id":"acct", "requested_live_mode":"off", "effective_live_mode":"off", "armed":false}],
+    }}).to_string()).unwrap();
+    let tail = LiveJournal::verified_tail(live).unwrap();
+    assert_eq!(
+        verify_live_preparation_posture(live, &source, &status).unwrap(),
+        tail
+    );
+    let events = h.records();
+    let gamma = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            LiveJournalPayload::AdmissionEvaluated(audit) => {
+                Some(audit.economic.admission.receipts.gamma)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let offset = Reader::replay_with_offsets(&source)
+        .unwrap()
+        .find_map(|item| {
+            let (offset, sequence, envelope) = item.unwrap();
+            (sequence == gamma.sequence && envelope.this_hash == gamma.this_hash)
+                .then(|| usize::try_from(offset).unwrap())
+        })
+        .unwrap();
+    let no_gamma = h.dir.path().join("missing-gamma-source.log");
+    std::fs::write(&no_gamma, &std::fs::read(&source).unwrap()[..offset]).unwrap();
+    assert!(
+        verify_live_preparation_posture(live, &no_gamma, &status)
+            .unwrap_err()
+            .to_string()
+            .contains("retained Gamma receipt")
+    );
+
+    for (file, expected) in [
+        ("open-order.journal", "nonterminal live order"),
+        ("awaiting-custody.journal", "unresolved live custody"),
+        (
+            "tampered-proof.journal",
+            "Router redemption journal evidence or transition is invalid",
+        ),
+    ] {
+        let journal = LiveJournal::open(h.dir.path().join(file)).unwrap();
+        for event in &events {
+            let mut payload = event.payload.clone();
+            match &mut payload {
+                LiveJournalPayload::RedemptionReceiptTransition(audit)
+                    if file == "tampered-proof.journal" =>
+                {
+                    audit.evidence.pop();
+                    audit.evidence_hashes = http_attempt_hashes(&audit.evidence).unwrap();
+                }
+                LiveJournalPayload::RedemptionCustodyReconciled(_)
+                    if file == "awaiting-custody.journal" =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+            journal
+                .append(event.account_id.clone(), event.timestamp, payload)
+                .unwrap();
+            if file == "open-order.journal"
+                && matches!(event.payload, LiveJournalPayload::OrderPrepared(_))
+            {
+                break;
+            }
+        }
+        assert!(
+            verify_live_preparation_posture(journal.path(), &source, &status)
+                .unwrap_err()
+                .to_string()
+                .contains(expected),
+            "{file}"
+        );
+    }
+    assert!(matches!(
+        crate::paper_recovery::validate_successor_guards(
+            &h.state.config.paper_log.snapshot().unwrap(),
+            &h.state.config.paper_state,
+            usize::from(tail.last_sequence.is_some()),
+        ),
+        Err(crate::paper_recovery::SuccessorGuardError::LiveJournalRecords)
+    ));
+}
+
+async fn crash_after_order_post(route: PolymarketBuyRoute, mismatched: bool) {
+    use crate::decision_replay::{
+        AuthorityEvidence, DecisionEvidenceAccumulator, TerminalDispositionEvidence,
+        replay_decision_pending,
+    };
+    let mut h = Harness::new(None, &[0]).await;
+    if route == PolymarketBuyRoute::ExchangeV3 {
+        h.script.lock().unwrap().markets[0] = Market::protocol_v2(0);
+    }
+    let posted = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut script = h.script.lock().unwrap();
+        script.order_arrived = Some(posted.clone());
+        script.legacy_clob_ids = mismatched;
+    }
+    let mut snapshot = h.state.config.live_accounts.snapshot().as_ref().clone();
+    snapshot.fetched_at_unix = Some(h.now.unix_timestamp());
+    h.state.config.live_accounts.store(snapshot);
+    let host = h.state.config.clob_base_url.clone();
+    h.state.admission = LiveAdmissionBuilder::new(
+        h.state.config.http.clone(),
+        &host,
+        &host,
+        h.state.config.source_log.clone(),
+    )
+    .with_clock(h.state.clock.clone());
+    h.state.config.book_fetcher = Arc::new(
+        ReqwestClobBookFetcher::new(h.state.config.http.clone())
+            .with_base_url(host)
+            .with_source_log(h.state.config.source_log.clone())
+            .with_clock(h.state.clock.clone()),
+    );
+    h.state.config.mid_price_cache =
+        MidPriceCache::new("http://127.0.0.1:9".to_owned()).with_clock(h.state.clock.clone());
+    let mut runtime = h.state.config.runtime_config.snapshot().as_ref().clone();
+    runtime.per_trade_cap = pe_strategy_winner_follow::PerTradeCap::Unlimited;
+    runtime.min_fill_price = Decimal::ZERO;
+    runtime.max_fill_price = dec!(0.99);
+    h.state.config.runtime_config.store(runtime);
+    let market = h.script.lock().unwrap().markets[0].clone();
+    let mut template = finality_prepared();
+    template.economic.market.condition_id = PolymarketConditionId(market.condition.clone());
+    template
+        .economic
+        .market
+        .market_id
+        .clone_from(&market.condition);
+    template
+        .economic
+        .market
+        .token_id
+        .0
+        .clone_from(&market.tokens[0]);
+    bind_empty_live_risk_to_paper_prefix(&h.state, &mut template, h.now);
+    append_economic_sources(
+        &h.state,
+        &mut template,
+        &h.account.account_id,
+        h.now,
+        Some(crate::bucket_commit::PaperFreshnessPolicy {
+            activity_ws_enabled: false,
+            copy_latency_budget_secs: 120,
+        }),
+        Some("0xee"),
+    )
+    .await;
+    let db = h.state.config.paper_state.clone();
+    let pending = db.open_decision_pending().unwrap().remove(0);
+    let continuation: DecisionContinuationV3 =
+        serde_json::from_str(&pending.frozen_inputs_json).unwrap();
+    let terminal = DecisionEvidenceAccumulator::for_continuation(&continuation)
+        .render(
+            AuthorityEvidence::not_read("paper_no_fill"),
+            TerminalDispositionEvidence::no_fill("paper_book_unavailable"),
+        )
+        .unwrap();
+    let mut signal = projection_signal();
+    signal.source_trade_id = continuation.facts.source_trade_id;
+    signal.market_id = continuation.facts.market_id;
+    signal.leader_price = continuation.facts.price;
+    signal.observed_at =
+        OffsetDateTime::from_unix_timestamp(continuation.facts.source_epoch).unwrap();
+    signal.received_at = signal.observed_at;
+    let observation = template.economic.observation.unwrap();
+    db.close_decision_pending(
+        &signal.source_trade_id,
+        &terminal,
+        "no_fill",
+        h.now.unix_timestamp(),
+    )
+    .unwrap();
+    let paper = db
+        .decision_pending_for(&signal.source_trade_id)
+        .unwrap()
+        .unwrap();
+    replay_decision_pending(&paper).unwrap();
+
+    let dispatch = "mixed-live-order-crash";
+    db.stage_dispatch_seed(&DispatchSeedRecord {
+        dispatch_id: dispatch.to_owned(),
+        signal_json: json!({"schema_version":1,"signal":signal,"observation":observation})
+            .to_string(),
+        source_trade_id: signal.source_trade_id.0.clone(),
+        created_at_unix: h.now.unix_timestamp(),
+        targets: vec![DispatchTargetSeed {
+            account_id: h.account.account_id.as_str().to_owned(),
+            credential_bundle_version: 1,
+            credential_key_id: "key".to_owned(),
+        }],
+    })
+    .unwrap();
+    db.flip_dispatch_ready(dispatch, "no_fill").unwrap();
+    let seed = db.dispatch_seed(dispatch).unwrap().unwrap();
+    let target = db.dispatch_targets(dispatch).unwrap().remove(0);
+    if mismatched {
+        assert_eq!(
+            process_target(&mut h.state, &seed, &target, &signal, &observation, h.now)
+                .await
+                .unwrap(),
+            PassControl::Continue
+        );
+        assert!(
+            !h.script
+                .lock()
+                .unwrap()
+                .requests
+                .contains_key(&("POST".to_owned(), "/order".to_owned()))
+        );
+        assert!(
+            h.records()
+                .iter()
+                .all(|event| !matches!(event.payload, LiveJournalPayload::OrderPrepared(_)))
+        );
+        return;
+    }
+    {
+        let dispatch = process_target(&mut h.state, &seed, &target, &signal, &observation, h.now);
+        tokio::pin!(dispatch);
+        tokio::select! {
+            () = posted.notified() => {}
+            result = &mut dispatch => panic!("dispatch did not reach the loopback POST: {result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(15)) => panic!("loopback POST did not arrive"),
+        }
+    }
+    let records = h.records();
+    assert!(
+        records
+            .iter()
+            .all(|event| !matches!(event.payload, LiveJournalPayload::OrderPosted(_)))
+    );
+    let prepared = records
+        .iter()
+        .find_map(|event| match &event.payload {
+            LiveJournalPayload::OrderPrepared(audit) => Some(audit),
+            _ => None,
+        })
+        .unwrap();
+    let hash = prepared.prepared.order_hash.clone();
+    prepared.prepared.verify_buy_route(route).unwrap();
+    assert_eq!(prepared.prepared.salt, "42");
+    assert_ne!(
+        prepared.economic.admission.receipts.gamma,
+        template.economic.admission.receipts.gamma
+    );
+    restart_redemption_harness(&mut h);
+    fn fixed_order_time() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(START).unwrap()
+    }
+    run_recovery_pass(&mut h.state, fixed_order_time, true)
+        .await
+        .unwrap();
+    {
+        let script = h.script.lock().unwrap();
+        assert_eq!(
+            script.requests[&("POST".to_owned(), "/order".to_owned())],
+            1
+        );
+        assert!(
+            script
+                .requests
+                .contains_key(&("GET".to_owned(), format!("/data/order/{hash}")))
+        );
+    }
+    h.assert_oracle();
+    if route == PolymarketBuyRoute::ExchangeV3 {
+        for approved_only in [false, true] {
+            let tampered = h
+                .dir
+                .path()
+                .join(format!("domain-2-approved-{approved_only}.journal"));
+            let journal = LiveJournal::open(&tampered).unwrap();
+            for event in &records {
+                let mut payload = event.payload.clone();
+                match &mut payload {
+                    LiveJournalPayload::AdmissionEvaluated(audit) if approved_only => {
+                        audit.account_state.as_mut().unwrap().selected_spender =
+                            pe_venue_polymarket::CTF_EXCHANGE_V2.to_string();
+                    }
+                    LiveJournalPayload::OrderPrepared(_) if approved_only => break,
+                    LiveJournalPayload::OrderPrepared(audit) => {
+                        let audit = Arc::make_mut(audit);
+                        audit.prepared.exchange_domain_version = 2;
+                        audit.prepared.verifying_contract =
+                            pe_venue_polymarket::CTF_EXCHANGE_V2.to_string();
+                        audit
+                            .prepared
+                            .spender
+                            .clone_from(&audit.prepared.verifying_contract);
+                        audit.prepared.order_hash = audit
+                            .prepared
+                            .recompute_buy_hash(PolymarketBuyRoute::Ctf)
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+                journal
+                    .append(event.account_id.clone(), event.timestamp, payload)
+                    .unwrap();
+            }
+            h.state.config.journal = Arc::new(journal);
+            h.state.config.journal_path = tampered;
+            h.state.live = Mutex::default();
+            let requests = h.script.lock().unwrap().requests.clone();
+            assert!(
+                run_recovery_pass(&mut h.state, fixed_order_time, true)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(h.script.lock().unwrap().requests, requests);
+        }
+    }
+}
+
+pub(super) async fn successful_redemption_request_counts() {
+    for router in [false, true] {
+        let mut h = Harness::new(None, &[1]).await;
+        if router {
+            h.script.lock().unwrap().markets[0] = Market::protocol_v2(1);
+        }
+        h.fill(0).await;
+        h.close();
+        h.script.lock().unwrap().requests.clear();
+        h.pass().await;
+        h.pass().await;
+        let script = h.script.lock().unwrap();
+        let count = |method: &str, path: &str| {
+            script
+                .requests
+                .get(&(method.to_owned(), path.to_owned()))
+                .copied()
+                .unwrap_or_default()
+        };
+        assert_eq!(count("GET", "/v2/positions"), 2);
+        assert_eq!(count("GET", RELAYER_DEPOSIT_WALLET_NONCE_PATH), 1);
+        assert_eq!(count("POST", RELAYER_SUBMIT_PATH), 1);
+        assert_eq!(count("GET", "/v1/account/transactions/tx-1"), 1);
+        assert_eq!(count("POST", "/polygon"), if router { 3 } else { 0 });
+        if let Some(request) = script.router_requests.first() {
+            let call = &request["depositWalletParams"]["calls"][0];
+            assert_eq!(call["value"], "0");
+            assert_eq!(
+                call["data"],
+                format!(
+                    "0xd217a3cc{}{:064x}{:064x}",
+                    script.markets[0].condition.trim_start_matches("0x"),
+                    0,
+                    3_125_000
+                )
+            );
+        }
+    }
 }

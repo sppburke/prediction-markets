@@ -119,6 +119,7 @@ const FANOUT_INTERVAL_SECS: u64 = 2;
 const PRUNE_INTERVAL_SECS: i64 = 3_600;
 const DISPATCH_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const REDEMPTION_RETRY_SECS: i64 = 30;
+const REDEMPTION_MAXIMUM_POLLS: u32 = 5;
 /// Ordinary redemption inventory/status reconcile cadence (Decision 12).
 const REDEMPTION_RECONCILE_CADENCE_SECS: i64 = 300;
 const COMPLETE_POSITIONS_SOURCE_ID: &str = "polymarket.data.complete-positions";
@@ -126,6 +127,9 @@ const COMPLETE_POSITIONS_SCHEMA_VERSION: u32 = 2;
 // verified 2026-08-11 from the official four-minute Deposit Wallet batch example:
 // https://github.com/Polymarket/builder-relayer-client#execute-deposit-wallet-batch
 const DEPOSIT_WALLET_REDEMPTION_DEADLINE_SECS: u64 = 4 * 60;
+
+mod router_redemption;
+use router_redemption::{HeldCondition, RouterClosure, RouterFamily};
 
 /// Inputs owned by the one strictly sequential live task.
 pub struct LiveFanoutConfig {
@@ -5704,6 +5708,12 @@ pub(crate) enum ProjectionReducerError {
     InvalidPayout,
     #[error("ResolutionFinalized source evidence or admission mapping is invalid")]
     InvalidResolutionEvidence,
+    #[error("verified fills for a condition disagree on route, outcome IDs, or wallet")]
+    ConflictingHeldCondition,
+    #[error("Router redemption journal evidence or transition is invalid")]
+    InvalidRouterRedemption,
+    #[error("a Router redemption record is stamped before its predecessor")]
+    RouterPredecessorAfterStamp,
     #[error("finalized financial arithmetic overflowed")]
     Arithmetic,
     #[error("finalized fill is missing its journal-owned projection identity")]
@@ -5785,6 +5795,7 @@ struct ProjectionReducer {
     /// them conflict.
     prepared_tokens: Option<Arc<ActivityAssetMapping>>,
     redemption_attempts: pe_execution_core::RedemptionAttempts,
+    router_redemptions: imbl::OrdMap<String, RouterFamily>,
     /// Finalized fill keys by their prepared order's condition.
     fills_by_condition: imbl::OrdMap<String, BTreeSet<String>>,
     /// Conditions holding a finalized fill and no resolution yet.
@@ -5819,6 +5830,7 @@ impl ProjectionReducer {
             prior_prepared_tokens: Some(Arc::new(ActivityAssetMapping::from_rows(&[]))),
             prepared_tokens: Some(Arc::new(ActivityAssetMapping::from_rows(&[]))),
             redemption_attempts: pe_execution_core::RedemptionAttempts::default(),
+            router_redemptions: imbl::OrdMap::new(),
             fills_by_condition: imbl::OrdMap::new(),
             unresolved_fill_conditions: BTreeSet::new(),
         }
@@ -5832,6 +5844,7 @@ impl ProjectionReducer {
         source_envelopes: &[EventEnvelope],
         cutoff: Option<&Result<ProjectionDerivation, ProjectionReducerError>>,
     ) -> Result<(), ProjectionReducerError> {
+        self.apply_router_redemption(event)?;
         self.apply_record(event, source_envelopes, cutoff)?;
         if let LiveJournalPayload::OrderPrepared(prepared) = &event.payload {
             insert_prepared_tokens(&mut self.prior_prepared_tokens, prepared);
@@ -5882,6 +5895,7 @@ impl ProjectionReducer {
             prior_prepared_tokens,
             prepared_tokens,
             redemption_attempts,
+            router_redemptions: _,
             fills_by_condition,
             unresolved_fill_conditions,
         } = self;
@@ -6210,6 +6224,12 @@ impl ProjectionReducer {
                 )
                 .map_err(|_| ProjectionReducerError::InvalidPayout)?;
                 let condition = resolution.condition_id.0.clone();
+                HeldCondition::from_fills(
+                    &condition,
+                    prepared_orders,
+                    fills,
+                    fills_by_condition.get(&condition),
+                )?;
                 verify_resolution_evidence(
                     resolution,
                     source_envelopes,
@@ -6539,6 +6559,10 @@ impl ProjectionReducer {
             }
         }
         conditions.retain(|condition, _| !pending.contains(condition));
+        for condition in conditions.keys() {
+            self.held_condition(condition)
+                .map_err(|_| "condition held route or ID mapping conflicts")?;
+        }
         Ok(conditions)
     }
 
@@ -6575,6 +6599,7 @@ impl ProjectionReducer {
             prior_prepared_tokens,
             prepared_tokens,
             redemption_attempts,
+            router_redemptions: _,
             fills_by_condition,
             unresolved_fill_conditions,
         } = self;
@@ -8787,19 +8812,49 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
                 .view(&account.account_id)?
                 .map(|view| view.financial.main.redemption_attempts.as_map().clone())
                 .unwrap_or_default();
+            let derived = live.summary(&account.account_id)?;
+            let mut held = BTreeMap::new();
+            let mut router_families = imbl::OrdMap::new();
+            if let Some(view) = live.view(&account.account_id)? {
+                let reducer = &view.financial.main;
+                router_families = reducer.router_redemptions.clone();
+                for condition in derived.receivable_by_condition.keys() {
+                    let position = reducer
+                        .held_condition(condition)
+                        .map_err(|error| LiveStateError::Rejected(error.to_string()))?;
+                    if let Some(position) = position {
+                        held.insert(condition.clone(), position);
+                    }
+                }
+            }
             Ok((
                 attempts,
-                live.summary(&account.account_id)?,
+                derived,
                 live.prepared_tokens(&account.account_id)?,
+                held,
+                router_families,
             ))
         });
-        let Ok((attempts, derived, prepared_tokens)) = read else {
+        let Ok((attempts, derived, prepared_tokens, held, router_families)) = read else {
             state.closures.redemption.insert(
                 account.account_id.as_str().to_owned(),
                 "resolution replay unavailable".to_owned(),
             );
             continue;
         };
+        let router_family = router_families
+            .values()
+            .find(|family| family.closure.is_some());
+        if let Some(family) = router_family {
+            let reason = family.closure.clone();
+            set_router_closure(state, &account, reason.clone());
+            if !matches!(
+                reason,
+                Some(RouterClosure::AwaitingCustody | RouterClosure::AwaitingProof)
+            ) {
+                continue;
+            }
+        }
         let incomplete_attempt = attempts
             .values()
             .any(|attempt| !matches!(attempt.state, RedemptionAttemptState::Complete { .. }));
@@ -8915,6 +8970,13 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
             .min_by(|left, right| left.condition_id.cmp(&right.condition_id))
             .cloned();
         if unresolved.is_none() && next_position.is_none() {
+            if held
+                .values()
+                .any(|holding| holding.route == PolymarketBuyRoute::ExchangeV3)
+            {
+                set_router_closure(state, &account, Some(RouterClosure::InventoryMissing));
+                continue;
+            }
             state
                 .closures
                 .redemption
@@ -8948,12 +9010,12 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
         let policy = RelayerPollPolicy {
             request_timeout: Duration::from_secs(10),
             poll_interval: Duration::from_secs(2),
-            maximum_polls: 5,
+            maximum_polls: REDEMPTION_MAXIMUM_POLLS,
         };
         let adapter = match LiveRedemptionAdapter::new(
             relayer_credentials,
             &state.config.relayer_base_url,
-            policy,
+            policy.clone(),
         ) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -8974,6 +9036,54 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
                 "redemption custody wallet does not match decrypted credentials".to_owned(),
             );
             continue;
+        }
+
+        if let Some(family) = router_family {
+            if family.closure == Some(RouterClosure::AwaitingProof) {
+                let result =
+                    router_redemption::reconcile(state, &adapter, &policy, family.clone()).await;
+                set_router_closure(
+                    state,
+                    &account,
+                    Some(result.unwrap_or_else(|reason| reason)),
+                );
+            }
+            continue;
+        }
+
+        if unresolved.is_none()
+            && let Some(position) = next_position.as_ref()
+            && let Some(holding) = held.get(&position.condition_id)
+        {
+            if holding.route == PolymarketBuyRoute::ExchangeV3 {
+                set_router_closure(state, &account, Some(RouterClosure::Unidentified));
+                let result = router_redemption::start(
+                    state,
+                    &adapter,
+                    &policy,
+                    &account.account_id,
+                    &custody_wallet,
+                    &credentials.private_key,
+                    &owner_signer,
+                    &position.condition_id,
+                    holding.clone(),
+                )
+                .await;
+                set_router_closure(
+                    state,
+                    &account,
+                    Some(result.unwrap_or_else(|reason| reason)),
+                );
+                continue;
+            }
+            if holding.route != PolymarketBuyRoute::ctf(position.neg_risk) {
+                set_redemption_closure(
+                    state,
+                    &account,
+                    Some("redemption inventory route conflicts with verified holding".to_owned()),
+                );
+                continue;
+            }
         }
 
         let reconcile_first = unresolved
@@ -9237,12 +9347,23 @@ async fn append_ready_redemption_custody<'a>(
     {
         return Err("cash reconciliation mismatch");
     }
-    let reconciled_at = stamp_after_evidence(
+    let mut reconciled_at = stamp_after_evidence(
         state,
         now,
         inventory.evidence.pages.iter().map(|page| &page.receipt),
     )
     .map_err(|_| "custody evidence unavailable")?;
+    let audit = account_state.audit().map_err(|_| "account audit")?;
+    if pe_venue_polymarket::redemption::is_position_router(&attempt.identity.adapter)
+        && let RedemptionAttemptState::ConfirmedAwaitingBalance { confirmed_at, .. } =
+            &attempt.state
+    {
+        reconciled_at = router_redemption::stamp(
+            (state.clock)().max(reconciled_at),
+            *confirmed_at,
+            &audit.evidence,
+        );
+    }
     state
         .config
         .journal
@@ -9252,7 +9373,7 @@ async fn append_ready_redemption_custody<'a>(
             LiveJournalPayload::RedemptionCustodyReconciled(Arc::new(
                 pe_execution_core::RedemptionCustodyReconciledAudit {
                     identity: attempt.identity.clone(),
-                    account_state: account_state.audit().map_err(|_| "account audit")?,
+                    account_state: audit,
                     venue_positions: inventory.positions.clone(),
                     venue_position_receipts: inventory
                         .evidence
@@ -9314,6 +9435,17 @@ fn set_redemption_closure(
             .redemption
             .remove(account.account_id.as_str());
     }
+}
+
+fn set_router_closure(
+    state: &mut FanoutState,
+    account: &AccountContext,
+    closure: Option<RouterClosure>,
+) {
+    if let Some(reason) = &closure {
+        warn!(account_id = %account.account_id, reason = ?reason, "Router redemption closes live BUY admission");
+    }
+    set_redemption_closure(state, account, closure.map(|reason| reason.to_string()));
 }
 
 #[derive(Debug, Clone)]
