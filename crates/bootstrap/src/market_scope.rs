@@ -972,6 +972,9 @@ fn anomaly<T>(url: &str, message: &str) -> Result<T, BootstrapError> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::sweep_participant_fixture;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1009,6 +1012,28 @@ mod tests {
         serve: G,
     ) -> FnFetcher<G> {
         FnFetcher(serve, AtomicUsize::new(0))
+    }
+
+    pub(crate) async fn sweep_participant_fixture(
+        serve: impl Fn(&str, usize) -> Result<Vec<u8>, SourceError> + Sync,
+        floor: i64,
+        subset: &[ScopeSeries],
+        collect_fees: bool,
+    ) -> Result<(MarketScope, FeeSchedules), BootstrapError> {
+        let mut fees = FeeSchedules::new();
+        let mut scope = sweep_market_scope(
+            &fetcher(serve),
+            BASE,
+            floor,
+            &["15m".into()],
+            Some(subset),
+            Duration::ZERO,
+            collect_fees.then_some(&mut fees),
+        )
+        .await?;
+        scope.started_at_unix = 100;
+        scope.completed_at_unix = 110;
+        Ok((scope, fees))
     }
 
     fn condition(n: u8) -> String {

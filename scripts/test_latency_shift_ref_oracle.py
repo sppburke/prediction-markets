@@ -19,6 +19,7 @@ import latency_shift_rerank as ranker
 from test_ranker_duck_parity import fee_evidence, write_market_scope
 
 WALLET = '0x' + '1' * 40
+MAKER_WALLET = '0x' + '2' * 40
 DAY = 1_776_384_000 // 86400 * 86400
 FIELDS = ['wallet', 'market_id', 'outcome_id', 'entry_ts', 'ttr_secs', 'resolved_at', 'payoff']
 
@@ -142,7 +143,7 @@ class PrintOracle(unittest.TestCase):
         fees = {'btc': fee_evidence(.05, 'crypto_btc_5m_15m_fees'),
                 'eth': fee_evidence(), 'new-metal-series': fee_evidence(), 'band': None}
 
-        def run(con, *, compact, oracle, reverse=False):
+        def run(con, *, compact, reverse=False):
             self.write_positions(positions[::-1] if reverse else positions, fees=fees)
             con.executemany('INSERT INTO entries VALUES (?,?,?,?,?,?,?)',
                             entries[::-1] if reverse else entries)
@@ -157,13 +158,7 @@ class PrintOracle(unittest.TestCase):
                             """'[{"token_id":"yes"},{"token_id":"no"}]' AS tokens_json FROM entries""")
             a = args(self.root)
             ranker.load_positions(con, a)
-            if oracle == 8:
-                ranker.classify_positions(con, a)
-                con.execute("ALTER TABLE positions ADD COLUMN net DOUBLE")
-                con.execute("UPDATE positions SET net=payoff/(eff*(1+?*(1-eff)))-1 "
-                            "WHERE outcome='repriced'", [.07])
-            else:
-                self.assertEqual(ranker.reprice_positions(con, a), {'0.070': 1, '0.050': 1, '0.010': 2})
+            self.assertEqual(ranker.reprice_positions(con, a), {'0.070': 1, '0.050': 1, '0.010': 2})
             ranker.score_wallets(con, a, cutover + 86400)
             results = {(wallet, market): (reason, second, price, net)
                        for wallet, market, reason, second, price, net in con.execute(
@@ -172,28 +167,65 @@ class PrintOracle(unittest.TestCase):
             return results, {row['wallet']: (row['maker_share'], row['eligible'], row['survives'])
                              for row in ranker.ranked_rows(con)}
 
-        old, eligibility = run(self.con, compact=True, oracle=8)
-        for compact in (True, False):
-            for reverse in (False, True):
-                with self.subTest(compact=compact, reverse=reverse):
-                    self.con.close()
-                    self.con = self.print_connection()
-                    new, verdicts = run(self.con, compact=compact, oracle=9, reverse=reverse)
-                    self.assertEqual(verdicts, eligibility)
-                    self.assertEqual({key: value[:3] for key, value in new.items()},
-                                     {key: value[:3] for key, value in old.items()})
-                    self.assertEqual(new[WALLET, 'btc'], old[WALLET, 'btc'])
-                    self.assertEqual(new[WALLET, 'band'][:3], ('price_band', cutover + 2, .90))
-                    self.assertEqual(new['second', 'no-print'], ('no_print', None, None, None))
-                    for wallet, market, second, price, rate in (
-                        (WALLET, 'btc', cutover - 1, .35, .07),
-                        ('second', 'btc', cutover, .55, .05),
-                        (WALLET, 'eth', cutover + 2, .45, .01),
-                        (WALLET, 'new-metal-series', cutover + 2, .50, .01),
-                    ):
-                        eff = price + .005
-                        self.assertEqual(new[wallet, market],
-                                         ('repriced', second, price, 1 / (eff * (1 + rate * (1 - eff))) - 1))
+        baseline = run(self.con, compact=True)
+        outcomes, _ = baseline
+        self.assertEqual(outcomes[WALLET, 'band'], ('price_band', cutover + 2, .90, None))
+        self.assertEqual(outcomes['second', 'no-print'], ('no_print', None, None, None))
+        for wallet, market, second, price, rate in (
+            (WALLET, 'btc', cutover - 1, .35, .07),
+            ('second', 'btc', cutover, .55, .05),
+            (WALLET, 'eth', cutover + 2, .45, .01),
+            (WALLET, 'new-metal-series', cutover + 2, .50, .01),
+        ):
+            eff = price + .005
+            self.assertEqual(outcomes[wallet, market],
+                             ('repriced', second, price, 1 / (eff * (1 + rate * (1 - eff))) - 1))
+        for compact, reverse in ((True, True), (False, False), (False, True)):
+            with self.subTest(compact=compact, reverse=reverse):
+                self.con.close()
+                self.con = self.print_connection()
+                self.assertEqual(run(self.con, compact=compact, reverse=reverse), baseline)
+
+    def load_pre_cutover_positions(self):
+        positions, entries = [], []
+        for day in range(10):
+            marker = DAY + day * 86400
+            for index, price in enumerate((.35 + day / 1000, .5 + day / 1000)):
+                row = position(f'market-{day}-{index}', marker + 100, marker=marker)
+                maker_row = (MAKER_WALLET, *row[1:])
+                positions.extend((row, maker_row))
+                entries.extend((first_entry(row), first_entry(maker_row, fee=index == 1),
+                                first_entry(row, price, wallet='print', second=row[3] + 2)))
+        no_print, band = position('no-print'), position('price-band')
+        positions.extend((no_print, band))
+        entries.extend((first_entry(no_print), first_entry(band),
+                        first_entry(band, .9, wallet='print', second=band[3] + 2)))
+        self.assertLess(max(row[3] for row in entries), 1795219379)
+        self.write_positions(positions)
+        self.con.executemany('INSERT INTO entries VALUES (?,?,?,?,?,?,?)', entries)
+        a = args(self.root, min_trl=20)
+        ranker.load_positions(self.con, a)
+        return a
+
+    def pre_cutover_results(self, a):
+        ranker.score_wallets(self.con, a, DAY + 10 * 86400)
+        return {
+            'positions': [list(row) for row in self.con.execute(
+                'SELECT wallet, market_id, outcome_id, outcome, sample_t, sample_price, net '
+                'FROM positions ORDER BY wallet, market_id, outcome_id').fetchall()],
+            'wallets': [list(row) for row in self.con.execute(
+                'SELECT wallet, maker_share, eligible, survives FROM ranked ORDER BY wallet').fetchall()],
+        }
+
+    def test_oracle_v9_pre_cutover_matches_oracle8(self):
+        fixture = Path(__file__).with_name('fixtures') / 'oracle8_pre_cutover_parity.json'
+        expected = json.loads(fixture.read_text())
+        # Both wallets fill on ten UTC days. Only the wallet below the maker cap survives.
+        self.assertEqual(expected['wallets'], [[WALLET, '0.0', True, True],
+                                               [MAKER_WALLET, '0.5', False, False]])
+        a = self.load_pre_cutover_positions()
+        self.assertEqual(ranker.reprice_positions(self.con, a), {'0.070': 40})
+        self.assertEqual(self.pre_cutover_results(a), {key: expected[key] for key in ('positions', 'wallets')})
 
     def test_oracle_v9_refuses_only_required_fee_evidence(self):
         cutover = 1795219379

@@ -128,33 +128,70 @@ connection for the candidate query.
 ```bash
 tool=scripts/copy_cohort_report.py
 attempt=01
-python3 "$tool" sql "$readiness" > "$evidence/candidates.sql"
-psql -XAt -v ON_ERROR_STOP=1 -f "$evidence/candidates.sql" > "$evidence/candidates-$attempt.json"
-python3 "$tool" gamma "$evidence/candidates-$attempt.json" > "$evidence/gamma-$attempt.json"
 cohort="$evidence/cohort-$attempt.json"
-python3 "$tool" freeze "$invocation" "$evidence/candidates-$attempt.json" "$evidence/gamma-$attempt.json" > "$cohort"
 ```
 
-Save each attempt, including the open and closed Gamma response fields used for
-classification. For an open or pending selection, increment `attempt` and take a fresh
+Run that setup in every shell, new read or resume. Every new read takes the next unused
+`attempt` number. On resume, use the frozen cohort's `attempt` number and skip the candidate
+read below, which refuses to overwrite a saved file.
+
+```bash
+(
+  set -eC
+  python3 "$tool" sql "$readiness" > "$evidence/candidates-$attempt.sql"
+  psql -XAt -v ON_ERROR_STOP=1 -f "$evidence/candidates-$attempt.sql" > "$evidence/candidates-$attempt.json"
+  python3 "$tool" gamma "$evidence/candidates-$attempt.json" > "$evidence/gamma-$attempt.json"
+  python3 "$tool" freeze "$invocation" "$evidence/candidates-$attempt.json" "$evidence/gamma-$attempt.json" \
+    > "$cohort"
+)
+```
+
+Save each attempt. The Gamma evidence records each open and closed page's requested
+`condition_ids`, `limit` and `closed` when sent. Each returned row keeps only the
+`conditionId` and `version` fields as decoded from the response: a missing key stays
+missing and a malformed value stays as decoded. A failed page records `rows: null`. Classification uses this saved evidence
+and requires an exact version string of `v1` or `v2` for the requested condition.
+For an open or pending selection, increment `attempt` and take a fresh
 candidate read with the same SQL and new Gamma evidence. Once `selection` is `frozen`,
 keep that file and its inputs. Wait at least 90 seconds after the upper window bound and
 capture before evidence leaves retention. Only the streamed Python process runs on the
 server, with standard output redirected to the evidence directory on your machine.
 
 ```bash
-read -r lo hi < <(jq -r '.window | @tsv' "$cohort")
-mapfile -t ids < <(jq -r '[.fills[].source_trade_id] | unique[]' "$cohort")
-ssh "$vps" "$(printf '%q ' python3 - snapshot "$paper_db" "$lo" "$hi" "${ids[@]}")" < "$tool" > "$evidence/snapshot.json"
-python3 "$tool" report "$cohort" "$evidence/snapshot.json" > "$evidence/report.json"
-python3 "$tool" presence "$evidence/snapshot.json" > "$evidence/presence.json"
+(
+  set -e
+  exec 8> "$evidence/.capture.lock"
+  flock -n 8
+  snapshot="$evidence/snapshot.json"
+  present="$evidence/presence.json"
+  gates="$evidence/report.json"
+  if [[ ! -e "$snapshot" ]]; then
+    window=$(jq -r '.window | @tsv' "$cohort")
+    list=$(jq -r '[.fills[].source_trade_id] | unique[]' "$cohort")
+    read -r lo hi <<< "$window"
+    ids=()
+    [[ -z "$list" ]] || mapfile -t ids <<< "$list"
+    ssh "$vps" "$(printf '%q ' python3 - snapshot "$paper_db" "$lo" "$hi" "${ids[@]}")" < "$tool" > "$snapshot.pending"
+    mv "$snapshot.pending" "$snapshot"
+  fi
+  if [[ ! -e "$gates" ]]; then
+    python3 "$tool" report "$cohort" "$snapshot" > "$gates.pending"
+    mv "$gates.pending" "$gates"
+  fi
+  if [[ ! -e "$present" ]]; then
+    python3 "$tool" presence "$snapshot" > "$present.pending"
+    mv "$present.pending" "$present"
+  fi
+)
 ```
 
 Save the snapshot, gate report and presence report. Post the presence result on the issue and
 investigate its unmatched keys before closing. Follow the guarded return procedure in the
 [deploy runbook](35-PE-SERVICE-DEPLOY-RUNBOOK.md) when the gate report sets `return_to_30s`.
 
-On resume, keep the frozen cohort, snapshot and presence report. Use a fresh
+The block holds a lock on the evidence directory, so a second run started while one is still
+writing stops at once. On resume, rerun the capture block to reuse the completed snapshot and
+fill in a missing presence report from it. Use the frozen cohort and a fresh
 zero-padded `retry` number for each check. Reevaluate the gates with saved clock
 supplements in capture order.
 

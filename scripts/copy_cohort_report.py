@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
+from http.client import HTTPException
 import json
 from pathlib import Path
 import re
@@ -73,34 +74,35 @@ def candidate_rows(read):
 
 def public_json(endpoint, params):
     time.sleep(0.5 if endpoint == GAMMA else 0.05)
-    request = Request(endpoint + "?" + urlencode(params), headers={
+    request = Request(endpoint + "?" + urlencode(params, doseq=True), headers={
         "User-Agent": "prediction-edge/1.0", "Accept": "application/json",
     })
-    with urlopen(request, timeout=30) as response:
-        return json.load(response)
+    try:
+        with urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except HTTPException as error:
+        raise OSError("public HTTP read failed") from error
 
 
 def gamma_pages(conditions, closed, fetch):
     for start in range(0, len(conditions), GAMMA_BATCH_SIZE):
-        batch = conditions[start:start + GAMMA_BATCH_SIZE]
-        params = [("condition_ids", condition) for condition in batch]
+        params = {"condition_ids": conditions[start:start + GAMMA_BATCH_SIZE],
+                  "limit": GAMMA_BATCH_LIMIT}
         if closed:
-            params.append(("closed", "true"))
-        params.append(("limit", GAMMA_BATCH_LIMIT))
+            params["closed"] = "true"
         try:
             response = fetch(GAMMA, params)
             if not isinstance(response, list) or any(not isinstance(row, dict) for row in response):
                 raise ValueError("invalid Gamma page")
         except (OSError, ValueError):
-            yield {"condition_ids": batch, "rows": None}
+            yield dict(params, rows=None)
             continue
         # Retain the classification evidence without unrelated market fields.
         rows = [
-            {key: row[key] if isinstance(row.get(key), str) else None
-             for key in ("conditionId", "version")}
+            {key: row[key] for key in ("conditionId", "version") if key in row}
             for row in response
         ]
-        yield {"condition_ids": batch, "rows": rows}
+        yield dict(params, rows=rows)
 
 
 def lookup_gamma(read, fetch):
@@ -108,7 +110,9 @@ def lookup_gamma(read, fetch):
     opened = list(gamma_pages(conditions, False, fetch))
     misses = sorted(
         condition for page in opened if page["rows"] is not None
-        for condition in set(page["condition_ids"]) - {row["conditionId"] for row in page["rows"]}
+        for condition in set(page["condition_ids"]) - {
+            row["conditionId"] for row in page["rows"] if isinstance(row.get("conditionId"), str)
+        }
     )
     return {
         "candidate_read_at_unix_us": read["read_at_unix_us"],
@@ -132,8 +136,10 @@ def select_cohort(read, gamma, invocation):
     versions = defaultdict(set)
     for page in gamma["open"] + gamma["closed"]:
         for row in page["rows"] or []:
-            if row["conditionId"] in page["condition_ids"]:
-                versions[row["conditionId"]].add(row["version"])
+            condition = row.get("conditionId")
+            if isinstance(condition, str) and condition in page["condition_ids"]:
+                version = row.get("version")
+                versions[condition].add(version if isinstance(version, str) else None)
 
     fills = []
     unresolved = set()

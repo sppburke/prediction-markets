@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline acceptance for the V2 paper-copy rollout report."""
 
+from http.client import HTTPResponse
+from io import BytesIO
 import json
 from pathlib import Path
 import sqlite3
@@ -8,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 sys.dont_write_bytecode = True
 import copy_cohort_report as report
@@ -51,7 +55,7 @@ def classify(read):
     def fetch(endpoint, params):
         assert endpoint == report.GAMMA
         calls.append(params)
-        return closed if ("closed", "true") in params else opened
+        return closed if params.get("closed") == "true" else opened
 
     gamma = json.loads(json.dumps(report.lookup_gamma(read, fetch)))
     return report.select_cohort(read, gamma, INVOCATION), calls
@@ -89,6 +93,20 @@ def public_row(transaction, second):
             "timestamp": second, "price": "excluded"}
 
 
+def http_response(document, *, truncated=False):
+    body = json.dumps(document).encode()
+    wire = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+    stream = BytesIO(wire + (body[:-1] if truncated else body))
+
+    class Socket:
+        def makefile(self, mode):
+            return stream
+
+    response = HTTPResponse(Socket())
+    response.begin()
+    return response
+
+
 class CopyCohortReportTest(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
@@ -124,8 +142,8 @@ class CopyCohortReportTest(unittest.TestCase):
             self.assertEqual(cohort["window"], [READY, last_insert // 1_000_000 + 1])
             self.assertEqual(cohort["clock_retry_deadline"], RETRY)
             self.assertEqual(calls, [
-                [("condition_ids", "closed"), ("condition_ids", "open"), ("limit", 500)],
-                [("condition_ids", "closed"), ("closed", "true"), ("limit", 500)],
+                {"condition_ids": ["closed", "open"], "limit": 500},
+                {"condition_ids": ["closed"], "closed": "true", "limit": 500},
             ])
             unknown = dict(rows[0], condition_id="unknown")
             pending, _ = classify(candidates([unknown] + rows[1:], late_read_at))
@@ -201,6 +219,25 @@ class CopyCohortReportTest(unittest.TestCase):
             put_group(self.db, "ratio-equal", lo, wallet=OTHER)
             self.db.commit()
             self.assertFalse(evaluate(snapshot())["late_drops"]["return_to_30s"])
+
+        with self.subTest("three qualifying drops exceed the ratio but miss the minimum"):
+            pending_groups = [group for group in captured["groups"]
+                              if group["disposition"] == "decision_pending"]
+            smaller = dict(captured, groups=pending_groups[:50], drops=[
+                drop for drop in captured["drops"] if drop["source_trade_id"] != "trigger-3"
+            ])
+            late_drops = evaluate(smaller)["late_drops"]
+            self.assertEqual(late_drops["candidate_count"], 50)
+            self.assertEqual(len(late_drops["qualifying_drop_ids"]), 3)
+            self.assertFalse(late_drops["return_to_30s"])
+
+        with self.subTest("inclusive terminal p90 passes at exactly twelve seconds"):
+            for row, delay in zip(rows, [8] * 26 + [11] + [21] * 3, strict=True):
+                put_decision(self.db, row, (row["entry_unix"] + delay) * 1000)
+            self.db.commit()
+            latency = evaluate(snapshot())["latency"]
+            self.assertEqual(latency["status"], "pass")
+            self.assertEqual(latency["p90_seconds"], 12.0)
 
         for row in rows[:-1]:
             put_decision(self.db, row, row["entry_unix"] * 1000 + 7000)
@@ -297,6 +334,81 @@ class CopyCohortReportTest(unittest.TestCase):
             self.assertEqual(fixed["sort_direction"], "DESC")
             self.assertEqual(fixed["type"], "TRADE,SPLIT,MERGE,REDEEM,CONVERSION")
             self.assertNotIn("price", json.dumps(evidence))
+
+    def test_gamma_evidence_keeps_request_and_exact_classification_fields(self):
+        rows = [
+            {"conditionId": "missing"},
+            {"conditionId": "object", "version": {"value": "v2"}},
+            {"conditionId": "array", "version": ["v2"]},
+            {"conditionId": "null", "version": None},
+            {"conditionId": "wrong-case", "version": "V2"},
+            {"conditionId": ["closed"], "version": "v2"},
+            {"version": "v1"},
+            {"conditionId": "exact", "version": "v2"},
+            {"conditionId": "exact", "version": False},
+        ]
+        closed = [{"conditionId": "closed", "version": "v1"}]
+        conditions = sorted(["missing", "object", "array", "null", "wrong-case", "closed", "exact"])
+        read = candidates([dict(row, condition_id=condition) for row, condition in
+                           zip(fills()[:len(conditions)], conditions, strict=True)],
+                          (DEADLINE + 90) * 1_000_000)
+        responses = iter([rows, closed])
+
+        def fetch(endpoint, params):
+            return [dict(row, outcomePrices="excluded", outcomes="excluded")
+                    for row in next(responses)]
+
+        gamma = json.loads(json.dumps(report.lookup_gamma(read, fetch)))
+        self.assertEqual(gamma["open"], [{"condition_ids": conditions, "limit": 500, "rows": rows}])
+        self.assertEqual(gamma["closed"], [{"condition_ids": ["closed"], "closed": "true",
+                                           "limit": 500, "rows": closed}])
+        result = report.select_cohort(read, gamma, INVOCATION)
+        self.assertEqual(result["selection"], "pending_version")
+        self.assertEqual(result["unresolved_conditions"], [c for c in conditions if c != "closed"])
+
+    @patch.object(report.time, "sleep")
+    @patch.object(report, "urlopen")
+    def test_truncated_http_bodies_preserve_gamma_and_presence_reports(self, urlopen, _sleep):
+        rows = fills()
+        read = candidates(rows, (DEADLINE + 90) * 1_000_000)
+        opened = [{"conditionId": "open", "version": "v2"}]
+        closed = [{"conditionId": "closed", "version": "v2"}]
+        for truncated_open in (True, False):
+            with self.subTest(truncated_open=truncated_open):
+                urlopen.reset_mock()
+                responses = [http_response(opened, truncated=truncated_open)]
+                if not truncated_open:
+                    responses.append(http_response(closed, truncated=True))
+                urlopen.side_effect = responses
+                gamma = report.lookup_gamma(read, report.public_json)
+                failed = gamma["open" if truncated_open else "closed"][0]
+                self.assertIsNone(failed["rows"])
+                self.assertEqual(urlopen.call_count, 1 if truncated_open else 2)
+                first_request = urlopen.call_args_list[0].args[0]
+                self.assertEqual(parse_qs(urlsplit(first_request.full_url).query),
+                                 {"condition_ids": ["closed", "open"], "limit": ["500"]})
+                result = report.select_cohort(read, gamma, INVOCATION)
+                self.assertEqual(result["selection"], "pending_version")
+                self.assertEqual(result["unresolved_conditions"], failed["condition_ids"])
+
+        lo, mid, hi = READY, READY + 10, READY + 20
+        snapshot = {"window": [lo, hi], "read_at_unix_ms": hi * 1000, "groups": [], "anchors": [
+            {"wallet_hex": WALLET, "anchor_seq": seq, "anchored_at_unix": second}
+            for seq, second in enumerate((lo, mid, hi))
+        ]}
+        urlopen.reset_mock()
+        urlopen.side_effect = [http_response(page([public_row("complete", lo)])),
+                               http_response(page([public_row("first", mid)], "continue")),
+                               http_response(page([public_row("truncated", mid)]), truncated=True)]
+        evidence = report.presence_report(snapshot, report.public_json)
+        complete, interrupted = evidence["walks"]
+        self.assertEqual(evidence["covered_wallets"][WALLET], {"public_rows": 1, "recorded_rows": 0})
+        self.assertEqual(complete["unmatched_public_transactions"], ["complete"])
+        self.assertEqual(interrupted["incomplete"], "request_failed")
+        self.assertEqual([row["transaction_hash"] for p in interrupted["pages"] for row in p["rows"]],
+                         ["first"])
+        request = urlopen.call_args.args[0]
+        self.assertEqual(parse_qs(urlsplit(request.full_url).query)["cursor"], ["continue"])
 
     def test_streamed_snapshot_pins_one_indexed_read_view(self):
         lo, hi = READY, READY + 1
