@@ -13,9 +13,9 @@ use pe_copy_signal_engine::LeaderSignal;
 #[cfg(test)]
 use pe_core_types::ReconstructionQuality;
 use pe_core_types::{
-    AccountId, CollateralAmount, MarketId, MarketOutcomeId, OutcomeId, PolymarketConditionId,
-    Price, Probability, RawHttpAttempt, ReceivedAt, ShareAmount, Side, SourceId, SourceTimestamp,
-    SourceTradeId, TraderId, VenueId, VenueMarketId, WalletAddress,
+    AccountId, CollateralAmount, MarketId, MarketOutcomeId, OutcomeId, PolymarketBuyRoute,
+    PolymarketConditionId, Price, Probability, RawHttpAttempt, ReceivedAt, ShareAmount, Side,
+    SourceId, SourceTimestamp, SourceTradeId, TraderId, VenueId, VenueMarketId, WalletAddress,
 };
 use pe_event_log::{AppendReceipt, ContentType, EnvelopeIn, EventEnvelope};
 use pe_execution_core::live_executor::{
@@ -50,18 +50,21 @@ use pe_source_polymarket_public::{
     ActivityAssetMapping, BinaryPayoutVector, ClobPayoutResolution, ClobPricesHistoryClient,
     FixtureFetcher, GAMMA_MARKETS_PARSER_VERSION, GAMMA_MARKETS_SCHEMA_VERSION,
     GAMMA_MARKETS_SOURCE_ID, LIVE_MARKET_PARSER_VERSION, LIVE_MARKET_SCHEMA_VERSION,
-    PositionClassification, ReconciliationFetcher, fetch_complete_positions,
-    fetch_complete_positions_v2, parse_activity_trade_observation, parse_clob_market,
-    validate_live_market, validate_paper_market,
+    PositionClassification, ReconciliationFetcher, corroborate_clob_version,
+    fetch_complete_positions, fetch_complete_positions_v2, live_gamma_route,
+    parse_activity_trade_observation, parse_clob_market, validate_live_market,
+    validate_live_protocol_market, validate_paper_market,
 };
 use pe_strategy_winner_follow::{
     ExecutionMode, SizingMode, WinnerFollowError, WinnerFollowStrategy,
 };
+#[cfg(test)]
+use pe_venue_polymarket::plan_sized_buy;
 use pe_venue_polymarket::{
     BuySizing, CustodyKind, LadderError, MatchedReceipt, ReceiptError, RedemptionTransport,
     RelayerApiKeyCredentials, RelayerPollPolicy, build_redemption_call, canonical_block_matches,
     parse_chain_id_response, parse_compact_market, parse_finalized_block_response,
-    parse_receipt_response, plan_sized_buy, sign_deposit_wallet_redemption,
+    parse_receipt_response, plan_sized_buy_for_route, sign_deposit_wallet_redemption,
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
@@ -73,8 +76,7 @@ use crate::activity_ingest::SourceLogHandle;
 use crate::bucket_commit::PageOccurrence;
 use crate::bucket_commit::{CompleteActivityPage, DecisionContinuationV3};
 use crate::clob_book::{
-    CLOB_BOOK_PARSER_VERSION, CLOB_BOOK_SCHEMA_VERSION, CLOB_BOOK_SOURCE_ID, ClobBookFetcher,
-    ReqwestClobBookFetcher,
+    CLOB_BOOK_PARSER_VERSION, CLOB_BOOK_SCHEMA_VERSION, CLOB_BOOK_SOURCE_ID, ReqwestClobBookFetcher,
 };
 use crate::live_accounts::{AccountContext, LiveAccounts};
 use crate::live_credentials::{
@@ -117,6 +119,15 @@ const FANOUT_INTERVAL_SECS: u64 = 2;
 const PRUNE_INTERVAL_SECS: i64 = 3_600;
 const DISPATCH_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const REDEMPTION_RETRY_SECS: i64 = 30;
+const REDEMPTION_MAXIMUM_POLLS: u32 = 5;
+
+fn redemption_poll_policy() -> RelayerPollPolicy {
+    RelayerPollPolicy {
+        request_timeout: Duration::from_secs(10),
+        poll_interval: Duration::from_secs(2),
+        maximum_polls: REDEMPTION_MAXIMUM_POLLS,
+    }
+}
 /// Ordinary redemption inventory/status reconcile cadence (Decision 12).
 const REDEMPTION_RECONCILE_CADENCE_SECS: i64 = 300;
 const COMPLETE_POSITIONS_SOURCE_ID: &str = "polymarket.data.complete-positions";
@@ -124,6 +135,9 @@ const COMPLETE_POSITIONS_SCHEMA_VERSION: u32 = 2;
 // verified 2026-08-11 from the official four-minute Deposit Wallet batch example:
 // https://github.com/Polymarket/builder-relayer-client#execute-deposit-wallet-batch
 const DEPOSIT_WALLET_REDEMPTION_DEADLINE_SECS: u64 = 4 * 60;
+
+mod router_redemption;
+use router_redemption::{HeldCondition, RouterClosure, RouterFamily};
 
 /// Inputs owned by the one strictly sequential live task.
 pub struct LiveFanoutConfig {
@@ -590,8 +604,42 @@ fn source_envelopes_for_live_events(
         .collect()
 }
 
+fn route_from_gamma(
+    economic: &EconomicPrepared,
+    gamma: &EventEnvelope,
+) -> Result<PolymarketBuyRoute, ProjectionReducerError> {
+    if gamma.source_id.0 != GAMMA_MARKETS_SOURCE_ID
+        || gamma.schema_version != GAMMA_MARKETS_SCHEMA_VERSION
+        || gamma.parser_version != GAMMA_MARKETS_PARSER_VERSION
+        || gamma.content_type != ContentType::Json
+    {
+        return Err(ProjectionReducerError::InvalidBuyRoute);
+    }
+    let (route, ids) = live_gamma_route(&gamma.payload, &economic.market.condition_id)
+        .map_err(|_| ProjectionReducerError::InvalidBuyRoute)?;
+    if ids != economic.admission.market.ordered_outcome_token_ids
+        || ids.get(usize::from(economic.market.outcome_index)) != Some(&economic.market.token_id)
+        || economic.admission.market.neg_risk != (route == PolymarketBuyRoute::NegRiskCtf)
+    {
+        return Err(ProjectionReducerError::InvalidBuyRoute);
+    }
+    Ok(route)
+}
+
+fn current_live_route(
+    state: &FanoutState,
+    economic: &EconomicPrepared,
+) -> Result<PolymarketBuyRoute, FanoutError> {
+    let gamma = state
+        .config
+        .source_receipts
+        .source_envelope(economic.admission.receipts.gamma)
+        .map_err(|_| ProjectionReducerError::InvalidBuyRoute)?;
+    Ok(route_from_gamma(economic, &gamma)?)
+}
+
 /// Select only source receipts consumed by the projection reducer after the first Baseline.
-/// Audit-only history and admission receipts do not require source payloads on this path.
+/// Admission route reconstruction uses the retained Gamma receipt.
 /// Missing or inconsistent evidence remains the reducer's decision.
 pub(crate) fn projection_source_receipts(
     account_id: &AccountId,
@@ -603,6 +651,10 @@ pub(crate) fn projection_source_receipts(
     let mut receipts = HashSet::new();
     for event in &events[baseline_index..] {
         match &event.payload {
+            LiveJournalPayload::AdmissionEvaluated(admission) => {
+                let receipt = admission.economic.admission.receipts.gamma;
+                receipts.insert((receipt.sequence, receipt.this_hash));
+            }
             LiveJournalPayload::AccountPortfolioMarked(mark) => {
                 receipts.extend(
                     mark.venue_position_evidence
@@ -943,6 +995,8 @@ enum FanoutError {
     Executor(#[from] pe_execution_core::LiveExecutorError),
     #[error("live state: {0}")]
     LiveState(#[from] LiveStateError),
+    #[error("live projection: {0}")]
+    Projection(#[from] ProjectionReducerError),
 }
 
 /// One authenticated matched order awaiting Polygon finality.
@@ -1367,13 +1421,14 @@ async fn run_dispatch_pass(state: &mut FanoutState) -> Result<(), FanoutError> {
             if target.state == "terminal" {
                 continue;
             }
+            let now = (state.clock)();
             let control = process_target(
                 state,
                 &seed,
                 &target,
                 &frozen.signal,
                 &frozen.observation,
-                OffsetDateTime::now_utc(),
+                now,
             )
             .await?;
             match control {
@@ -1384,10 +1439,10 @@ async fn run_dispatch_pass(state: &mut FanoutState) -> Result<(), FanoutError> {
                 PassControl::FreezePass => return Ok(()),
             }
         }
-        state.config.paper_state.finalize_dispatch_if_terminal(
-            &seed.dispatch_id,
-            OffsetDateTime::now_utc().unix_timestamp(),
-        )?;
+        state
+            .config
+            .paper_state
+            .finalize_dispatch_if_terminal(&seed.dispatch_id, (state.clock)().unix_timestamp())?;
     }
     Ok(())
 }
@@ -1566,7 +1621,7 @@ async fn fresh_recovery_venue_gate<V, C>(
     state: &mut FanoutState,
     account_id: &AccountId,
     frozen_binding: &CredentialBindingIdentity,
-    neg_risk: bool,
+    route: PolymarketBuyRoute,
     venue_context: &RecoveryVenueContext<'_, V>,
     clock: C,
 ) -> Result<RecoveryVenueGate, FanoutError>
@@ -1576,7 +1631,7 @@ where
 {
     let account_state = match venue_context
         .venue
-        .read_balance_and_allowance(neg_risk)
+        .read_balance_and_allowance_for_route(route)
         .await
     {
         Ok(account_state) => account_state,
@@ -1817,7 +1872,7 @@ where
             match PolymarketLiveVenue::from_credentials(&credentials, &state.config.clob_base_url)
                 .await
             {
-                Ok(venue) => venue,
+                Ok(venue) => venue.with_order_clock(state.clock.clone()),
                 Err(_) => {
                     freeze = true;
                     continue;
@@ -1857,11 +1912,12 @@ where
             account_binding: venue.account_binding(),
             custody_wallet: &custody_wallet,
         };
+        let route = current_live_route(state, &pending.admission.economic)?;
         let execution = match fresh_recovery_venue_gate(
             state,
             &pending.account_id,
             &pending.admission.frozen_binding,
-            pending.admission.economic.admission.market.neg_risk,
+            route,
             &venue_context,
             clock,
         )
@@ -2143,6 +2199,7 @@ where
     V: LiveOrderVenue,
     C: Fn() -> OffsetDateTime + Copy + Send + Sync,
 {
+    let route = current_live_route(state, &pending.admission.economic)?;
     let journal = state.config.journal.clone();
     let executor = LiveExecutor::new(venue_context.venue, journal.as_ref());
     let preparation_check_at = clock();
@@ -2167,6 +2224,7 @@ where
             execution.mode,
             execution.binding,
             execution.account_state,
+            Some(route),
             clock,
         )
         .await?
@@ -2198,7 +2256,7 @@ where
                 state,
                 prepared.account_id(),
                 &prepared.audit().frozen_binding,
-                prepared.audit().economic.admission.market.neg_risk,
+                route,
                 venue_context,
                 clock,
             )
@@ -2522,7 +2580,7 @@ async fn process_target(
     )
     .await
     {
-        Ok(venue) => venue,
+        Ok(venue) => venue.with_order_clock(state.clock.clone()),
         Err(error) => {
             warn!(account_id = %target.account_id, error = %error, "live V2 client construction failed; seed paused");
             return Ok(PassControl::StopSeed);
@@ -2533,7 +2591,7 @@ async fn process_target(
     let admission_started_at = clock();
     let mut admission = match state
         .admission
-        .build(&condition_id, admission_started_at)
+        .build_for_live(&condition_id, admission_started_at)
         .await
     {
         Ok(admission) => admission,
@@ -2546,6 +2604,10 @@ async fn process_target(
             return Ok(PassControl::Continue);
         }
     };
+    let route = admission
+        .market
+        .buy_route
+        .ok_or(ProjectionReducerError::InvalidBuyRoute)?;
     let token_id = match admission
         .market
         .ordered_outcome_token_ids
@@ -2559,10 +2621,7 @@ async fn process_target(
         }
     };
 
-    let account_state = match venue
-        .read_balance_and_allowance(admission.market.neg_risk)
-        .await
-    {
+    let account_state = match venue.read_balance_and_allowance_for_route(route).await {
         Ok(account_state) => account_state,
         Err(_) => return Ok(PassControl::StopSeed),
     };
@@ -2587,10 +2646,14 @@ async fn process_target(
     let book = match state
         .config
         .book_fetcher
-        .fetch_book(&condition_id.0, &token_id.0)
+        .fetch_book_for_route(&condition_id.0, &token_id.0, Some(route))
         .await
     {
         Ok(book) => book,
+        Err(crate::clob_book::ClobBookError::ProtocolVersion) => {
+            terminalize(state, target, "market_evidence_invalid", clock())?;
+            return Ok(PassControl::Continue);
+        }
         Err(error) => {
             warn!(account_id = %target.account_id, error = %error, "fresh per-account ladder unavailable; seed paused");
             return Ok(PassControl::StopSeed);
@@ -2730,7 +2793,7 @@ async fn process_target(
             slippage_rate: strategy_config.slippage_rate,
         },
     };
-    let sized = match plan_sized_buy(
+    let sized = match plan_sized_buy_for_route(
         &ladder,
         admission.fee_schedule,
         requested_sizing,
@@ -2741,6 +2804,7 @@ async fn process_target(
         maximum_price,
         Price::ONE,
         ceiling,
+        Some(route),
     ) {
         Ok(plan) => plan,
         Err(error) => {
@@ -2753,10 +2817,7 @@ async fn process_target(
         .worst_case_debit
         .checked_add(sized.reserve)
         .map_err(|error| FanoutError::Signal(error.to_string()))?;
-    let account_state = match venue
-        .read_balance_and_allowance(admission.market.neg_risk)
-        .await
-    {
+    let account_state = match venue.read_balance_and_allowance_for_route(route).await {
         Ok(account_state) => account_state,
         Err(_) => return Ok(PassControl::StopSeed),
     };
@@ -4126,6 +4187,7 @@ fn validate_economic_observation<L>(
     evidence_cutoff_unix_ms: i64,
     live_binding: Option<LiveObservationBinding<'_>>,
     paper_continuation: Option<&DecisionContinuationV3>,
+    buy_route: Option<PolymarketBuyRoute>,
     lookup: &mut L,
 ) -> Result<(), EconomicReplayError>
 where
@@ -4176,10 +4238,15 @@ where
                 ));
             }
             let parts = frame.group_id.components();
+            let uses_position_id = buy_route == Some(PolymarketBuyRoute::ExchangeV3);
             if continuation.facts.market_id.to_string() != economic.market.market_id
                 || continuation.facts.outcome_id.0 != u16::from(economic.market.outcome_index)
                 || continuation.facts.side != economic.market.side
-                || parts.asset.as_ref() != Some(&economic.market.token_id)
+                || if uses_position_id {
+                    parts.condition_id.as_ref() != Some(&economic.market.condition_id)
+                } else {
+                    parts.asset.as_ref() != Some(&economic.market.token_id)
+                }
             {
                 return Err(economic_replay_error(
                     "economic observation trade identity differs from the frame admission",
@@ -4353,16 +4420,52 @@ where
             "live economic wire version is invalid",
         ));
     }
-    if let Some(observation) = &economic.observation {
+    if live_binding.is_none()
+        && let Some(observation) = &economic.observation
+    {
         validate_economic_observation(
             economic,
             observation,
             evidence_cutoff_unix_ms,
-            live_binding,
+            None,
             paper_continuation,
+            None,
             &mut lookup,
         )?;
     }
+    let replay = replay_economic_market_and_book(
+        economic,
+        evidence_cutoff_unix_ms,
+        cash_before,
+        paper_continuation,
+        live_binding.is_some(),
+        &mut lookup,
+    )?;
+    if let (Some(binding), Some(observation)) = (live_binding, &economic.observation) {
+        validate_economic_observation(
+            economic,
+            observation,
+            evidence_cutoff_unix_ms,
+            Some(binding),
+            None,
+            replay.admission.market.buy_route,
+            &mut lookup,
+        )?;
+    }
+    Ok(replay)
+}
+
+fn replay_economic_market_and_book<L>(
+    economic: &EconomicPrepared,
+    evidence_cutoff_unix_ms: i64,
+    cash_before: CollateralAmount,
+    paper_continuation: Option<&DecisionContinuationV3>,
+    live: bool,
+    mut lookup: L,
+) -> Result<SourceBackedEconomicReplay, EconomicReplayError>
+where
+    L: FnMut(AppendReceipt) -> Result<RecordedEconomicSource, EconomicReplayError>,
+{
     let receipts = economic.admission.receipts;
     if [
         receipts.gamma.sequence,
@@ -4426,9 +4529,9 @@ where
             "economic admission clock or freshness contract is invalid",
         ));
     }
-    let validator = if live_binding.is_none()
-        && economic.version == pe_execution_core::economic::PAPER_ECONOMIC_PREPARED_VERSION
-    {
+    let validator = if live {
+        validate_live_protocol_market
+    } else if economic.version == pe_execution_core::economic::PAPER_ECONOMIC_PREPARED_VERSION {
         validate_paper_market
     } else {
         validate_live_market
@@ -4443,6 +4546,21 @@ where
     .map_err(|error| {
         economic_replay_error(format!("economic long-market replay failed: {error}"))
     })?;
+    if live
+        && market
+            .ordered_outcome_token_ids
+            .get(usize::from(economic.market.outcome_index))
+            != Some(&economic.market.token_id)
+    {
+        return Err(economic_replay_error(
+            "economic outcome does not select the admitted trading ID",
+        ));
+    }
+    if let Some(route) = market.buy_route {
+        corroborate_clob_version(&clob_compact.payload, true, route)
+            .and_then(|()| corroborate_clob_version(&book_observation.payload, false, route))
+            .map_err(|error| economic_replay_error(error.to_string()))?;
+    }
     let compact = parse_compact_market(
         &clob_compact.payload,
         &economic.market.condition_id,
@@ -4524,9 +4642,7 @@ where
             .map_err(|error| {
                 economic_replay_error(format!("economic Dollar budget is invalid: {error}"))
             })?;
-            if paper_continuation.is_some_and(|continuation| continuation.version() == 7)
-                && live_binding.is_none()
-            {
+            if paper_continuation.is_some_and(|continuation| continuation.version() == 7) && !live {
                 BuySizing::DollarUpTo { budget }
             } else {
                 BuySizing::Dollar { budget }
@@ -4550,7 +4666,7 @@ where
     .map_err(|error| {
         economic_replay_error(format!("economic per-trade cap is invalid: {error}"))
     })?;
-    let sized = plan_sized_buy(
+    let sized = plan_sized_buy_for_route(
         &asks,
         admission.fee_schedule,
         sizing,
@@ -4561,6 +4677,7 @@ where
         economic.balance.band_ceiling_exclusive,
         economic.balance.chase_ceiling,
         impact_ceiling,
+        admission.market.buy_route,
     )
     .map_err(|error| {
         economic_replay_error(format!("economic sized-plan replay failed: {error}"))
@@ -5591,6 +5708,8 @@ pub(crate) enum ProjectionReducerError {
         "recorded risk snapshot, financial prefix, price receipts, or decision disagrees with reconstructed evidence"
     )]
     InvalidRiskEvidence,
+    #[error("retained Gamma receipt or admitted BUY route is invalid")]
+    InvalidBuyRoute,
     #[error("OrderPrepared has no single matching replay-approved admission")]
     MissingApprovedAdmission,
     #[error("retained complete-position evidence is missing, malformed, or inconsistent")]
@@ -5619,6 +5738,12 @@ pub(crate) enum ProjectionReducerError {
     InvalidPayout,
     #[error("ResolutionFinalized source evidence or admission mapping is invalid")]
     InvalidResolutionEvidence,
+    #[error("verified fills for a condition disagree on route, outcome IDs, or wallet")]
+    ConflictingHeldCondition,
+    #[error("Router redemption journal evidence or transition is invalid")]
+    InvalidRouterRedemption,
+    #[error("a Router redemption record is stamped before its predecessor")]
+    RouterPredecessorAfterStamp,
     #[error("finalized financial arithmetic overflowed")]
     Arithmetic,
     #[error("finalized fill is missing its journal-owned projection identity")]
@@ -5668,7 +5793,13 @@ struct ProjectionReducer {
     fills: FinalizedFills,
     prepared_orders: PreparedOrders,
     evaluated_admissions: imbl::OrdSet<String>,
-    approved_admissions: BTreeMap<String, Box<pe_execution_core::LiveAdmissionEvaluationAudit>>,
+    approved_admissions: BTreeMap<
+        String,
+        (
+            Box<pe_execution_core::LiveAdmissionEvaluationAudit>,
+            PolymarketBuyRoute,
+        ),
+    >,
     reservations: BTreeMap<String, Decimal>,
     resolutions: imbl::OrdMap<String, Arc<pe_execution_core::ResolutionFinalizedAudit>>,
     receivable_by_condition: BTreeMap<String, CollateralAmount>,
@@ -5694,6 +5825,7 @@ struct ProjectionReducer {
     /// them conflict.
     prepared_tokens: Option<Arc<ActivityAssetMapping>>,
     redemption_attempts: pe_execution_core::RedemptionAttempts,
+    router_redemptions: imbl::OrdMap<String, RouterFamily>,
     /// Finalized fill keys by their prepared order's condition.
     fills_by_condition: imbl::OrdMap<String, BTreeSet<String>>,
     /// Conditions holding a finalized fill and no resolution yet.
@@ -5728,6 +5860,7 @@ impl ProjectionReducer {
             prior_prepared_tokens: Some(Arc::new(ActivityAssetMapping::from_rows(&[]))),
             prepared_tokens: Some(Arc::new(ActivityAssetMapping::from_rows(&[]))),
             redemption_attempts: pe_execution_core::RedemptionAttempts::default(),
+            router_redemptions: imbl::OrdMap::new(),
             fills_by_condition: imbl::OrdMap::new(),
             unresolved_fill_conditions: BTreeSet::new(),
         }
@@ -5741,6 +5874,7 @@ impl ProjectionReducer {
         source_envelopes: &[EventEnvelope],
         cutoff: Option<&Result<ProjectionDerivation, ProjectionReducerError>>,
     ) -> Result<(), ProjectionReducerError> {
+        self.apply_router_redemption(event)?;
         self.apply_record(event, source_envelopes, cutoff)?;
         if let LiveJournalPayload::OrderPrepared(prepared) = &event.payload {
             insert_prepared_tokens(&mut self.prior_prepared_tokens, prepared);
@@ -5791,6 +5925,7 @@ impl ProjectionReducer {
             prior_prepared_tokens,
             prepared_tokens,
             redemption_attempts,
+            router_redemptions: _,
             fills_by_condition,
             unresolved_fill_conditions,
         } = self;
@@ -5840,13 +5975,17 @@ impl ProjectionReducer {
         match &event.payload {
             LiveJournalPayload::OrderPrepared(order) => {
                 let key = order.identity.dispatch_id.clone();
-                let admission = approved_admissions
+                let (admission, route) = approved_admissions
                     .remove(&key)
                     .ok_or(ProjectionReducerError::MissingApprovedAdmission)?;
                 if admission.identity != order.identity
                     || admission.frozen_binding != order.frozen_binding
                     || admission.economic != order.economic
                     || admission.account_state.as_ref() != Some(&order.account_state)
+                    || order.prepared.condition_id != order.economic.market.condition_id
+                    || order.prepared.outcome_id.0 != u16::from(order.economic.market.outcome_index)
+                    || order.prepared.token_id != order.economic.market.token_id
+                    || order.prepared.verify_buy_route(route).is_err()
                 {
                     return Err(ProjectionReducerError::IdentityConflict);
                 }
@@ -5871,23 +6010,39 @@ impl ProjectionReducer {
                 let binding = current_account_binding
                     .as_ref()
                     .ok_or(ProjectionReducerError::InvalidAccountEvidence)?;
-                verify_live_admission_evaluation(admission, event.timestamp, Some(binding))
-                    .map_err(|error| match error {
-                        LiveAdmissionEvaluationError::InvalidRiskDecision => {
-                            ProjectionReducerError::InvalidRiskDecision
-                        }
-                        LiveAdmissionEvaluationError::InvalidAccountEvidence
-                        | LiveAdmissionEvaluationError::Journal(_) => {
-                            ProjectionReducerError::InvalidAccountEvidence
-                        }
-                    })?;
+                let receipt = admission.economic.admission.receipts.gamma;
+                let gamma = source_envelopes
+                    .iter()
+                    .find(|envelope| {
+                        envelope.seq == receipt.sequence && envelope.this_hash == receipt.this_hash
+                    })
+                    .ok_or(ProjectionReducerError::InvalidBuyRoute)?;
+                if gamma.received_at.0 > event.timestamp {
+                    return Err(ProjectionReducerError::InvalidBuyRoute);
+                }
+                let route = route_from_gamma(&admission.economic, gamma)?;
+                verify_live_admission_evaluation(
+                    admission,
+                    event.timestamp,
+                    Some(binding),
+                    Some(route),
+                )
+                .map_err(|error| match error {
+                    LiveAdmissionEvaluationError::InvalidRiskDecision => {
+                        ProjectionReducerError::InvalidRiskDecision
+                    }
+                    LiveAdmissionEvaluationError::InvalidAccountEvidence
+                    | LiveAdmissionEvaluationError::Journal(_) => {
+                        ProjectionReducerError::InvalidAccountEvidence
+                    }
+                })?;
                 if admission.verdict == pe_execution_core::LiveAdmissionVerdict::Approved {
-                    approved_admissions.insert(key, admission.clone());
+                    approved_admissions.insert(key, (admission.clone(), route));
                 }
             }
             LiveJournalPayload::OrderPreparationFailed(failed) => {
                 let key = &failed.identity.dispatch_id;
-                if let Some(admission) = approved_admissions.remove(key) {
+                if let Some((admission, _)) = approved_admissions.remove(key) {
                     if admission.identity != failed.identity {
                         return Err(ProjectionReducerError::IdentityConflict);
                     }
@@ -6099,6 +6254,12 @@ impl ProjectionReducer {
                 )
                 .map_err(|_| ProjectionReducerError::InvalidPayout)?;
                 let condition = resolution.condition_id.0.clone();
+                HeldCondition::from_fills(
+                    &condition,
+                    prepared_orders,
+                    fills,
+                    fills_by_condition.get(&condition),
+                )?;
                 verify_resolution_evidence(
                     resolution,
                     source_envelopes,
@@ -6428,6 +6589,10 @@ impl ProjectionReducer {
             }
         }
         conditions.retain(|condition, _| !pending.contains(condition));
+        for condition in conditions.keys() {
+            self.held_condition(condition)
+                .map_err(|_| "condition held route or ID mapping conflicts")?;
+        }
         Ok(conditions)
     }
 
@@ -6464,6 +6629,7 @@ impl ProjectionReducer {
             prior_prepared_tokens,
             prepared_tokens,
             redemption_attempts,
+            router_redemptions: _,
             fills_by_condition,
             unresolved_fill_conditions,
         } = self;
@@ -8676,19 +8842,52 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
                 .view(&account.account_id)?
                 .map(|view| view.financial.main.redemption_attempts.as_map().clone())
                 .unwrap_or_default();
+            let derived = live.summary(&account.account_id)?;
+            let mut held = BTreeMap::new();
+            let mut router_families = imbl::OrdMap::new();
+            if let Some(view) = live.view(&account.account_id)? {
+                let reducer = &view.financial.main;
+                router_families = reducer.router_redemptions.clone();
+                for condition in derived.receivable_by_condition.keys() {
+                    let position = reducer
+                        .held_condition(condition)
+                        .map_err(|error| LiveStateError::Rejected(error.to_string()))?;
+                    if let Some(position) = position {
+                        held.insert(condition.clone(), position);
+                    }
+                }
+            }
             Ok((
                 attempts,
-                live.summary(&account.account_id)?,
+                derived,
                 live.prepared_tokens(&account.account_id)?,
+                held,
+                router_families,
             ))
         });
-        let Ok((attempts, derived, prepared_tokens)) = read else {
+        let Ok((attempts, derived, prepared_tokens, held, router_families)) = read else {
             state.closures.redemption.insert(
                 account.account_id.as_str().to_owned(),
                 "resolution replay unavailable".to_owned(),
             );
             continue;
         };
+        let router_family = router_families
+            .values()
+            .find(|family| family.closure.is_some());
+        let router_action = router_family.and_then(|family| family.next_action(&attempts, now));
+        if let Some(family) = router_family {
+            set_router_closure(state, &account, family.closure.clone());
+            if !matches!(
+                router_action,
+                Some(
+                    pe_execution_core::RedemptionAction::ReconcileExisting { .. }
+                        | pe_execution_core::RedemptionAction::ReconcileBalance
+                )
+            ) {
+                continue;
+            }
+        }
         let incomplete_attempt = attempts
             .values()
             .any(|attempt| !matches!(attempt.state, RedemptionAttemptState::Complete { .. }));
@@ -8804,6 +9003,13 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
             .min_by(|left, right| left.condition_id.cmp(&right.condition_id))
             .cloned();
         if unresolved.is_none() && next_position.is_none() {
+            if held
+                .values()
+                .any(|holding| holding.route == PolymarketBuyRoute::ExchangeV3)
+            {
+                set_router_closure(state, &account, Some(RouterClosure::InventoryMissing));
+                continue;
+            }
             state
                 .closures
                 .redemption
@@ -8834,15 +9040,11 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
             api_key: api_key.clone(),
             address: owner_signer.clone(),
         };
-        let policy = RelayerPollPolicy {
-            request_timeout: Duration::from_secs(10),
-            poll_interval: Duration::from_secs(2),
-            maximum_polls: 5,
-        };
+        let policy = redemption_poll_policy();
         let adapter = match LiveRedemptionAdapter::new(
             relayer_credentials,
             &state.config.relayer_base_url,
-            policy,
+            policy.clone(),
         ) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -8863,6 +9065,57 @@ async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
                 "redemption custody wallet does not match decrypted credentials".to_owned(),
             );
             continue;
+        }
+
+        if let Some(family) = router_family {
+            if matches!(
+                router_action,
+                Some(pe_execution_core::RedemptionAction::ReconcileExisting { .. })
+            ) {
+                let result =
+                    router_redemption::reconcile(state, &adapter, &policy, family.clone()).await;
+                set_router_closure(
+                    state,
+                    &account,
+                    Some(result.unwrap_or_else(|reason| reason)),
+                );
+            }
+            continue;
+        }
+
+        if unresolved.is_none()
+            && let Some(position) = next_position.as_ref()
+            && let Some(holding) = held.get(&position.condition_id)
+        {
+            if holding.route == PolymarketBuyRoute::ExchangeV3 {
+                set_router_closure(state, &account, Some(RouterClosure::Unidentified));
+                let result = router_redemption::start(
+                    state,
+                    &adapter,
+                    &policy,
+                    &account.account_id,
+                    &custody_wallet,
+                    &credentials.private_key,
+                    &owner_signer,
+                    &position.condition_id,
+                    holding.clone(),
+                )
+                .await;
+                set_router_closure(
+                    state,
+                    &account,
+                    Some(result.unwrap_or_else(|reason| reason)),
+                );
+                continue;
+            }
+            if holding.route != PolymarketBuyRoute::ctf(position.neg_risk) {
+                set_redemption_closure(
+                    state,
+                    &account,
+                    Some("redemption inventory route conflicts with verified holding".to_owned()),
+                );
+                continue;
+            }
         }
 
         let reconcile_first = unresolved
@@ -9126,12 +9379,23 @@ async fn append_ready_redemption_custody<'a>(
     {
         return Err("cash reconciliation mismatch");
     }
-    let reconciled_at = stamp_after_evidence(
+    let mut reconciled_at = stamp_after_evidence(
         state,
         now,
         inventory.evidence.pages.iter().map(|page| &page.receipt),
     )
     .map_err(|_| "custody evidence unavailable")?;
+    let audit = account_state.audit().map_err(|_| "account audit")?;
+    if pe_venue_polymarket::redemption::is_position_router(&attempt.identity.adapter)
+        && let RedemptionAttemptState::ConfirmedAwaitingBalance { confirmed_at, .. } =
+            &attempt.state
+    {
+        reconciled_at = router_redemption::stamp(
+            (state.clock)().max(reconciled_at),
+            *confirmed_at,
+            &audit.evidence,
+        );
+    }
     state
         .config
         .journal
@@ -9141,7 +9405,7 @@ async fn append_ready_redemption_custody<'a>(
             LiveJournalPayload::RedemptionCustodyReconciled(Arc::new(
                 pe_execution_core::RedemptionCustodyReconciledAudit {
                     identity: attempt.identity.clone(),
-                    account_state: account_state.audit().map_err(|_| "account audit")?,
+                    account_state: audit,
                     venue_positions: inventory.positions.clone(),
                     venue_position_receipts: inventory
                         .evidence
@@ -9203,6 +9467,17 @@ fn set_redemption_closure(
             .redemption
             .remove(account.account_id.as_str());
     }
+}
+
+fn set_router_closure(
+    state: &mut FanoutState,
+    account: &AccountContext,
+    closure: Option<RouterClosure>,
+) {
+    if let Some(reason) = &closure {
+        warn!(account_id = %account.account_id, reason = ?reason, "Router redemption closes live BUY admission");
+    }
+    set_redemption_closure(state, account, closure.map(|reason| reason.to_string()));
 }
 
 #[derive(Debug, Clone)]
@@ -9733,7 +10008,7 @@ mod tests {
             resolution,
             custody,
         ]);
-        let mut expected = [2, 9, 100, 101, 110, 120, 121]
+        let mut expected = [1, 2, 9, 100, 101, 110, 120, 121]
             .map(|sequence| {
                 let receipt = fixture_receipt(sequence);
                 (receipt.sequence, receipt.this_hash)
@@ -9943,6 +10218,8 @@ mod tests {
         .unwrap();
 
         let mut candidate = finality_prepared();
+        // Keep the candidate's Gamma receipt independent of the prior order's route evidence.
+        candidate.economic.admission.receipts.gamma = fixture_receipt(204);
         candidate.economic.admission.market.observed_at_unix = now.unix_timestamp();
         candidate.economic.admission.settlement.observed_at_unix = now.unix_timestamp();
         candidate.identity = projection_identity("risk-candidate");
@@ -9954,6 +10231,7 @@ mod tests {
             now,
             now,
         );
+        sources.push(economic_source_envelopes(&candidate, now).remove(0));
         candidate.economic.balance.cash_before =
             CollateralAmount::from_decimal_exact(derived.economic_cash.unwrap()).unwrap();
         let projection = candidate.identity.fill_projection.as_ref().unwrap();
@@ -15592,6 +15870,51 @@ mod tests {
         empty_position_evidence(100, OffsetDateTime::UNIX_EPOCH, &binding).1
     }
 
+    fn fixture_gamma_sources(
+        events: &[LiveJournalEvent],
+        sources: &[EventEnvelope],
+    ) -> Vec<EventEnvelope> {
+        let mut rows = BTreeMap::<_, (OffsetDateTime, Vec<serde_json::Value>)>::new();
+        for event in events {
+            let LiveJournalPayload::AdmissionEvaluated(admission) = &event.payload else {
+                continue;
+            };
+            let evidence = &admission.economic.admission;
+            let receipt = evidence.receipts.gamma;
+            if sources.iter().any(|source| {
+                source.seq == receipt.sequence && source.this_hash == receipt.this_hash
+            }) {
+                continue;
+            }
+            let (stamp, markets) = rows
+                .entry((receipt.sequence, *receipt.this_hash.as_bytes()))
+                .or_insert_with(|| (event.timestamp, Vec::new()));
+            *stamp = (*stamp).min(event.timestamp);
+            let condition = &evidence.market.condition_id.0;
+            if !markets.iter().any(|row| row["conditionId"] == *condition) {
+                markets.push(serde_json::json!({
+                    "conditionId": condition,
+                    "version": "v1",
+                    "negRisk": evidence.market.neg_risk,
+                    "clobTokenIds": evidence.market.ordered_outcome_token_ids,
+                }));
+            }
+        }
+        rows.into_iter()
+            .map(|((sequence, hash), (stamp, markets))| {
+                source_envelope(
+                    AppendReceipt {
+                        sequence,
+                        this_hash: blake3::Hash::from_bytes(hash),
+                    },
+                    GAMMA_MARKETS_SOURCE_ID,
+                    serde_json::to_vec(&markets).unwrap(),
+                    stamp,
+                )
+            })
+            .collect()
+    }
+
     fn derive_with_baseline_evidence(
         account_id: &AccountId,
         events: &[LiveJournalEvent],
@@ -15599,6 +15922,7 @@ mod tests {
     ) -> Result<ProjectionDerivation, ProjectionReducerError> {
         let mut sources = baseline_sources(account_id);
         sources.extend_from_slice(additional_sources);
+        sources.extend(fixture_gamma_sources(events, &sources));
         derive_projection_rows_with_sources(account_id, events, &sources)
     }
 
@@ -15635,6 +15959,12 @@ mod tests {
     ) -> ProjectionDerivation {
         let mut full_sources = baseline_sources(account_id);
         full_sources.extend_from_slice(additional_sources);
+        let gamma_sources = fixture_gamma_sources(events, &full_sources);
+        let gamma_receipts = gamma_sources
+            .iter()
+            .map(|source| (source.seq, source.this_hash))
+            .collect::<Vec<_>>();
+        full_sources.extend(gamma_sources);
         full_sources.push(source_envelope(
             fixture_receipt(240),
             "unreferenced",
@@ -15649,6 +15979,7 @@ mod tests {
                 let receipt = fixture_receipt(*sequence);
                 (receipt.sequence, receipt.this_hash)
             })
+            .chain(gamma_receipts)
             .collect::<HashSet<_>>();
         assert_eq!(selected, expected);
         let filtered = full_sources
@@ -15772,6 +16103,7 @@ mod tests {
     ) -> [Vec<u8>; 4] {
         let gamma = serde_json::to_vec(&serde_json::json!([{
             "conditionId": condition_id,
+            "version": "v1",
             "active": true,
             "closed": false,
             "acceptingOrders": true,
@@ -16238,7 +16570,7 @@ mod tests {
             },
             applied_configuration_hash: identity.config_hash.clone(),
         };
-        Box::new(pe_execution_core::LiveOrderPreparedAudit {
+        let mut audit = Box::new(pe_execution_core::LiveOrderPreparedAudit {
             identity,
             frozen_binding: CredentialBindingIdentity {
                 version: 1,
@@ -16271,14 +16603,29 @@ mod tests {
                 defer_exec: false,
                 metadata: format!("0x{}", "00".repeat(32)),
                 builder: format!("0x{}", "00".repeat(32)),
-                order_hash: format!("0x{}", "22".repeat(32)),
+                order_hash: String::new(),
                 post_body_hash: "post".to_owned(),
                 sdk_version: "test".to_owned(),
                 sdk_archive_sha256: "test".to_owned(),
                 metadata_hashes: Vec::new(),
                 worst_case_debit: CollateralAmount::from_atomic(2_500_120),
             },
-        })
+        });
+        audit.prepared.order_hash = audit
+            .prepared
+            .recompute_buy_hash(PolymarketBuyRoute::Ctf)
+            .unwrap();
+        audit
+    }
+
+    fn standard_order_receipt() -> Vec<u8> {
+        let mut receipt: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../venue-polymarket/tests/fixtures/receipts/standard_v2.json"
+        ))
+        .unwrap();
+        receipt["result"]["logs"][0]["topics"][1] =
+            serde_json::json!(finality_prepared().prepared.order_hash);
+        serde_json::to_vec(&receipt).unwrap()
     }
 
     fn approved_admission(
@@ -16560,6 +16907,10 @@ mod tests {
         append_economic_sources(state, &mut prepared, &account_id, now, copy_policy, group).await;
         // The fake venue returns this prepared order verbatim; the resume path requires it to
         // match the request derived from the admission (ladder debit and identity hashes).
+        prepared.prepared.order_hash = prepared
+            .prepared
+            .recompute_buy_hash(PolymarketBuyRoute::Ctf)
+            .unwrap();
         prepared.prepared.worst_case_debit = prepared.prepared.maker_collateral;
         prepared.prepared.metadata_hashes = prepared.identity.evidence_hashes.clone();
         append_approved_admission(state.config.journal.as_ref(), &account_id, &prepared, now);
@@ -17001,10 +17352,7 @@ mod tests {
                 chain_id_body: br#"{"jsonrpc":"2.0","id":1,"result":"0x89"}"#.to_vec(),
                 finalized_head,
                 finalized_body: None,
-                receipt: include_bytes!(
-                    "../../venue-polymarket/tests/fixtures/receipts/standard_v2.json"
-                )
-                .to_vec(),
+                receipt: standard_order_receipt(),
                 receipts_by_hash: BTreeMap::new(),
                 canonical_hash_byte: "aa",
                 canonical_body: None,
@@ -17359,10 +17707,8 @@ mod tests {
         quantity: u64,
         fee: u64,
     ) -> Vec<u8> {
-        let mut receipt: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../../venue-polymarket/tests/fixtures/receipts/standard_v2.json"
-        ))
-        .unwrap();
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&standard_order_receipt()).unwrap();
         receipt["result"]["transactionHash"] = serde_json::json!(transaction_hash);
         receipt["result"]["logs"][0]["transactionHash"] = serde_json::json!(transaction_hash);
         receipt["result"]["logs"][0]["logIndex"] = serde_json::json!(format!("0x{log_index:x}"));
@@ -17930,10 +18276,8 @@ mod tests {
     }
 
     fn receipt_with_word(index: usize, value: u64) -> Vec<u8> {
-        let mut receipt: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../../venue-polymarket/tests/fixtures/receipts/standard_v2.json"
-        ))
-        .unwrap();
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&standard_order_receipt()).unwrap();
         let data = receipt["result"]["logs"][0]["data"]
             .as_str()
             .unwrap()
@@ -18214,10 +18558,8 @@ mod tests {
             Some(OrderFinalityDisposition::Conflict { .. })
         ));
 
-        let mut duplicate: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../../venue-polymarket/tests/fixtures/receipts/standard_v2.json"
-        ))
-        .unwrap();
+        let mut duplicate: serde_json::Value =
+            serde_json::from_slice(&standard_order_receipt()).unwrap();
         let log = duplicate["result"]["logs"][0].clone();
         duplicate["result"]["logs"]
             .as_array_mut()
@@ -18242,10 +18584,8 @@ mod tests {
             OrderFinalityDisposition::Conflict { .. }
         ));
 
-        let mut unrelated: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../../venue-polymarket/tests/fixtures/receipts/standard_v2.json"
-        ))
-        .unwrap();
+        let mut unrelated: serde_json::Value =
+            serde_json::from_slice(&standard_order_receipt()).unwrap();
         unrelated["result"]["logs"][0]["topics"][1] =
             serde_json::json!(format!("0x{}", "ff".repeat(32)));
         assert!(matches!(
@@ -19319,6 +19659,9 @@ mod tests {
             })
         };
         let transaction_hash = format!("0x{}", "11".repeat(32));
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&standard_order_receipt()).unwrap();
+        receipt["result"]["logs"][0]["topics"][1] = serde_json::json!(prepared.prepared.order_hash);
         LiveJournalEvent {
             account_id: account_id.clone(),
             seq,
@@ -19346,10 +19689,7 @@ mod tests {
                         "polygon-transaction-receipt",
                         "eth_getTransactionReceipt",
                         serde_json::json!([transaction_hash]),
-                        include_bytes!(
-                            "../../venue-polymarket/tests/fixtures/receipts/standard_v2.json"
-                        )
-                        .to_vec(),
+                        serde_json::to_vec(&receipt).unwrap(),
                     ),
                 ],
                 blocks: vec![polygon_response(
@@ -20459,7 +20799,7 @@ mod tests {
                 &mut state,
                 &pending.account_id,
                 &pending.admission.frozen_binding,
-                pending.admission.economic.admission.market.neg_risk,
+                PolymarketBuyRoute::ctf(pending.admission.economic.admission.market.neg_risk),
                 &venue_context,
                 || now,
             )
@@ -23411,4 +23751,7 @@ mod tests {
     mod resolution_and_cutoffs;
     #[cfg(feature = "scenario")]
     mod unattended_scenario;
+
+    #[cfg(feature = "scenario")]
+    mod protocol_v2;
 }

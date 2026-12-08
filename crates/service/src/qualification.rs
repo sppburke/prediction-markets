@@ -6093,7 +6093,7 @@ fn verify_live_status_posture(
     Ok(account_ids)
 }
 
-fn verify_live_preparation_posture(
+pub(crate) fn verify_live_preparation_posture(
     live_path: &Path,
     source_log_path: &Path,
     status_path: &Path,
@@ -10263,11 +10263,21 @@ mod tests {
         live_wire_two: bool,
     ) -> Result<VerifiedLiveEvidence, QualificationError> {
         let temp = tempfile::tempdir().unwrap();
-        let live_path = temp.path().join("live.log");
-        let source_path = temp.path().join("source.log");
+        let (start, paper_frames) =
+            write_paper_wrapper_case(temp.path(), case, paper_wire_two, live_wire_two);
+        replay_paper_wrapper_case(temp.path(), &start, &paper_frames)
+    }
+
+    fn write_paper_wrapper_case(
+        root: &Path,
+        case: PaperWrapperCase,
+        paper_wire_two: bool,
+        live_wire_two: bool,
+    ) -> (QualificationStarted, Vec<Arc<ScannedPaperFrame>>) {
+        let live_path = root.join("live.log");
+        let source_path = root.join("source.log");
         let journal = LiveJournal::open(&live_path).unwrap();
         drop(Writer::open(&source_path).unwrap());
-        let source_prefix = TailBinding::from(&Scanner::verify(&source_path).unwrap());
         let mut start = started("hot");
 
         let account_id = AccountId::new("paper-account").unwrap();
@@ -10442,7 +10452,6 @@ mod tests {
             )
             .unwrap();
         drop(journal);
-        let live_prefix = TailBinding::from(&LiveJournal::verified_tail(&live_path).unwrap());
         let paper_frames = vec![test_frame(
             40,
             1,
@@ -10458,13 +10467,25 @@ mod tests {
             },
         )];
 
+        (start, paper_frames)
+    }
+
+    fn replay_paper_wrapper_case(
+        root: &Path,
+        start: &QualificationStarted,
+        paper_frames: &[Arc<ScannedPaperFrame>],
+    ) -> Result<VerifiedLiveEvidence, QualificationError> {
+        let live_path = root.join("live.log");
+        let source_path = root.join("source.log");
+        let source_prefix = TailBinding::from(&Scanner::verify(&source_path).unwrap());
+        let live_prefix = TailBinding::from(&LiveJournal::verified_tail(&live_path).unwrap());
         verify_live_wrappers(
             &live_path,
             &source_path,
             &source_prefix,
             &live_prefix,
-            &start,
-            &paper_frames,
+            start,
+            paper_frames,
         )
     }
 
@@ -10477,6 +10498,173 @@ mod tests {
         let retained_pre_start_baseline =
             verify_paper_wrapper_case(PaperWrapperCase::PreStartBaseline).unwrap();
         assert_eq!(retained_pre_start_baseline.wrapper_facts.len(), 1);
+    }
+
+    fn paper_wrapper_records(frames: &[Arc<ScannedPaperFrame>]) -> Vec<&PaperLogRecord> {
+        frames
+            .iter()
+            .map(|frame| {
+                let PaperLogFrame::Record(record) = &frame.frame else {
+                    unreachable!()
+                };
+                record
+            })
+            .collect()
+    }
+
+    fn append_paper_wrapper_final(frames: &mut Vec<Arc<ScannedPaperFrame>>) {
+        let [
+            PaperLogRecord::FinancialPrepared {
+                payload: FinancialPayload::Fill { economic, .. },
+                ..
+            },
+        ] = paper_wrapper_records(frames).as_slice()
+        else {
+            unreachable!()
+        };
+        frames.push(test_frame(
+            41,
+            2,
+            PaperLogRecord::FinancialFinal {
+                prepared_receipt: frames[0].receipt,
+                result: FinancialResult::Fill {
+                    canonical: crate::paper_recovery::CanonicalFillResult {
+                        outcome: "applied".to_owned(),
+                        bankroll: dec!(100)
+                            - economic.sizing.principal.to_decimal()
+                            - economic.fee.expected_fee.to_decimal(),
+                        applied_prepared_seq: frames[0].receipt.sequence,
+                        quantity: economic.sizing.expected_shares,
+                        principal: economic.sizing.principal,
+                        fee: economic.fee.expected_fee,
+                        fill_price: economic.sizing.expected_vwap,
+                    },
+                },
+            },
+        ));
+    }
+
+    fn paper_wrapper_snapshot(
+        verified: &VerifiedLiveEvidence,
+        frames: &[Arc<ScannedPaperFrame>],
+    ) -> Vec<u8> {
+        let [
+            PaperLogRecord::FinancialPrepared { payload, .. },
+            PaperLogRecord::FinancialFinal {
+                prepared_receipt,
+                result,
+            },
+        ] = paper_wrapper_records(frames).as_slice()
+        else {
+            unreachable!()
+        };
+        assert_eq!(*prepared_receipt, frames[0].receipt);
+        let ledger = financial_state_at_prefix(
+            dec!(100),
+            &[CompletedFinancialFact {
+                prepared_receipt: *prepared_receipt,
+                final_receipt: frames[1].receipt,
+                payload: payload.clone(),
+                result: result.clone(),
+            }],
+            frames[1].receipt,
+        )
+        .unwrap();
+        let positions = ledger
+            .positions
+            .iter()
+            .map(|position| {
+                (
+                    &position.condition_id,
+                    &position.market_id,
+                    position.outcome_index,
+                    position.shares_atomic,
+                )
+            })
+            .collect::<Vec<_>>();
+        let fills = ledger
+            .fills
+            .iter()
+            .map(|fill| {
+                (
+                    &fill.idempotency_key,
+                    &fill.market_id,
+                    fill.outcome_id,
+                    fill.side,
+                    fill.quantity,
+                    fill.fill_price,
+                    fill.principal,
+                    fill.fee,
+                    fill.event_seq,
+                    fill.prepared_seq,
+                    fill.source_receipt_seq,
+                )
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&(
+            &verified.prefix_hash,
+            &verified.journal_hash,
+            &verified.wrapper_facts,
+            ledger.cash,
+            positions,
+            fills,
+            ledger.last_completed,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn paper_admission_replay_bytes() {
+        // Captured from origin/main at 5331a5d4e2d5f743c732d37dec1473c50e54510b.
+        for (wire_two, paper, live, source, replay) in [
+            (
+                false,
+                include_bytes!("../tests/fixtures/paper_admission/legacy.paper.json").as_slice(),
+                include_bytes!("../tests/fixtures/paper_admission/legacy.live.bin").as_slice(),
+                include_bytes!("../tests/fixtures/paper_admission/legacy.source.bin").as_slice(),
+                include_bytes!("../tests/fixtures/paper_admission/legacy.replay.json").as_slice(),
+            ),
+            (
+                true,
+                include_bytes!("../tests/fixtures/paper_admission/current.paper.json").as_slice(),
+                include_bytes!("../tests/fixtures/paper_admission/current.live.bin").as_slice(),
+                include_bytes!("../tests/fixtures/paper_admission/current.source.bin").as_slice(),
+                include_bytes!("../tests/fixtures/paper_admission/current.replay.json").as_slice(),
+            ),
+        ] {
+            let written = tempfile::tempdir().unwrap();
+            let (start, mut frames) = write_paper_wrapper_case(
+                written.path(),
+                PaperWrapperCase::Valid,
+                wire_two,
+                wire_two,
+            );
+            append_paper_wrapper_final(&mut frames);
+            assert_eq!(
+                serde_json::to_vec(&paper_wrapper_records(&frames)).unwrap(),
+                paper
+            );
+            assert_eq!(
+                std::fs::read(written.path().join("live.log")).unwrap(),
+                live
+            );
+            assert_eq!(
+                std::fs::read(written.path().join("source.log")).unwrap(),
+                source
+            );
+
+            let retained = tempfile::tempdir().unwrap();
+            std::fs::write(retained.path().join("live.log"), live).unwrap();
+            std::fs::write(retained.path().join("source.log"), source).unwrap();
+            let records: Vec<PaperLogRecord> = serde_json::from_slice(paper).unwrap();
+            let frames = records
+                .into_iter()
+                .zip([(40, 1), (41, 2)])
+                .map(|(record, (seq, unix))| test_frame(seq, unix, record))
+                .collect::<Vec<_>>();
+            let verified = replay_paper_wrapper_case(retained.path(), &start, &frames).unwrap();
+            assert_eq!(paper_wrapper_snapshot(&verified, &frames), replay);
+        }
     }
 
     #[test]

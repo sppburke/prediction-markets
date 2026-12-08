@@ -5,7 +5,10 @@
 //! legacy fee flags/rates remain audit-only in their raw source envelopes. The scheduled end is
 //! an explicit source-owned evidence field parsed from the shared CLOB long-market row.
 
-use pe_core_types::{PolymarketConditionId, PolymarketTokenId, Price, ShareAmount};
+use alloy_primitives::{B256, U256};
+use pe_core_types::{
+    PolymarketBuyRoute, PolymarketConditionId, PolymarketTokenId, Price, ShareAmount,
+};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,6 +23,8 @@ pub struct LiveMarketEvidence {
     pub condition_id: PolymarketConditionId,
     pub ordered_outcome_token_ids: [PolymarketTokenId; 2],
     pub neg_risk: bool,
+    pub buy_route: Option<PolymarketBuyRoute>,
+    pub live_ordered_outcomes: Option<[String; 2]>,
     pub neg_risk_market_id: Option<String>,
     /// Gamma `events[0].series[0].recurrence` (for example `15m`); absent or malformed is `None`.
     pub series_recurrence: Option<String>,
@@ -75,6 +80,10 @@ pub enum LiveMarketError {
     NonzeroDelay,
     #[error("market matching delay is missing")]
     MissingDelay,
+    #[error("market protocol version is absent, invalid, or inconsistent")]
+    ProtocolVersion,
+    #[error("Protocol V2 requires a non-negative-risk binary condition and ordered positions")]
+    UnsupportedPositions,
     #[error("market observation is from the future")]
     FutureObservation,
     #[error("market observation is stale")]
@@ -111,7 +120,135 @@ pub fn validate_live_market(
         observed_at_unix,
         freshness_window_secs,
         true,
+        false,
     )
+}
+
+/// Ordinary live selects the trading IDs from the retained Gamma market version.
+pub fn validate_live_protocol_market(
+    gamma_raw: &[u8],
+    clob_raw: &[u8],
+    expected_condition: &PolymarketConditionId,
+    observed_at_unix: i64,
+    freshness_window_secs: u64,
+) -> Result<LiveMarketEvidence, LiveMarketError> {
+    validate_market(
+        gamma_raw,
+        clob_raw,
+        expected_condition,
+        observed_at_unix,
+        freshness_window_secs,
+        true,
+        true,
+    )
+}
+
+/// Corroborate a route when the CLOB response supplies its optional protocol version.
+pub fn corroborate_clob_version(
+    raw: &[u8],
+    compact: bool,
+    route: PolymarketBuyRoute,
+) -> Result<(), LiveMarketError> {
+    #[derive(Deserialize)]
+    struct VersionFields {
+        #[serde(default, deserialize_with = "present_value")]
+        version: Option<Value>,
+        #[serde(default, deserialize_with = "present_value")]
+        v: Option<Value>,
+    }
+
+    fn present_value<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Value>, D::Error> {
+        Value::deserialize(deserializer).map(Some)
+    }
+
+    let fields: VersionFields =
+        serde_json::from_slice(raw).map_err(|_| LiveMarketError::ProtocolVersion)?;
+    if (if compact { fields.v } else { fields.version })
+        .is_some_and(|value| value.as_str() != Some(route.gamma_version()))
+    {
+        return Err(LiveMarketError::ProtocolVersion);
+    }
+    Ok(())
+}
+
+/// Recover the admitted route and ordered IDs from the exact Gamma body.
+pub fn live_gamma_route(
+    raw: &[u8],
+    condition: &PolymarketConditionId,
+) -> Result<(PolymarketBuyRoute, [PolymarketTokenId; 2]), LiveMarketError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RoutingFields {
+        condition_id: String,
+        version: Option<Value>,
+        neg_risk: Option<bool>,
+        clob_token_ids: Option<Value>,
+        position_ids: Option<Value>,
+    }
+
+    let rows: Vec<RoutingFields> =
+        serde_json::from_slice(raw).map_err(|error| LiveMarketError::Json {
+            origin: "Gamma",
+            message: error.to_string(),
+        })?;
+    let mut matching = rows
+        .into_iter()
+        .filter(|row| row.condition_id == condition.0);
+    let gamma = matching.next().ok_or(LiveMarketError::MarketCardinality)?;
+    if matching.next().is_some() {
+        return Err(LiveMarketError::MarketCardinality);
+    }
+    let (route, ids) = match gamma.version.as_ref().and_then(Value::as_str) {
+        Some("v1") => (
+            PolymarketBuyRoute::ctf(gamma.neg_risk.ok_or(LiveMarketError::MissingMapping)?),
+            gamma.clob_token_ids.as_ref(),
+        ),
+        Some("v2") if gamma.neg_risk == Some(false) => (
+            PolymarketBuyRoute::ExchangeV3,
+            gamma.position_ids.as_ref().filter(|ids| ids.is_array()),
+        ),
+        Some("v2") => return Err(LiveMarketError::UnsupportedPositions),
+        _ => return Err(LiveMarketError::ProtocolVersion),
+    };
+    let ids: [String; 2] = string_array(ids)?
+        .try_into()
+        .map_err(|_| LiveMarketError::MissingMapping)?;
+    let numbers = [
+        unsigned_id(&ids[0]).ok_or(LiveMarketError::MissingMapping)?,
+        unsigned_id(&ids[1]).ok_or(LiveMarketError::MissingMapping)?,
+    ];
+    if numbers[0] == numbers[1] {
+        return Err(LiveMarketError::MissingMapping);
+    }
+    if route == PolymarketBuyRoute::ExchangeV3 && !ordered_binary_positions(condition, numbers) {
+        return Err(LiveMarketError::UnsupportedPositions);
+    }
+    Ok((route, ids.map(PolymarketTokenId)))
+}
+
+fn unsigned_id(id: &str) -> Option<U256> {
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    U256::from_str_radix(id, 10).ok()
+}
+
+fn ordered_binary_positions(condition: &PolymarketConditionId, ids: [U256; 2]) -> bool {
+    let Ok(condition) = condition.0.parse::<B256>() else {
+        return false;
+    };
+    let mut position = condition.0;
+    // Module (1), binary arity, condition index, and bytes31 right-padding.
+    if position[0] != 1 || position[17..19] != [0; 2] || position[29..] != [0; 3] {
+        return false;
+    }
+    if ids[0] != U256::from_be_bytes(position) {
+        return false;
+    }
+    position[31] = 1;
+    ids[1] == U256::from_be_bytes(position)
 }
 
 /// Paper uses the same market evidence and rules while allowing delayed matching.
@@ -128,6 +265,7 @@ pub fn validate_paper_market(
         expected_condition,
         observed_at_unix,
         freshness_window_secs,
+        false,
         false,
     )
 }
@@ -160,6 +298,7 @@ fn validate_market(
     observed_at_unix: i64,
     freshness_window_secs: u64,
     require_immediate_matching: bool,
+    select_protocol: bool,
 ) -> Result<LiveMarketEvidence, LiveMarketError> {
     let gamma_markets: Vec<GammaMarket> =
         serde_json::from_slice(gamma_raw).map_err(|error| LiveMarketError::Json {
@@ -184,7 +323,16 @@ fn validate_market(
     }
 
     let gamma_outcomes = string_array(gamma.outcomes.as_ref())?;
-    let gamma_tokens = string_array(gamma.clob_token_ids.as_ref())?;
+    let (buy_route, gamma_tokens) = if select_protocol {
+        let (route, tokens) = live_gamma_route(gamma_raw, expected_condition)?;
+        if route == PolymarketBuyRoute::ExchangeV3 && clob.neg_risk != Some(false) {
+            return Err(LiveMarketError::UnsupportedPositions);
+        }
+        corroborate_clob_version(clob_raw, false, route)?;
+        (Some(route), Vec::from(tokens.map(|token| token.0)))
+    } else {
+        (None, string_array(gamma.clob_token_ids.as_ref())?)
+    };
     let clob_tokens = &clob.tokens;
     if gamma_outcomes.len() != 2
         || gamma_tokens.len() != 2
@@ -249,6 +397,8 @@ fn validate_market(
         condition_id: expected_condition.clone(),
         ordered_outcome_token_ids,
         neg_risk: gamma_neg_risk,
+        buy_route,
+        live_ordered_outcomes: buy_route.and_then(|_| gamma_outcomes.try_into().ok()),
         neg_risk_market_id: clob.neg_risk_market_id,
         series_recurrence,
         series_slug,

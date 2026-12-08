@@ -1589,7 +1589,7 @@ fn unavailable_polygon_error(error: &ReceiptError) -> bool {
     )
 }
 
-fn verified_rpc_body<'a>(
+pub fn verified_rpc_body<'a>(
     attempt: &'a RawHttpAttempt,
     endpoint_kind: &str,
     method: &str,
@@ -2384,6 +2384,7 @@ impl LiveRecoveryFold {
                         admission,
                         event.timestamp,
                         account_bindings.get(&event.account_id),
+                        None,
                     )
                     .map_err(|error| match error {
                         LiveAdmissionEvaluationError::Journal(error) => error,

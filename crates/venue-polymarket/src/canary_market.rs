@@ -3,7 +3,7 @@
 use pe_core_types::{
     CollateralAmount, PolymarketConditionId, PolymarketTokenId, Price, ShareAmount,
 };
-use polymarket_client_sdk_v2::clob::types::response::ClobMarketInfoResponse;
+use polymarket_client_sdk_v2::clob::types::response::{ClobMarketInfoResponse, ClobToken};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -17,6 +17,7 @@ use crate::fee::{
 /// Economics-bearing projection of the compact `/clob-markets/{condition}` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactMarketEvidence {
+    pub ordered_outcomes: [String; 2],
     pub condition_id: PolymarketConditionId,
     pub token_ids: [PolymarketTokenId; 2],
     pub minimum_order_size: ShareAmount,
@@ -131,17 +132,16 @@ pub fn parse_compact_market(
     let short: ClobMarketInfoResponse = serde_json::from_slice(short_raw)
         .map_err(|error| CanaryMarketError::Json(error.to_string()))?;
     let condition_id = PolymarketConditionId(short.condition_id.to_string());
-    let token_ids: [PolymarketTokenId; 2] = short
+    let tokens: [ClobToken; 2] = short
         .tokens
         .into_iter()
-        .map(|token| {
-            token
-                .map(|token| PolymarketTokenId(token.token_id.to_string()))
-                .ok_or(CanaryMarketError::IdentityMismatch)
-        })
+        .map(|token| token.ok_or(CanaryMarketError::IdentityMismatch))
         .collect::<Result<Vec<_>, _>>()?
         .try_into()
         .map_err(|_| CanaryMarketError::IdentityMismatch)?;
+    let token_ids = tokens
+        .each_ref()
+        .map(|token| PolymarketTokenId(token.token_id.to_string()));
     if &condition_id != expected_condition || &token_ids != expected_tokens {
         return Err(CanaryMarketError::IdentityMismatch);
     }
@@ -149,6 +149,7 @@ pub fn parse_compact_market(
         return Err(CanaryMarketError::MarketRules);
     }
     Ok(CompactMarketEvidence {
+        ordered_outcomes: tokens.map(|token| token.outcome),
         condition_id,
         token_ids,
         minimum_order_size,

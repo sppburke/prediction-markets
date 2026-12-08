@@ -14,8 +14,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use pe_core_types::{
-    AccountId, Price, RawEvidence, RawHttpAttempt, RawHttpResponse, RawTransportFailure,
-    ReceivedAt, SourceId, SourceTimestamp, TransportErrorClass, WalletAddress,
+    AccountId, PolymarketBuyRoute, Price, RawEvidence, RawHttpAttempt, RawHttpResponse,
+    RawTransportFailure, ReceivedAt, SourceId, SourceTimestamp, TransportErrorClass, WalletAddress,
 };
 use pe_event_log::{ContentType, EnvelopeIn};
 use pe_execution_core::live_executor::{
@@ -37,7 +37,8 @@ use pe_resolver_card::{
 use pe_source_polymarket_public::{
     GAMMA_BATCH_LIMIT_PARAM, GAMMA_MARKETS_PARSER_VERSION, GAMMA_MARKETS_SCHEMA_VERSION,
     GAMMA_MARKETS_SOURCE_ID, LIVE_MARKET_PARSER_VERSION, LIVE_MARKET_SCHEMA_VERSION,
-    LiveMarketEvidence, reconcile_tick, validate_live_market, validate_paper_market,
+    LiveMarketEvidence, corroborate_clob_version, reconcile_tick, validate_live_market,
+    validate_live_protocol_market, validate_paper_market,
 };
 use pe_venue_polymarket::{
     CanaryV2Client, CanaryV2Credentials, CompactMarketEvidence, CustodyKind, PreparedSubmission,
@@ -68,6 +69,7 @@ const POLYGON_RECEIPT_RPC_PARSER_VERSION: u16 = 1;
 pub struct PolygonReceiptRpc {
     http: reqwest::Client,
     url: String,
+    clock: std::sync::Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
 }
 
 /// Narrow read-only seam used by the existing recovery pass and deterministic receipt fixtures.
@@ -90,6 +92,17 @@ impl PolygonReceiptRpc {
         Self {
             http,
             url: url.into(),
+            clock: std::sync::Arc::new(OffsetDateTime::now_utc),
+        }
+    }
+
+    pub(crate) fn with_clock(
+        &self,
+        clock: std::sync::Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+    ) -> Self {
+        Self {
+            clock,
+            ..self.clone()
         }
     }
 
@@ -126,7 +139,7 @@ impl PolygonReceiptRpc {
     }
 
     async fn call(&self, endpoint_kind: &str, method: &str, params: Value) -> RawHttpAttempt {
-        let observed_at = OffsetDateTime::now_utc();
+        let observed_at = (self.clock)();
         let ordered_query = vec![
             ("rpc_method".to_owned(), method.to_owned()),
             ("rpc_params".to_owned(), params.to_string()),
@@ -153,7 +166,7 @@ impl PolygonReceiptRpc {
                     ordered_query,
                     attempt_ordinal: 1,
                     observed_at,
-                    received_at: OffsetDateTime::now_utc(),
+                    received_at: (self.clock)(),
                     error_class: classify_reqwest_error(&error),
                     schema_version: POLYGON_RECEIPT_RPC_SCHEMA_VERSION,
                     parser_version: POLYGON_RECEIPT_RPC_PARSER_VERSION,
@@ -184,7 +197,7 @@ impl PolygonReceiptRpc {
                     ordered_query,
                     attempt_ordinal: 1,
                     observed_at,
-                    received_at: OffsetDateTime::now_utc(),
+                    received_at: (self.clock)(),
                     error_class: TransportErrorClass::BodyRead,
                     schema_version: POLYGON_RECEIPT_RPC_SCHEMA_VERSION,
                     parser_version: POLYGON_RECEIPT_RPC_PARSER_VERSION,
@@ -204,7 +217,7 @@ impl PolygonReceiptRpc {
             attempt_ordinal: 1,
             source_at: None,
             observed_at,
-            received_at: OffsetDateTime::now_utc(),
+            received_at: (self.clock)(),
             schema_version: POLYGON_RECEIPT_RPC_SCHEMA_VERSION,
             parser_version: POLYGON_RECEIPT_RPC_PARSER_VERSION,
             adapter_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -273,6 +286,7 @@ pub enum LiveVenueAdapterError {
 pub struct PolymarketLiveVenue {
     client: CanaryV2Client,
     account_binding: LiveAccountBindingAudit,
+    clock: std::sync::Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
 }
 
 impl PolymarketLiveVenue {
@@ -280,18 +294,22 @@ impl PolymarketLiveVenue {
         credentials: &LiveAccountCredentials,
         host: &str,
     ) -> Result<Self, LiveVenueAdapterError> {
-        let client = CanaryV2Client::new(
-            CanaryV2Credentials {
-                private_key: credentials.private_key.clone(),
-                api_key: credentials.api_key.clone(),
-                api_secret: credentials.api_secret.clone(),
-                api_passphrase: credentials.api_passphrase.clone(),
-                deposit_wallet: credentials.deposit_wallet.clone(),
-            },
-            host,
-        )
-        .await
-        .map_err(|error| LiveVenueAdapterError::Client(error.to_string()))?;
+        let clob_credentials = CanaryV2Credentials {
+            private_key: credentials.private_key.clone(),
+            api_key: credentials.api_key.clone(),
+            api_secret: credentials.api_secret.clone(),
+            api_passphrase: credentials.api_passphrase.clone(),
+            deposit_wallet: credentials.deposit_wallet.clone(),
+        };
+        #[cfg(all(test, feature = "scenario"))]
+        let client = if host.starts_with("http://127.0.0.1:") {
+            CanaryV2Client::new_for_scenario(clob_credentials, host, || 42).await
+        } else {
+            CanaryV2Client::new(clob_credentials, host).await
+        };
+        #[cfg(not(all(test, feature = "scenario")))]
+        let client = CanaryV2Client::new(clob_credentials, host).await;
+        let client = client.map_err(|error| LiveVenueAdapterError::Client(error.to_string()))?;
         // Authentication/version observations belong to the first real read, not to a later
         // unrelated operation. The composite reconciliation call captures its own responses.
         let _ = client.take_observations();
@@ -311,7 +329,16 @@ impl PolymarketLiveVenue {
         Ok(Self {
             client,
             account_binding,
+            clock: std::sync::Arc::new(OffsetDateTime::now_utc),
         })
+    }
+
+    pub(crate) fn with_order_clock(
+        mut self,
+        clock: std::sync::Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+    ) -> Self {
+        self.clock = clock;
+        self
     }
 
     #[must_use]
@@ -331,7 +358,7 @@ impl PolymarketLiveVenue {
 
     async fn account_state(
         &self,
-        neg_risk: bool,
+        route: PolymarketBuyRoute,
     ) -> Result<LiveVenueAccountState, LiveVenueAccountReadError> {
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(RECONCILIATION_TIMEOUT_SECS);
@@ -346,7 +373,7 @@ impl PolymarketLiveVenue {
             })?;
         parse_account_state(
             evidence,
-            neg_risk,
+            route,
             request_descriptor_hashes,
             &self.account_binding,
         )
@@ -395,22 +422,32 @@ impl LiveOrderVenue for PolymarketLiveVenue {
         request: LiveVenuePrepareRequest,
     ) -> LiveVenuePrepareFuture<'a, Self::Submission> {
         Box::pin(async move {
-            let neg_risk = request.neg_risk;
+            let order = V2BuyRequest {
+                condition_id: request.condition_id,
+                outcome_id: request.outcome_id,
+                token_id: request.token_id,
+                limit_price: request.limit_price,
+                shares: request.shares,
+                maximum_collateral: request.maximum_collateral,
+                tick_size: request.tick_size,
+                metadata_hashes: request.metadata_hashes,
+            };
             let submission = tokio::time::timeout(
                 Duration::from_secs(LIVE_ORDER_REQUEST_TIMEOUT_SECS),
-                self.client.prepare_buy_for_market(
-                    V2BuyRequest {
-                        condition_id: request.condition_id,
-                        outcome_id: request.outcome_id,
-                        token_id: request.token_id,
-                        limit_price: request.limit_price,
-                        shares: request.shares,
-                        maximum_collateral: request.maximum_collateral,
-                        tick_size: request.tick_size,
-                        metadata_hashes: request.metadata_hashes,
-                    },
-                    neg_risk,
-                ),
+                async {
+                    match request.buy_route {
+                        Some(route) => {
+                            self.client
+                                .prepare_buy_for_route(order, route, (self.clock)())
+                                .await
+                        }
+                        None => {
+                            self.client
+                                .prepare_buy_for_market(order, request.neg_risk)
+                                .await
+                        }
+                    }
+                },
             )
             .await
             .map_err(|_| LiveVenuePreparationError::Venue)?
@@ -543,7 +580,14 @@ impl LiveOrderVenue for PolymarketLiveVenue {
     }
 
     fn read_balance_and_allowance<'a>(&'a self, neg_risk: bool) -> LiveAccountStateFuture<'a> {
-        Box::pin(async move { self.account_state(neg_risk).await })
+        self.read_balance_and_allowance_for_route(PolymarketBuyRoute::ctf(neg_risk))
+    }
+
+    fn read_balance_and_allowance_for_route(
+        &self,
+        route: PolymarketBuyRoute,
+    ) -> LiveAccountStateFuture<'_> {
+        Box::pin(self.account_state(route))
     }
 }
 
@@ -761,22 +805,11 @@ fn canonical_nonzero_transaction_hash(value: &str) -> Option<String> {
 
 fn parse_account_state(
     evidence: Vec<RawEvidence>,
-    neg_risk: bool,
+    route: PolymarketBuyRoute,
     request_descriptor_hashes: Vec<String>,
     binding: &LiveAccountBindingAudit,
 ) -> Result<LiveVenueAccountState, LiveVenueAccountReadError> {
-    let selected_spender = if neg_risk {
-        CanaryV2Client::negrisk_spender()
-    } else {
-        CanaryV2Client::standard_spender()
-    }
-    .map_err(|_| {
-        account_read_error(
-            LiveAccountReadFailure::Protocol,
-            evidence.clone(),
-            request_descriptor_hashes.clone(),
-        )
-    })?;
+    let selected_spender = pe_venue_polymarket::buy_exchange(route).to_string();
     let attempts = evidence
         .iter()
         .cloned()
@@ -869,6 +902,10 @@ pub(crate) fn reconcile_compact_rules(
     };
     if compact.minimum_order_size != market.minimum_order_size
         || compact.neg_risk != market.neg_risk
+        || market
+            .live_ordered_outcomes
+            .as_ref()
+            .is_some_and(|outcomes| outcomes != &compact.ordered_outcomes)
     {
         return false;
     }
@@ -885,6 +922,12 @@ pub struct LiveAdmissionBuilder {
     source_log: SourceLogHandle,
     #[cfg(any(test, feature = "scenario"))]
     clock: Option<std::sync::Arc<dyn Fn() -> OffsetDateTime + Send + Sync>>,
+}
+
+enum AdmissionMarketPolicy {
+    HistoricalPaper,
+    CurrentPaper,
+    OrdinaryLive,
 }
 
 impl LiveAdmissionBuilder {
@@ -909,7 +952,8 @@ impl LiveAdmissionBuilder {
         condition_id: &pe_core_types::PolymarketConditionId,
         now: OffsetDateTime,
     ) -> Result<LiveAdmissionArtifact, LiveVenueAdapterError> {
-        self.build_with_policy(condition_id, now, false).await
+        self.build_with_policy(condition_id, now, AdmissionMarketPolicy::HistoricalPaper)
+            .await
     }
 
     pub async fn build_paper(
@@ -917,14 +961,24 @@ impl LiveAdmissionBuilder {
         condition_id: &pe_core_types::PolymarketConditionId,
         now: OffsetDateTime,
     ) -> Result<LiveAdmissionArtifact, LiveVenueAdapterError> {
-        self.build_with_policy(condition_id, now, true).await
+        self.build_with_policy(condition_id, now, AdmissionMarketPolicy::CurrentPaper)
+            .await
+    }
+
+    pub async fn build_for_live(
+        &self,
+        condition_id: &pe_core_types::PolymarketConditionId,
+        now: OffsetDateTime,
+    ) -> Result<LiveAdmissionArtifact, LiveVenueAdapterError> {
+        self.build_with_policy(condition_id, now, AdmissionMarketPolicy::OrdinaryLive)
+            .await
     }
 
     async fn build_with_policy(
         &self,
         condition_id: &pe_core_types::PolymarketConditionId,
         now: OffsetDateTime,
-        paper: bool,
+        policy: AdmissionMarketPolicy,
     ) -> Result<LiveAdmissionArtifact, LiveVenueAdapterError> {
         let gamma_url = format!(
             "{}/markets?condition_ids={}&limit={GAMMA_BATCH_LIMIT_PARAM}&include_tag=true",
@@ -954,10 +1008,10 @@ impl LiveAdmissionBuilder {
         );
         let (gamma_raw, gamma_receipt, gamma_received_at) = gamma?;
         let (clob_raw, clob_long_receipt, clob_long_received_at) = clob_long?;
-        let validator = if paper {
-            validate_paper_market
-        } else {
-            validate_live_market
+        let validator = match policy {
+            AdmissionMarketPolicy::HistoricalPaper => validate_live_market,
+            AdmissionMarketPolicy::CurrentPaper => validate_paper_market,
+            AdmissionMarketPolicy::OrdinaryLive => validate_live_protocol_market,
         };
         let mut market = validator(
             &gamma_raw,
@@ -971,6 +1025,10 @@ impl LiveAdmissionBuilder {
             .max(clob_long_received_at)
             .unix_timestamp();
         let (compact_raw, clob_compact_receipt, _compact_received_at) = clob_compact?;
+        if let Some(route) = market.buy_route {
+            corroborate_clob_version(&compact_raw, true, route)
+                .map_err(|error| LiveVenueAdapterError::MarketValidation(error.to_string()))?;
+        }
         let compact = parse_compact_market(
             &compact_raw,
             condition_id,
@@ -1074,6 +1132,10 @@ pub struct LiveRedemptionAdapter {
 }
 
 impl LiveRedemptionAdapter {
+    pub(crate) fn relayer(&self) -> &RelayerTransportClient {
+        &self.transport
+    }
+
     pub fn new(
         credentials: RelayerApiKeyCredentials,
         base_url: &str,
@@ -1550,6 +1612,7 @@ mod tests {
                 tick_size: Price::new(dec!(0.01)).unwrap(),
                 metadata_hashes: vec!["metadata-hash".to_owned()],
                 neg_risk: false,
+                buy_route: None,
             }
         }
 
@@ -1873,7 +1936,7 @@ mod tests {
             ]
         });
         let condition = pe_core_types::PolymarketConditionId(ADMISSION_CONDITION.to_owned());
-        let market = validate_live_market(
+        let market = pe_source_polymarket_public::validate_live_market(
             &serde_json::to_vec(&gamma).unwrap(),
             &serde_json::to_vec(&long).unwrap(),
             &condition,

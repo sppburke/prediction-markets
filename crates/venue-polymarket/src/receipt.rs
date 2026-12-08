@@ -3,15 +3,16 @@
 //! Transport stays service-owned. This module accepts retained response bytes and validates only
 //! the exact V2 exchange/order identity frozen by [`PreparedPolymarketBuy`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr as _;
 
 use alloy_primitives::{Address, B256, U256, address, b256};
-use pe_core_types::{CollateralAmount, ShareAmount};
+use pe_core_types::{CollateralAmount, PolymarketTokenId, ShareAmount};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::PreparedPolymarketBuy;
+use crate::redemption::POSITION_ROUTER;
 
 /// Polygon PoS chain id required by ordinary live finality.
 pub const FINALIZED_CHAIN_ID: u64 = 137;
@@ -22,9 +23,26 @@ pub const CTF_EXCHANGE_V2: Address = address!("E111180000d2663C0091e4f400237545B
 /// Current NegRisk V2 exchange selected by ordinary preparation.
 pub const NEG_RISK_CTF_EXCHANGE_V2: Address = address!("e2222d279d744050d28e00520010520000310F59");
 
+/// PositionManager exchange for Polymarket Protocol V2 markets.
+pub const EXCHANGE_V3: Address = address!("e3333700cA9d93003F00f0F71f8515005F6c00Aa");
+
 /// `keccak256("OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)")`.
 pub const TOPIC_ORDER_FILLED_V2: B256 =
     b256!("d543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee");
+const TOPIC_ROUTER_REDEEMED: B256 =
+    b256!("81b466b1b365aea7f5664f9a2d8b3a8591d3244acffb5134355ad4da7fe2366a");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RouterReceiptError {
+    #[error("Polygon Router receipt timestamp is missing or malformed")]
+    MissingTimestamp,
+    #[error("Polygon Router receipt timestamp is outside the signed reservation window")]
+    OutsideWindow,
+    #[error("Polygon Router receipt has no distinct event for each expected position and amount")]
+    EventMismatch,
+    #[error("Polygon Router receipt has a removed matching event")]
+    RemovedEvent,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalizedBlock {
@@ -218,6 +236,66 @@ pub fn canonical_block_matches(
     Ok(block)
 }
 
+/// Read the timestamp only from the already-bound canonical block response.
+pub fn verify_router_block_window(
+    bytes: &[u8],
+    reserved_unix: u64,
+    deadline_unix: u64,
+) -> Result<(), RouterReceiptError> {
+    let timestamp = rpc_result(bytes)
+        .ok()
+        .and_then(|block| parse_quantity(block.get("timestamp")?.as_str()?).ok())
+        .ok_or(RouterReceiptError::MissingTimestamp)?;
+    if !(reserved_unix..=deadline_unix).contains(&timestamp) {
+        return Err(RouterReceiptError::OutsideWindow);
+    }
+    Ok(())
+}
+
+pub fn verify_router_events(
+    receipt: &MatchedReceipt,
+    wallet: &str,
+    ids: &[PolymarketTokenId; 2],
+    holdings: [ShareAmount; 2],
+) -> Result<(), RouterReceiptError> {
+    let wallet = Address::from_str(wallet).map_err(|_| RouterReceiptError::EventMismatch)?;
+    let router =
+        Address::from_str(POSITION_ROUTER).map_err(|_| RouterReceiptError::EventMismatch)?;
+    let mut identities = BTreeSet::new();
+    for (id, quantity) in ids.iter().zip(holdings) {
+        if quantity == ShareAmount::ZERO {
+            continue;
+        }
+        let id = U256::from_str_radix(&id.0, 10).map_err(|_| RouterReceiptError::EventMismatch)?;
+        let mut found = false;
+        let expected_topics = [
+            TOPIC_ROUTER_REDEEMED,
+            wallet.into_word(),
+            B256::from(id.to_be_bytes::<32>()),
+        ];
+        let expected_amount = B256::from(U256::from(quantity.atomic()).to_be_bytes::<32>());
+        for log in &receipt.logs {
+            if log.address != router
+                || log.topics != expected_topics
+                || B256::from_str(&log.data).ok() != Some(expected_amount)
+            {
+                continue;
+            }
+            if log.removed {
+                return Err(RouterReceiptError::RemovedEvent);
+            }
+            if found || !identities.insert((log.transaction_hash.as_str(), log.log_index)) {
+                return Err(RouterReceiptError::EventMismatch);
+            }
+            found = true;
+        }
+        if !found {
+            return Err(RouterReceiptError::EventMismatch);
+        }
+    }
+    Ok(())
+}
+
 /// Decode every log for the prepared order. Unrelated contracts, topics, and order hashes are
 /// ignored; once the prepared order hash matches, every remaining identity and ABI word is strict.
 pub fn decode_order_fills(
@@ -226,15 +304,13 @@ pub fn decode_order_fills(
 ) -> Result<Vec<DecodedOrderFill>, ReceiptError> {
     let expected_exchange = Address::from_str(&prepared.verifying_contract)
         .map_err(|_| ReceiptError::OrderIdentityMismatch)?;
-    let supported_exchange = if prepared.neg_risk {
-        NEG_RISK_CTF_EXCHANGE_V2
-    } else {
-        CTF_EXCHANGE_V2
+    let supported_exchange = match (prepared.exchange_domain_version, prepared.neg_risk) {
+        (2, false) => CTF_EXCHANGE_V2,
+        (2, true) => NEG_RISK_CTF_EXCHANGE_V2,
+        (3, false) => EXCHANGE_V3,
+        _ => return Err(ReceiptError::OrderIdentityMismatch),
     };
-    if prepared.exchange_domain_version != 2
-        || expected_exchange != supported_exchange
-        || prepared.side != "BUY"
-    {
+    if expected_exchange != supported_exchange || prepared.side != "BUY" {
         return Err(ReceiptError::OrderIdentityMismatch);
     }
     let expected_order_hash =

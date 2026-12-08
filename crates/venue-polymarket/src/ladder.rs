@@ -12,7 +12,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::canary_market::AskLevel;
 use crate::fee::{
-    CompactFeeSchedule, FeeError, fee_reserve, principal_for_budget, principal_implied_shares,
+    CompactFeeSchedule, FeeError, buy_fee_reserve, principal_for_budget, principal_implied_shares,
     signed_price, taker_fee,
 };
 
@@ -156,6 +156,36 @@ pub fn plan_sized_buy(
     chase_ceiling: Price,
     impact_ceiling: Price,
 ) -> Result<SizedBuyPlan, LadderError> {
+    plan_sized_buy_for_route(
+        asks,
+        schedule,
+        sizing,
+        monetary_caps,
+        minimum_order_size,
+        minimum_tick_size,
+        minimum_price,
+        maximum_price_exclusive,
+        chase_ceiling,
+        impact_ceiling,
+        None,
+    )
+}
+
+/// Use the admitted live route for all-in sizing, retaining the same expected-price economics.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_sized_buy_for_route(
+    asks: &[AskLevel],
+    schedule: CompactFeeSchedule,
+    sizing: BuySizing<'_>,
+    monetary_caps: &[CollateralAmount],
+    minimum_order_size: ShareAmount,
+    minimum_tick_size: Price,
+    minimum_price: Price,
+    maximum_price_exclusive: Price,
+    chase_ceiling: Price,
+    impact_ceiling: Price,
+    route: Option<pe_core_types::PolymarketBuyRoute>,
+) -> Result<SizedBuyPlan, LadderError> {
     let signed_share_scale = minimum_tick_size
         .0
         .normalize()
@@ -176,7 +206,12 @@ pub fn plan_sized_buy(
 
     let (budget, ladder) = match sizing {
         BuySizing::Dollar { budget } | BuySizing::DollarUpTo { budget } => {
-            let principal = principal_for_budget(schedule, budget, best_ask, ceiling)?;
+            let floor = if route == Some(pe_core_types::PolymarketBuyRoute::ExchangeV3) {
+                Price::ZERO
+            } else {
+                best_ask
+            };
+            let principal = principal_for_budget(schedule, budget, floor, ceiling)?;
             let ladder = plan_principal_buy_with_scale(
                 asks,
                 principal,
@@ -231,7 +266,8 @@ pub fn plan_sized_buy(
         ),
     };
 
-    let reserve = fee_reserve(
+    let reserve = buy_fee_reserve(
+        route,
         schedule,
         ladder.worst_case_debit,
         ladder.best_ask,

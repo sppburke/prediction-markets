@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use pe_core_types::{CollateralAmount, RawHttpAttempt};
+use pe_core_types::{CollateralAmount, PolymarketBuyRoute, RawHttpAttempt};
 use pe_venue_polymarket::{
     CustodyKind, REDEMPTION_ADAPTER_VERSION, REDEMPTION_PARSER_VERSION, REDEMPTION_SCHEMA_VERSION,
     RedemptionTransport, RedemptionTransportError, SignedRedemptionRequest,
@@ -341,6 +341,7 @@ pub enum RedemptionAction {
         retry_not_before: OffsetDateTime,
     },
     AwaitTransactionIdentity,
+    Closed,
     ReconcileBalance,
     ProceedsSpendable {
         credited_collateral: CollateralAmount,
@@ -350,10 +351,22 @@ pub enum RedemptionAction {
 /// Total, deterministic reducer. Events invalid for the current state are safe no-ops.
 #[must_use]
 pub fn advance(
+    route: PolymarketBuyRoute,
     state: RedemptionAttemptState,
     event: RedemptionEvent,
 ) -> (RedemptionAttemptState, Vec<RedemptionAction>) {
     match (state, event) {
+        (
+            state @ (RedemptionAttemptState::SubmissionReserved { .. }
+            | RedemptionAttemptState::Failed { .. }
+            | RedemptionAttemptState::Ambiguous { .. }),
+            RedemptionEvent::ResolvedWinnerBalanceObserved { .. },
+        ) if route == PolymarketBuyRoute::ExchangeV3 => (state, vec![RedemptionAction::Closed]),
+        (
+            state @ RedemptionAttemptState::Complete { .. },
+            RedemptionEvent::ResolvedWinnerBalanceObserved { .. },
+        ) if route == PolymarketBuyRoute::ExchangeV3 => (state, Vec::new()),
+
         (
             RedemptionAttemptState::Idle { attempt_count }
             | RedemptionAttemptState::Complete { attempt_count, .. },
@@ -764,6 +777,8 @@ pub enum RedemptionDriverError {
     MissingRequest,
     #[error("signed request does not match the durable attempt identity")]
     IdentityMismatch,
+    #[error("Router redemption requires the one-attempt Polygon proof path")]
+    RouterRequiresProof,
 }
 
 /// Run at most one external reconciliation or one new submission pass.
@@ -773,8 +788,16 @@ pub async fn run_redemption_pass<T: RedemptionTransport, R: RedemptionStatusRead
     journal: &LiveJournal,
     input: RedemptionPassInput<'_>,
 ) -> Result<RedemptionPassResult, RedemptionDriverError> {
+    if pe_venue_polymarket::redemption::is_position_router(&input.attempt.identity.adapter) {
+        return Err(RedemptionDriverError::RouterRequiresProof);
+    }
     let request_hash = input.request_hash.unwrap_or_default().to_owned();
     let (state, actions) = advance(
+        PolymarketBuyRoute::ctf(
+            input
+                .signed_request
+                .is_some_and(|request| request.call.neg_risk),
+        ),
         input.attempt.state.clone(),
         RedemptionEvent::ResolvedWinnerBalanceObserved {
             now: input.now,
@@ -802,19 +825,13 @@ pub async fn run_redemption_pass<T: RedemptionTransport, R: RedemptionStatusRead
             if request_hash.is_empty() {
                 return Err(RedemptionDriverError::MissingRequest);
             }
-            validate_request_identity(&attempt.identity, request)?;
-            let attempt_count = attempt.state.attempt_count();
-            let request_audit = redemption_request_audit(request, request_hash.clone());
-            journal.append(
-                attempt.identity.account_id.clone(),
-                input.now,
-                LiveJournalPayload::RedemptionRequested(Box::new(RedemptionRequestedAudit {
-                    identity: attempt.identity.clone(),
-                    attempt_count,
-                    redeemable_balance: input.resolved_winner_redeemable,
-                    request: request_audit,
-                })),
+            let audit = redemption_reservation(
+                &attempt,
+                input.resolved_winner_redeemable,
+                request,
+                request_hash,
             )?;
+            journal.append_redemption_requested(input.now, audit)?;
 
             match transport.submit_and_confirm(request).await {
                 Ok(confirmed) => {
@@ -841,6 +858,7 @@ pub async fn run_redemption_pass<T: RedemptionTransport, R: RedemptionStatusRead
                         evidence,
                     )?;
                     let (state, actions) = advance(
+                        PolymarketBuyRoute::Ctf,
                         attempt.state,
                         RedemptionEvent::SubmissionConfirmed {
                             transaction_id: confirmed.transaction_id,
@@ -864,6 +882,7 @@ pub async fn run_redemption_pass<T: RedemptionTransport, R: RedemptionStatusRead
         }
         RedemptionAction::WaitForBackoff { .. }
         | RedemptionAction::AwaitTransactionIdentity
+        | RedemptionAction::Closed
         | RedemptionAction::ReconcileBalance
         | RedemptionAction::ProceedsSpendable { .. } => Ok(RedemptionPassResult {
             attempt,
@@ -910,6 +929,7 @@ fn handle_submission_error(
                 )?;
             }
             let (state, actions) = advance(
+                PolymarketBuyRoute::Ctf,
                 attempt.state,
                 RedemptionEvent::SubmissionAmbiguous {
                     transaction_id,
@@ -991,6 +1011,7 @@ fn fail_attempt(
     failure: RedemptionFailureKind,
 ) -> Result<RedemptionPassResult, RedemptionDriverError> {
     let (state, actions) = advance(
+        PolymarketBuyRoute::Ctf,
         attempt.state,
         RedemptionEvent::SubmissionFailed {
             retry_not_before,
@@ -1067,7 +1088,7 @@ fn handle_status_observation(
         status,
         evidence,
     )?;
-    let (state, actions) = advance(attempt.state, event);
+    let (state, actions) = advance(PolymarketBuyRoute::Ctf, attempt.state, event);
     attempt.state = state;
     Ok(RedemptionPassResult {
         attempt,
@@ -1089,6 +1110,21 @@ fn validate_request_identity(
         return Err(RedemptionDriverError::IdentityMismatch);
     }
     Ok(())
+}
+
+pub fn redemption_reservation(
+    attempt: &RedemptionAttempt,
+    redeemable_balance: CollateralAmount,
+    request: &SignedRedemptionRequest,
+    request_hash: String,
+) -> Result<RedemptionRequestedAudit, RedemptionDriverError> {
+    validate_request_identity(&attempt.identity, request)?;
+    Ok(RedemptionRequestedAudit {
+        identity: attempt.identity.clone(),
+        attempt_count: attempt.state.attempt_count(),
+        redeemable_balance,
+        request: redemption_request_audit(request, request_hash),
+    })
 }
 
 fn redemption_request_audit(
@@ -1127,19 +1163,25 @@ fn journal_transaction(
     submit_body_hash: &str,
     evidence: &[RawHttpAttempt],
 ) -> Result<(), LiveJournalError> {
-    journal.append(
-        attempt.identity.account_id.clone(),
-        now,
-        LiveJournalPayload::RedemptionTransactionIdentified(Box::new(RedemptionTransactionAudit {
-            identity: attempt.identity.clone(),
-            attempt_count: attempt.state.attempt_count(),
-            transaction_id: transaction_id.to_owned(),
-            submit_body_hash: submit_body_hash.to_owned(),
-            evidence: evidence.to_vec(),
-            evidence_hashes: http_attempt_hashes(evidence)?,
-        })),
-    )?;
-    Ok(())
+    let audit =
+        redemption_transaction(attempt, transaction_id, submit_body_hash, evidence.to_vec())?;
+    journal.append_redemption_transaction(now, audit)
+}
+
+pub fn redemption_transaction(
+    attempt: &RedemptionAttempt,
+    transaction_id: &str,
+    submit_body_hash: &str,
+    evidence: Vec<RawHttpAttempt>,
+) -> Result<RedemptionTransactionAudit, LiveJournalError> {
+    Ok(RedemptionTransactionAudit {
+        identity: attempt.identity.clone(),
+        attempt_count: attempt.state.attempt_count(),
+        transaction_id: transaction_id.to_owned(),
+        submit_body_hash: submit_body_hash.to_owned(),
+        evidence_hashes: http_attempt_hashes(&evidence)?,
+        evidence,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1152,21 +1194,67 @@ fn journal_receipt(
     status: RedemptionReceiptStatusAudit,
     evidence: Vec<RawHttpAttempt>,
 ) -> Result<(), LiveJournalError> {
-    let evidence_hashes = http_attempt_hashes(&evidence)?;
-    journal.append(
-        attempt.identity.account_id.clone(),
-        now,
-        LiveJournalPayload::RedemptionReceiptTransition(Box::new(RedemptionReceiptAudit {
-            identity: attempt.identity.clone(),
-            attempt_count: attempt.state.attempt_count(),
-            transaction_id: transaction_id.to_owned(),
-            transaction_hash,
-            status,
-            evidence,
-            evidence_hashes,
-        })),
-    )?;
-    Ok(())
+    let audit = redemption_receipt(attempt, transaction_id, transaction_hash, status, evidence)?;
+    journal.append_redemption_receipt(now, audit)
+}
+
+pub fn redemption_receipt(
+    attempt: &RedemptionAttempt,
+    transaction_id: &str,
+    transaction_hash: Option<String>,
+    status: RedemptionReceiptStatusAudit,
+    evidence: Vec<RawHttpAttempt>,
+) -> Result<RedemptionReceiptAudit, LiveJournalError> {
+    Ok(RedemptionReceiptAudit {
+        identity: attempt.identity.clone(),
+        attempt_count: attempt.state.attempt_count(),
+        transaction_id: transaction_id.to_owned(),
+        transaction_hash,
+        status,
+        evidence_hashes: http_attempt_hashes(&evidence)?,
+        evidence,
+    })
+}
+
+impl LiveJournal {
+    pub fn append_redemption_requested(
+        &self,
+        now: OffsetDateTime,
+        audit: RedemptionRequestedAudit,
+    ) -> Result<(), LiveJournalError> {
+        self.append(
+            audit.identity.account_id.clone(),
+            now,
+            LiveJournalPayload::RedemptionRequested(Box::new(audit)),
+        )?;
+        Ok(())
+    }
+
+    pub fn append_redemption_transaction(
+        &self,
+        now: OffsetDateTime,
+        audit: RedemptionTransactionAudit,
+    ) -> Result<(), LiveJournalError> {
+        self.append(
+            audit.identity.account_id.clone(),
+            now,
+            LiveJournalPayload::RedemptionTransactionIdentified(Box::new(audit)),
+        )?;
+        Ok(())
+    }
+
+    pub fn append_redemption_receipt(
+        &self,
+        now: OffsetDateTime,
+        audit: RedemptionReceiptAudit,
+    ) -> Result<(), LiveJournalError> {
+        self.append(
+            audit.identity.account_id.clone(),
+            now,
+            LiveJournalPayload::RedemptionReceiptTransition(Box::new(audit)),
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1685,6 +1773,7 @@ mod tests {
         assert_eq!(status.reads.load(Ordering::SeqCst), 0);
 
         let (legacy, actions) = advance(
+            PolymarketBuyRoute::Ctf,
             RedemptionAttemptState::SubmissionReserved {
                 attempt_count: 1,
                 redeemable_balance: CollateralAmount::from_atomic(1),
@@ -1715,6 +1804,7 @@ mod tests {
             request_hash: request_hash.to_owned(),
         };
         let (state, actions) = advance(
+            PolymarketBuyRoute::Ctf,
             RedemptionAttemptState::Failed {
                 attempt_count: 1,
                 retry_not_before: now(),
@@ -1729,7 +1819,11 @@ mod tests {
                 request_hash: "retry".to_owned()
             }]
         );
-        let (state, actions) = advance(RedemptionAttemptState::default(), observed("fresh"));
+        let (state, actions) = advance(
+            PolymarketBuyRoute::Ctf,
+            RedemptionAttemptState::default(),
+            observed("fresh"),
+        );
         assert_eq!(state, RedemptionAttemptState::Idle { attempt_count: 0 });
         assert!(actions.is_empty());
     }
@@ -1828,6 +1922,7 @@ mod tests {
         };
         assert!(redemption_posture(&pending).closes_new_buy_admission);
         let (confirmed, actions) = advance(
+            PolymarketBuyRoute::Ctf,
             pending,
             RedemptionEvent::ReconciliationConfirmed {
                 transaction_hash: "0xreceipt".to_owned(),
@@ -1840,6 +1935,7 @@ mod tests {
             [RedemptionAction::ReconcileBalance]
         ));
         let (complete, actions) = advance(
+            PolymarketBuyRoute::Ctf,
             confirmed,
             RedemptionEvent::BalanceReconciled {
                 reconciled_at: now(),
@@ -1859,6 +1955,7 @@ mod tests {
     #[test]
     fn any_positive_redeemable_amount_has_no_dust_floor() {
         let (state, actions) = advance(
+            PolymarketBuyRoute::Ctf,
             RedemptionAttemptState::default(),
             RedemptionEvent::ResolvedWinnerBalanceObserved {
                 now: now(),

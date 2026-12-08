@@ -50,6 +50,10 @@ pub(super) fn condition_prepared(
     prepared.economic.admission.settlement.condition_id = condition.clone();
     prepared.prepared.condition_id = condition;
     prepared.prepared.token_id = token;
+    prepared.prepared.order_hash = prepared
+        .prepared
+        .recompute_buy_hash(PolymarketBuyRoute::Ctf)
+        .unwrap();
     prepared
 }
 
@@ -82,15 +86,15 @@ pub(super) fn push_fill(
         let fill = Arc::make_mut(fill);
         fill.matched_logs[0].transaction_hash = transaction_hash.clone();
         if let RawHttpAttempt::Response(response) = &mut fill.receipts[1] {
-            // Vary the recorded fixture's asset word for the second condition.
-            let body = String::from_utf8(receipt_with_word(
-                1,
-                prepared.prepared.token_id.0.parse().unwrap(),
-            ))
-            .unwrap();
-            response.body = body
-                .replace(&format!("0x{}", "11".repeat(32)), &transaction_hash)
-                .into_bytes();
+            let mut receipt: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            receipt["result"]["transactionHash"] = serde_json::json!(transaction_hash);
+            let log = &mut receipt["result"]["logs"][0];
+            log["transactionHash"] = serde_json::json!(transaction_hash);
+            let mut data = log["data"].as_str().unwrap().to_owned();
+            let token: u64 = prepared.prepared.token_id.0.parse().unwrap();
+            data.replace_range(66..130, &format!("{token:064x}"));
+            log["data"] = serde_json::json!(data);
+            response.body = serde_json::to_vec(&receipt).unwrap();
             response.ordered_query[1].1 = serde_json::json!([transaction_hash]).to_string();
         }
     }
@@ -691,6 +695,7 @@ fn source_citing_cutoff_copies_equal_filtered_rebuilds() {
             } else {
                 baseline_sources(&account)
             };
+            sources.extend(fixture_gamma_sources(&events, &sources));
             let identity = if kind == "custody" {
                 push_resolution(
                     &mut events,
@@ -813,6 +818,7 @@ fn pre_baseline_records_join_only_cutoffs_after_their_stamp() {
         push_event(&mut events, &account, baseline.timestamp, baseline.payload);
         push_fill(&mut events, &account, &prepared, at(10));
         let mut sources = baseline_sources(&account);
+        sources.extend(fixture_gamma_sources(&events, &sources));
         push_resolution(
             &mut events,
             &mut sources,
@@ -878,6 +884,7 @@ fn cutoff_dependencies_excluded_by_stamp_match_filtered_errors() {
         let mut events = vec![baseline_event(&account, 1)];
         push_fill(&mut events, &account, &prepared, at(10));
         let mut sources = baseline_sources(&account);
+        sources.extend(fixture_gamma_sources(&events, &sources));
         push_resolution(
             &mut events,
             &mut sources,
@@ -995,6 +1002,7 @@ fn source_citing_records_require_receipts_no_later_than_stamp() {
             filled_stream(&account)
         };
         let mut sources = baseline_sources(&account);
+        sources.extend(fixture_gamma_sources(&events, &sources));
         match kind {
             "baseline" => {
                 events.push(baseline_event(&account, 1));
@@ -1461,6 +1469,7 @@ fn late_dependencies_before_and_after_daily_only_update_pending_copies() {
         for after_daily in [false, true] {
             let mut events = filled_stream(&account);
             let mut sources = baseline_sources(&account);
+            sources.extend(fixture_gamma_sources(&events, &sources));
             if kind == "attempt" {
                 push_resolution(
                     &mut events,
@@ -1486,7 +1495,11 @@ fn late_dependencies_before_and_after_daily_only_update_pending_copies() {
                     next.economic.balance.cash_before = CollateralAmount::from_atomic(7_499_880);
                     next.account_state =
                         account_state_fixture(CollateralAmount::from_atomic(7_499_880), at(86_399));
-                    next.prepared.order_hash = format!("0x{}", "55".repeat(32));
+                    next.prepared.salt = "55".to_owned();
+                    next.prepared.order_hash = next
+                        .prepared
+                        .recompute_buy_hash(PolymarketBuyRoute::Ctf)
+                        .unwrap();
                     push_event(
                         &mut late,
                         &account,

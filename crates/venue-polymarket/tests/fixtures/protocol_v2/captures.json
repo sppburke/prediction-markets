@@ -1,0 +1,134 @@
+{
+  "gamma-active-admission.json": {
+    "request": {
+      "method": "GET",
+      "url": "https://gamma-api.polymarket.com/markets?condition_ids=0x018a0f679adde7e18684dec24f1bfc1bcc000000000000000000000000000000&include_tag=true"
+    },
+    "captured_at_utc": "2026-12-08T01:41:06+00:00",
+    "sha256": "156ff0b1c6a7abc9983e2d03427fb85ae3ca40826e2c2293d6ea186289d8e1b4"
+  },
+  "clob-active-long.json": {
+    "request": {
+      "method": "GET",
+      "url": "https://clob.polymarket.com/markets/0x018a0f679adde7e18684dec24f1bfc1bcc000000000000000000000000000000"
+    },
+    "captured_at_utc": "2026-12-08T01:41:06+00:00",
+    "sha256": "77e0d8bc0058f12cb9251ddf8f0cf9094f84deb661fcdb7f47b78424fb9da625"
+  },
+  "clob-active-compact.json": {
+    "request": {
+      "method": "GET",
+      "url": "https://clob.polymarket.com/clob-markets/0x018a0f679adde7e18684dec24f1bfc1bcc000000000000000000000000000000"
+    },
+    "captured_at_utc": "2026-12-08T01:41:06+00:00",
+    "sha256": "c983e24b5ae6418d674196a62c975a7c4017a5d2054f90ec487e993aeeec3fa7"
+  },
+  "clob-active-book.json": {
+    "request": {
+      "method": "GET",
+      "url": "https://clob.polymarket.com/book?token_id=696244062901771662912844133271072460799116772768098597904040907983378448384"
+    },
+    "captured_at_utc": "2026-12-08T01:41:06+00:00",
+    "sha256": "a43617959037eed83a28fb6ce54d1be30f674accbef1e324f8dfefcf16782f57"
+  },
+  "polygon-domain.json": {
+    "request": {
+      "method": "POST",
+      "url": "https://gateway.tenderly.co/public/polygon",
+      "json_rpc": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_call",
+        "params": [
+          {
+            "to": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa",
+            "data": "0x84b0196e"
+          },
+          "0x5e16914"
+        ]
+      }
+    },
+    "captured_at_utc": "2026-12-08T01:39:29+00:00",
+    "sha256": "5e104084931e2eaa264e7c401065f8570cb83011cfcada4176515962105b0828"
+  },
+  "polygon-domain-separator.json": {
+    "request": {
+      "method": "POST",
+      "url": "https://gateway.tenderly.co/public/polygon",
+      "json_rpc": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_call",
+        "params": [
+          {
+            "to": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa",
+            "data": "0xf698da25"
+          },
+          "0x5e16914"
+        ]
+      }
+    },
+    "captured_at_utc": "2026-12-08T01:39:29+00:00",
+    "sha256": "7b5292e6df3a653ba71b166925a08f66245ea01b5a4f426c1775cb46846da55b"
+  },
+  "polygon-hash-order.json": {
+    "request": {
+      "method": "POST",
+      "url": "https://gateway.tenderly.co/public/polygon",
+      "json_rpc": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_call",
+        "params": [
+          {
+            "to": "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa",
+            "data": "0x3d861a4d0000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001016379c024019bd4a061cbdc1278a2a1b500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f424000000000000000000000000000000000000000000000000000000000001e848000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000001a25337de200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "0x5e16914"
+        ]
+      }
+    },
+    "captured_at_utc": "2026-12-08T01:39:29+00:00",
+    "sha256": "83d74f51bc338a10f1b37590377bb3bb191b8f134136fa8e1425cf31d97cfdc5"
+  },
+  "polygon-fill-receipt.json": {
+    "request": {
+      "method": "POST",
+      "url": "https://gateway.tenderly.co/public/polygon",
+      "json_rpc": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getTransactionReceipt",
+        "params": [
+          "0xa5ea1c26c6d72c13f0021f47327c46f785b25abedad206f4891fa734ae96a8c0"
+        ]
+      }
+    },
+    "captured_at_utc": "2026-12-08T01:39:26+00:00",
+    "sha256": "67fab07139a0971098343ce3a00b28bf4150c8c39dce54e468c431eede127f77"
+  },
+  "clob-closed.json": {
+    "request": {
+      "method": "GET",
+      "url": "https://clob.polymarket.com/markets/0x018a0f679adde7e18684dec24f1bfc1bcc000000000000000000000000000000"
+    },
+    "captured_at_utc": "2026-12-08T05:13:34.957852+00:00",
+    "sha256": "3c5a9b110737ec4d37f7da90b4a15f121da43e679cd7e887f28f91dbc3abba43"
+  },
+  "polygon-router-receipt.json": {
+    "request": {
+      "method": "POST",
+      "url": "https://gateway.tenderly.co/public/polygon",
+      "json_rpc": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getTransactionReceipt",
+        "params": [
+          "0x9b9eb52c4d7e8103e9ea9cfaeb2bc63731265acb57c020cc2757b52e9cb961d7"
+        ]
+      }
+    },
+    "captured_at_utc": "2026-12-08T05:13:34.905180+00:00",
+    "sha256": "26340786a461654195550f27094834bc38e7cb694a1cfa6b4ac42c9d50c7a2c3"
+  }
+}

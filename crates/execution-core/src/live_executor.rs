@@ -5,8 +5,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use pe_core_types::{
-    AccountId, CollateralAmount, OutcomeId, PolymarketConditionId, PolymarketTokenId, Price,
-    RawHttpAttempt, RawHttpResponse, RawTransportFailure, ShareAmount, TransportErrorClass,
+    AccountId, CollateralAmount, OutcomeId, PolymarketBuyRoute, PolymarketConditionId,
+    PolymarketTokenId, Price, RawHttpAttempt, RawHttpResponse, RawTransportFailure, ShareAmount,
+    TransportErrorClass,
 };
 use pe_resolver_card::{VenueSettlementError, VenueSettlementRecord};
 use pe_source_polymarket_public::{
@@ -114,6 +115,7 @@ pub struct LiveVenuePrepareRequest {
     pub outcome_id: OutcomeId,
     pub token_id: PolymarketTokenId,
     pub neg_risk: bool,
+    pub buy_route: Option<PolymarketBuyRoute>,
     pub limit_price: Price,
     pub shares: ShareAmount,
     pub maximum_collateral: CollateralAmount,
@@ -253,7 +255,35 @@ pub fn verify_live_admission_evaluation(
     admission: &LiveAdmissionEvaluationAudit,
     evaluated_at: OffsetDateTime,
     binding: Option<&LiveAccountBindingAudit>,
+    route: Option<PolymarketBuyRoute>,
 ) -> Result<(), LiveAdmissionEvaluationError> {
+    if route.is_none()
+        && !admission.economic.admission.market.neg_risk
+        && admission.verdict
+            == LiveAdmissionVerdict::Refused(LiveAdmissionRefusal::AccountStateUnavailable(
+                LiveAccountReadFailure::Protocol,
+            ))
+    {
+        let legacy = verify_live_admission_evaluation(
+            admission,
+            evaluated_at,
+            binding,
+            Some(PolymarketBuyRoute::Ctf),
+        );
+        return if matches!(
+            legacy,
+            Err(LiveAdmissionEvaluationError::InvalidAccountEvidence)
+        ) {
+            verify_live_admission_evaluation(
+                admission,
+                evaluated_at,
+                binding,
+                Some(PolymarketBuyRoute::ExchangeV3),
+            )
+        } else {
+            legacy
+        };
+    }
     let binding = binding.ok_or(LiveAdmissionEvaluationError::InvalidAccountEvidence)?;
     if admission.identity.idempotency_key
         != LiveOrderIdentity::idempotency_key_for(
@@ -314,12 +344,18 @@ pub fn verify_live_admission_evaluation(
     {
         return Err(LiveAdmissionEvaluationError::InvalidAccountEvidence);
     }
-    let selected_spender = if admission.economic.admission.market.neg_risk {
-        pe_venue_polymarket::CanaryV2Client::negrisk_spender()
-    } else {
-        pe_venue_polymarket::CanaryV2Client::standard_spender()
-    }
-    .map_err(|_| LiveAdmissionEvaluationError::InvalidAccountEvidence)?;
+    // The recovery fold can replay account evidence alone. The service supplies the
+    // independent Gamma route before authorizing submission or applying financial records.
+    let route = route.unwrap_or_else(|| {
+        if admission.account_state.as_ref().is_some_and(|account| {
+            account.selected_spender == pe_venue_polymarket::EXCHANGE_V3.to_string()
+        }) {
+            PolymarketBuyRoute::ExchangeV3
+        } else {
+            PolymarketBuyRoute::ctf(admission.economic.admission.market.neg_risk)
+        }
+    });
+    let selected_spender = pe_venue_polymarket::buy_exchange(route).to_string();
     let expected = if let Some(account) = &admission.account_state {
         let classified = classify_live_account_responses(
             &account.evidence,
@@ -481,12 +517,12 @@ fn account_response_by_kind<'a>(
 
 fn is_known_account_spender(selected_spender: &str) -> bool {
     [
-        pe_venue_polymarket::CanaryV2Client::standard_spender(),
-        pe_venue_polymarket::CanaryV2Client::negrisk_spender(),
+        PolymarketBuyRoute::Ctf,
+        PolymarketBuyRoute::NegRiskCtf,
+        PolymarketBuyRoute::ExchangeV3,
     ]
     .into_iter()
-    .flatten()
-    .any(|spender| spender == selected_spender)
+    .any(|route| pe_venue_polymarket::buy_exchange(route).to_string() == selected_spender)
 }
 
 fn valid_account_response(
@@ -663,6 +699,13 @@ pub trait LiveOrderVenue: Send + Sync {
     ) -> LiveReconciliationFuture<'a>;
 
     fn read_balance_and_allowance<'a>(&'a self, neg_risk: bool) -> LiveAccountStateFuture<'a>;
+
+    fn read_balance_and_allowance_for_route(
+        &self,
+        route: PolymarketBuyRoute,
+    ) -> LiveAccountStateFuture<'_> {
+        self.read_balance_and_allowance(route == PolymarketBuyRoute::NegRiskCtf)
+    }
 }
 
 /// Result of phase one. `Prepared` is the only variant carrying a POST capability.
@@ -886,7 +929,11 @@ impl<'a, V: LiveOrderVenue> LiveExecutor<'a, V> {
         } else {
             match self
                 .venue
-                .read_balance_and_allowance(request.admission.market.neg_risk)
+                .read_balance_and_allowance_for_route(
+                    request.admission.market.buy_route.unwrap_or_else(|| {
+                        PolymarketBuyRoute::ctf(request.admission.market.neg_risk)
+                    }),
+                )
                 .await
             {
                 Ok(account) => account,
@@ -927,6 +974,11 @@ impl<'a, V: LiveOrderVenue> LiveExecutor<'a, V> {
             }
         };
         let account_audit = account.audit()?;
+        if request.admission.market.buy_route.is_some_and(|route| {
+            account_audit.selected_spender != pe_venue_polymarket::buy_exchange(route).to_string()
+        }) {
+            return Err(LiveJournalError::RequestBinding.into());
+        }
         let admission_at = clock();
         let verdict = classify(
             admission_at,
@@ -962,6 +1014,7 @@ impl<'a, V: LiveOrderVenue> LiveExecutor<'a, V> {
             outcome_id: request.outcome_id,
             token_id: request.token_id.clone(),
             neg_risk: request.admission.market.neg_risk,
+            buy_route: request.admission.market.buy_route,
             limit_price: request.ladder.limit_price,
             shares: request.ladder.shares,
             maximum_collateral: request.ladder.worst_case_debit,
@@ -1037,6 +1090,7 @@ impl<'a, V: LiveOrderVenue> LiveExecutor<'a, V> {
 
     /// Resume a synchronized Approved admission after a crash without emitting a second
     /// `AdmissionEvaluated`. Expired or no-longer-reproducible frozen evidence is terminalized.
+    #[allow(clippy::too_many_arguments)]
     pub async fn resume_approved_admission_with_clock<C>(
         &self,
         account_id: AccountId,
@@ -1044,6 +1098,7 @@ impl<'a, V: LiveOrderVenue> LiveExecutor<'a, V> {
         current_mode: LiveModeSnapshot,
         current_binding: CredentialBindingIdentity,
         current_account_state: LiveVenueAccountState,
+        route: Option<PolymarketBuyRoute>,
         clock: C,
     ) -> Result<LivePrepareResult<V::Submission>, LiveExecutorError>
     where
@@ -1068,7 +1123,14 @@ impl<'a, V: LiveOrderVenue> LiveExecutor<'a, V> {
                 account: LiveAdmissionAccountEvidence::State(&current_account_audit),
             })
         };
-        if admission.verdict != LiveAdmissionVerdict::Approved
+        if route.is_some_and(|route| {
+            let spender = pe_venue_polymarket::buy_exchange(route).to_string();
+            current_account_audit.selected_spender != spender
+                || admission
+                    .account_state
+                    .as_ref()
+                    .is_none_or(|account| account.selected_spender != spender)
+        }) || admission.verdict != LiveAdmissionVerdict::Approved
             || !recorded_risk_is_approved(&admission.economic)
             || !matches!(reproduced, Ok(LiveAdmissionVerdict::Approved))
         {
@@ -1105,7 +1167,7 @@ impl<'a, V: LiveOrderVenue> LiveExecutor<'a, V> {
                 }));
             }
         };
-        let venue_request = venue_request_from_approved_admission(&admission);
+        let venue_request = venue_request_from_approved_admission(&admission, route);
         let venue_prepared = match self.venue.prepare(venue_request).await {
             Ok(prepared) => prepared,
             Err(_) => {
@@ -1127,6 +1189,7 @@ impl<'a, V: LiveOrderVenue> LiveExecutor<'a, V> {
             venue_prepared.audit(),
             &admission,
             &current_account_audit,
+            route,
         ) {
             self.terminalize_approved_admission(
                 account_id,
@@ -1727,6 +1790,8 @@ fn validate_artifact_and_ladder(
         condition_id: market.condition_id.clone(),
         ordered_outcome_token_ids: market.ordered_outcome_token_ids.clone(),
         neg_risk: market.neg_risk,
+        buy_route: None,
+        live_ordered_outcomes: None,
         neg_risk_market_id: None,
         series_recurrence: None,
         series_slug: None,
@@ -1856,12 +1921,14 @@ fn recorded_risk_is_approved(economic: &crate::economic::EconomicPrepared) -> bo
 
 fn venue_request_from_approved_admission(
     admission: &LiveAdmissionEvaluationAudit,
+    route: Option<PolymarketBuyRoute>,
 ) -> LiveVenuePrepareRequest {
     LiveVenuePrepareRequest {
         condition_id: admission.economic.market.condition_id.clone(),
         outcome_id: OutcomeId(u16::from(admission.economic.market.outcome_index)),
         token_id: admission.economic.market.token_id.clone(),
         neg_risk: admission.economic.admission.market.neg_risk,
+        buy_route: route,
         limit_price: admission.economic.ladder.limit_price,
         shares: admission.economic.ladder.minimum_shares,
         maximum_collateral: admission.economic.ladder.principal,
@@ -1874,8 +1941,9 @@ fn prepared_matches_approved_admission(
     prepared: &PreparedPolymarketBuy,
     admission: &LiveAdmissionEvaluationAudit,
     account: &LiveAccountStateAudit,
+    route: Option<PolymarketBuyRoute>,
 ) -> bool {
-    let request = venue_request_from_approved_admission(admission);
+    let request = venue_request_from_approved_admission(admission, route);
     prepared.condition_id == request.condition_id
         && prepared.outcome_id == request.outcome_id
         && prepared.token_id == request.token_id
@@ -1884,7 +1952,9 @@ fn prepared_matches_approved_admission(
         && prepared.order_type == "FOK"
         && !prepared.post_only
         && !prepared.defer_exec
-        && prepared.exchange_domain_version == 2
+        && route.map_or(prepared.exchange_domain_version == 2, |route| {
+            prepared.verify_buy_route(route).is_ok()
+        })
         && prepared.taker_shares == request.shares
         && prepared.limit_price == request.limit_price
         && prepared.minimum_tick_size == request.tick_size
@@ -1914,7 +1984,13 @@ fn prepared_matches_request(
         && prepared.order_type == "FOK"
         && !prepared.post_only
         && !prepared.defer_exec
-        && prepared.exchange_domain_version == 2
+        && request
+            .admission
+            .market
+            .buy_route
+            .map_or(prepared.exchange_domain_version == 2, |route| {
+                prepared.verify_buy_route(route).is_ok()
+            })
         && prepared.taker_shares == request.ladder.shares
         && prepared.limit_price == request.ladder.limit_price
         && prepared.minimum_tick_size == request.admission.market.minimum_tick_size
@@ -2125,6 +2201,8 @@ mod tests {
                 PolymarketTokenId("22".to_owned()),
             ],
             neg_risk: true,
+            buy_route: None,
+            live_ordered_outcomes: None,
             neg_risk_market_id: None,
             series_recurrence: None,
             series_slug: None,
@@ -2602,6 +2680,7 @@ mod tests {
                         },
                         admission.frozen_binding.clone(),
                         account_state(),
+                        None,
                         now,
                     )
                     .await
@@ -2681,6 +2760,7 @@ mod tests {
                 },
                 admission.frozen_binding.clone(),
                 account_state(),
+                None,
                 now,
             )
             .await

@@ -19,9 +19,9 @@ use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pe_core_types::{Price, ReceivedAt, SourceId, SourceTimestamp};
+use pe_core_types::{PolymarketBuyRoute, Price, ReceivedAt, SourceId, SourceTimestamp};
 use pe_event_log::{AppendReceipt, ContentType, EnvelopeIn};
-use pe_source_polymarket_public::{RateGate, reconcile_tick};
+use pe_source_polymarket_public::{RateGate, corroborate_clob_version, reconcile_tick};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -71,6 +71,8 @@ pub enum ClobBookError {
         /// Condition named by the response body.
         actual: String,
     },
+    #[error("clob /book protocol version is malformed or disagrees with admission")]
+    ProtocolVersion,
     /// No fixture configured for the requested token id (test fetcher only).
     #[error("no fixture book for token id {0}")]
     MissingFixture(String),
@@ -376,6 +378,18 @@ impl ClobBookFetcher for ReqwestClobBookFetcher {
         condition_id: &str,
         token_id: &str,
     ) -> Result<OrderBook, ClobBookError> {
+        self.fetch_book_for_route(condition_id, token_id, None)
+            .await
+    }
+}
+
+impl ReqwestClobBookFetcher {
+    pub(crate) async fn fetch_book_for_route(
+        &self,
+        condition_id: &str,
+        token_id: &str,
+        route: Option<PolymarketBuyRoute>,
+    ) -> Result<OrderBook, ClobBookError> {
         self.rate_gate.wait(self.min_interval, None).await;
         let url = format!("{}/book?token_id={token_id}", self.base_url);
         let resp = self
@@ -414,6 +428,10 @@ impl ClobBookFetcher for ReqwestClobBookFetcher {
         };
         if !status.is_success() {
             return Err(ClobBookError::Status(status.as_u16()));
+        }
+        if let Some(route) = route {
+            corroborate_clob_version(&body, false, route)
+                .map_err(|_| ClobBookError::ProtocolVersion)?;
         }
         let mut book = parse_requested_book(&body, condition_id, token_id)?;
         book.fetched_at_ms = self

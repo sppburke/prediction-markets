@@ -2,12 +2,11 @@
 
 use std::str::FromStr as _;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use alloy_primitives::keccak256;
 use pe_core_types::{
-    CollateralAmount, OutcomeId, PolymarketConditionId, PolymarketTokenId, Price, RawEvidence,
-    RawHttpResponse, RawPostAttempt, RawTransportFailure, ShareAmount, TransportErrorClass,
+    CollateralAmount, OutcomeId, PolymarketBuyRoute, PolymarketConditionId, PolymarketTokenId,
+    Price, RawEvidence, RawHttpResponse, RawPostAttempt, RawTransportFailure, ShareAmount,
+    TransportErrorClass,
 };
 use polymarket_client_sdk_v2::auth::state::Authenticated;
 use polymarket_client_sdk_v2::auth::{Credentials, Normal, PrivateKeySigner, Signer as _, Uuid};
@@ -15,9 +14,9 @@ use polymarket_client_sdk_v2::clob::types::request::{
     BalanceAllowanceRequest, OrdersRequest, TradesRequest,
 };
 use polymarket_client_sdk_v2::clob::types::{
-    Amount, OrderPayload, OrderStatusType, OrderType, Side, SignatureType, TickSize,
+    Amount, OrderPayload, OrderStatusType, OrderType, OrderV2, Side, SignatureType, TickSize,
 };
-use polymarket_client_sdk_v2::clob::{Client, Config, standard_v2_order_hash};
+use polymarket_client_sdk_v2::clob::{Client, Config, V2OrderDomain};
 use polymarket_client_sdk_v2::types::{Address, B256, U256};
 use polymarket_client_sdk_v2::{
     POLYGON, RawOnceOutcome, ResponseObservation, ResponseObserver, TransportFailureClass,
@@ -28,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::fee::signed_price;
+use crate::receipt::{CTF_EXCHANGE_V2, EXCHANGE_V3, NEG_RISK_CTF_EXCHANGE_V2};
 
 pub const CLOB_V2_HOST: &str = "https://clob.polymarket.com";
 pub const SDK_VERSION: &str = "0.7.0";
@@ -155,6 +155,23 @@ pub struct CanaryV2Client {
 
 impl CanaryV2Client {
     pub async fn new(credentials: CanaryV2Credentials, host: &str) -> Result<Self, CanaryV2Error> {
+        Self::new_with_salt(credentials, host, None).await
+    }
+
+    #[cfg(feature = "scenario")]
+    pub async fn new_for_scenario(
+        credentials: CanaryV2Credentials,
+        host: &str,
+        salt: fn() -> u64,
+    ) -> Result<Self, CanaryV2Error> {
+        Self::new_with_salt(credentials, host, Some(salt)).await
+    }
+
+    async fn new_with_salt(
+        credentials: CanaryV2Credentials,
+        host: &str,
+        salt: Option<fn() -> u64>,
+    ) -> Result<Self, CanaryV2Error> {
         if host != CLOB_V2_HOST && !cfg!(any(test, feature = "scenario")) {
             return Err(CanaryV2Error::Client(
                 "canary requires the explicit production V2 host".to_owned(),
@@ -173,12 +190,13 @@ impl CanaryV2Client {
             Config::builder()
                 .response_observer(observer_trait)
                 .geoblock_host(host)
+                .use_server_time(cfg!(test) && salt.is_some())
                 .build()
         } else {
             Config::builder().response_observer(observer_trait).build()
         };
         let host = host.to_owned();
-        let client = tokio::task::spawn_blocking(move || Client::new(&host, config))
+        let auth = tokio::task::spawn_blocking(move || Client::new(&host, config))
             .await
             .map_err(|e| CanaryV2Error::Client(e.to_string()))?
             .map_err(|e| CanaryV2Error::Client(e.to_string()))?
@@ -189,7 +207,13 @@ impl CanaryV2Client {
                 credentials.api_passphrase,
             ))
             .funder(deposit_wallet)
-            .signature_type(SignatureType::Poly1271)
+            .signature_type(SignatureType::Poly1271);
+        let auth = if let Some(salt) = salt {
+            auth.salt_generator(salt)
+        } else {
+            auth
+        };
+        let client = auth
             .authenticate()
             .await
             .map_err(|e| CanaryV2Error::Client(e.to_string()))?;
@@ -208,19 +232,47 @@ impl CanaryV2Client {
         self.prepare_buy_for_market(request, false).await
     }
 
-    /// Prepares a V2 FOK BUY against the exchange selected by admitted market evidence.
-    ///
-    /// `neg_risk` must come from the fail-closed live-admission artifact for `request.token_id`.
-    /// The value is installed in the SDK cache before build/sign so the SDK and this audit record
-    /// select the same EIP-712 verifying contract.
+    /// Prepares the legacy CTF path used by the isolated canary.
     pub async fn prepare_buy_for_market(
         &self,
         request: V2BuyRequest,
         neg_risk: bool,
     ) -> Result<PreparedSubmission, CanaryV2Error> {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        self.prepare_buy_at(request, PolymarketBuyRoute::ctf(neg_risk), None)
+            .await
+    }
+
+    /// Prepares the shared payload against the route admitted by ordinary live.
+    pub async fn prepare_buy_for_route(
+        &self,
+        request: V2BuyRequest,
+        route: PolymarketBuyRoute,
+        now: OffsetDateTime,
+    ) -> Result<PreparedSubmission, CanaryV2Error> {
+        let timestamp_ms = u64::try_from(now.unix_timestamp_nanos().div_euclid(1_000_000))
             .map_err(|_| CanaryV2Error::Clock)?;
+        self.prepare_buy_at(request, route, Some(timestamp_ms))
+            .await
+    }
+
+    #[cfg(feature = "scenario")]
+    pub async fn prepare_buy_for_scenario(
+        &self,
+        request: V2BuyRequest,
+        route: PolymarketBuyRoute,
+        timestamp_ms: u64,
+    ) -> Result<PreparedSubmission, CanaryV2Error> {
+        self.prepare_buy_at(request, route, Some(timestamp_ms))
+            .await
+    }
+
+    async fn prepare_buy_at(
+        &self,
+        request: V2BuyRequest,
+        route: PolymarketBuyRoute,
+        timestamp_ms: Option<u64>,
+    ) -> Result<PreparedSubmission, CanaryV2Error> {
+        let neg_risk = route == PolymarketBuyRoute::NegRiskCtf;
         if request.shares == ShareAmount::ZERO
             || request.limit_price == Price::ZERO
             || request.maximum_collateral == CollateralAmount::ZERO
@@ -237,11 +289,13 @@ impl CanaryV2Client {
         let tick_size = TickSize::try_from(request.tick_size.0)
             .map_err(|e| CanaryV2Error::Client(e.to_string()))?;
         self.client.set_tick_size(token_id, tick_size);
-        self.client.set_neg_risk(token_id, neg_risk);
+        if timestamp_ms.is_none() {
+            self.client.set_neg_risk(token_id, neg_risk);
+        }
 
         let amount = Amount::usdc(request.maximum_collateral.to_decimal())
             .map_err(|error| CanaryV2Error::Client(error.to_string()))?;
-        let signable = self
+        let mut builder = self
             .client
             .market_order()
             .token_id(token_id)
@@ -252,15 +306,23 @@ impl CanaryV2Client {
             .post_only(false)
             .defer_exec(false)
             .metadata(B256::ZERO)
-            .builder_code(B256::ZERO)
+            .builder_code(B256::ZERO);
+        if let Some(timestamp_ms) = timestamp_ms {
+            builder = builder.v2_payload(timestamp_ms);
+        }
+        let signable = builder
             .build()
             .await
             .map_err(|e| CanaryV2Error::Client(e.to_string()))?;
-        let signed = self
-            .client
-            .sign(&self.signer, signable)
-            .await
-            .map_err(|e| CanaryV2Error::Client(e.to_string()))?;
+        let domain = buy_domain(route);
+        let signed = if timestamp_ms.is_some() {
+            self.client
+                .sign_v2_for_domain(&self.signer, signable, domain)
+                .await
+        } else {
+            self.client.sign(&self.signer, signable).await
+        }
+        .map_err(|e| CanaryV2Error::Client(e.to_string()))?;
         let payload = match &signed.payload {
             OrderPayload::V2(payload) => payload,
             OrderPayload::V1(_) => return Err(CanaryV2Error::PreparedMismatch),
@@ -296,11 +358,9 @@ impl CanaryV2Client {
         let serialized_body =
             serde_json::to_vec(&signed).map_err(|e| CanaryV2Error::Wire(e.to_string()))?;
         validate_wire(&serialized_body)?;
-        let order_hash = selected_order_hash(order, neg_risk)?;
+        let order_hash = domain.order_hash(order).to_string();
         let post_body_hash = blake3::hash(&serialized_body);
-        let exchange = contract_config(POLYGON, neg_risk)
-            .and_then(|config| config.exchange_v2)
-            .ok_or_else(|| CanaryV2Error::Client("missing selected V2 contract".to_owned()))?;
+        let exchange = buy_exchange(route);
         let prepared = PreparedPolymarketBuy {
             condition_id: request.condition_id,
             outcome_id: request.outcome_id,
@@ -310,7 +370,7 @@ impl CanaryV2Client {
             funder: wallet,
             verifying_contract: exchange.to_string(),
             spender: exchange.to_string(),
-            exchange_domain_version: 2,
+            exchange_domain_version: route.domain_version(),
             neg_risk,
             side: "BUY".to_owned(),
             salt: order.salt.to_string(),
@@ -829,86 +889,89 @@ fn validate_wire(bytes: &[u8]) -> Result<(), CanaryV2Error> {
     Ok(())
 }
 
-fn standard_order_hash(
-    order: &polymarket_client_sdk_v2::clob::types::OrderV2,
-) -> Result<String, CanaryV2Error> {
-    standard_v2_order_hash(order)
-        .map(|hash| hash.to_string())
-        .ok_or(CanaryV2Error::PreparedMismatch)
-}
-
-fn selected_order_hash(
-    order: &polymarket_client_sdk_v2::clob::types::OrderV2,
-    neg_risk: bool,
-) -> Result<String, CanaryV2Error> {
-    if !neg_risk {
-        return standard_order_hash(order);
+/// The EIP-712 verifying contract is also the BUY allowance spender and fill emitter.
+#[must_use]
+pub const fn buy_exchange(route: PolymarketBuyRoute) -> Address {
+    match route {
+        PolymarketBuyRoute::Ctf => CTF_EXCHANGE_V2,
+        PolymarketBuyRoute::NegRiskCtf => NEG_RISK_CTF_EXCHANGE_V2,
+        PolymarketBuyRoute::ExchangeV3 => EXCHANGE_V3,
     }
-    let verifying_contract = contract_config(POLYGON, true)
-        .and_then(|config| config.exchange_v2)
-        .ok_or_else(|| CanaryV2Error::Client("missing NegRisk V2 contract".to_owned()))?;
-    Ok(v2_order_hash_with_contract(order, verifying_contract))
 }
 
-/// Mirrors the SDK's `standard_v2_order_hash`, but accepts the verifying contract selected for
-/// the admitted token. The vendored SDK exposes no NegRisk twin: its signing path constructs this
-/// same domain from `contract_config(chain_id, neg_risk)` in `clob/client.rs:1832-1848`.
-fn v2_order_hash_with_contract(
-    order: &polymarket_client_sdk_v2::clob::types::OrderV2,
-    verifying_contract: Address,
-) -> String {
-    const ORDER_TYPE: &[u8] = b"Order(uint256 salt,address maker,address signer,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint8 side,uint8 signatureType,uint256 timestamp,bytes32 metadata,bytes32 builder)";
-    const DOMAIN_TYPE: &[u8] =
-        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
-
-    let mut order_words = Vec::with_capacity(12 * 32);
-    order_words.extend_from_slice(keccak256(ORDER_TYPE).as_slice());
-    push_u256_word(&mut order_words, &order.salt);
-    push_address_word(&mut order_words, &order.maker);
-    push_address_word(&mut order_words, &order.signer);
-    push_u256_word(&mut order_words, &order.tokenId);
-    push_u256_word(&mut order_words, &order.makerAmount);
-    push_u256_word(&mut order_words, &order.takerAmount);
-    push_u8_word(&mut order_words, order.side);
-    push_u8_word(&mut order_words, order.signatureType);
-    push_u256_word(&mut order_words, &order.timestamp);
-    order_words.extend_from_slice(order.metadata.as_slice());
-    order_words.extend_from_slice(order.builder.as_slice());
-    let order_struct_hash = keccak256(order_words);
-
-    let mut domain_words = Vec::with_capacity(5 * 32);
-    domain_words.extend_from_slice(keccak256(DOMAIN_TYPE).as_slice());
-    domain_words.extend_from_slice(keccak256(b"Polymarket CTF Exchange").as_slice());
-    domain_words.extend_from_slice(keccak256(b"2").as_slice());
-    push_u256_word(&mut domain_words, &U256::from(POLYGON));
-    push_address_word(&mut domain_words, &verifying_contract);
-    let domain_separator = keccak256(domain_words);
-
-    let mut digest_input = [0_u8; 66];
-    digest_input[0] = 0x19;
-    digest_input[1] = 0x01;
-    digest_input[2..34].copy_from_slice(domain_separator.as_slice());
-    digest_input[34..].copy_from_slice(order_struct_hash.as_slice());
-    keccak256(digest_input).to_string()
+fn buy_domain(route: PolymarketBuyRoute) -> V2OrderDomain {
+    let version = match route {
+        PolymarketBuyRoute::Ctf | PolymarketBuyRoute::NegRiskCtf => "2",
+        PolymarketBuyRoute::ExchangeV3 => "3",
+    };
+    V2OrderDomain::new(POLYGON, buy_exchange(route), version)
 }
 
-fn push_u256_word(target: &mut Vec<u8>, value: &U256) {
-    target.extend_from_slice(&value.to_be_bytes::<32>());
-}
+impl PreparedPolymarketBuy {
+    /// Recompute the typed order hash and verify its route using the existing audit fields.
+    pub fn verify_buy_route(&self, route: PolymarketBuyRoute) -> Result<(), CanaryV2Error> {
+        let exchange = buy_exchange(route).to_string();
+        if self.exchange_domain_version != route.domain_version()
+            || self.verifying_contract != exchange
+            || self.spender != exchange
+            || self.neg_risk != (route == PolymarketBuyRoute::NegRiskCtf)
+            || self.side != "BUY"
+            || self.order_type != "FOK"
+            || self.signature_type != SignatureType::Poly1271 as u8
+            || self.maker != self.funder
+            || self.signer != self.funder
+            || self.expiration != "0"
+            || self.post_only
+            || self.defer_exec
+        {
+            return Err(CanaryV2Error::PreparedMismatch);
+        }
+        if self.order_hash != self.recompute_buy_hash(route)? {
+            return Err(CanaryV2Error::PreparedMismatch);
+        }
+        Ok(())
+    }
 
-fn push_address_word(target: &mut Vec<u8>, value: &Address) {
-    target.extend_from_slice(&[0_u8; 12]);
-    target.extend_from_slice(value.as_slice());
-}
-
-fn push_u8_word(target: &mut Vec<u8>, value: u8) {
-    target.extend_from_slice(&[0_u8; 31]);
-    target.push(value);
+    /// Compute the SDK's typed-order digest from the retained order facts.
+    pub fn recompute_buy_hash(&self, route: PolymarketBuyRoute) -> Result<String, CanaryV2Error> {
+        let invalid = |_| CanaryV2Error::PreparedMismatch;
+        let salt = U256::from_str_radix(&self.salt, 10).map_err(invalid)?;
+        let mut order = OrderV2::default();
+        order.salt = salt;
+        order.maker = self
+            .maker
+            .parse()
+            .map_err(|_| CanaryV2Error::PreparedMismatch)?;
+        order.signer = self
+            .signer
+            .parse()
+            .map_err(|_| CanaryV2Error::PreparedMismatch)?;
+        order.tokenId = U256::from_str_radix(&self.token_id.0, 10).map_err(invalid)?;
+        order.makerAmount = U256::from(self.maker_collateral.atomic());
+        order.takerAmount = U256::from(self.taker_shares.atomic());
+        order.side = Side::Buy as u8;
+        order.signatureType = self.signature_type;
+        order.timestamp = U256::from(self.timestamp_ms);
+        order.metadata = self
+            .metadata
+            .parse()
+            .map_err(|_| CanaryV2Error::PreparedMismatch)?;
+        order.builder = self
+            .builder
+            .parse()
+            .map_err(|_| CanaryV2Error::PreparedMismatch)?;
+        if order.metadata != B256::ZERO || order.builder != B256::ZERO {
+            return Err(CanaryV2Error::PreparedMismatch);
+        }
+        Ok(buy_domain(route).order_hash(&order).to_string())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use polymarket_client_sdk_v2::clob::standard_v2_order_hash;
 
     use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
@@ -929,9 +992,11 @@ mod tests {
         posts: Arc<AtomicUsize>,
         body: Arc<Mutex<Vec<u8>>>,
         content_type: Arc<Mutex<Option<String>>>,
+        post_headers: Arc<Mutex<HeaderMap>>,
+        redirect_requests: Arc<AtomicUsize>,
         version: Arc<AtomicU32>,
         order_status: Arc<AtomicU16>,
-        order_delay_ms: Arc<AtomicU64>,
+        pause_order_response: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
         geoblock_delay_ms: Arc<AtomicU64>,
         balance_delay_ms: Arc<AtomicU64>,
         orders_calls: Arc<AtomicUsize>,
@@ -946,9 +1011,11 @@ mod tests {
                 posts: Arc::new(AtomicUsize::new(0)),
                 body: Arc::new(Mutex::new(Vec::new())),
                 content_type: Arc::new(Mutex::new(None)),
+                post_headers: Arc::new(Mutex::new(HeaderMap::new())),
+                redirect_requests: Arc::new(AtomicUsize::new(0)),
                 version: Arc::new(AtomicU32::new(2)),
                 order_status: Arc::new(AtomicU16::new(200)),
-                order_delay_ms: Arc::new(AtomicU64::new(0)),
+                pause_order_response: Arc::new(Mutex::new(None)),
                 geoblock_delay_ms: Arc::new(AtomicU64::new(0)),
                 balance_delay_ms: Arc::new(AtomicU64::new(0)),
                 orders_calls: Arc::new(AtomicUsize::new(0)),
@@ -983,13 +1050,24 @@ mod tests {
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let delay = state.order_delay_ms.load(Ordering::SeqCst);
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+        *state.post_headers.lock().unwrap() = headers;
+        let pause = state.pause_order_response.lock().unwrap().take();
+        if let Some(posted) = pause {
+            let _ = posted.send(());
+            std::future::pending::<()>().await;
         }
         let status = StatusCode::from_u16(state.order_status.load(Ordering::SeqCst)).unwrap();
         let response = state.order_response.lock().unwrap().clone();
-        (status, axum::Json(response)).into_response()
+        if status.is_redirection() {
+            (
+                status,
+                [(axum::http::header::LOCATION, "/redirected")],
+                axum::Json(response),
+            )
+                .into_response()
+        } else {
+            (status, axum::Json(response)).into_response()
+        }
     }
 
     async fn geoblock(State(state): State<ServerState>) -> axum::Json<serde_json::Value> {
@@ -1053,19 +1131,19 @@ mod tests {
         format!("http://{address}")
     }
 
+    fn synthetic_credentials() -> CanaryV2Credentials {
+        CanaryV2Credentials {
+            private_key: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+                .to_owned(),
+            api_key: Uuid::nil().to_string(),
+            api_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+            api_passphrase: "test-passphrase".to_owned(),
+            deposit_wallet: "0x1111111111111111111111111111111111111111".to_owned(),
+        }
+    }
+
     async fn make_client(host: &str) -> Result<CanaryV2Client, CanaryV2Error> {
-        CanaryV2Client::new(
-            CanaryV2Credentials {
-                private_key: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-                    .to_owned(),
-                api_key: Uuid::nil().to_string(),
-                api_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
-                api_passphrase: "test-passphrase".to_owned(),
-                deposit_wallet: "0x1111111111111111111111111111111111111111".to_owned(),
-            },
-            host,
-        )
-        .await
+        CanaryV2Client::new(synthetic_credentials(), host).await
     }
 
     async fn client() -> (CanaryV2Client, ServerState) {
@@ -1219,7 +1297,9 @@ mod tests {
         );
         assert_eq!(
             submission.prepared().order_hash,
-            v2_order_hash_with_contract(&order, standard)
+            buy_domain(PolymarketBuyRoute::Ctf)
+                .order_hash(&order)
+                .to_string()
         );
     }
 
@@ -1234,7 +1314,9 @@ mod tests {
             .and_then(|config| config.exchange_v2)
             .unwrap();
         let order = order_from_submission(&submission);
-        let expected_hash = v2_order_hash_with_contract(&order, negrisk);
+        let expected_hash = buy_domain(PolymarketBuyRoute::NegRiskCtf)
+            .order_hash(&order)
+            .to_string();
         let standard_hash = standard_v2_order_hash(&order).unwrap().to_string();
 
         assert!(submission.prepared().neg_risk);
@@ -1249,6 +1331,224 @@ mod tests {
         );
         assert_eq!(submission.prepared().order_hash, expected_hash);
         assert_ne!(submission.prepared().order_hash, standard_hash);
+    }
+
+    #[tokio::test]
+    async fn live_protocol_signed_post() {
+        use alloy_primitives::{Signature, hex, keccak256};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE};
+        use hmac::{Hmac, Mac as _};
+        use sha2::Sha256;
+
+        const FIXED_TIME: u64 = 1_800_000_000_000;
+        const ORDER: &str = "Order(uint256 salt,address maker,address signer,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint8 side,uint8 signatureType,uint256 timestamp,bytes32 metadata,bytes32 builder)";
+        let result = |bytes: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["result"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let pinned_domain = result(include_bytes!(
+            "../tests/fixtures/protocol_v2/polygon-domain.json"
+        ));
+        let pinned_domain = hex::decode(pinned_domain.trim_start_matches("0x")).unwrap();
+        assert_eq!(pinned_domain[127], 137);
+        assert_eq!(&pinned_domain[140..160], EXCHANGE_V3.as_slice());
+        let version_offset = usize::from(u16::from_be_bytes(
+            pinned_domain[94..96].try_into().unwrap(),
+        ));
+        assert_eq!(
+            &pinned_domain[version_offset + 32..version_offset + 33],
+            b"3"
+        );
+        let mut vector = OrderV2::default();
+        vector.salt = U256::from(1);
+        vector.maker = Address::with_last_byte(1);
+        vector.signer = vector.maker;
+        vector.tokenId = U256::from_str(
+            "628070999405952474425563474180663021464724362385586824777420498611726188544",
+        )
+        .unwrap();
+        vector.makerAmount = U256::from(1_000_000);
+        vector.takerAmount = U256::from(2_000_000);
+        vector.signatureType = 3;
+        vector.timestamp = U256::from(1_796_692_500_000_u64);
+        assert_eq!(
+            buy_domain(PolymarketBuyRoute::ExchangeV3)
+                .order_hash(&vector)
+                .to_string(),
+            result(include_bytes!(
+                "../tests/fixtures/protocol_v2/polygon-hash-order.json"
+            ))
+        );
+
+        let prechange = include_bytes!("../tests/fixtures/ordinary_live_post_v2.json");
+        for (route, expected_hash) in [
+            (
+                PolymarketBuyRoute::Ctf,
+                Some("0xc255767867203b29820612baf23738cd7e2f6829507508d4e740ca2f1053fb0c"),
+            ),
+            (
+                PolymarketBuyRoute::NegRiskCtf,
+                Some("0xceb6d17bdec43277cbe37cc927266e38e7d152133ee5619c5e388de5364e8fd3"),
+            ),
+            (PolymarketBuyRoute::ExchangeV3, None),
+        ] {
+            for status in [200, 307, 308] {
+                let state = ServerState::default();
+                state.order_status.store(status, Ordering::SeqCst);
+                let app = Router::new()
+                    .route("/time", get(|| async { axum::Json(FIXED_TIME / 1_000) }))
+                    .route("/order", post(order))
+                    .route(
+                        "/redirected",
+                        post(|State(state): State<ServerState>| async move {
+                            state.redirect_requests.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    )
+                    .route("/api/geoblock", get(geoblock))
+                    .route("/auth/ban-status/closed-only", get(closed_only))
+                    .route("/balance-allowance", get(balance))
+                    .route("/data/order/{order_id}", get(exact_order))
+                    .route("/data/orders", get(orders))
+                    .route(
+                        "/data/trades",
+                        get(|| async { axum::Json(json!({"data": [], "next_cursor": "LTE="})) }),
+                    )
+                    .with_state(state.clone());
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let host = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let client =
+                    CanaryV2Client::new_with_salt(synthetic_credentials(), &host, Some(|| 705))
+                        .await
+                        .unwrap();
+                let mut request = buy_request();
+                if route == PolymarketBuyRoute::ExchangeV3 {
+                    request.token_id = PolymarketTokenId(vector.tokenId.to_string());
+                }
+                let submission = client
+                    .prepare_buy_at(request, route, Some(FIXED_TIME))
+                    .await
+                    .unwrap();
+                let audit = submission.prepared.clone();
+                audit.verify_buy_route(route).unwrap();
+                if let Some(expected) = expected_hash {
+                    assert_eq!(audit.order_hash, expected);
+                }
+                let mut wrong = audit.clone();
+                wrong.order_hash = format!("0x{}", "00".repeat(32));
+                assert!(wrong.verify_buy_route(route).is_err());
+                let body = submission.serialized_body.clone();
+                if route == PolymarketBuyRoute::Ctf {
+                    assert_eq!(body, prechange);
+                }
+
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let wrapped = hex::decode(
+                    payload["order"]["signature"]
+                        .as_str()
+                        .unwrap()
+                        .trim_start_matches("0x"),
+                )
+                .unwrap();
+                let length = u16::from_be_bytes(wrapped[wrapped.len() - 2..].try_into().unwrap());
+                assert_eq!(usize::from(length), ORDER.len());
+                assert_eq!(&wrapped[129..wrapped.len() - 2], ORDER.as_bytes());
+                let domain_fields = [
+                    keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)").0,
+                    keccak256(b"Polymarket CTF Exchange").0,
+                    keccak256(route.domain_version().to_string()).0,
+                    U256::from(137).to_be_bytes(),
+                    buy_exchange(route).into_word().0,
+                ];
+                let domain = keccak256(domain_fields.concat());
+                assert_eq!(&wrapped[65..97], domain.as_slice());
+                if route == PolymarketBuyRoute::ExchangeV3 {
+                    assert_eq!(
+                        domain.to_string(),
+                        result(include_bytes!(
+                            "../tests/fixtures/protocol_v2/polygon-domain-separator.json"
+                        ))
+                    );
+                }
+                let mut typed_order = vec![[0; 32]];
+                typed_order[0] = keccak256(ORDER).0;
+                let order = order_from_submission(&submission);
+                typed_order.extend([
+                    order.salt.to_be_bytes(),
+                    order.maker.into_word().0,
+                    order.signer.into_word().0,
+                    order.tokenId.to_be_bytes(),
+                    order.makerAmount.to_be_bytes(),
+                    order.takerAmount.to_be_bytes(),
+                    U256::from(order.side).to_be_bytes(),
+                    U256::from(order.signatureType).to_be_bytes(),
+                    order.timestamp.to_be_bytes(),
+                    order.metadata.0,
+                    order.builder.0,
+                ]);
+                let contents = keccak256(typed_order.concat());
+                assert_eq!(&wrapped[97..129], contents.as_slice());
+                let wrapper = keccak256([
+                    keccak256(format!("TypedDataSign(Order contents,string name,string version,uint256 chainId,address verifyingContract,bytes32 salt){ORDER}")).0,
+                    contents.0, keccak256(b"DepositWallet").0, keccak256(b"1").0,
+                    U256::from(137).to_be_bytes(), order.signer.into_word().0, [0; 32],
+                ].concat());
+                let digest =
+                    keccak256([&[0x19, 0x01][..], domain.as_slice(), wrapper.as_slice()].concat());
+                assert_ne!(digest.to_string(), audit.order_hash);
+                let recovered = Signature::try_from(&wrapped[..65])
+                    .unwrap()
+                    .recover_address_from_prehash(&digest)
+                    .unwrap();
+                assert_eq!(recovered, client.signer.address());
+
+                let raw = client.post_order_once(submission).await.unwrap();
+                assert_eq!(raw.status, status);
+                assert_eq!(state.posts.load(Ordering::SeqCst), 1);
+                assert_eq!(state.redirect_requests.load(Ordering::SeqCst), 0);
+                assert_eq!(*state.body.lock().unwrap(), body);
+                assert_eq!(blake3::hash(&body).to_hex().as_str(), audit.post_body_hash);
+                {
+                    let headers = state.post_headers.lock().unwrap();
+                    assert_eq!(headers["content-type"], "application/json");
+                    assert_eq!(headers["poly_address"], recovered.to_checksum(None));
+                    assert_eq!(headers["poly_api_key"], Uuid::nil().to_string());
+                    assert_eq!(headers["poly_passphrase"], "test-passphrase");
+                    let timestamp = headers["poly_timestamp"].to_str().unwrap();
+                    assert_eq!(timestamp, (FIXED_TIME / 1_000).to_string());
+                    let mut mac = Hmac::<Sha256>::new_from_slice(&[0; 32]).unwrap();
+                    mac.update(timestamp.as_bytes());
+                    mac.update(b"POST/order");
+                    mac.update(&body);
+                    assert_eq!(
+                        headers["poly_signature"],
+                        URL_SAFE.encode(mac.finalize().into_bytes())
+                    );
+                }
+                if status != 200 {
+                    let parsed = CanaryV2Client::parse_post_response(&raw).unwrap();
+                    assert!(!parsed.success && !parsed.definitive);
+                    let (evidence, error) = client
+                        .clob_reconciliation_raw(
+                            Some(&audit.order_hash),
+                            tokio::time::Instant::now() + Duration::from_secs(2),
+                        )
+                        .await;
+                    assert!(error.is_none(), "{error:?}");
+                    assert!(
+                        evidence
+                            .iter()
+                            .any(|item| matches!(item, RawEvidence::HttpResponse(r)
+                        if r.path == format!("/data/order/{}", audit.order_hash)))
+                    );
+                    assert_eq!(state.posts.load(Ordering::SeqCst), 1);
+                    assert_eq!(state.redirect_requests.load(Ordering::SeqCst), 0);
+                }
+                server.abort();
+            }
+        }
     }
 
     #[tokio::test]
@@ -1384,21 +1684,25 @@ mod tests {
     #[tokio::test]
     async fn caller_timeout_does_not_retry_the_post_seam() {
         let (client, state) = client().await;
-        state.order_delay_ms.store(100, Ordering::SeqCst);
-
-        let result = tokio::time::timeout(
-            Duration::from_millis(10),
-            client.post_order_once(prepared(&client).await.unwrap()),
-        )
-        .await;
-        assert!(result.is_err());
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while state.posts.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
+        let (posted, received) = tokio::sync::oneshot::channel();
+        *state.pause_order_response.lock().unwrap() = Some(posted);
+        let post = client.post_order_once(prepared(&client).await.unwrap());
+        tokio::pin!(post);
+        let arrived = tokio::select! {
+            _ = &mut post => false,
+            received = tokio::time::timeout(Duration::from_secs(5), received) => {
+                matches!(received, Ok(Ok(())))
             }
-        })
-        .await
-        .unwrap();
+        };
+        assert!(
+            arrived,
+            "the loopback server must receive the POST before timeout"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), post)
+                .await
+                .is_err()
+        );
         assert_eq!(state.posts.load(Ordering::SeqCst), 1);
     }
 

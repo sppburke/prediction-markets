@@ -31,7 +31,8 @@ pub use ids::{
     VenueOrderId,
 };
 pub use polymarket::{
-    PolymarketConditionId, PolymarketOrderId, PolymarketOrderType, PolymarketTokenId,
+    PolymarketBuyRoute, PolymarketConditionId, PolymarketOrderId, PolymarketOrderType,
+    PolymarketTokenId,
 };
 pub use price::{
     BasisPoints, KalshiPriceCents, KellyFraction, PolymarketPriceDecimal, Price, PriceDelta,

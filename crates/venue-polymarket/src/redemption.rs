@@ -15,7 +15,10 @@ use alloy_primitives::keccak256;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
 use hmac::{Hmac, Mac as _};
-use pe_core_types::{PolymarketConditionId, RawHttpResponse};
+use pe_core_types::{
+    PolymarketConditionId, RawHttpAttempt, RawHttpResponse, RawTransportFailure, ShareAmount,
+    TransportErrorClass,
+};
 use polymarket_client_sdk_v2::auth::{PrivateKeySigner, Signer as _};
 use polymarket_client_sdk_v2::types::{Address, B256, U256};
 use polymarket_client_sdk_v2::{POLYGON, contract_config};
@@ -32,6 +35,8 @@ pub const NEGRISK_COLLATERAL_ADAPTER: &str = "0xadA2005600Dec949baf300f4C6120000
 pub const CONDITIONAL_TOKENS: &str = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045";
 /// verified 2026-08-11 from https://docs.polymarket.com/resources/contracts
 pub const DEPOSIT_WALLET_RELAY_TARGET: &str = "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07";
+pub const POSITION_ROUTER: &str = "0x12121212006e4CD160D18e3f00711DA5c3372600";
+const ROUTER_CALL_LEN: usize = 4 + 3 * 32;
 
 /// verified 2026-08-11 from https://docs.polymarket.com/trading/positions/manage
 pub const REDEEM_POSITIONS_SIGNATURE: &str = "redeemPositions(address,bytes32,bytes32,uint256[])";
@@ -67,6 +72,8 @@ pub struct RedemptionCall {
 pub enum RedemptionError {
     #[error("condition id must be an exact bytes32 value")]
     InvalidConditionId,
+    #[error("Router redemption requires a padded condition and positive binary holdings")]
+    InvalidRouterHoldings,
     #[error("required Polygon V2 contract configuration is unavailable")]
     ContractConfig,
     #[error("contract address is invalid")]
@@ -75,6 +82,51 @@ pub enum RedemptionError {
     ApprovalUnverified,
     #[error("redemption adapter is not approved for all outcome tokens")]
     ApprovalDenied,
+}
+
+pub fn is_position_router(address: &str) -> bool {
+    address.eq_ignore_ascii_case(POSITION_ROUTER)
+}
+
+/// The audit stores consecutive fixed-width calls to the same zero-value target.
+pub fn build_router_redemption(
+    condition_id: PolymarketConditionId,
+    holdings: [ShareAmount; 2],
+) -> Result<RedemptionCall, RedemptionError> {
+    let condition =
+        B256::from_str(&condition_id.0).map_err(|_| RedemptionError::InvalidConditionId)?;
+    if condition.as_slice().last() != Some(&0) || holdings == [ShareAmount::ZERO; 2] {
+        return Err(RedemptionError::InvalidRouterHoldings);
+    }
+    let target = Address::from_str(POSITION_ROUTER).map_err(|_| RedemptionError::InvalidAddress)?;
+    let selector = keccak256("redeem(bytes31,uint256,uint256)");
+    let mut calldata = Vec::with_capacity(2 * ROUTER_CALL_LEN);
+    for (index, shares) in holdings.into_iter().enumerate() {
+        if shares == ShareAmount::ZERO {
+            continue;
+        }
+        calldata.extend_from_slice(&selector.as_slice()[..4]);
+        calldata.extend_from_slice(condition.as_slice());
+        push_u256_word(&mut calldata, &U256::from(index));
+        push_u256_word(&mut calldata, &U256::from(shares.atomic()));
+    }
+    Ok(RedemptionCall {
+        to: target.to_string(),
+        calldata,
+        condition_id,
+        neg_risk: false,
+    })
+}
+
+impl RedemptionCall {
+    fn call_data(&self) -> impl Iterator<Item = &[u8]> {
+        let width = if is_position_router(&self.to) {
+            ROUTER_CALL_LEN
+        } else {
+            self.calldata.len().max(1)
+        };
+        self.calldata.chunks(width)
+    }
 }
 
 #[must_use]
@@ -226,13 +278,16 @@ fn deposit_wallet_redemption_digest(
     push_address_word(&mut domain, &wallet);
     let domain_separator = keccak256(domain);
 
-    let mut encoded_call = Vec::with_capacity(4 * 32);
-    encoded_call.extend_from_slice(keccak256(DEPOSIT_WALLET_CALL_TYPE).as_slice());
-    push_address_word(&mut encoded_call, &target);
-    push_u256_word(&mut encoded_call, &U256::ZERO);
-    encoded_call.extend_from_slice(keccak256(&call.calldata).as_slice());
-    let call_hash = keccak256(encoded_call);
-    let calls_hash = keccak256(call_hash.as_slice());
+    let mut call_hashes = Vec::new();
+    for calldata in call.call_data() {
+        let mut encoded_call = Vec::with_capacity(4 * 32);
+        encoded_call.extend_from_slice(keccak256(DEPOSIT_WALLET_CALL_TYPE).as_slice());
+        push_address_word(&mut encoded_call, &target);
+        push_u256_word(&mut encoded_call, &U256::ZERO);
+        encoded_call.extend_from_slice(keccak256(calldata).as_slice());
+        call_hashes.extend_from_slice(keccak256(encoded_call).as_slice());
+    }
+    let calls_hash = keccak256(call_hashes);
 
     let mut batch = Vec::with_capacity(5 * 32);
     batch.extend_from_slice(keccak256(DEPOSIT_WALLET_BATCH_TYPE).as_slice());
@@ -439,9 +494,180 @@ pub trait RedemptionTransport: Send + Sync {
 
 pub struct RelayerTransportClient {
     http: reqwest::Client,
+    submit_http: reqwest::Client,
     base_url: String,
     credentials: RelayerCredentials,
     policy: RelayerPollPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RouterRelayerError {
+    #[error("Router request is invalid")]
+    InvalidRequest,
+    #[error("Router submission deadline elapsed")]
+    Expired,
+    #[error("Router submission response was lost")]
+    LostResponse,
+    #[error("Relayer rejected Router submission with HTTP {0}")]
+    Rejected(u16),
+    #[error("Relayer returned no usable Router transaction ID")]
+    UnusableId,
+    #[error("Relayer returned an invalid Router transaction result")]
+    InvalidResult,
+    #[error("Relayer Router status transport failed: {0}")]
+    StatusTransport(TransportErrorClass),
+    #[error("Relayer Router transaction terminated as {0:?}")]
+    Terminal(RelayerState),
+    #[error("Relayer Router status did not confirm within the poll budget")]
+    Unconfirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RouterRelayerStatus {
+    Pending,
+    Confirmed(String),
+}
+
+pub fn router_submit_identity(raw: &RawHttpResponse) -> Result<String, RouterRelayerError> {
+    if raw.method != "POST"
+        || raw.path != RELAYER_SUBMIT_PATH
+        || !raw.ordered_query.is_empty()
+        || !relayer_evidence_matches(
+            &raw.source_id,
+            &raw.endpoint_kind,
+            "redemption-submit",
+            raw.attempt_ordinal,
+            raw.schema_version,
+            raw.parser_version,
+            &raw.adapter_version,
+        )
+    {
+        return Err(RouterRelayerError::InvalidResult);
+    }
+    if !(200..300).contains(&raw.status) {
+        return Err(if raw.status < 500 {
+            RouterRelayerError::Rejected(raw.status)
+        } else {
+            RouterRelayerError::LostResponse
+        });
+    }
+    let submit: serde_json::Value =
+        serde_json::from_slice(&raw.body).map_err(|_| RouterRelayerError::UnusableId)?;
+    let id = submit
+        .get("transactionID")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(RouterRelayerError::UnusableId)?;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(RouterRelayerError::UnusableId);
+    }
+    Ok(id.to_owned())
+}
+
+pub fn router_relayer_status(
+    raw: &RawHttpAttempt,
+    id: &str,
+) -> Result<RouterRelayerStatus, RouterRelayerError> {
+    let expected_path = format!("{RELAYER_DEPOSIT_WALLET_TRANSACTION_PATH_PREFIX}{id}");
+    let (path, method, query, source, kind, ordinal, schema, parser, adapter) = match raw {
+        RawHttpAttempt::Response(raw) => (
+            &raw.path,
+            &raw.method,
+            &raw.ordered_query,
+            &raw.source_id,
+            &raw.endpoint_kind,
+            raw.attempt_ordinal,
+            raw.schema_version,
+            raw.parser_version,
+            &raw.adapter_version,
+        ),
+        RawHttpAttempt::TransportFailure(raw) => (
+            &raw.path,
+            &raw.method,
+            &raw.ordered_query,
+            &raw.source_id,
+            &raw.endpoint_kind,
+            raw.attempt_ordinal,
+            raw.schema_version,
+            raw.parser_version,
+            &raw.adapter_version,
+        ),
+    };
+    if path != &expected_path
+        || method != "GET"
+        || !query.is_empty()
+        || !relayer_evidence_matches(
+            source,
+            kind,
+            "redemption-status",
+            ordinal,
+            schema,
+            parser,
+            adapter,
+        )
+    {
+        return Err(RouterRelayerError::InvalidRequest);
+    }
+    let raw = match raw {
+        RawHttpAttempt::Response(raw) => raw,
+        RawHttpAttempt::TransportFailure(raw) => {
+            return Err(RouterRelayerError::StatusTransport(raw.error_class));
+        }
+    };
+    if !(200..300).contains(&raw.status) {
+        return Err(RouterRelayerError::InvalidResult);
+    }
+    let status = parse_poll_response(&raw.body).map_err(|_| RouterRelayerError::InvalidResult)?;
+    if status.transaction_id != id {
+        return Err(RouterRelayerError::InvalidResult);
+    }
+    match parse_router_state(&status.state)? {
+        RelayerState::Confirmed => {
+            let hash = status
+                .transaction_hash
+                .as_deref()
+                .and_then(|hash| B256::from_str(hash).ok())
+                .filter(|hash| *hash != B256::ZERO)
+                .ok_or(RouterRelayerError::InvalidResult)?;
+            Ok(RouterRelayerStatus::Confirmed(hash.to_string()))
+        }
+        _ => Ok(RouterRelayerStatus::Pending),
+    }
+}
+
+pub fn router_submit_state(raw: &RawHttpResponse) -> Result<(), RouterRelayerError> {
+    let submit: SubmitResponse =
+        serde_json::from_slice(&raw.body).map_err(|_| RouterRelayerError::InvalidResult)?;
+    parse_router_state(&submit.state).map(|_| ())
+}
+
+fn parse_router_state(state: &str) -> Result<RelayerState, RouterRelayerError> {
+    match RelayerState::parse(state).ok_or(RouterRelayerError::InvalidResult)? {
+        state @ (RelayerState::Failed | RelayerState::Invalid) => {
+            Err(RouterRelayerError::Terminal(state))
+        }
+        state => Ok(state),
+    }
+}
+
+fn relayer_evidence_matches(
+    source: &str,
+    kind: &str,
+    expected_kind: &str,
+    ordinal: u32,
+    schema: u16,
+    parser: u16,
+    adapter: &str,
+) -> bool {
+    source == "polymarket-relayer-v2"
+        && kind == expected_kind
+        && ordinal == 1
+        && schema == REDEMPTION_SCHEMA_VERSION
+        && parser == REDEMPTION_PARSER_VERSION
+        && adapter == REDEMPTION_ADAPTER_VERSION
 }
 
 impl RelayerTransportClient {
@@ -460,11 +686,59 @@ impl RelayerTransportClient {
             .timeout(policy.request_timeout)
             .build()
             .map_err(|error| RedemptionTransportError::Configuration(error.to_string()))?;
+        let submit_http = reqwest::Client::builder()
+            .timeout(policy.request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|error| RedemptionTransportError::Configuration(error.to_string()))?;
         Ok(Self {
             http,
+            submit_http,
             base_url,
             credentials,
             policy,
+        })
+    }
+
+    pub async fn submit_router(
+        &self,
+        request: &SignedRedemptionRequest,
+        clock: &(dyn Fn() -> OffsetDateTime + Send + Sync),
+    ) -> Result<RawHttpResponse, RouterRelayerError> {
+        if request.custody != CustodyKind::DepositWallet || !is_position_router(&request.call.to) {
+            return Err(RouterRelayerError::InvalidRequest);
+        }
+        let now = clock();
+        let submission = self
+            .build_submission_at(request, now.unix_timestamp())
+            .map_err(|_| RouterRelayerError::InvalidRequest)?;
+        self.execute_at(submission, clock, request.deadline_unix)
+            .await
+            .map_err(|(failure, _)| match failure.error_class {
+                TransportErrorClass::Cancelled => RouterRelayerError::Expired,
+                _ => RouterRelayerError::LostResponse,
+            })
+    }
+
+    pub async fn router_status(
+        &self,
+        id: &str,
+        signer: &str,
+        clock: &(dyn Fn() -> OffsetDateTime + Send + Sync),
+    ) -> Result<RawHttpAttempt, RouterRelayerError> {
+        let observed_at = clock();
+        let request = self
+            .build_poll_request_at(
+                id,
+                signer,
+                CustodyKind::DepositWallet,
+                observed_at.unix_timestamp(),
+            )
+            .map_err(|_| RouterRelayerError::InvalidRequest)?;
+        Ok(match self.execute_at(request, clock, None).await {
+            Ok(response) => RawHttpAttempt::Response(response),
+            Err((failure, _)) => RawHttpAttempt::TransportFailure(failure),
         })
     }
 
@@ -637,6 +911,11 @@ impl RelayerTransportClient {
         &self,
         request: &SignedRedemptionRequest,
     ) -> Result<ConfirmedRedemption, RedemptionTransportError> {
+        if is_position_router(&request.call.to) {
+            return Err(RedemptionTransportError::Request(
+                "Router confirmation requires the journaled Polygon proof path".to_owned(),
+            ));
+        }
         let submission =
             self.build_submission_at(request, OffsetDateTime::now_utc().unix_timestamp())?;
         let submit_body_hash = submission.body_hash.clone();
@@ -818,10 +1097,59 @@ impl RelayerTransportClient {
     }
 
     async fn execute(&self, request: RelayerHttpRequest) -> Result<RawHttpResponse, String> {
-        let method =
-            Method::from_bytes(request.method.as_bytes()).map_err(|error| error.to_string())?;
+        self.execute_at(request, &OffsetDateTime::now_utc, None)
+            .await
+            .map_err(|(_, message)| message)
+    }
+
+    async fn execute_at(
+        &self,
+        request: RelayerHttpRequest,
+        clock: &(dyn Fn() -> OffsetDateTime + Send + Sync),
+        deadline: Option<u64>,
+    ) -> Result<RawHttpResponse, (RawTransportFailure, String)> {
+        let endpoint_kind = if request.path == RELAYER_SUBMIT_PATH {
+            "redemption-submit"
+        } else if request.path == RELAYER_DEPOSIT_WALLET_NONCE_PATH
+            || request.path == RELAYER_LEGACY_NONCE_PATH
+        {
+            "redemption-nonce"
+        } else {
+            "redemption-status"
+        };
+        let failure = |observed_at, error_class, message| {
+            (
+                RawTransportFailure {
+                    source_id: "polymarket-relayer-v2".to_owned(),
+                    endpoint_kind: endpoint_kind.to_owned(),
+                    method: request.method.clone(),
+                    path: request.path.clone(),
+                    ordered_query: request.ordered_query.clone(),
+                    attempt_ordinal: 1,
+                    observed_at,
+                    received_at: clock(),
+                    error_class,
+                    schema_version: REDEMPTION_SCHEMA_VERSION,
+                    parser_version: REDEMPTION_PARSER_VERSION,
+                    adapter_version: REDEMPTION_ADAPTER_VERSION.to_owned(),
+                },
+                message,
+            )
+        };
+        let method = Method::from_bytes(request.method.as_bytes()).map_err(|error| {
+            failure(
+                clock(),
+                TransportErrorClass::RequestBuild,
+                error.to_string(),
+            )
+        })?;
         let url = format!("{}{}", self.base_url, request.path);
-        let mut builder = self.http.request(method, url);
+        let http = if request.path == RELAYER_SUBMIT_PATH {
+            &self.submit_http
+        } else {
+            &self.http
+        };
+        let mut builder = http.request(method, url);
         if !request.ordered_query.is_empty() {
             builder = builder.query(&request.ordered_query);
         }
@@ -833,8 +1161,26 @@ impl RelayerTransportClient {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(request.body);
         }
-        let observed_at = OffsetDateTime::now_utc();
-        let response = builder.send().await.map_err(|error| error.to_string())?;
+        let observed_at = clock();
+        if deadline.is_some_and(|deadline| {
+            u64::try_from(observed_at.unix_timestamp()).map_or(true, |now| now >= deadline)
+        }) {
+            return Err(failure(
+                observed_at,
+                TransportErrorClass::Cancelled,
+                RouterRelayerError::Expired.to_string(),
+            ));
+        }
+        let response = builder.send().await.map_err(|error| {
+            let class = if error.is_timeout() {
+                TransportErrorClass::Timeout
+            } else if error.is_connect() {
+                TransportErrorClass::Connect
+            } else {
+                TransportErrorClass::Other
+            };
+            failure(observed_at, class, error.to_string())
+        })?;
         let status = response.status().as_u16();
         let mut headers = response
             .headers()
@@ -851,19 +1197,17 @@ impl RelayerTransportClient {
         let body = response
             .bytes()
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| {
+                failure(
+                    observed_at,
+                    TransportErrorClass::BodyRead,
+                    error.to_string(),
+                )
+            })?
             .to_vec();
         Ok(RawHttpResponse {
             source_id: "polymarket-relayer-v2".to_owned(),
-            endpoint_kind: if request.path == RELAYER_SUBMIT_PATH {
-                "redemption-submit".to_owned()
-            } else if request.path == RELAYER_DEPOSIT_WALLET_NONCE_PATH
-                || request.path == RELAYER_LEGACY_NONCE_PATH
-            {
-                "redemption-nonce".to_owned()
-            } else {
-                "redemption-status".to_owned()
-            },
+            endpoint_kind: endpoint_kind.to_owned(),
             method: request.method,
             path: request.path,
             ordered_query: request.ordered_query,
@@ -873,7 +1217,7 @@ impl RelayerTransportClient {
             attempt_ordinal: 1,
             source_at,
             observed_at,
-            received_at: OffsetDateTime::now_utc(),
+            received_at: clock(),
             schema_version: REDEMPTION_SCHEMA_VERSION,
             parser_version: REDEMPTION_PARSER_VERSION,
             adapter_version: REDEMPTION_ADAPTER_VERSION.to_owned(),
@@ -1015,7 +1359,7 @@ struct WalletCall<'a> {
 struct DepositWalletParams<'a> {
     deposit_wallet: &'a str,
     deadline: String,
-    calls: [WalletCall<'a>; 1],
+    calls: Vec<WalletCall<'a>>,
 }
 
 #[derive(Serialize)]
@@ -1049,11 +1393,15 @@ fn build_deposit_wallet_body(
         deposit_wallet_params: DepositWalletParams {
             deposit_wallet: &request.custody_wallet,
             deadline: deadline.to_string(),
-            calls: [WalletCall {
-                target: &request.call.to,
-                value: "0",
-                data: hex(&request.call.calldata),
-            }],
+            calls: request
+                .call
+                .call_data()
+                .map(|calldata| WalletCall {
+                    target: &request.call.to,
+                    value: "0",
+                    data: hex(calldata),
+                })
+                .collect(),
         },
     })
     .map_err(|error| RedemptionTransportError::Request(error.to_string()))

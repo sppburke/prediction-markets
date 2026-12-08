@@ -614,23 +614,45 @@ Campaign financial limits and eligibility are canonical in
 
 ### Ordinary multi-account live execution (`pe-service`, issue #508)
 
+#### Polymarket live BUY routes
+
+The repository's `CTF_EXCHANGE_V2`, `NEG_RISK_CTF_EXCHANGE_V2`, and `v2.rs` names come from the
+older CTF exchanges with EIP-712 domain `"2"`. Polymarket Protocol V2 markets use ExchangeV3 with
+domain `"3"`. Ordinary live selects the route from Gamma's retained market `version`.
+
+| Gamma version | Trading IDs | Exchange |
+|---|---|---|
+| `v1` | `clobTokenIds` | Standard or negative-risk CTF |
+| `v2` | `positionIds` | ExchangeV3, for binary, non-negative-risk markets |
+
+The CLOB server's `/version` describes the API server. The route is reconstructed from recorded
+evidence in replay. See [admission and signing](08-VENUE-POLYMARKET.md#ordinary-live-buy-foks).
+
+For the supported Protocol V2 exponent-one fee schedule, signed principal times the compact CLOB
+taker rate, rounded up to the fee quantum, bounds the FOK fee even below the walked ask. Monetary
+caps, free pUSD, and the admitted spender's allowance each cover principal plus reserve. A missing
+spender allowance counts as zero. Expected-price economics use the expected fee.
+
+#### Dispatch, custody, and reconciliation
+
 | Key | Canonical value | Meaning |
 |---|---:|---|
 | `site_service_ready_timeout_secs` | 2 | Server-side admin-page read of the configured loopback `PE_SERVICE_READY_URL` readiness endpoint. A timeout reports the service as unreachable; Request mode remains visible. |
 | `live_accounts_stale_after_secs` | 120 | Accounts-snapshot freshness bound (#514): 4 × `config_poll_interval_secs`, the polled-source block threshold (see Source freshness defaults). While the last successful accounts poll is older than this (or never happened, or is future-dated), the service stages no new dispatch aggregates, pauses `pending` targets, and writes no effective-mode transitions; in-flight order recovery and redemption reconciliation are deliberately not gated. Module const `live_accounts::LIVE_ACCOUNTS_STALE_AFTER_SECS`. |
 | `account_id` | `[a-z0-9_-]{1,32}` | Immutable lowercase account slug grammar, enforced by `core-types::AccountId` and `accounts.account_id`. |
 | `dispatch_seed_retention_days` | 30 | Retain terminal dispatch aggregates for this many days after finalization, then prune seed and target rows together. |
-| `live_redemption_surface_after_attempts` | 3 | Compiled threshold after which an unresolved automatic redemption is surfaced prominently; it is not an operator knob. |
+| `live_redemption_surface_after_attempts` | 3 | Compiled threshold for surfacing an unresolved CTF redemption prominently. Router failures surface their typed reason on the attempt. |
 | `live_order_request_timeout_secs` | 10 | Compiled `LIVE_ORDER_REQUEST_TIMEOUT_SECS` in `live_venue_adapter`: preparation, POST and cancel each have this budget. A timed-out POST becomes `Timeout` ambiguity, reconciled by signed order hash and never reposted; a timed-out cancel remains ambiguous for reconciliation. |
 | `redemption_reconcile_cadence_secs` | 300 | Compiled `REDEMPTION_RECONCILE_CADENCE_SECS` in `live_fanout`; `redemption_cadence_secs` uses this cadence when no live account has custody work. |
 | `redemption_retry_secs` | 30 | Compiled `REDEMPTION_RETRY_SECS` in `live_fanout`; reconciliation cadence while any live account has custody work, including zero-payout receivables. |
 | Live external credit | `C − E` when reserved = `R` = 0 and `C > E` | `C` is authenticated pUSD collateral, `E` journal economic cash, `R` the receivable sum. `ensure_live_portfolio_marks_at` journals `CollateralCredited` with Daily-mark account and inventory evidence, re-derives, then requires `C + R == E`; otherwise that exact check stands. `ProjectionReducer` accepts only the exact `collateral_credit` result. Redemption custody accepts `C + (R − r) ≥ E` for the condition's receivable `r`, adding any surplus to `E`; a deficit fails. Credits raise cash and equity without changing the Baseline, the [absolute-loss floor](19-WINNER-FOLLOW-STRATEGY.md#canonical-risk-caps-single-source-of-truth), or latched halts. |
 | External credit sources | venue payments or third-party transfers | [Polymarket taker rebates](https://docs.polymarket.com/programs/taker-rebates) pay daily at midnight UTC in pUSD to the trading wallet, with a minimum accrued payout of $1; level-up bonuses also pay pUSD. Any third-party transfer uses the same credit rule. |
 | Zero-payout receivables | retained until custody | `ProjectionReducer` keeps every resolution in `receivable_by_condition`, including value zero. Losing positions redeem like winners. |
-| Redemption retry | one unresolved family per account | `drive_redemptions` finishes the unresolved family before starting another. `redemption_needs_fresh_submission` retries an unidentified submission after its journaled request deadline; a relayer-reported failure retries on the next pass. A known transaction keeps reconciling until confirmed or failed; BUY admission reopens after custody reconciliation. |
+| CTF redemption retry | one unresolved family per account | `drive_redemptions` finishes the unresolved family before starting another. `redemption_needs_fresh_submission` retries an unidentified submission after its journaled request deadline and a Relayer-reported failure after its backoff. A known transaction keeps reconciling until confirmed or failed. |
+| Router redemption | one submission attempt per family | A reservation without a durable Relayer ID reconstructs as unidentified. An in-flight ID can resume proof within the original attempt window. The collector enforces the shared monotonic request and polling budget. Strict replay checks the signed deadline and retained observation order. An unidentified reservation, failure or ambiguous proof yields a closed action and keeps new BUYs closed. See [live settlement and custody](19-WINNER-FOLLOW-STRATEGY.md#live-settlement-and-custody). |
 | Redemption custody kind | NULL means `deposit_wallet` | `drive_redemptions` submits only for deposit-wallet custody. Any other `accounts.custody_wallet_kind` closes redemption with `redemption submission unsupported for <kind> custody`. |
 | Live inventory equality | mask venue `redeemable` | `without_redeemable` masks the flag only for journal-versus-venue comparisons; raw-page-versus-record checks stay exact. The Data API can mark on-chain resolution before CLOB reports closure; redemption still waits for the journal's own resolution. |
-| Live evidence stamp | later of clock and newest cited receipt | `stamp_after_evidence` stamps Baseline, Daily mark, resolution, custody and credit records. `require_evidence_before_stamp` rejects later-received cited evidence with `EvidenceAfterStamp`; pre-Baseline records are exempt. |
+| Live evidence stamp | later of clock and newest cited receipt | `stamp_after_evidence` stamps Baseline, Daily mark, resolution, custody and credit records. `require_evidence_before_stamp` rejects later-received cited evidence with `EvidenceAfterStamp`. Router identification, receipt transitions and custody also cap backdating at their predecessor and the latest retained response or transport failure. Pre-Baseline records are exempt from the cited-source stamp check. |
 | Live journal views | decode once; apply at most once per view | `LiveJournal::open` decodes each record once; `LiveJournal::append` decodes each written frame before publication. `sync_live` applies each new record at most once to financial and recovery views; `ProjectionFold` does the same per UTC cutoff copy. Boot, retention, shutdown and offline integrity scans still read the file. |
 
 ### Paper trading state (`paper-state`, issue #282)
@@ -1072,7 +1094,7 @@ need were relocated into `crates/bootstrap/src/chain.rs` (each keeps its
 
 | Symbol | Purpose |
 |---|---|
-| `pe_venue_polymarket::{CTF_EXCHANGE_V2, NEG_RISK_CTF_EXCHANGE_V2, TOPIC_ORDER_FILLED_V2}` | Sole owner of the surviving V2 exchange identities and topic. Bootstrap re-exports these names for legacy enum-state synthesis rather than duplicating their bytes. |
+| `pe_venue_polymarket::{CTF_EXCHANGE_V2, NEG_RISK_CTF_EXCHANGE_V2, TOPIC_ORDER_FILLED_V2}` | Bootstrap re-exports the CTF identities and shared fill topic for legacy enum-state synthesis. See [live BUY routes](#polymarket-live-buy-routes). |
 | `pe_bootstrap::chain::{ALL_EXCHANGE_CONTRACTS, ALL_ORDER_FILLED_TOPICS, TOPIC_ORDER_FILLED_V1}` | Legacy enum-state synthesis in `migrate::auto_migrate_legacy`; the aggregates include the venue-owned V2 constants. |
 | `normalise_condition_id` | `0x` condition-id canonicalisation shared by the Gamma `/events` sweep (relocated from `dune.rs` in #335). |
 
