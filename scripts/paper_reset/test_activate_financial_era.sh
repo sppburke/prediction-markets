@@ -582,7 +582,8 @@ live_accounts_stale_after_secs=$(awk -F ' *[|] *' '$2 == "`live_accounts_stale_a
 
 for scenario in healthy sealed-at-preflight post-start-mode-drift live-append read-error \
     stale-control unavailable-control wrong-running-binary wrong-invocation not-ready missing-checkpoint \
-    missing-helper rollback-pass rollback-fail rollback-wrong-matrix-hash rollback-wrong-backup-hash; do
+    checkpoint-not-used missing-helper rollback-pass rollback-fail rollback-wrong-matrix-hash \
+    rollback-wrong-backup-hash; do
   (
     root=$TEST_TMP/dark-$scenario
     art=$root/release
@@ -665,6 +666,7 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
     printf '%s\0' "$SERVICE_BINARY" "$SERVICE_CONFIG" > "$PROC_ROOT/99999999/cmdline"
     printf 'CREDENTIALS_DIRECTORY=/run/credentials/pe-service.service\0' > "$PROC_ROOT/99999999/environ"
     if [[ "$scenario" == healthy ]]; then
+      prior_sha256=$(sha256_file "$SERVICE_BINARY")
       # Resume an interruption after the serving receipt and before the ordinary stop.
       (verify_installed_unit_owner) || fail "prior serving owner proof"
       read_service_process_snapshot || fail "prior serving PID"
@@ -683,8 +685,20 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
       ! dark_release_resume resume-prior-roster-drift prior "$SERVICE_SNAPSHOT_PID" ||
         fail "prior resume accepted a changed roster"
       rm "$state/rehearsal-account-census-before" "$state/rehearsal-account-census-after"
+      rm "$art/dark.serving.accounts"
+      ! dark_release_resume resume-prior prior "$SERVICE_SNAPSHOT_PID" ||
+        fail "prior resume accepted a missing serving roster"
+      dark_release_posture serving && dark_release_resume resume-prior prior "$SERVICE_SNAPSHOT_PID" ||
+        fail "prior resume refused after rerunning serving preflight"
     fi
     systemctl disable pe-service
+    if [[ "$scenario" == healthy ]]; then
+      pid=$(systemctl show pe-service -p MainPID --value)
+      [[ "$(systemctl is-enabled pe-service || true)" == disabled &&
+         "$(sha256_file "$PROC_ROOT/$pid/exe")" == "$prior_sha256" ]] ||
+        fail "disabled prior resume fixture lost its verified PID or disabled unit"
+      dark_release_resume resume-prior prior "$pid" || fail "disabled prior resume refused"
+    fi
     systemctl stop pe-service
     census > "$art/census.cleared.jsonl"
     dark_release_posture drained || fail "$scenario post-drain check"
@@ -729,9 +743,20 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
       exit 0
     fi
 
-    # The desired binary is now installed. A read error before start proves the already-stopped
+    # Resume while stopped. An old cleared receipt grants no clearance for another step.
+    exec 9>&-
+    resume_dark_release prior resume-stopped stopped || fail "$scenario stopped resume from fresh environment"
+    exec 9< "$root/deploy.lock"
+    flock -n 9
+
+    desired_fixture='desired binary fixture'
+    desired_sha256=$(sha256_file <(printf '%s\n' "$desired_fixture"))
+    printf '%s\n' "$desired_fixture" > "$SERVICE_BINARY"
+    # A read error after the swap and before start proves the already-stopped
     # case, including a failed disable command with a successful stopped readback.
     if [[ "$scenario" == read-error ]]; then
+      [[ "$(sha256_file "$SERVICE_BINARY")" == "$desired_sha256" ]] ||
+        fail "read-error fixture did not install the desired binary"
       : > "$state/dark-read-error"
       : > "$state/fail-disable"
       ! dark_release_posture pre-start 2> "$art/read-error" || fail "pre-start accepted a read error"
@@ -742,20 +767,12 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
       exit 0
     fi
 
-    # Resume while stopped. An old cleared receipt grants no clearance for another step.
-    exec 9>&-
-    resume_dark_release prior resume-stopped stopped || fail "$scenario stopped resume from fresh environment"
-    exec 9< "$root/deploy.lock"
-    flock -n 9
-
     status_path=$root/prediction-markets/gen/g557/status.json
     ready_url=http://127.0.0.1:18080/health/ready
     revision=$(printf '1%.0s' {1..40})
     invocation=$(printf 'a%.0s' {1..32})
     printf '%s\n' "$invocation" > "$state/invocation"
-    printf 'desired binary fixture\n' > "$SERVICE_BINARY"
     cp "$SERVICE_BINARY" "$running_binary"
-    desired_sha256=$(sha256sum "$SERVICE_BINARY" | cut -d ' ' -f1)
     checkpoint_hash=$(printf 'c%.0s' {1..64})
     checkpoint_prefix=$(printf 'd%.0s' {1..64})
     journalctl() {
@@ -764,9 +781,12 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
       jq -nc --arg id "${listening_invocation:-$invocation}" \
         '{_SYSTEMD_INVOCATION_ID:$id,MESSAGE:({message:"pe-service listening"}|tojson)}'
       [[ ! -e "$state/missing-checkpoint" ]] || return 0
+      local checkpoint_used=true
+      [[ ! -e "$state/checkpoint-not-used" ]] || checkpoint_used=false
       jq -nc --arg id "$invocation" --arg hash "$checkpoint_hash" --arg prefix "$checkpoint_prefix" \
+        --argjson used "$checkpoint_used" \
         '{_SYSTEMD_INVOCATION_ID:$id,MESSAGE:({message:"source checkpoint verification completed",
-          checkpoint_used:true,checkpoint_offset:1024,checkpoint_sequence:42,
+          checkpoint_used:$used,checkpoint_offset:1024,checkpoint_sequence:42,
           checkpoint_hash:$hash,prefix_blake3:$prefix}|tojson)}'
     }
     fixture_now=$(date -u -d '2026-12-08 00:05:00 UTC' +%s)
@@ -791,6 +811,7 @@ for scenario in healthy sealed-at-preflight post-start-mode-drift live-append re
       wrong-invocation) listening_invocation=$(printf 'b%.0s' {1..32}) ;;
       not-ready) echo not_ready > "$state/readiness-mode" ;;
       missing-checkpoint) : > "$state/missing-checkpoint" ;;
+      checkpoint-not-used) : > "$state/checkpoint-not-used" ;;
     esac
     # Keep the status producer's age fields nominal. The operator compares the actual
     # poll timestamp against the observation time and the configured freshness bound.
@@ -834,7 +855,8 @@ echo "PASS: dark_release_posture (four planned injections, running owner, checkp
 echo "PASS: dark_release_resume (prior, stopped and desired invocation, missing-helper stop, exact prior-binary matrix)"
 
 for result in pass pass-equal-height revision requested effective onchain-short l2-short router autoredeemer \
-    chain receipt-noncanonical receipt-unfinalized receipt-conflicting-finalized receipt-malformed; do
+    chain receipt-noncanonical receipt-unfinalized receipt-conflicting-finalized receipt-wrong-transaction \
+    receipt-malformed-block-hash; do
   (
     source "$dark_checks"
     running_revision=$(printf '1%.0s' {1..40})
@@ -850,6 +872,7 @@ for result in pass pass-equal-height revision requested effective onchain-short 
     onchain_v3=$balance l2_v3=$balance
     chain_id=0x89 receipt_block=0x10 finalized_head=0x11
     receipt_tx_hash=0x$(printf '1%.0s' {1..64})
+    reported_tx_hash=$receipt_tx_hash
     receipt_hash=0x$(printf 'a%.0s' {1..64})
     canonical_hash=$receipt_hash finalized_hash=$receipt_hash
     case "$result" in
@@ -866,7 +889,8 @@ for result in pass pass-equal-height revision requested effective onchain-short 
       receipt-unfinalized) finalized_head=0xf ;;
       receipt-conflicting-finalized)
         finalized_head=$receipt_block finalized_hash=0x$(printf 'b%.0s' {1..64}) ;;
-      receipt-malformed) receipt_hash=placeholder canonical_hash=placeholder ;;
+      receipt-wrong-transaction) reported_tx_hash=0x$(printf '2%.0s' {1..64}) ;;
+      receipt-malformed-block-hash) receipt_hash=placeholder canonical_hash=placeholder ;;
     esac
     balance_allowance_read() {
       jq -nc --arg balance "$balance" --arg v3 "$1" '{
@@ -880,12 +904,8 @@ for result in pass pass-equal-height revision requested effective onchain-short 
     balance_allowance_read "$onchain_v3" > "$onchain_readback"
     balance_allowance_read "$l2_v3" > "$l2_readback"
     printf '{"result":"%s"}\n' "$chain_id" > "$chain_readback"
-    jq -nc --arg height "$receipt_block" --arg hash "$receipt_hash" --arg tx "$receipt_tx_hash" \
+    jq -nc --arg height "$receipt_block" --arg hash "$receipt_hash" --arg tx "$reported_tx_hash" \
       '{result:{status:"0x1",blockNumber:$height,blockHash:$hash,transactionHash:$tx}}' > "$receipt_readback"
-    if [[ "$result" == receipt-malformed ]]; then
-      jq 'del(.result.transactionHash)' "$receipt_readback" > "$readbacks/malformed.json"
-      receipt_readback=$readbacks/malformed.json
-    fi
     printf '{"result":{"number":"%s","hash":"%s"}}\n' "$finalized_head" "$finalized_hash" > "$finalized_readback"
     printf '{"result":{"number":"%s","hash":"%s"}}\n' \
       "$receipt_block" "$canonical_hash" > "$canonical_readback"

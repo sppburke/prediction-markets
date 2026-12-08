@@ -1781,15 +1781,15 @@ Hash comparisons decide what remains, but never substitute for process clearance
 
 ### #910 Protocol V2 dark release
 
-After merge, deploy only `pe-service` with the [guarded procedure](#procedure), including step 6 as
-written. This release is a binary swap with zero schema or configuration migrations. Fresh
+After merge, deploy only `pe-service` with the [guarded procedure](#procedure), including step 6.
+This release is a binary swap with zero schema or configuration migrations. Fresh
 dispatch staging needs an armed account with a verified sealed credential binding.
 
 #### `dark_release_posture`
 
 Under the deploy lock, run the same dark check at step 3 serving preflight, after step 4's drain
 and fresh cleared census before swap, immediately before step 5's single start, and after that
-start before accepting step 6. In the locked serving preflight shell, set `common_helper` to
+start before accepting step 6. In each fresh locked shell, set `common_helper` to
 the step 2 staged helper, `common_sha256` to its recorded hash, and `session_pooler_url_file`
 to the protected mode-0600 session-pooler URL file. Load the database-admin URL with
 `read -r … && export` and keep it out of argv and shell tracing, as in the
@@ -1811,10 +1811,10 @@ dark_release_setup() {
 ```
 
 Define step 4's `census` and the functions in this section before running setup so the
-stopped proof is available even if the helper cannot load. In the locked shell, run
-`dark_release_setup prior` before the swap or `dark_release_setup desired` once the desired
-binary has been installed. Stop the procedure on refusal. Set
-`live_journal` to `live_journal.log` beside the configured event log and
+stopped proof is available even if the helper cannot load. Run `dark_release_setup` exactly once
+in each fresh locked shell. Its argument is the binary installed when that shell starts,
+`prior` or `desired`. Keep the helper loaded in that shell through the swap and start.
+Stop the procedure on refusal. Set `live_journal` to `live_journal.log` beside the configured event log and
 `paper_state` to the configured paper-state database. Save the serving roster's census receipt
 in the step 3 release directory. Each checkpoint requires the exact roster, both modes `off`
 for every account, zero credential rows, the header-only journal, and zero unfinished dispatch seeds.
@@ -1844,7 +1844,8 @@ Retain each checkpoint's result, including any read error. For step 6, set `desi
 and `revision` from step 1, `status_path` to the serving status file, `ready_url` to its
 loopback readiness URL, and `live_accounts_stale_after_secs` from the
 [live accounts freshness bound](_GLOSSARY.md#dispatch-custody-and-reconciliation).
-Run `dark_release_post_start post-start`. Retain the listening and checkpoint receipts from the
+Run `dark_release_post_start post-start` for step 6's ownership proof. It uses the helper already
+loaded in the locked shell. Retain the listening and checkpoint receipts from the
 same invocation beside the step 3 `checkpoint-prepare.stdout` in `$art`. Require
 `checkpoint_used=true`. The boot's offset, sequence, hash, and prefix digest equal the prepared
 receipt unless the prior invocation republished the checkpoint after preparation
@@ -1914,12 +1915,20 @@ recovery only after the stopped proof.
 
 Follow the [ordinary resume rules](#procedure). Reacquire the lock in the fresh shell, define
 the census and dark checks, and run the setup for the installed binary as described above.
-Run `dark_release_resume` before any further step and again after any start. Use distinct
-resume checkpoint names and keep the serving receipt for the roster comparison.
+Run `dark_release_resume` as described below before proceeding with the deploy and again after
+any start. Use distinct resume checkpoint names and keep the serving receipt for the roster comparison.
 
-- While the verified prior invocation still serves, run `dark_release_resume resume-prior prior "$pid"`
-  before proceeding to step 4's ordinary stop. The census allows the verified prior PID and
-  the direct dark check compares its roster with the serving receipt.
+- If the shell ended before `dark.serving.accounts` was completed, rerun serving preflight
+  under the lock with `dark_release_posture serving`. Use the completed receipt for roster
+  comparison from then on.
+- While the verified prior invocation still serves and the unit is enabled, run
+  `dark_release_resume resume-prior prior "$pid"` before proceeding to step 4's ordinary stop.
+  The census allows the verified prior PID and the direct dark check compares its roster with
+  the serving receipt.
+- If the shell ended between step 4's disable and stop, read the PID with
+  `pid=$(systemctl show pe-service -p MainPID --value)`. Compare the sha256 of `/proc/$pid/exe`
+  with the recorded prior sha256. Run `dark_release_resume resume-prior prior "$pid"` with the
+  verified PID, then finish step 4's stop. Leave the unit disabled.
 - While stopped, run `dark_release_resume resume-stopped stopped` for a clear census and direct dark check.
 - When verifying the desired invocation, run `dark_release_resume resume-desired desired "$pid"`
   with its verified PID for the census and post-start acceptance.
