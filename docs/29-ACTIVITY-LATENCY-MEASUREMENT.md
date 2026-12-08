@@ -117,6 +117,68 @@ Harnesses: `scripts/probe_activity_ws.py` (feed discovery/attribution re-check),
 relying on the feed (officially listed endpoint; the first-party client publishes
 the subscription/payload contract; no published continuity guarantee — `docs/15`).
 
+## V2 paper-copy rollout report
+
+Run `vps_v2_first_copies` from the reviewed release checkout. Set `evidence` to an
+off-server rollout evidence directory, `invocation` and `readiness` to the verified
+systemd invocation ID and readiness Unix second, and `vps` and `paper_db` to the SSH
+target and installed serving SQLite path. Use your configured read-only Postgres client
+connection for the candidate query.
+
+```bash
+tool=scripts/copy_cohort_report.py
+attempt=01
+python3 "$tool" sql "$readiness" > "$evidence/candidates.sql"
+psql -XAt -v ON_ERROR_STOP=1 -f "$evidence/candidates.sql" > "$evidence/candidates-$attempt.json"
+python3 "$tool" gamma "$evidence/candidates-$attempt.json" > "$evidence/gamma-$attempt.json"
+cohort="$evidence/cohort-$attempt.json"
+python3 "$tool" freeze "$invocation" "$evidence/candidates-$attempt.json" "$evidence/gamma-$attempt.json" > "$cohort"
+```
+
+Save each attempt, including the open and closed Gamma response fields used for
+classification. For an open or pending selection, increment `attempt` and take a fresh
+candidate read with the same SQL and new Gamma evidence. Once `selection` is `frozen`,
+keep that file and its inputs. Wait at least 90 seconds after the upper window bound and
+capture before evidence leaves retention. Only the streamed Python process runs on the
+server, with standard output redirected to the evidence directory on your machine.
+
+```bash
+read -r lo hi < <(jq -r '.window | @tsv' "$cohort")
+mapfile -t ids < <(jq -r '[.fills[].source_trade_id] | unique[]' "$cohort")
+ssh "$vps" "$(printf '%q ' python3 - snapshot "$paper_db" "$lo" "$hi" "${ids[@]}")" < "$tool" > "$evidence/snapshot.json"
+python3 "$tool" report "$cohort" "$evidence/snapshot.json" > "$evidence/report.json"
+python3 "$tool" presence "$evidence/snapshot.json" > "$evidence/presence.json"
+```
+
+Save the snapshot, gate report and presence report. Post the presence result on the issue and
+investigate its unmatched keys before closing. Follow the guarded return procedure in the
+[deploy runbook](35-PE-SERVICE-DEPLOY-RUNBOOK.md) when the gate report sets `return_to_30s`.
+
+On resume, keep the frozen cohort, snapshot and presence report. Use a fresh
+zero-padded `retry` number for each check. Reevaluate the gates with saved clock
+supplements in capture order.
+
+```bash
+retry=01
+shopt -s nullglob
+supplements=("$evidence"/clocks-*.json)
+latest="$evidence/report-resume-$retry.json"
+python3 "$tool" report "$cohort" "$evidence/snapshot.json" "${supplements[@]}" > "$latest"
+jq -r '.latency.clock_retry // empty' "$latest"
+```
+
+Take the clock-only read below after financial recovery if the report requests
+`after_recovery`, or immediately if it requests `final`. Reuse the saved final read
+on subsequent checks.
+
+```bash
+mapfile -t unresolved < <(jq -r '.latency.unresolved_source_trade_ids[]' "$latest")
+supplement="$evidence/clocks-$retry.json"
+ssh "$vps" "$(printf '%q ' python3 - clocks "$paper_db" "${unresolved[@]}")" < "$tool" > "$supplement.pending" &&
+  mv "$supplement.pending" "$supplement" &&
+  python3 "$tool" report "$cohort" "$evidence/snapshot.json" "${supplements[@]}" "$supplement" > "$evidence/report-$retry.json"
+```
+
 ## #730 acceptance measurement
 
 Use [#730 AC10](https://github.com/sppburke/prediction-markets/issues/730) for the fill-cohort

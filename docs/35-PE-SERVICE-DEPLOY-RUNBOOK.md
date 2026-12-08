@@ -1739,7 +1739,8 @@ Hash comparisons decide what remains, but never substitute for process clearance
    the reviewed revision; `status.json.applied_config_hash` equals
    `runtime_config.applied_hash`; every critical task is running with no sticky failure; and
    `ExecStart`, `WorkingDirectory`, and the
-   `.env` / `service.toml` hashes equal step 3; clean boot (no config-parse error, pre-Start watchlist selected from
+   `.env` / `service.toml` hashes match step 3 as adjusted by the reviewed step-5 config delta;
+   clean boot (no config-parse error, pre-Start watchlist selected from
    `latest_ranking` or post-Start structural membership replayed from the Start-bound paper log,
    then fenced and deferred wallets excluded from live; `service_config poll loop started`, no poll failures; since #542 an admitting
    swap or backfill is preceded by `hot-watchlist admission state prepared`).
