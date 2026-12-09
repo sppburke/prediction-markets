@@ -166,6 +166,7 @@ class PrintOracle(unittest.TestCase):
             ('above-boundary', 'high', cutover, '100', '99.5', '99.50497', False),
             ('rounded-fee', 'rounded', cutover, '0.2', '0.1984', '0.19841', False),
             ('btc-high', 'btc-high', cutover, '100', '99.2', '99.23968', True),
+            ('btc-below-margin', 'btc-high', cutover, '28', '14', '14.003', False),
             ('zero-excess', 'no-rate', cutover, '20', '10', '10', False),
             ('mixed-print', 'mixed', cutover, '50', '25', '25.0025', True),
         ]
@@ -317,15 +318,15 @@ class PrintOracle(unittest.TestCase):
         band = position('a-band', cutover, marker=marker)
         extra = position('extra', cutover - 1, marker=marker)
         band_print = first_entry(band, .90, wallet='print', second=cutover + 120)
-        later_maker = ('second', *position('a-band', cutover + 140, marker=marker)[1:])
+        earlier_maker = ('second', *position('a-band', cutover + 1, marker=marker)[1:])
         for current, tape, condition, row_second, reason, missing, conflicting in (
             ([maker], [first_entry(maker)], 'z-maker', cutover, 'missing: fee schedule absent', 1, 0),
             ([band, extra], [first_entry(band, fee=False), first_entry(extra), band_print],
              'a-band', cutover + 120, 'conflicting: fee observations disagree', 0, 1),
-            ([maker, band, extra, later_maker],
+            ([maker, band, extra, earlier_maker],
              [first_entry(maker), first_entry(band, fee=False), first_entry(extra),
-              band_print, first_entry(later_maker)],
-             'a-band', cutover + 120, 'conflicting: fee observations disagree', 1, 1),
+              band_print, first_entry(earlier_maker)],
+             'a-band', cutover + 1, 'conflicting: fee observations disagree', 1, 1),
         ):
             with self.subTest(condition=condition, needed=missing + conflicting), self.print_connection() as con:
                 self.write_positions(current, fees={row[1]: None for row in current if row[1] == 'a-band'})
@@ -334,7 +335,7 @@ class PrintOracle(unittest.TestCase):
                                f'required={missing + conflicting} resolved=0 missing={missing} '
                                f'conflicting={conflicting} unsupported=0')
 
-        neutral = position('neutral', cutover, marker=marker)
+        neutral = ('neutral-maker', *position('neutral', cutover, marker=marker)[1:])
         earlier = position('earlier', cutover - 3, marker=marker)
         gap = position('gap', cutover + 30, marker=marker)
         later = ('second', *position('gap', gap[3] + 900, marker=marker)[1:])
@@ -352,8 +353,8 @@ class PrintOracle(unittest.TestCase):
         with mock.patch.object(ranker, 'log') as logged:
             self.assertEqual(ranker.reprice_positions(self.con, a), {'0.070': 1})
         self.assertIn('required=0 resolved=0 missing=0 conflicting=0 unsupported=0', logged.call_args.args[0])
-        self.assertEqual(self.con.execute("SELECT maker_share FROM maker_shares WHERE wallet=?", [WALLET]).fetchone(),
-                         (1.0,))
+        self.assertEqual(self.con.execute("SELECT maker_share FROM maker_shares WHERE wallet=?",
+                                          [neutral[0]]).fetchone(), (1.0,))
         self.assertEqual(self.con.execute("SELECT outcome, sample_t FROM positions WHERE market_id='earlier'").fetchall(),
                          [('repriced', cutover - 1)])
         self.assertEqual(self.con.execute("SELECT outcome, sample_t FROM positions WHERE market_id='gap'").fetchall(),
@@ -535,6 +536,8 @@ class ManifestRun(unittest.TestCase):
                              '5981125054739e0c5137d0a08f70b82c95c4aeda3ae14d251af12482d836fabc')
             self.assertEqual(manifest['outputs']['oracle_outcomes_sha256'],
                              '97b2e0be6fa2e0a21b2d531cb5e281354bda851b102317e5b0c3e037b441e229')
+            self.assertEqual(hashlib.sha256((out / 'latency_shift_basket.txt').read_bytes()).hexdigest(),
+                             '85e581290d8e5189cad68fd0dffd8854a88267cd646d67f44bdc54d3563bfe98')
             oracle9_manifest = {**manifest, 'oracle_version': 9, 'versions': {**manifest['versions'], 'ranker': 9}}
             rendered = json.dumps(oracle9_manifest, sort_keys=True, separators=(',', ':')) + '\n'
             self.assertEqual(hashlib.sha256(rendered.encode()).hexdigest(),

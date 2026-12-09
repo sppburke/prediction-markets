@@ -4431,6 +4431,10 @@ if __name__ == "__main__":
 
     def test_oracle_v10_fee_refusal_retries_the_same_cycle(self):
         fixed, installed = self._install_oracle_fixture(with_prints=True, conflicting_fee=True)
+        (self.root / ".env").write_text(
+            "SUPABASE_URL=http://127.0.0.1:9\nSUPABASE_SECRET_KEY=test-secret\n"
+            "PE_RANK_SCHEMA_TWO_CUTOVER=1\n"
+        )
         installed_hash = hashlib.sha256(installed).hexdigest()
         published = self.root / "published.json"
         pinned = WRAPPER.parent.parent / "crates/service/tests/fixtures/oracle_v9_pinned_batch.json"
@@ -4439,7 +4443,7 @@ if __name__ == "__main__":
         results = self.root / "data/eval-results"
         cycle_pointer = results / "rank_and_push.cycle"
         attempts = []
-        for _ in range(2):
+        for transition in ("CREATED", "RESUME"):
             result = self._run()
             log = result.stdout + result.stderr
             self.assertEqual(result.returncode, 1, log)
@@ -4447,6 +4451,9 @@ if __name__ == "__main__":
             out = self.root / cycle
             scope_sha = hashlib.sha256((out / "market_scope.json").read_bytes()).hexdigest()
             self.assertIn(f"RANK_AND_PUSH_RUN_DIR={cycle}", result.stdout)
+            self.assertIn(f"RANK_AND_PUSH_CYCLE_{transition}={cycle}", result.stdout.splitlines())
+            if transition == "RESUME":
+                self.assertNotIn("RANK_AND_PUSH_CYCLE_CREATED", result.stdout)
             lines = log.splitlines()
             censuses = [line for line in lines if "fee coverage: " in line]
             refusals = [line for line in lines if "fee coverage refused: " in line]

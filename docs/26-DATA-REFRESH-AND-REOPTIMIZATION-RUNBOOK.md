@@ -98,8 +98,8 @@ intent stopped until its explicit owner-consent points.
 2. Record the operator's run intent and enablement before changing them, then atomically set
    `data/eval-results/rank_and_push.loop` to `stop` using the existing temporary-file/rename pattern.
 3. Let the current attempt finish or fail. Successful publication, exit 75 and a zero-price
-   failure are valid stopped-attempt boundaries for compatible releases. Recovery pointers need not
-   be cleared except at the first classifier-6 boundary above.
+   failure are valid stopped-attempt boundaries for compatible releases. At those boundaries recovery pointers need
+   not be cleared except at the first classifier-6 boundary above.
    A fee refusal during a deployment drain or recurring after the permitted retry is a valid
    boundary once the [unprepared-candidate recovery procedure](#recovery-and-damage-boundaries)
    clears the cycle under the deployment's recorded pause (step 6). Verify the cycle pointer,
@@ -637,11 +637,15 @@ or checkpoint stage (#544).
 prior ranking — `latest_ranking` always serves the maximum `batch_id`. To roll back
 externally: restore the prior binary/checkout pair through the
 [release procedure](#forge-release-deployment-and-rollback) at a boundary the release procedure
-allows and reinstate the run intent. The next zero-argument cycle publishes a strictly newer batch under
-the prior rules: each cycle's manifest binds its own `as_of` and input hashes, so its
+allows and reinstate the run intent. A prepared request retained at that boundary is replayed first,
+unchanged and under its own oracle version; that publication is recovery, not the rollback. The
+next zero-argument cycle publishes a strictly newer batch under the prior rules: each cycle's
+manifest binds its own `as_of` and input hashes, so its
 content-addressed publish key is new. (Any argument, `--notes` included, makes the wrapper a
-non-production one-shot that skips schema-two candidate setup.) Then verify a strictly larger
-`batch_id` is `latest_ranking` and service membership converged. #757 removes the prior oracle's writer/reader paths; its two installed
+non-production one-shot that skips schema-two candidate setup.) Then verify that this batch, whose
+manifest carries the prior oracle version, has a strictly larger `batch_id`, is `latest_ranking`, and
+that service membership converged.
+#757 removes the prior oracle's writer/reader paths; its two installed
 cache tables remain inert. The prior rules and exact code are preserved in
 [Rules before #757](32-RANKER-DECISION-RECORD-AND-FORWARD-BENCH.md#rules-before-757).
 
