@@ -98,8 +98,13 @@ intent stopped until its explicit owner-consent points.
 2. Record the operator's run intent and enablement before changing them, then atomically set
    `data/eval-results/rank_and_push.loop` to `stop` using the existing temporary-file/rename pattern.
 3. Let the current attempt finish or fail. Successful publication, exit 75 and a zero-price
-   failure are valid stopped-attempt boundaries for compatible releases. Recovery pointers need not
-   be cleared except at the first classifier-6 boundary above.
+   failure are valid stopped-attempt boundaries for compatible releases. At those boundaries recovery pointers need
+   not be cleared except at the first classifier-6 boundary above.
+   A fee refusal during a deployment drain or recurring after the permitted retry is a valid
+   boundary once the [unprepared-candidate recovery procedure](#recovery-and-damage-boundaries)
+   clears the cycle under the deployment's recorded pause (step 6). Verify the cycle pointer,
+   pending pointer and that cycle's durable request are absent, then carry the same pause through
+   the compatible pair swap and restore.
 4. Verify no loop, wrapper, bootstrap or ranking descendants remain, and that the loop, one-shot
    and relevant cache mutation locks are free, including the candidate's actual physical path.
    Keep lock inodes; old PID text does not prove ownership.
@@ -602,17 +607,22 @@ post-close readiness marker and runs beside the whole-cache hash; pass two waits
 Pass two prices the first eligible
 fee-paying first-entry print second on each market/outcome, using the highest price in that
 second and the canonical cushion. The [match-time fee schedule](_GLOSSARY.md#ranker-fee-rate)
-applies only to repriced positions. Horizon uses the scheduled marker's next UTC
+supplies the post-cut rates for [fee labels](_GLOSSARY.md#ranking-copy-price) and repricing.
+Horizon uses the scheduled marker's next UTC
 midnight; band, horizon and survival limits are the [glossary contracts](_GLOSSARY.md#ranking-copy-price).
 Maker share counts the unfiltered window entries in scope markets; coverage is published rather
 than gated. Pass two refuses any row outside the scope or a scope that does not cover its entries.
 No print yields `no_print`; outside the band/horizon yields the corresponding disposition.
 Before scoring output, one fee coverage census reports required, resolved, missing, conflicting
 and unsupported conditions for the candidate and scope SHA-256. A refusal identifies the cycle,
-condition, print second and reason. Keep the installed cache and current batch serving and use
-the [unprepared-candidate recovery procedure](#recovery-and-damage-boundaries) before retrying.
+condition, row second and reason. It stops the loop with the cycle retained. Preserve the scope
+file, census and refusal lines and keep the installed cache and current batch serving. With the
+loop flag at `run` and no deployment drain in progress, restart the unit once to resume the same
+cycle and reacquire scope. If it refuses again, or refused during an install or rollback drain,
+use the [unprepared-candidate recovery procedure](#recovery-and-damage-boundaries) and the fee
+refusal boundary in [release step 3](#forge-release-deployment-and-rollback).
 Pass two writes `hit_rate`, `maker_share`, per-position `oracle_outcomes.csv`, and the versioned
-`oracle_manifest.json` (oracle 9, including `fee_rate_counts` and the consumed scope SHA-256) whose
+`oracle_manifest.json` (oracle 10, including `fee_rate_counts` and the consumed scope SHA-256) whose
 canonical hash is `ranking_batches.config_hash`. **Stage 3** records
 the exact publication request, atomically publishes it through the idempotent
 `publish_ranking_batch_v2` RPC (classifier 6; historical requests belong to their prior release),
@@ -626,12 +636,16 @@ or checkpoint stage (#544).
 **Oracle rollback:** reverting the ranker code alone does NOT restore the
 prior ranking — `latest_ranking` always serves the maximum `batch_id`. To roll back
 externally: restore the prior binary/checkout pair through the
-[release procedure](#forge-release-deployment-and-rollback) at a published boundary and
-reinstate the run intent. The next zero-argument cycle publishes a strictly newer batch under
-the prior rules: each cycle's manifest binds its own `as_of` and input hashes, so its
+[release procedure](#forge-release-deployment-and-rollback) at a boundary the release procedure
+allows and reinstate the run intent. A prepared request retained at that boundary is replayed first,
+unchanged and under its own oracle version; that publication is recovery, not the rollback. The
+next zero-argument cycle publishes a strictly newer batch under the prior rules: each cycle's
+manifest binds its own `as_of` and input hashes, so its
 content-addressed publish key is new. (Any argument, `--notes` included, makes the wrapper a
-non-production one-shot that skips schema-two candidate setup.) Then verify a strictly larger
-`batch_id` is `latest_ranking` and service membership converged. #757 removes the prior oracle's writer/reader paths; its two installed
+non-production one-shot that skips schema-two candidate setup.) Then verify that this batch, whose
+manifest carries the prior oracle version, has a strictly larger `batch_id`, is `latest_ranking`, and
+that service membership converged.
+#757 removes the prior oracle's writer/reader paths; its two installed
 cache tables remain inert. The prior rules and exact code are preserved in
 [Rules before #757](32-RANKER-DECISION-RECORD-AND-FORWARD-BENCH.md#rules-before-757).
 
@@ -681,7 +695,7 @@ Latency shift uses the canonical print window; deterministic first-entry order r
 - `--skip-discovery` / `--skip-backfill` — retain the recorded lane's skip semantics.
   Both skipped is a no-op before lane dispatch; legacy refresh otherwise refuses;
   `--skip-discovery` also skips `activate-next`, so it activates no new wallet.
-- `--skip-rank` — reuse the ranking in `--out-dir` for a fresh re-push. Oracle 9 preparation
+- `--skip-rank` — reuse the ranking in `--out-dir` for a fresh re-push. Oracle 9 and later preparation
   requires that directory's retained `market_scope.json` to match the manifest's input SHA-256.
   Oracle 8 preparation uses the manifest's existing scope binding. A prepared request resumes
   from its saved bytes independently of the scope, manifest and ranked CSV.

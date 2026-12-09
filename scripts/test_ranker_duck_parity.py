@@ -484,12 +484,13 @@ def build_certified_cache(db: str, *, entry=ts(2026, 2, 5)) -> tuple[list[dict],
 
 
 def build_format_three_cache(db: str, *, identity_version=4, classifier_version=6, asset_suffix="",
-                             with_prints=False):
+                             with_prints=False, entry=None):
     """Python-built C2-C5 fixture; activity mirrors deliberately disagree."""
     import rank_cycle_manifest as cycle
 
-    rows, entry, _ = build_certified_cache(
-        db, entry=(ts(2030, 3, 16, 20) if with_prints else ts(2026, 2, 5)))
+    if entry is None:
+        entry = ts(2030, 3, 16, 20) if with_prints else ts(2026, 2, 5)
+    rows, entry, _ = build_certified_cache(db, entry=entry)
     rows = [{**row, "classifier_version": classifier_version} for row in rows]
     rows.sort(key=lambda row: (row["wallet_hex"], row["source_time_unix"], row["source_trade_id"]))
     for index, row in enumerate(rows):
@@ -504,12 +505,15 @@ def build_format_three_cache(db: str, *, identity_version=4, classifier_version=
             for index in range(20):
                 second = entry - (9 - index // 2) * 86400 + (index % 2) * 4 + delay
                 notional = Decimal("0.45") + Decimal(index) * Decimal("0.001") + Decimal(delay) / 100
+                # Even-indexed markets carry the 1% rate in the wrapper scope.
+                # A's surcharge there is between the old and new label margins.
+                usdc = notional + Decimal("0.000141") if delay == 0 and index % 2 == 0 else Decimal("0.60")
                 rows.append({**template,
                              "source_trade_id": f"g2:{len(rows) + 1:064x}", "wallet_hex": wallet,
                              "condition_id": f"0x{index + 1:064x}", "asset": f"token-{index}",
                              "outcome_id": 1, "source_time_unix": second,
                              "price_weighted_share_amount_str": f"{notional:.12f}",
-                             "source_usdc_amount_str": "0.60", "payout_vector_json": '["0","1"]',
+                             "source_usdc_amount_str": str(usdc), "payout_vector_json": '["0","1"]',
                              "end_date_unix": second - delay + 3600})
     drops = [{"cause": "conversion", "dropped_at_unix": entry - 60,
               "scope_id": "0xa", "scope_kind": "event"},
