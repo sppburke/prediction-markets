@@ -28,6 +28,7 @@ What it locks (the things that would silently break cron if wired wrong):
 Run: `python3 scripts/test_rank_and_push.py`
   or: `pytest scripts/test_rank_and_push.py -v`
 """
+import csv
 import os
 import hashlib
 import json
@@ -4290,7 +4291,7 @@ finally:
         self.assertNotIn("cache_lane", configuration.read_text())
         print("PASS: the lane is a frozen cycle property")
 
-    def _install_oracle_fixture(self, *, with_prints=False):
+    def _install_oracle_fixture(self, *, with_prints=False, conflicting_fee=False):
         from test_ranker_duck_parity import build_format_three_cache, fee_evidence, write_market_scope
 
         fixed = self._prepare_incremental_fixture()
@@ -4315,18 +4316,31 @@ finally:
         conditions = sorted({row["condition_id"] for row in rows})
         fees = {condition: (fee_evidence(.05, "crypto_btc_5m_15m_fees") if index % 2 else fee_evidence())
                 for index, condition in enumerate(conditions)} if with_prints else None
+        if conflicting_fee:
+            fees[conditions[0]] = None
         scope = write_market_scope(self.root / "scope.json", conditions, completed_at=now, fees=fees)
 
         # The bootstrap fake supplies the finalized candidate and scope. Both ranking
         # passes, the export checks and publication preparation use production Python.
         boot = self.root / "target/release/pe-bootstrap"
+        # The finalized projection fixture has an independent collection generation.
+        # Preserve the stub's real staged chain for the retry's candidate-target checks.
+        restore_collection = save_collection = ""
+        if conflicting_fee:
+            restore_collection = (
+                'if [[ "$1" == "cache-stage-v2" && -f oracle-collected.db ]]; then\n'
+                '  cp oracle-collected.db "$7" || exit $?\n'
+                'fi\n'
+            )
+            save_collection = '  cp "$3" oracle-collected.db || exit $?\n'
         boot.write_text(boot.read_text().replace(
             'case "$1" in cache-stage-v2',
+            restore_collection +
             f'if [[ "$1" == "market-scope" ]]; then cp {shlex.quote(scope)} "$3"; exit $?; fi\n'
             'if [[ "$1" == "cache-finalize-v2" ]]; then\n'
             '  if [[ " $* " == *" --ready-file "* ]]; then\n'
             f'    exec {shlex.quote(sys.executable)} scripts/_stub_stage2_ready.py "$@"\n'
-            '  fi\n'
+            '  fi\n' + save_collection +
             f'  cp {shlex.quote(str(fixture))} "$3" || exit $?\n'
             f'  exec cp {shlex.quote(str(fixture) + ".projection-v3.jsonl")} "$3.projection-v3.jsonl"\n'
             'fi\n'
@@ -4400,8 +4414,8 @@ if __name__ == "__main__":
         out = (self.root / request_path).parent
         manifest_bytes = (out / "oracle_manifest.json").read_bytes().rstrip(b"\n")
         manifest = json.loads(manifest_bytes)
-        self.assertEqual(manifest["oracle_version"], 9)
-        self.assertEqual(manifest["versions"]["ranker"], 9)
+        self.assertEqual(manifest["oracle_version"], 10)
+        self.assertEqual(manifest["versions"]["ranker"], 10)
         self.assertEqual(request["batch"]["config_hash"], hashlib.sha256(manifest_bytes).hexdigest())
         self.assertIsNone(self._log("transport.log"))
         self.assertFalse((out / "before_ranking.json").exists())
@@ -4409,11 +4423,54 @@ if __name__ == "__main__":
         self.assertNotIn("before_ranking_sha256", manifest["inputs"])
         self.assertNotIn("before_after_diff_sha256", manifest["outputs"])
         self.assertEqual(fixed.read_bytes(), installed)
-        return out, request, manifest
+        return out, request, manifest, result
 
     def test_forge_wrapper_omits_automatic_comparison(self):
         self._prepare_oracle_request(*self._install_oracle_fixture())
         print("PASS: forge_wrapper_omits_automatic_comparison")
+
+    def test_oracle_v10_fee_refusal_retries_the_same_cycle(self):
+        fixed, installed = self._install_oracle_fixture(with_prints=True, conflicting_fee=True)
+        installed_hash = hashlib.sha256(installed).hexdigest()
+        published = self.root / "published.json"
+        pinned = WRAPPER.parent.parent / "crates/service/tests/fixtures/oracle_v9_pinned_batch.json"
+        accepted = pinned.read_bytes()
+        published.write_bytes(accepted)
+        results = self.root / "data/eval-results"
+        cycle_pointer = results / "rank_and_push.cycle"
+        attempts = []
+        for _ in range(2):
+            result = self._run()
+            log = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, log)
+            cycle = cycle_pointer.read_text().strip()
+            out = self.root / cycle
+            scope_sha = hashlib.sha256((out / "market_scope.json").read_bytes()).hexdigest()
+            self.assertIn(f"RANK_AND_PUSH_RUN_DIR={cycle}", result.stdout)
+            lines = log.splitlines()
+            censuses = [line for line in lines if "fee coverage: " in line]
+            refusals = [line for line in lines if "fee coverage refused: " in line]
+            self.assertEqual(len(censuses), 1, log)
+            self.assertEqual(len(refusals), 1, log)
+            census, refusal = censuses[0], refusals[0]
+            self.assertIn(f"fee coverage: cycle={out.name} ", census)
+            self.assertIn(f"scope_sha256={scope_sha} required=20 resolved=19 missing=0 conflicting=1 unsupported=0",
+                          census)
+            self.assertIn(f"fee coverage refused: cycle={out.name} ", refusal)
+            self.assertIn("reason=conflicting: fee observations disagree", refusal)
+            self.assertLess(lines.index(census), lines.index(refusal))
+            attempts.append((cycle, scope_sha, refusal.split("fee coverage refused: ", 1)[1]))
+            for filename in ("latency_shift_ranked.csv", "latency_shift_basket.txt", "oracle_outcomes.csv",
+                             "oracle_manifest.json", "before_after_diff.json", "ranking_publish_request.json",
+                             "accepted_cycle_manifest.json"):
+                self.assertFalse((out / filename).exists(), filename)
+            self.assertFalse((results / "rank_and_push.pending").exists())
+            self.assertNotIn("cache-activate", self._bootstrap_ops())
+            self.assertIsNone(self._log("transport.log"))
+            self.assertEqual(hashlib.sha256(fixed.read_bytes()).hexdigest(), installed_hash)
+            self.assertEqual(published.read_bytes(), accepted)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(len(self._bootstrap_lines("market-scope")), 2)
 
     def test_oracle_v9_export_to_publish_request(self):
         for mode, reason in (("STUB_DAMAGE_EXPORT", "Parquet hash mismatch"),
@@ -4430,10 +4487,18 @@ if __name__ == "__main__":
             self.tearDown()
             self.setUp()
 
-        out, request, manifest = self._prepare_oracle_request(*self._install_oracle_fixture(with_prints=True))
+        out, request, manifest, prepared = self._prepare_oracle_request(*self._install_oracle_fixture(with_prints=True))
         scope = out / "market_scope.json"
-        self.assertEqual(manifest["inputs"]["market_scope_sha256"], hashlib.sha256(scope.read_bytes()).hexdigest())
+        scope_sha = hashlib.sha256(scope.read_bytes()).hexdigest()
+        self.assertEqual(manifest["inputs"]["market_scope_sha256"], scope_sha)
+        self.assertEqual(manifest["floor_tstat"], 3.0)
         self.assertEqual(manifest["fee_rate_counts"], {"0.010": 10, "0.050": 10})
+        census, = [line for line in prepared.stdout.splitlines() if "fee coverage: " in line]
+        self.assertIn(f"scope_sha256={scope_sha} required=20 resolved=20 missing=0 conflicting=0 unsupported=0",
+                      census)
+        with (out / "latency_shift_ranked.csv").open(newline="") as file:
+            survivor = next(row for row in csv.DictReader(file) if row["wallet"] == "0x" + "a" * 40)
+        self.assertEqual(survivor["maker_share"], "0.0")
         dispositions = (out / "oracle_outcomes.csv").read_text().splitlines()[1:]
         self.assertEqual(sum(manifest["fee_rate_counts"].values()),
                          sum(row.endswith(",repriced") for row in dispositions))

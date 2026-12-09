@@ -135,8 +135,8 @@ public wallet activity feed for its authenticated-receipt REST backstop. Discove
 provenance and reference dates are recorded in [sources](15-SOURCES.md#polymarket).
 
 The ranker collects platform fee evidence from the Gamma keyset pages it already uses
-for scope. It applies the [match-time schedule](_GLOSSARY.md#ranker-fee-rate) to repriced
-positions. Gamma has rewritten fee metadata on closed markets, so the ranker uses its
+for scope. It uses the [match-time schedule](_GLOSSARY.md#ranker-fee-rate) for post-cut fee
+labels and repricing. Gamma has rewritten fee metadata on closed markets, so the ranker uses its
 historical rate before the recorded transition.
 
 The Rust adapter implements:

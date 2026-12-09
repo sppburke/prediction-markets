@@ -815,7 +815,7 @@ def duck_extract_positions_v2(con, wallets, win_start, win_end, market_scope=Non
             os.remove(staged)
 
 
-def duck_first_entry_prints_v2(con, shift: float, window: float) -> None:
+def duck_first_entry_prints_v2(con, shift: float, window: float, fee_cutover: int) -> None:
     """Materialize candidate-pair taker prints and unfiltered window maker shares.
 
     raw_positions is pass one's complete window, before any pass-two filter.
@@ -827,22 +827,41 @@ def duck_first_entry_prints_v2(con, shift: float, window: float) -> None:
               "ON g.source_trade_id=r.source_trade_id AND g.coverage_generation=r.activity_generation "
               "LEFT JOIN clob_payout_evidence_v2 p ON p.market_id=g.condition_id ")
     outcome = "g.outcome_id" if compact else TRADED_OUTCOME
-    fee = ("CAST(g.source_usdc_amount_str AS DECIMAL(38,12)) > "
-           "CAST(g.price_weighted_share_amount_str AS DECIMAL(38,12)) * 1.0005")
+    source += "LEFT JOIN fee_rates f ON f.market_id=g.condition_id "
+    usdc = "CAST(g.source_usdc_amount_str AS DECIMAL(38,12))"
+    principal = "CAST(g.price_weighted_share_amount_str AS DECIMAL(38,12))"
+    fee = (f"CASE WHEN g.source_time_unix < ? THEN {usdc} > {principal} * 1.0005 "
+           f"WHEN {usdc} <= {principal} THEN false "
+           f"ELSE 140 * ({usdc} - {principal}) > f.rate * {principal} END")
+    # Compact the maker join into wallet averages and one earliest unresolved row per market.
     con.execute(
-        "CREATE TABLE maker_shares AS SELECT r.wallet, AVG(CASE WHEN " + fee +
-        " THEN 0.0 ELSE 1.0 END) AS maker_share " + source +
+        "CREATE TEMP TABLE maker_labels AS WITH labelled AS ("
+        f"SELECT r.wallet, g.condition_id, g.source_time_unix, {fee} AS fee_paying " + source +
         "JOIN raw_positions r ON r.wallet=g.wallet_hex AND r.market_id=g.condition_id "
         f"AND CAST(r.outcome_id AS INTEGER)={outcome} "
-        "AND CAST(r.entry_ts AS BIGINT)=g.source_time_unix GROUP BY r.wallet"
+        "AND CAST(r.entry_ts AS BIGINT)=g.source_time_unix) "
+        "SELECT CASE WHEN fee_paying IS NOT NULL THEN wallet END AS wallet, "
+        "CASE WHEN fee_paying IS NULL THEN condition_id END AS market_id, "
+        "AVG(CASE WHEN fee_paying THEN 0.0 ELSE 1.0 END) AS maker_share, "
+        "MIN(source_time_unix) AS row_second FROM labelled GROUP BY 1, 2", [fee_cutover],
     )
+    con.execute("CREATE TABLE maker_shares AS SELECT wallet, maker_share FROM maker_labels "
+                "WHERE market_id IS NULL")
+    con.execute("CREATE TEMP TABLE unresolved_maker_labels AS SELECT market_id, row_second "
+                "FROM maker_labels WHERE market_id IS NOT NULL")
+    con.execute("DROP TABLE maker_labels")
+    # An unresolved label can win the first match, but carries no price.
     con.execute(
-        "CREATE TABLE first_entry_prints AS SELECT pair.market_id, pair.outcome_id, "
-        "g.source_time_unix AS sample_t, "
-        "MAX(CAST(g.price_weighted_share_amount_str AS DOUBLE) / "
-        "CAST(g.share_amount_str AS DOUBLE)) AS sample_price " + source +
+        "CREATE TABLE first_entry_prints AS WITH labelled AS ("
+        "SELECT pair.market_id, pair.outcome_id, g.source_time_unix AS sample_t, "
+        "g.price_weighted_share_amount_str, g.share_amount_str, "
+        f"{fee} AS fee_paying " + source +
         f"JOIN pairs pair ON pair.market_id=g.condition_id AND CAST(pair.outcome_id AS INTEGER)={outcome} "
-        "WHERE " + fee + " AND g.source_time_unix >= pair.first_entry + ? "
-        "AND g.source_time_unix <= pair.last_entry + ? "
-        "GROUP BY pair.market_id, pair.outcome_id, g.source_time_unix", [shift, window],
+        "WHERE g.source_time_unix >= pair.first_entry + ? "
+        "AND g.source_time_unix <= pair.last_entry + ?) "
+        "SELECT market_id, outcome_id, sample_t, "
+        "MAX(CASE WHEN fee_paying THEN CAST(price_weighted_share_amount_str AS DOUBLE) / "
+        "CAST(share_amount_str AS DOUBLE) END) AS sample_price FROM labelled "
+        "WHERE fee_paying IS DISTINCT FROM false GROUP BY market_id, outcome_id, sample_t",
+        [fee_cutover, shift, window],
     )

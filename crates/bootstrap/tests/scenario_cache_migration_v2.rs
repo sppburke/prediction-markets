@@ -23767,6 +23767,21 @@ async fn real_wrapper_seeded_publication(supersession: bool, stage2_comparison: 
             assert!(original.status.success());
             std::fs::write(dir.path().join("scripts").join(file), original.stdout).unwrap();
         }
+        // Keep today's projection reader and overlay only the oracle 8 print helper.
+        let baseline_ranker = Command::new("git")
+            .current_dir(&repository)
+            .args(["show", "4738962:scripts/ranker_duck.py"])
+            .output()
+            .unwrap();
+        assert!(baseline_ranker.status.success());
+        let baseline_ranker = std::str::from_utf8(&baseline_ranker.stdout).unwrap();
+        let helper = baseline_ranker
+            .find("\ndef duck_first_entry_prints_v2(")
+            .unwrap();
+        let ranker = dir.path().join("scripts/ranker_duck.py");
+        let mut current_ranker = std::fs::read_to_string(&ranker).unwrap();
+        current_ranker.push_str(&baseline_ranker[helper..]);
+        std::fs::write(ranker, current_ranker).unwrap();
         let fixed_hash = sha256_file(&fixed).unwrap();
         let prepared = run_wrapper("");
         assert_eq!(prepared.status.code(), Some(2), "{prepared:?}");
@@ -23785,7 +23800,7 @@ async fn real_wrapper_seeded_publication(supersession: bool, stage2_comparison: 
             serde_json::from_slice(&std::fs::read(out.join("oracle_manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["oracle_version"], 8);
-        for file in baseline_scripts {
+        for file in baseline_scripts.into_iter().chain(["ranker_duck.py"]) {
             std::fs::copy(
                 repository.join("scripts").join(file),
                 dir.path().join("scripts").join(file),
