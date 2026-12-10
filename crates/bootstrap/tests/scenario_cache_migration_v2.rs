@@ -24891,6 +24891,246 @@ async fn forge_822_seed_carries_unrepresentable_drop_without_trigger_rows() {
     );
 }
 
+#[derive(Clone, Copy, Debug)]
+enum IdentityRetryPath {
+    Legacy,
+    V1Probe,
+    V1Window,
+    V2Probe,
+    V2Window,
+}
+
+const IDENTITY_RETRY_PATHS: [IdentityRetryPath; 5] = [
+    IdentityRetryPath::Legacy,
+    IdentityRetryPath::V1Probe,
+    IdentityRetryPath::V1Window,
+    IdentityRetryPath::V2Probe,
+    IdentityRetryPath::V2Window,
+];
+
+#[derive(Clone, Copy)]
+enum IdentityRetryReply {
+    Transient,
+    Correct,
+    WrongWallet,
+    InvalidRow,
+    MissingWallet,
+    InvalidEnvelope,
+    SlowCorrect,
+}
+
+struct IdentityRetryFetcher {
+    source: DatasetFetcher,
+    replies: Vec<IdentityRetryReply>,
+    calls: Mutex<Vec<(String, tokio::time::Instant)>>,
+}
+
+impl PageFetcher for IdentityRetryFetcher {
+    async fn fetch_page(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+        let reply = {
+            let mut calls = self.calls.lock().unwrap();
+            let reply = self.replies[calls.len()];
+            calls.push((url.to_owned(), tokio::time::Instant::now()));
+            reply
+        };
+        let mut row = self.source.rows[0].clone();
+        match reply {
+            IdentityRetryReply::Transient => {
+                return Err(SourceError::Transient {
+                    message: "fixture probe failure".to_owned(),
+                });
+            }
+            IdentityRetryReply::Correct => return self.source.fetch_page(url).await,
+            IdentityRetryReply::SlowCorrect => {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                return self.source.fetch_page(url).await;
+            }
+            IdentityRetryReply::WrongWallet => {
+                row["proxyWallet"] = Value::from(WALLET_B);
+                row["transactionHash"] = Value::from("foreign");
+            }
+            IdentityRetryReply::InvalidRow => row["side"] = Value::from("invalid"),
+            IdentityRetryReply::MissingWallet => {
+                row.as_object_mut().unwrap().remove("proxyWallet");
+            }
+            IdentityRetryReply::InvalidEnvelope => return Ok(b"{}".to_vec()),
+        }
+        Ok(activity_response(url, serde_json::to_vec(&[row]).unwrap()))
+    }
+}
+
+async fn identity_retry_fixture(
+    dir: &TempDir,
+    path: IdentityRetryPath,
+    replies: &[IdentityRetryReply],
+) -> (std::path::PathBuf, IdentityRetryFetcher, usize) {
+    use IdentityRetryReply::{Correct, Transient};
+    let side = dataset_candidate(dir, "identity-retry.db", &[]);
+    let prefix = match path {
+        IdentityRetryPath::Legacy => {
+            history_v3_freeze_legacy_root(&side, &[WALLET]);
+            vec![]
+        }
+        IdentityRetryPath::V1Probe | IdentityRetryPath::V1Window => {
+            collection_admit_v1(&side, 1, FRESH_END, &[]).await;
+            if matches!(path, IdentityRetryPath::V1Window) {
+                // A recoverable probe failure, then the successful ascending boundary lookup.
+                vec![Transient, Correct]
+            } else {
+                vec![]
+            }
+        }
+        IdentityRetryPath::V2Probe | IdentityRetryPath::V2Window => {
+            collection_admit(&side, 1, FRESH_END, &[]).await;
+            if matches!(path, IdentityRetryPath::V2Window) {
+                vec![Transient]
+            } else {
+                vec![]
+            }
+        }
+    };
+    let first = prefix.len();
+    let fetcher = IdentityRetryFetcher {
+        source: DatasetFetcher {
+            rows: vec![dataset_row(WALLET, "0xa", "correct", "BUY", FRESH_END)],
+            ..Default::default()
+        },
+        replies: prefix.into_iter().chain(replies.iter().copied()).collect(),
+        calls: Mutex::new(Vec::new()),
+    };
+    (side, fetcher, first)
+}
+
+fn wrong_wallet_reason() -> String {
+    format!(
+        "activity page parse failed: activity window invalidated: activity row 0 wallet {WALLET_B} does not match requested wallet {WALLET}"
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_wallet_mismatch_retry_completes_with_correct_rows() {
+    use IdentityRetryReply::{Correct, WrongWallet};
+    for path in IDENTITY_RETRY_PATHS {
+        let dir = TempDir::new().unwrap();
+        let (side, fetcher, first) =
+            identity_retry_fixture(&dir, path, &[WrongWallet, Correct]).await;
+        collection_run(
+            &side,
+            &fetcher,
+            FRESH_END,
+            Default::default(),
+            Some(std::time::Duration::from_secs(100)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(excluded_receipt(&side, WALLET), (None, 1, 1), "{path:?}");
+        assert_eq!(count(&side, "SELECT COUNT(*) FROM activity_groups_v2"), 1);
+        assert_eq!(
+            count(
+                &side,
+                &format!(
+                    "SELECT COUNT(*) FROM activity_groups_v2 WHERE wallet_hex = '{WALLET}' AND transaction_hash = 'correct'"
+                )
+            ),
+            1
+        );
+        let calls = fetcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), first + 2, "{path:?}");
+        assert_eq!(calls[first].0, calls[first + 1].0);
+        assert_eq!(
+            calls[first + 1].1 - calls[first].1,
+            std::time::Duration::from_secs(30)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_wallet_mismatch_retry_exhaustion_keeps_exclusion_reason() {
+    use IdentityRetryReply::WrongWallet;
+    for path in IDENTITY_RETRY_PATHS {
+        let dir = TempDir::new().unwrap();
+        // The canonical default is three total attempts, even without a wallet budget.
+        let (side, fetcher, first) = identity_retry_fixture(&dir, path, &[WrongWallet; 3]).await;
+        collection_run(&side, &fetcher, FRESH_END, Default::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            excluded_receipt(&side, WALLET),
+            (Some(wrong_wallet_reason()), 0, 0),
+            "{path:?}"
+        );
+        assert_eq!(count(&side, "SELECT COUNT(*) FROM activity_groups_v2"), 0);
+        let calls = fetcher.calls.lock().unwrap();
+        let attempts = &calls[first..];
+        assert_eq!(attempts.len(), 3, "{path:?}");
+        assert!(attempts.windows(2).all(|pair| pair[0].0 == pair[1].0
+            && pair[1].1 - pair[0].1 == std::time::Duration::from_secs(30)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_wallet_mismatch_retry_does_not_retry_other_parse_failures() {
+    use IdentityRetryReply::{Correct, InvalidEnvelope, InvalidRow, MissingWallet};
+    for path in IDENTITY_RETRY_PATHS {
+        for reply in [InvalidRow, MissingWallet, InvalidEnvelope] {
+            let dir = TempDir::new().unwrap();
+            let (side, fetcher, first) =
+                identity_retry_fixture(&dir, path, &[reply, Correct]).await;
+            collection_run(&side, &fetcher, FRESH_END, Default::default(), None)
+                .await
+                .unwrap();
+            let (reason, aggregates, rows) = excluded_receipt(&side, WALLET);
+            assert!(reason.is_some(), "{path:?}");
+            assert_eq!((aggregates, rows), (0, 0));
+            assert_eq!(fetcher.calls.lock().unwrap().len(), first + 1, "{path:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_wallet_mismatch_retry_respects_deadline_during_wait_and_read() {
+    use IdentityRetryReply::{SlowCorrect, WrongWallet};
+    use std::time::Duration;
+    for path in IDENTITY_RETRY_PATHS {
+        for (budget, retry_reply, expected_attempts) in [
+            (30, WrongWallet, 1),
+            (45, WrongWallet, 2),
+            (45, SlowCorrect, 2),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let (side, fetcher, first) =
+                identity_retry_fixture(&dir, path, &[WrongWallet, retry_reply, WrongWallet]).await;
+            let began = tokio::time::Instant::now();
+            collection_run(
+                &side,
+                &fetcher,
+                FRESH_END,
+                Default::default(),
+                Some(Duration::from_secs(budget)),
+            )
+            .await
+            .unwrap();
+            assert!(began.elapsed() <= Duration::from_secs(budget), "{path:?}");
+            assert_eq!(
+                excluded_receipt(&side, WALLET),
+                (Some(wrong_wallet_reason()), 0, 0),
+                "{path:?}"
+            );
+            let calls = fetcher.calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                first + expected_attempts,
+                "{path:?}, budget={budget}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .all(|(_, at)| *at - began < Duration::from_secs(budget))
+            );
+        }
+    }
+}
+
 // Data API v2 activity: identity 5 / acquisition 4 retains only complete cursor windows.
 #[tokio::test]
 async fn collection_v2_probe_complete_and_single_second_capacity() {

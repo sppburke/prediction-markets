@@ -41,10 +41,10 @@ use pe_source_polymarket_public::{
     SourceActivityGroupComponents, SourceActivityGroupId,
 };
 use pe_source_polymarket_public::{
-    ActivityReadError, CLOB_RESOLUTION_PARSER_VERSION, CLOB_RESOLUTION_SCHEMA_VERSION,
-    ClobCoverageManifest, ClobToken, ReconciliationFetcher, activity_window_end_with_acceptance,
-    aggregate_activity_rows, fetch_activity_window_semantic_with_acceptance,
-    fetch_complete_activity_semantic,
+    ActivityParseError, ActivityReadError, ActivityWindowInvalidation,
+    CLOB_RESOLUTION_PARSER_VERSION, CLOB_RESOLUTION_SCHEMA_VERSION, ClobCoverageManifest,
+    ClobToken, ReconciliationFetcher, activity_window_end_with_acceptance, aggregate_activity_rows,
+    fetch_activity_window_semantic_with_acceptance, fetch_complete_activity_semantic,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
@@ -2085,6 +2085,16 @@ impl ActivityWalk<'_> {
     }
 
     async fn window_v2(&self, lo: i64, hi: i64) -> Result<V2WindowRead, ActivityReadError> {
+        retry_activity_wallet_mismatch(
+            self.wallet_hex,
+            self.deadline,
+            self.window_v2_once(lo, hi).await,
+            async || self.window_v2_once(lo, hi).await,
+        )
+        .await
+    }
+
+    async fn window_v2_once(&self, lo: i64, hi: i64) -> Result<V2WindowRead, ActivityReadError> {
         use pe_source_polymarket_public::{
             ACTIVITY_MAX_OFFSET, ActivitySortDirection, RECONCILIATION_PAGE_LIMIT,
             V2ActivityRequest, V2AuthenticationError, fetch_activity_page_v2,
@@ -2253,13 +2263,22 @@ impl ActivityWalk<'_> {
 
     async fn read(&mut self, skip_probe: bool) -> Result<WalkRead, BootstrapError> {
         if !skip_probe {
-            match fetch_activity_window_semantic_with_acceptance(
-                self.fetcher,
-                self.base_url,
-                self.wallet,
-                self.start,
-                self.end,
-                self.row_acceptance,
+            let probe = async || {
+                fetch_activity_window_semantic_with_acceptance(
+                    self.fetcher,
+                    self.base_url,
+                    self.wallet,
+                    self.start,
+                    self.end,
+                    self.row_acceptance,
+                )
+                .await
+            };
+            match retry_activity_wallet_mismatch(
+                self.wallet_hex,
+                self.deadline,
+                probe().await,
+                probe,
             )
             .await
             {
@@ -2299,7 +2318,7 @@ impl ActivityWalk<'_> {
             let lo = read.fixed_end;
             let mut top = None;
             let window = loop {
-                let outcome = async {
+                let mut read_window = async || {
                     let end = match top {
                         Some(end) => end,
                         None => {
@@ -2325,7 +2344,13 @@ impl ActivityWalk<'_> {
                         self.row_acceptance,
                     )
                     .await
-                }
+                };
+                let outcome = retry_activity_wallet_mismatch(
+                    self.wallet_hex,
+                    self.deadline,
+                    read_window().await,
+                    read_window,
+                )
                 .await;
                 match outcome {
                     Ok(Some(window)) => break window,
@@ -2500,17 +2525,23 @@ async fn collect_activity_v2(
             let mut last_failure = None;
             let complete = loop {
                 attempts += 1;
-                let read = fetch_complete_activity_semantic(
-                    fetcher,
-                    base_url,
-                    wallet,
-                    start_exclusive,
-                    fixed_end_unix,
-                    pe_source_polymarket_public::activity::ActivityRowAcceptance::Strict,
-                );
+                let read = async || {
+                    fetch_complete_activity_semantic(
+                        fetcher,
+                        base_url,
+                        wallet,
+                        start_exclusive,
+                        fixed_end_unix,
+                        pe_source_polymarket_public::activity::ActivityRowAcceptance::Strict,
+                    ).await
+                };
                 let outcome = match deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, read).await,
-                    None => Ok(read.await),
+                    Some(deadline) => tokio::time::timeout_at(deadline, read()).await,
+                    None => Ok(read().await),
+                };
+                let outcome = match outcome {
+                    Ok(result) => Ok(retry_activity_wallet_mismatch(&wallet_hex, deadline, result, read).await),
+                    Err(elapsed) => Err(elapsed),
                 };
                 match outcome {
                     Ok(Ok(complete)) => break complete,
@@ -3021,6 +3052,55 @@ fn excluded_completion(
 /// wallet budget when the venue names no `Retry-After`, or names a shorter one
 /// (`activity_recoverable_retry_secs` in `docs/_GLOSSARY.md`).
 const ACTIVITY_RECOVERABLE_RETRY_SECS: u64 = 30;
+
+/// Total attempts for a wrong-wallet activity window, including the initial read
+/// (`activity_wallet_mismatch_max_attempts` in `docs/_GLOSSARY.md`).
+const ACTIVITY_WALLET_MISMATCH_MAX_ATTEMPTS: u32 = 3;
+
+/// Retry a venue response bound to the wrong wallet before applying the normal
+/// exclusion rules. Restart the same acquisition unit; never keep its rejected
+/// rows or pages. Initial reads retain the caller's existing deadline policy.
+async fn retry_activity_wallet_mismatch<T>(
+    wallet_hex: &str,
+    deadline: Option<tokio::time::Instant>,
+    mut outcome: Result<T, ActivityReadError>,
+    mut read: impl AsyncFnMut() -> Result<T, ActivityReadError>,
+) -> Result<T, ActivityReadError> {
+    for attempt in 2..=ACTIVITY_WALLET_MISMATCH_MAX_ATTEMPTS {
+        let error = match outcome {
+            Err(
+                error @ ActivityReadError::Parse(ActivityParseError::WindowInvalidated(
+                    ActivityWindowInvalidation::WalletMismatch { .. },
+                )),
+            ) => error,
+            other => return other,
+        };
+        let retry_at =
+            tokio::time::Instant::now() + Duration::from_secs(ACTIVITY_RECOVERABLE_RETRY_SECS);
+        if deadline.is_some_and(|deadline| retry_at >= deadline) {
+            return Err(error);
+        }
+        tokio::time::sleep_until(retry_at).await;
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(error);
+        }
+        tracing::warn!(wallet = wallet_hex, attempt, %error, "activity wallet mismatch; retrying read");
+        outcome = match deadline {
+            Some(deadline) => tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => return Err(error),
+                result = read() => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    result
+                }
+            },
+            None => read().await,
+        };
+    }
+    outcome
+}
 
 /// How long to wait before retrying a failure the collector may retry within
 /// a wallet budget — the same set `activity_read_failure` otherwise ends the
