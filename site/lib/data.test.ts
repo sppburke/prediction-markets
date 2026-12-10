@@ -20,7 +20,7 @@ import type { WalletLiveStats } from "./types";
 vi.mock("./supabase", () => ({
   getSupabase: vi.fn(),
   supabaseConfigured: true,
-  supabaseUrl: "https://supabase.test",
+  supabaseUrl: "https://supabase.test/", // a trailing slash, as the client accepts
   supabaseAnonKey: "test-anon-key",
 }));
 vi.mock("@/lib/daily-pnl", async () => import("./daily-pnl"));
@@ -106,7 +106,7 @@ describe("latest ranked wallet list publication time", () => {
   const rows = (body: unknown) => answer(200, JSON.stringify(body));
   afterEach(() => vi.unstubAllGlobals());
 
-  it("makes one GET for the newest ranking_batches row with the public key and a 2 s deadline, normalizing created_at", async () => {
+  it("makes one GET for the newest ranking_batches row with the public key, a 2 s deadline and no redirects", async () => {
     const timeout = vi.spyOn(AbortSignal, "timeout");
     for (const createdAt of ["2026-12-09T20:36:03.110672+00:00", "2026-12-09T14:36:03.110672-06:00"]) {
       rows([{ created_at: createdAt }]);
@@ -115,7 +115,9 @@ describe("latest ranked wallet list publication time", () => {
       expect(requests[0].url).toBe(
         "https://supabase.test/rest/v1/ranking_batches?select=created_at&order=batch_id.desc&limit=1",
       );
+      expect(requests[0].init?.method ?? "GET").toBe("GET");
       expect(requests[0].init?.headers).toEqual({ apikey: "test-anon-key", Authorization: "Bearer test-anon-key" });
+      expect(requests[0].init?.redirect).toBe("manual");
       expect(requests[0].init?.signal).toBe(timeout.mock.results.at(-1)?.value);
     }
     expect(timeout).toHaveBeenCalledWith(2000);
@@ -126,6 +128,7 @@ describe("latest ranked wallet list publication time", () => {
     rows([]);
     await expect(fetchLatestRankingPublishedAt()).resolves.toBeNull();
     for (const [status, body] of [
+      [302, ""],
       [404, "[]"],
       [404, ""],
       [401, '{"message":"Invalid API key"}'],

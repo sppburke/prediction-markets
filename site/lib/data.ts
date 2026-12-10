@@ -56,14 +56,16 @@ export async function fetchWalletStats(): Promise<WalletLiveStats[]> {
 
 /** When the wallet list `latest_ranking` serves was published: the newest `ranking_batches` row's `created_at` (set
  * at the start of its publication transaction) as UTC ISO milliseconds, the precision HTML `datetime` takes; Supabase
- * sends microseconds and an offset. Null when no list is published. One plain GET with a 2 s deadline, so this optional
- * line never holds the overview longer and its answer rests on the HTTP status and body alone: only HTTP 200 with an
- * empty list means none is published; a timeout, any other status, any other body, or a value that is not a real
- * timestamptz all throw. */
+ * sends microseconds and an offset. Null when no list is published. One plain GET with a 2 s deadline that never follows
+ * a redirect, so this optional line never holds the overview longer and its answer rests on that response's status and
+ * body alone: only HTTP 200 with an empty list means none is published; a timeout, any other status, any other body, or
+ * a value that is not a real timestamptz all throw. */
 export async function fetchLatestRankingPublishedAt(): Promise<string | null> {
   if (!supabaseConfigured) throw new NotConfiguredError();
-  const res = await fetch(`${supabaseUrl}/rest/v1/ranking_batches?select=created_at&order=batch_id.desc&limit=1`, {
+  const base = supabaseUrl.replace(/\/+$/, ""); // the client accepts the setting with or without a trailing slash
+  const res = await fetch(`${base}/rest/v1/ranking_batches?select=created_at&order=batch_id.desc&limit=1`, {
     headers: { apikey: supabaseAnonKey, Authorization: `Bearer ${supabaseAnonKey}` },
+    redirect: "manual",
     signal: AbortSignal.timeout(2000),
   });
   if (res.status !== 200) throw new Error(`ranking_batches answered HTTP ${res.status}`);
