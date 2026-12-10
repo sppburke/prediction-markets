@@ -1051,7 +1051,7 @@ with complete aggregation and an acquired end strictly between its start and the
 zero-row partials are valid history parts. Excluded receipts keep zero outer counts, the empty digest,
 SQL `fixed_end_unix` equal to the frozen end and no current certificate/projection/spool rows.
 With `bootstrap_polymarket_wallet_timeout_secs` set, identity 4/5 checks one non-resetting deadline
-before outer retries and further walk windows, never cancels a page fetch in flight, and keeps proved
+before outer retries and further walk windows, never cancels an ordinary page fetch in flight, and keeps proved
 windows on expiry. A walk always attempts its first window. The shared held-row bound comes from
 [`ACTIVITY_WALK_HELD_ROWS`](_GLOSSARY.md#polymarket-public-source-pollingconfig).
 Same-generation resume skips the committed receipt; the next generation continues acquisition
@@ -1298,7 +1298,8 @@ where inputs exist, and always after collection before payout or request creatio
    condition/outcome mapping and decimal tokens rejected by the exact-decimal parser are the
    owner's parser exception for acquisition 3 or earlier: name the wallet and reason every cycle, but neither hold nor take a
    successor for it, even when it has proved windows. Other parse failures (including a response
-   that is not a JSON array) hold. Then proved partials and historical `DormantDeferred` receipts
+   that is not a JSON array) hold. A page carrying another wallet's rows is retried before the wallet is excluded, under
+   [`activity_wallet_mismatch_max_attempts`](_GLOSSARY.md#polymarket-public-source-pollingconfig). Then proved partials and historical `DormantDeferred` receipts
    require a successor; no-progress failures, aggregation failures and collisions hold. Name every
    held wallet and reason.
 4. Take linked successors while a proved partial or historical deferral remains, an active
