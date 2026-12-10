@@ -13,6 +13,9 @@ export class NotConfiguredError extends Error {
 
 const PAGE_SIZE = 1000;
 
+// A timestamptz as PostgREST renders it: date, time, optional fraction and an explicit offset.
+const TIMESTAMPTZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+
 /** Traverse a unique key so refreshed values cannot move rows across page boundaries. Each page carries a
  * fresh signal, which opts it out of Next's per-render fetch deduplication: a repeated traversal (the watched
  * read's retry) must read current rows, not replay the first. `from` (inclusive) and `to` (exclusive) limit the
@@ -69,7 +72,11 @@ export async function fetchLatestRankingPublishedAt(): Promise<string | null> {
   if (error) throw new Error(error.message);
   // postgrest-js reports a bodyless HTTP 404 as 204 with no data and no error; only a 200 means "no rows".
   if (status !== 200) throw new Error(`ranking_batches answered HTTP ${status}`);
-  return data === null ? null : new Date(data.created_at).toISOString();
+  if (data === null) return null;
+  if (typeof data.created_at !== "string" || !TIMESTAMPTZ.test(data.created_at)) {
+    throw new Error(`ranking_batches returned created_at ${JSON.stringify(data.created_at)}`);
+  }
+  return new Date(data.created_at).toISOString();
 }
 
 /** One wallet's historical-vs-watched row (wallet keys are lowercase). Reads the

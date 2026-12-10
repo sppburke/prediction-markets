@@ -111,8 +111,10 @@ describe("latest ranked wallet list publication time", () => {
   it("rejects with the database message, and on an unparseable time", async () => {
     reply(null, "permission denied for table ranking_batches");
     await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("permission denied for table ranking_batches");
-    reply([{ created_at: "garbage" }]);
-    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow(RangeError);
+    for (const createdAt of ["garbage", null, 0, "2026-12-09", "2026-12-09T20:36:03"]) {
+      reply([{ created_at: createdAt }]);
+      await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches returned created_at");
+    }
   });
 
   it("makes one attempt, so a retryable 503 rejects at once, with the 2 s deadline signal", async () => {
