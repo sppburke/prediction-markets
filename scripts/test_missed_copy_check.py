@@ -192,7 +192,7 @@ class Classification(unittest.TestCase):
 
 
 CONF = {"PE_SUPABASE_URL": "https://example.invalid", "PE_SUPABASE_ANON_KEY": "fixture-key"}
-ACTIVATION = m.Activation("/fixture/gen/g999", "act-fixture")
+ACTIVATION = m.Activation("/fixture/gen/g999", "act-fixture", "era-fixture")
 READ_CONFIG = m.read_config
 READ_ACTIVATION = m.read_activation
 
@@ -259,6 +259,20 @@ class ReviewRegressions(AuditFixtures):
                 self.assertIn("UNVERIFIED", output.splitlines()[0])
                 self.assertIn(f"{W} {A}: transaction-only service record without market identity", output)
                 self.assertIn("Refused, recorded: 1", output)
+                self.assertIn("Missed: 0; unresolved 15-minute: 1", output)
+
+    def test_same_second_refusal_cannot_hide_open_or_missing_fill(self):
+        sec = self.start + 110
+        rows = [trade(ts=sec), trade(ts=sec, tx=TX[1])]
+        refusal = group(epoch=sec, no_copy="book out of band")
+        for decision in (dict(state="open"), dict(state="terminal", terminal="fill")):
+            with self.subTest(decision=decision):
+                pending = group(tx=TX[1], stid="pending", epoch=sec, **decision)
+                output, status = self.audit(rows, [refusal, pending])
+                self.assertIn("UNVERIFIED", output.splitlines()[0])
+                self.assertEqual(status, 1)
+                self.assertIn(f"{W} {A}: open decision or missing paper fill", output)
+                self.assertIn("Refused, recorded: 0", output)
                 self.assertIn("Missed: 0; unresolved 15-minute: 1", output)
 
     def test_boundary_seconds_in_scope_but_unresolved_without_evidence(self):
@@ -404,6 +418,31 @@ class Pagination(AuditFixtures):
         for value in ("UNVERIFIED", "Partial findings", "truncated activity pull", X, W, A, TX[0],
                       m.ct(row["timestamp"]), row["slug"]):
             self.assertIn(value, alert)
+
+    def test_overflowing_public_trade_numeric_preserves_other_wallet_miss(self):
+        day = date(2026, 12, 8)
+        start, end = m.day_bounds(day)
+        row = trade(ts=start + 110)
+        for field, value in (("price", 10**309), ("size", 10**400)):
+            with self.subTest(field=field):
+                malformed = dict(trade(B, start + 110, TX[1], wallet=X), **{field: value})
+
+                def fetch(base, params):
+                    return page([row if params["user"] == W else malformed])
+
+                pull = partial(m.pull_wallet, fetch=fetch)
+                with patch.object(m, "membership", return_value=({W: [(start, end)], X: [(start, end)]}, "match")), \
+                     patch.object(m, "pull_wallet", side_effect=pull), \
+                     patch.object(m, "gamma_recurrence", return_value="15m"), \
+                     patch.object(m, "ledger", return_value=[]), \
+                     patch.object(m, "fills", return_value=[]):
+                    output, status = m.run(day)
+                self.assertEqual(status, 1)
+                alert = m.format_alert(day, Path("fixture.md"), output, [])
+                self.assertIn("UNVERIFIED", alert)
+                self.assertIn(f"activity pull {X}: invalid public trade price or size", alert)
+                self.assertIn(f"Misses:\n- Wallet `{W}`, market `{A}`", alert)
+                self.assertIn(TX[0], alert)
 
     @patch.object(m, "membership", side_effect=m.AuditError("roll-forward mismatch"))
     def test_failed_service_read_unverified(self, *_):
@@ -575,14 +614,17 @@ class ActivationBinding(AuditFixtures):
 
     @staticmethod
     def manifest(generation=ACTIVATION.generation_dir, identity=ACTIVATION.activation_id, state="verified"):
-        return dict(state=state, generation_dir=generation, activation_id=identity)
+        return dict(activation=dict(state=state, generation_dir=generation, activation_id=identity),
+                    financial_era=dict(state="verified", activation_id=ACTIVATION.era_id, generation_activation_id=identity))
 
-    def audit(self, before, after, first_start=ACTIVATION.activation_id, watchlists=({W}, {W})):
+    def audit(self, before, after, first_start=ACTIVATION.activation_id, watchlists=({W}, {W}),
+              public=(), fill_pages=([],)):
         # Run through the actual manifest reads, membership binding and ledger
-        # command (only the SSH transport, log decode and unrelated inputs are fakes).
+        # command and fill pagination (only transport, log decode and unrelated inputs are fakes).
         calls = []
         manifests = iter([before, after])
         lists = iter(watchlists)
+        pages = iter(fill_pages)
 
         def command(args, name, data=None, timeout=120):
             calls.append(name)
@@ -591,17 +633,20 @@ class ActivationBinding(AuditFixtures):
                 "-o", "StrictHostKeyChecking=yes", "-i", str(Path.home()/".ssh/id_personal"), "sean@82.22.32.225"
             ])
             self.assertLessEqual(timeout, 120)
-            if name == "activation manifest":
-                self.assertEqual(args[-1], "cat /home/sean/pe-activation.json")
+            if name == "activation and financial-era manifests":
+                calls[-1] = "identity"
+                self.assertEqual(shlex.split(args[-1]), ["python3", "-", "/home/sean/pe-activation.json",
+                                                        "/home/sean/pe-financial-era.json"])
+                self.assertEqual(data, m.REMOTE_ACTIVATION.encode())
                 value = next(manifests)
                 return value if isinstance(value, bytes) else json.dumps(value).encode()
             if name == "paper.log":
-                self.assertEqual(shlex.split(args[-1]), ["python3", "-", before["generation_dir"]+"/paper.log",
+                self.assertEqual(shlex.split(args[-1]), ["python3", "-", before["activation"]["generation_dir"]+"/paper.log",
                                                         str(128*1024*1024)])
                 self.assertEqual(data, m.REMOTE_LOG.encode())
                 return b"fixture"
             if name == "service ledger":
-                self.assertEqual(shlex.split(args[-1]), ["python3", "-", before["generation_dir"]+"/paper_state.db",
+                self.assertEqual(shlex.split(args[-1]), ["python3", "-", before["activation"]["generation_dir"]+"/paper_state.db",
                                                         str(self.start-3600), str(self.end+3600), W])
                 self.assertEqual(data, m.REMOTE_LEDGER.encode())
                 return json.dumps([W, []]).encode() + b"\n"
@@ -611,12 +656,18 @@ class ActivationBinding(AuditFixtures):
             calls.append("watchlist")
             return next(lists)
 
+        def rest_page(conf, table, params):
+            self.assertEqual(table, "paper_fills")
+            calls.append(f"paper_fills offset {params['offset']}")
+            return next(pages)
+
         with patch.object(m, "read_activation", side_effect=READ_ACTIVATION), \
              patch.object(m, "command", side_effect=command), \
              patch.object(m, "current_watchlist", side_effect=watchlist), \
              patch.object(m, "paper_records", return_value=self.records(first_start)), \
-             patch.object(m, "pull_wallet", return_value=([], 1)), \
-             patch.object(m, "fills", return_value=[]):
+             patch.object(m, "pull_wallet", return_value=(public, 1)), \
+             patch.object(m, "gamma_recurrence", return_value="15m"), \
+             patch.object(m, "rest_page", side_effect=rest_page):
             output, status = m.run(self.day)
         return output, status, calls
 
@@ -625,8 +676,8 @@ class ActivationBinding(AuditFixtures):
         output, status, calls = self.audit(manifest, manifest)
         self.assertEqual(status, 0)
         self.assertIn("CLEAN", output.splitlines()[0])
-        self.assertEqual(calls, ["activation manifest", "watchlist", "paper.log",
-                                "watchlist", "service ledger", "activation manifest"])
+        self.assertEqual(calls, ["identity", "watchlist", "paper.log",
+                                "watchlist", "service ledger", "paper_fills offset 0", "identity"])
 
     def test_changed_activation_or_generation_directory_unverified(self):
         before = self.manifest()
@@ -635,7 +686,49 @@ class ActivationBinding(AuditFixtures):
                 output, status, calls = self.audit(before, after)
                 self.assertEqual(status, 1)
                 self.assertIn("active generation changed during audit", output)
-                self.assertEqual(calls[-2:], ["service ledger", "activation manifest"])
+                self.assertEqual(calls[-2:], ["paper_fills offset 0", "identity"])
+
+    def test_changed_financial_era_during_rest_paging_unverified(self):
+        manifest = self.manifest()
+        sec = self.start + 110
+        public = [trade(ts=sec)]
+        output, status, _ = self.audit(manifest, manifest, public=public, fill_pages=([fill_row(ts=sec)], []))
+        self.assertIn("CLEAN: 0 missed", output.splitlines()[0])
+        self.assertEqual(status, 0)
+
+        # First page still contains the copy; the reset deletes remaining rows
+        # before the second page returns empty, without changing the generation.
+        fills = [fill_row(ts=sec), fill_row("b", ts=None)]
+
+        def reset_pages():
+            yield fills[:1]
+            manifest["financial_era"]["activation_id"] = "era-reset"
+            fills.clear()
+            yield fills[1:]
+
+        output, status, calls = self.audit(manifest, manifest, public=public, fill_pages=reset_pages())
+        self.assertIn("UNVERIFIED", output.splitlines()[0])
+        self.assertEqual(status, 1)
+        self.assertIn("financial-era activation_id changed during audit", output)
+        self.assertEqual(calls, ["identity", "watchlist", "paper.log", "watchlist",
+                                "service ledger", "paper_fills offset 0", "paper_fills offset 1", "identity"])
+
+    def test_unverified_or_mismatched_financial_era_unverified(self):
+        good = self.manifest()
+        for field, value, reason in (
+                ("state", "prepared", "financial-era manifest not verified"),
+                ("generation_activation_id", "other-generation", "generation_activation_id does not match"),
+                ("activation_id", "", "financial-era manifest missing valid activation_id")):
+            with self.subTest(field=field):
+                bad = dict(good, financial_era=dict(good["financial_era"], **{field: value}))
+                for before, after in ((bad, good), (good, bad)):
+                    output, status, calls = self.audit(before, after)
+                    self.assertIn("UNVERIFIED", output.splitlines()[0])
+                    self.assertEqual(status, 1)
+                    self.assertIn(reason, output)
+                    self.assertEqual(calls[-1], "identity")
+                    if before == bad:
+                        self.assertEqual(calls, ["identity"])
 
     def test_unverified_missing_or_malformed_manifest_unverified(self):
         good = self.manifest()
@@ -645,11 +738,11 @@ class ActivationBinding(AuditFixtures):
                 output, status, calls = self.audit(bad, good)
                 self.assertEqual(status, 1)
                 self.assertIn("activation manifest", output)
-                self.assertEqual(calls, ["activation manifest"])
+                self.assertEqual(calls, ["identity"])
                 output, status, calls = self.audit(good, bad)
                 self.assertEqual(status, 1)
                 self.assertIn("activation manifest", output)
-                self.assertEqual(calls[-1], "activation manifest")
+                self.assertEqual(calls[-1], "identity")
 
     def test_first_start_must_match_manifest_despite_same_terminal_wallets(self):
         manifest = self.manifest()
@@ -663,6 +756,16 @@ class ActivationBinding(AuditFixtures):
         output, status, _ = self.audit(manifest, manifest, watchlists=({W}, {X}))
         self.assertEqual(status, 1)
         self.assertIn("watchlist changed during membership read", output)
+
+    def test_remote_manifest_response_contains_only_identity_fields(self):
+        manifest = self.manifest()
+        paths = ["/home/sean/pe-activation.json", "/home/sean/pe-financial-era.json"]
+        inputs = [io.StringIO(json.dumps(dict(fields, extra="not for export"))) for fields in manifest.values()]
+        with patch.object(sys, "argv", ["-", *paths]), patch("builtins.open", side_effect=inputs) as opened, \
+             redirect_stdout(io.StringIO()) as stdout:
+            exec(m.REMOTE_ACTIVATION, {})
+        self.assertEqual([call.args for call in opened.call_args_list], [(p,) for p in paths])
+        self.assertEqual(json.loads(stdout.getvalue()), manifest)
 
     def test_remote_log_reads_only_requested_path_and_refuses_over_bound(self):
         with tempfile.TemporaryDirectory() as directory:

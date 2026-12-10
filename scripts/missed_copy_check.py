@@ -42,6 +42,7 @@ SSH_OPTIONS = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                "-o", "StrictHostKeyChecking=yes")
 SSH = [*SSH_OPTIONS, "-i", str(HOME / ".ssh/id_personal"), "sean@82.22.32.225"]
 ACTIVATION_PATH = "/home/sean/pe-activation.json"
+FINANCIAL_ERA_PATH = "/home/sean/pe-financial-era.json"
 REST_PAGE_LIMIT = 1000
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
 # The production paper_generation replay explicitly retains the FIRST Start across
@@ -59,6 +60,18 @@ PIN_WALLETS = frozenset((
     "0x27f738fe203827445690339104aae35b20bc44b0",
     "0x40604cb1f958c03bea0b18aa43e4cb0d62f33ec3",
 ))
+# Only return the identity fields of both manifests, not their full contents.
+REMOTE_ACTIVATION = """
+import json, sys
+def fields(path, names):
+    with open(path) as f:
+        manifest = json.load(f)
+    return {k: manifest.get(k) for k in names} if isinstance(manifest, dict) else None
+print(json.dumps({
+    'activation': fields(sys.argv[1], ('state', 'generation_dir', 'activation_id')),
+    'financial_era': fields(sys.argv[2], ('state', 'activation_id', 'generation_activation_id')),
+}))
+"""
 # Bounded immutable prefix read of the small paper event log, NOT paper_state.db
 # or source_events.log. A partial frame at the snapshot boundary fails closed.
 REMOTE_LOG = """
@@ -246,14 +259,17 @@ def current_watchlist(conf):
 class Activation:
     generation_dir: str
     activation_id: str
+    era_id: str
 
 
 def read_activation():
-    raw = command(SSH + [f"cat {ACTIVATION_PATH}"], "activation manifest")
+    args = shlex.join(["python3", "-", ACTIVATION_PATH, FINANCIAL_ERA_PATH])
+    raw = command(SSH + [args], "activation and financial-era manifests", REMOTE_ACTIVATION.encode())
     try:
-        manifest = json.loads(raw)
+        manifests = json.loads(raw)
     except (ValueError, RecursionError):
-        raise AuditError("malformed activation manifest") from None
+        raise AuditError("malformed activation manifest or financial-era manifest response") from None
+    manifest = manifests.get("activation") if isinstance(manifests, dict) else None
     if not isinstance(manifest, dict) or manifest.get("state") != "verified":
         raise AuditError("activation manifest not verified")
     directory, identity = manifest.get("generation_dir"), manifest.get("activation_id")
@@ -261,7 +277,15 @@ def read_activation():
             or "\x00" in directory or not isinstance(identity, str)
             or not re.fullmatch(r"[A-Za-z0-9._-]+", identity)):
         raise AuditError("activation manifest missing valid generation identity")
-    return Activation(directory, identity)
+    era = manifests.get("financial_era")
+    if not isinstance(era, dict) or era.get("state") != "verified":
+        raise AuditError("financial-era manifest not verified")
+    if era.get("generation_activation_id") != identity:
+        raise AuditError("financial-era manifest generation_activation_id does not match active generation")
+    era_id = era.get("activation_id")
+    if not isinstance(era_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", era_id):
+        raise AuditError("financial-era manifest missing valid activation_id")
+    return Activation(directory, identity, era_id)
 
 
 def paper_records(raw):
@@ -464,7 +488,12 @@ def pull_wallet(wallet, start, end, fetch=fetch_json):
                 condition(r.get("condition_id"))
                 if not isinstance(r.get("transaction_hash"), str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", r["transaction_hash"]):
                     raise AuditError("missing public trade tx")
-                if any(type(r.get(k)) not in (int, float) or not math.isfinite(r[k]) or r[k] < 0 for k in ("price", "size")):
+                try:
+                    invalid_numeric = any(type(r.get(k)) not in (int, float)
+                                          or not math.isfinite(r[k]) or r[k] < 0 for k in ("price", "size"))
+                except (OverflowError, ValueError):
+                    invalid_numeric = True
+                if invalid_numeric:
                     raise AuditError("invalid public trade price or size")
                 if not all(isinstance(r.get(k), str) and r[k] for k in ("slug", "outcome")):
                     raise AuditError("missing public trade slug or outcome")
@@ -749,8 +778,11 @@ def run(day):
                     issues.append(f"Gamma {cid}: {e}")
         service = ledger(intervals, start - LOOK_BACK_SECONDS, end + LOOK_BACK_SECONDS, activation)
         copies = fills(start - LOOK_BACK_SECONDS, end + LOOK_BACK_SECONDS, conf)
-        if read_activation() != activation:
+        after = read_activation()
+        if (after.generation_dir, after.activation_id) != (activation.generation_dir, activation.activation_id):
             raise AuditError("active generation changed during audit; retry")
+        if after.era_id != activation.era_id:
+            raise AuditError("financial-era activation_id changed during audit; retry")
         day_fills = sum(start <= f["epoch"] < end for f in copies)
         outcomes, reasons, uncertain = classify(first, recurrences, service, copies, intervals, later_evidence)
         issues.extend(uncertain)

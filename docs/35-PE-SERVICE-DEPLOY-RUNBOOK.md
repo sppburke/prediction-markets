@@ -1247,8 +1247,9 @@ Telegram (empty output is silent).
 - **Daily missed-copy watchdog (#821, #918).** The separate Hermes job `pe-watchdog-copies` uses
   [`watchdog_missed_copies`](_GLOSSARY.md#watchdog_missed_copies) for the schedule, audit day D and read bounds.
   It reconstructs structural followed membership from the verified active generation's durable `paper.log`,
-  checking the activation manifest before and after the server reads and the Supabase watchlist on both sides
-  of the log read. It compares public first BUYs per wallet and market while followed with Supabase paper BUY
+  checking the activation manifest and the financial-era manifest's `state`, `activation_id` and
+  `generation_activation_id` before and after the server and Supabase reads, and the Supabase watchlist
+  on both sides of the log read. It compares public first BUYs per wallet and market while followed with Supabase paper BUY
   fills and indexed, read-only `paper_state.db` decisions. A first BUY in a 15-minute market is copied,
   refused with a recorded reason, missed, or unresolved; an ambiguous admission/removal second without evidence,
   unknown recurrence, or an in-scope service copy without a public buy makes the day UNVERIFIED. A returned
