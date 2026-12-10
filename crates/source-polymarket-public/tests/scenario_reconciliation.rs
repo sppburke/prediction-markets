@@ -9,10 +9,10 @@ use pe_core_types::{
 use pe_source_polymarket_public::activity::ActivityRowAcceptance;
 use pe_source_polymarket_public::{
     ACTIVITY_MAX_OFFSET, ActivityAssetMapping, ActivityParseContext, ActivityReadError,
-    ActivityTransport, FixtureFetcher, PolymarketEndpoint, PositionClassification,
-    PositionPartition, PositionReadError, RECONCILIATION_PAGE_LIMIT, VerifiedTokenIdentity,
-    aggregate_activity_rows, fetch_complete_activity, fetch_complete_activity_semantic,
-    fetch_complete_positions, parse_activity_response,
+    ActivityRowAnomalyKind, ActivityTransport, FixtureFetcher, PolymarketEndpoint,
+    PositionClassification, PositionPartition, PositionReadError, RECONCILIATION_PAGE_LIMIT,
+    VerifiedTokenIdentity, aggregate_activity_rows, fetch_complete_activity,
+    fetch_complete_activity_semantic, fetch_complete_positions, parse_activity_response,
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -1929,6 +1929,16 @@ async fn anomaly_mapping_uses_classification_and_metadata_without_outcome_stamps
             conflict.apply_verified(&asset, &verified),
             Err(PositionReadError::MixedActivityClassification { .. })
         ));
+        // Foreign-wallet evidence for the same asset never classifies it.
+        let mut foreign = read.anomalies[0].clone();
+        foreign.is_combo = !combo;
+        foreign.kind = ActivityRowAnomalyKind::ForeignWallet;
+        let mut foreign_read = read.clone();
+        foreign_read.anomalies.push(foreign);
+        assert_eq!(
+            foreign_read.asset_mapping().unwrap(),
+            read.asset_mapping().unwrap()
+        );
         for kind in ["SPLIT", "MERGE"] {
             bad["type"] = json!(kind);
             bad["conditionId"] = json!(CONDITION);
