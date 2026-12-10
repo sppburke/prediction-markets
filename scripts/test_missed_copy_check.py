@@ -192,7 +192,7 @@ class Classification(unittest.TestCase):
 
 
 CONF = {"PE_SUPABASE_URL": "https://example.invalid", "PE_SUPABASE_ANON_KEY": "fixture-key"}
-ACTIVATION = m.Activation("/fixture/gen/g999", "act-fixture", "era-fixture")
+ACTIVATION = m.Activation("/fixture/gen/g999", "act-fixture", "era-fixture", 12345, 1796724000000000000)
 READ_CONFIG = m.read_config
 READ_ACTIVATION = m.read_activation
 
@@ -615,7 +615,9 @@ class ActivationBinding(AuditFixtures):
     @staticmethod
     def manifest(generation=ACTIVATION.generation_dir, identity=ACTIVATION.activation_id, state="verified"):
         return dict(activation=dict(state=state, generation_dir=generation, activation_id=identity),
-                    financial_era=dict(state="verified", activation_id=ACTIVATION.era_id, generation_activation_id=identity))
+                    financial_era=dict(state="verified", activation_id=ACTIVATION.era_id,
+                                       generation_activation_id=identity, st_ino=ACTIVATION.era_inode,
+                                       st_ctime_ns=ACTIVATION.era_ctime_ns))
 
     def audit(self, before, after, first_start=ACTIVATION.activation_id, watchlists=({W}, {W}),
               public=(), fill_pages=([],)):
@@ -713,6 +715,57 @@ class ActivationBinding(AuditFixtures):
         self.assertEqual(calls, ["identity", "watchlist", "paper.log", "watchlist",
                                 "service ledger", "paper_fills offset 0", "paper_fills offset 1", "identity"])
 
+    def test_reset_and_rollback_during_rest_paging_unverified(self):
+        sec = self.start + 110
+        for field in ("st_ino", "st_ctime_ns"):
+            with self.subTest(field=field):
+                manifest = self.manifest()
+                predecessor = dict(manifest["financial_era"])
+                fills = [fill_row(ts=sec), fill_row("b", ts=None)]
+
+                def reset_and_rollback_pages():
+                    yield fills[:1]
+                    manifest["financial_era"]["activation_id"] = "era-reset"
+                    fills.clear()
+                    # Rollback reinstalls identical JSON in a new file before
+                    # the audit re-reads identity, but paging lost a fill.
+                    manifest["financial_era"] = dict(predecessor, **{field: predecessor[field] + 1})
+                    yield fills[1:]
+
+                output, status, calls = self.audit(manifest, manifest, public=[trade(ts=sec)],
+                                                   fill_pages=reset_and_rollback_pages())
+                self.assertIn("UNVERIFIED", output.splitlines()[0])
+                self.assertEqual(status, 1)
+                self.assertIn("financial-era manifest replaced or changed during audit", output)
+                self.assertEqual(calls[-3:], ["paper_fills offset 0", "paper_fills offset 1", "identity"])
+
+    def test_verified_first_era_without_generation_activation_id_proceeds(self):
+        manifest = self.manifest()
+        era = manifest["financial_era"]
+        era["activation_id"] = ACTIVATION.activation_id
+        del era["generation_activation_id"]
+        output, status, calls = self.audit(manifest, manifest)
+        self.assertIn("CLEAN: 0 missed", output.splitlines()[0])
+        self.assertEqual(status, 0)
+        self.assertEqual(calls, ["identity", "watchlist", "paper.log",
+                                "watchlist", "service ledger", "paper_fills offset 0", "identity"])
+
+    def test_first_era_with_explicit_invalid_generation_activation_id_unverified(self):
+        good = self.manifest()
+        good["financial_era"]["activation_id"] = ACTIVATION.activation_id
+        del good["financial_era"]["generation_activation_id"]
+        for value in ("", None, 0, False, [], "other-generation"):
+            with self.subTest(value=value):
+                bad = dict(good, financial_era=dict(good["financial_era"], generation_activation_id=value))
+                for before, after in ((bad, good), (good, bad)):
+                    output, status, calls = self.audit(before, after)
+                    self.assertIn("UNVERIFIED", output.splitlines()[0])
+                    self.assertEqual(status, 1)
+                    self.assertIn("generation_activation_id does not match", output)
+                    self.assertEqual(calls[-1], "identity")
+                    if before == bad:
+                        self.assertEqual(calls, ["identity"])
+
     def test_unverified_or_mismatched_financial_era_unverified(self):
         good = self.manifest()
         for field, value, reason in (
@@ -758,14 +811,25 @@ class ActivationBinding(AuditFixtures):
         self.assertIn("watchlist changed during membership read", output)
 
     def test_remote_manifest_response_contains_only_identity_fields(self):
-        manifest = self.manifest()
-        paths = ["/home/sean/pe-activation.json", "/home/sean/pe-financial-era.json"]
-        inputs = [io.StringIO(json.dumps(dict(fields, extra="not for export"))) for fields in manifest.values()]
-        with patch.object(sys, "argv", ["-", *paths]), patch("builtins.open", side_effect=inputs) as opened, \
-             redirect_stdout(io.StringIO()) as stdout:
-            exec(m.REMOTE_ACTIVATION, {})
-        self.assertEqual([call.args for call in opened.call_args_list], [(p,) for p in paths])
-        self.assertEqual(json.loads(stdout.getvalue()), manifest)
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [str(Path(directory) / name) for name in ("pe-activation.json", "pe-financial-era.json")]
+            for first_era in (False, True):
+                with self.subTest(first_era=first_era):
+                    manifest = self.manifest()
+                    era = manifest["financial_era"]
+                    del era["st_ino"], era["st_ctime_ns"]
+                    if first_era:
+                        era["activation_id"] = ACTIVATION.activation_id
+                        del era["generation_activation_id"]
+                    for path, fields in zip(paths, manifest.values()):
+                        Path(path).write_text(json.dumps(dict(fields, extra="not for export")))
+                    stat = Path(paths[1]).stat()
+                    era.update(st_ino=stat.st_ino, st_ctime_ns=stat.st_ctime_ns)
+                    with patch.object(sys, "argv", ["-", *paths]), patch("builtins.open", wraps=open) as opened, \
+                         redirect_stdout(io.StringIO()) as stdout:
+                        exec(m.REMOTE_ACTIVATION, {})
+                    self.assertEqual([call.args for call in opened.call_args_list], [(p,) for p in paths])
+                    self.assertEqual(json.loads(stdout.getvalue()), manifest)
 
     def test_remote_log_reads_only_requested_path_and_refuses_over_bound(self):
         with tempfile.TemporaryDirectory() as directory:

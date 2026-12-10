@@ -60,16 +60,22 @@ PIN_WALLETS = frozenset((
     "0x27f738fe203827445690339104aae35b20bc44b0",
     "0x40604cb1f958c03bea0b18aa43e4cb0d62f33ec3",
 ))
-# Only return the identity fields of both manifests, not their full contents.
+# Only return the identity fields and era file identity, not the full manifests.
 REMOTE_ACTIVATION = """
-import json, sys
-def fields(path, names):
+import json, os, sys
+def fields(path, names, include_stat=False):
     with open(path) as f:
         manifest = json.load(f)
-    return {k: manifest.get(k) for k in names} if isinstance(manifest, dict) else None
+        if not isinstance(manifest, dict):
+            return None
+        result = {k: manifest[k] for k in names if k in manifest}
+        if include_stat:
+            stat = os.fstat(f.fileno())
+            result.update(st_ino=stat.st_ino, st_ctime_ns=stat.st_ctime_ns)
+        return result
 print(json.dumps({
     'activation': fields(sys.argv[1], ('state', 'generation_dir', 'activation_id')),
-    'financial_era': fields(sys.argv[2], ('state', 'activation_id', 'generation_activation_id')),
+    'financial_era': fields(sys.argv[2], ('state', 'activation_id', 'generation_activation_id'), include_stat=True),
 }))
 """
 # Bounded immutable prefix read of the small paper event log, NOT paper_state.db
@@ -260,6 +266,8 @@ class Activation:
     generation_dir: str
     activation_id: str
     era_id: str
+    era_inode: int
+    era_ctime_ns: int
 
 
 def read_activation():
@@ -280,12 +288,15 @@ def read_activation():
     era = manifests.get("financial_era")
     if not isinstance(era, dict) or era.get("state") != "verified":
         raise AuditError("financial-era manifest not verified")
-    if era.get("generation_activation_id") != identity:
+    if era.get("generation_activation_id", era.get("activation_id")) != identity:
         raise AuditError("financial-era manifest generation_activation_id does not match active generation")
     era_id = era.get("activation_id")
     if not isinstance(era_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", era_id):
         raise AuditError("financial-era manifest missing valid activation_id")
-    return Activation(directory, identity, era_id)
+    inode, ctime_ns = era.get("st_ino"), era.get("st_ctime_ns")
+    if type(inode) is not int or type(ctime_ns) is not int:
+        raise AuditError("financial-era manifest missing valid file identity")
+    return Activation(directory, identity, era_id, inode, ctime_ns)
 
 
 def paper_records(raw):
@@ -783,6 +794,8 @@ def run(day):
             raise AuditError("active generation changed during audit; retry")
         if after.era_id != activation.era_id:
             raise AuditError("financial-era activation_id changed during audit; retry")
+        if (after.era_inode, after.era_ctime_ns) != (activation.era_inode, activation.era_ctime_ns):
+            raise AuditError("financial-era manifest replaced or changed during audit; retry")
         day_fills = sum(start <= f["epoch"] < end for f in copies)
         outcomes, reasons, uncertain = classify(first, recurrences, service, copies, intervals, later_evidence)
         issues.extend(uncertain)
