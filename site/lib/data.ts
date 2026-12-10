@@ -1,7 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { type DailyPnl, type SettledMarket, dailyPnl } from "./daily-pnl";
-import { getSupabase } from "./supabase";
+import { getSupabase, supabaseAnonKey, supabaseConfigured, supabaseUrl } from "./supabase";
 import type { OpenFill, PaperFill, ServiceRuntime, WalletLiveStats } from "./types";
 
 export class NotConfiguredError extends Error {
@@ -13,8 +13,8 @@ export class NotConfiguredError extends Error {
 
 const PAGE_SIZE = 1000;
 
-// A timestamptz as PostgREST renders it: date, time, optional fraction and an explicit offset.
-const TIMESTAMPTZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+// A timestamptz as PostgREST renders it: date, time, optional fraction and an explicit offset (captured).
+const TIMESTAMPTZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
 /** Traverse a unique key so refreshed values cannot move rows across page boundaries. Each page carries a
  * fresh signal, which opts it out of Next's per-render fetch deduplication: a repeated traversal (the watched
@@ -56,27 +56,29 @@ export async function fetchWalletStats(): Promise<WalletLiveStats[]> {
 
 /** When the wallet list `latest_ranking` serves was published: the newest `ranking_batches` row's `created_at` (set
  * at the start of its publication transaction) as UTC ISO milliseconds, the precision HTML `datetime` takes; Supabase
- * sends microseconds and an offset. Null when no list is published. One attempt with a 2 s deadline, so this optional
- * line never holds the overview longer; a timeout, a read error and an unparseable value all throw. */
+ * sends microseconds and an offset. Null when no list is published. One plain GET with a 2 s deadline, so this optional
+ * line never holds the overview longer and its answer rests on the HTTP status and body alone: only HTTP 200 with an
+ * empty list means none is published; a timeout, any other status, any other body, or a value that is not a real
+ * timestamptz all throw. */
 export async function fetchLatestRankingPublishedAt(): Promise<string | null> {
-  const sb = getSupabase();
-  if (!sb) throw new NotConfiguredError();
-  const { data, error, status } = await sb
-    .from("ranking_batches")
-    .select("created_at")
-    .order("batch_id", { ascending: false })
-    .limit(1)
-    .abortSignal(AbortSignal.timeout(2000))
-    .retry(false);
-  if (error) throw new Error(error.message);
-  // Only a 200 carrying a row list answers the question; postgrest-js reports a bodyless HTTP 404 as 204 without data.
-  if (status !== 200 || !Array.isArray(data)) throw new Error(`ranking_batches answered HTTP ${status} without a row list`);
-  if (data.length === 0) return null;
-  const createdAt: unknown = data[0].created_at;
-  if (typeof createdAt !== "string" || !TIMESTAMPTZ.test(createdAt)) {
+  if (!supabaseConfigured) throw new NotConfiguredError();
+  const res = await fetch(`${supabaseUrl}/rest/v1/ranking_batches?select=created_at&order=batch_id.desc&limit=1`, {
+    headers: { apikey: supabaseAnonKey, Authorization: `Bearer ${supabaseAnonKey}` },
+    signal: AbortSignal.timeout(2000),
+  });
+  if (res.status !== 200) throw new Error(`ranking_batches answered HTTP ${res.status}`);
+  const rows: unknown = await res.json();
+  if (!Array.isArray(rows) || rows.length > 1) throw new Error("ranking_batches did not answer with a list of at most one row");
+  if (rows.length === 0) return null;
+  const createdAt: unknown = rows[0]?.created_at;
+  const parts = typeof createdAt === "string" ? TIMESTAMPTZ.exec(createdAt) : null;
+  const ms = parts ? Date.parse(parts[0]) : Number.NaN;
+  const offsetMs = parts?.[1] ? (parts[1] === "-" ? -1 : 1) * (Number(parts[2]) * 60 + Number(parts[3])) * 60_000 : 0;
+  // Shown in its own offset, a real time gives back its own date and clock; February 30 or 24:00 does not.
+  if (!parts || Number.isNaN(ms) || new Date(ms + offsetMs).toISOString().slice(0, 19) !== parts[0].slice(0, 19)) {
     throw new Error(`ranking_batches returned created_at ${JSON.stringify(createdAt)}`);
   }
-  return new Date(createdAt).toISOString();
+  return new Date(ms).toISOString();
 }
 
 /** One wallet's historical-vs-watched row (wallet keys are lowercase). Reads the

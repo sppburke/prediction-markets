@@ -1,7 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { KpiCards } from "../components/KpiCards";
 import { PnlCalendar } from "../components/PnlCalendar";
@@ -17,7 +17,12 @@ import {
 import { getSupabase } from "./supabase";
 import type { WalletLiveStats } from "./types";
 
-vi.mock("./supabase", () => ({ getSupabase: vi.fn() }));
+vi.mock("./supabase", () => ({
+  getSupabase: vi.fn(),
+  supabaseConfigured: true,
+  supabaseUrl: "https://supabase.test",
+  supabaseAnonKey: "test-anon-key",
+}));
 vi.mock("@/lib/daily-pnl", async () => import("./daily-pnl"));
 vi.mock("@/lib/format", async () => import("./format"));
 vi.mock("@/lib/marks", async () => import("./marks"));
@@ -87,66 +92,73 @@ function page<Row>(rows: Row[], key: keyof Row & string, params: URLSearchParams
 }
 
 describe("latest ranked wallet list publication time", () => {
-  const reads: string[] = [];
-  const reply = (rows: unknown, error?: string) =>
-    stubSupabase((table, params) => {
-      reads.push(`${table}?${params}`);
-      return error ? { error } : { data: rows };
-    });
+  const requests: { url: string; init?: RequestInit }[] = [];
+  const answer = (status: number, body: string) => {
+    requests.length = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        requests.push({ url: String(input), init });
+        return new Response(body, { status, headers: { "content-type": "application/json" } });
+      }),
+    );
+  };
+  const rows = (body: unknown) => answer(200, JSON.stringify(body));
+  afterEach(() => vi.unstubAllGlobals());
 
-  it("reads the newest ranking_batches row and normalizes created_at to UTC milliseconds", async () => {
-    reads.length = 0;
-    for (const createdAt of ["2026-12-09T20:36:03.110672+00:00", "2026-12-09T14:36:03.110672-06:00"]) {
-      reply([{ created_at: createdAt }]);
-      await expect(fetchLatestRankingPublishedAt()).resolves.toBe("2026-12-09T20:36:03.110Z");
-    }
-    expect(reads).toEqual(Array(2).fill("ranking_batches?select=created_at&order=batch_id.desc&limit=1"));
-  });
-
-  it("returns null when no list is published", async () => {
-    reply([]);
-    await expect(fetchLatestRankingPublishedAt()).resolves.toBeNull();
-  });
-
-  it("rejects with the database message, and on an unparseable time", async () => {
-    reply(null, "permission denied for table ranking_batches");
-    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("permission denied for table ranking_batches");
-    for (const createdAt of ["garbage", null, 0, "2026-12-09", "2026-12-09T20:36:03"]) {
-      reply([{ created_at: createdAt }]);
-      await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches returned created_at");
-    }
-  });
-
-  it("makes one attempt, so a retryable 503 rejects at once, with the 2 s deadline signal", async () => {
+  it("makes one GET for the newest ranking_batches row with the public key and a 2 s deadline, normalizing created_at", async () => {
     const timeout = vi.spyOn(AbortSignal, "timeout");
-    const signals: (AbortSignal | null | undefined)[] = [];
-    vi.mocked(getSupabase).mockReturnValue(createClient("https://supabase.test", "test-anon-key", {
-      auth: { persistSession: false },
-      global: {
-        fetch: vi.fn<typeof fetch>(async (_input, init) => {
-          signals.push(init?.signal);
-          return new Response(JSON.stringify({ message: "upstream unavailable" }), {
-            status: 503,
-            headers: { "content-type": "application/json", "retry-after": "0" },
-          });
-        }),
-      },
-    }));
-    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("upstream unavailable");
-    expect(signals).toHaveLength(1);
+    for (const createdAt of ["2026-12-09T20:36:03.110672+00:00", "2026-12-09T14:36:03.110672-06:00"]) {
+      rows([{ created_at: createdAt }]);
+      await expect(fetchLatestRankingPublishedAt()).resolves.toBe("2026-12-09T20:36:03.110Z");
+      expect(requests).toHaveLength(1);
+      expect(requests[0].url).toBe(
+        "https://supabase.test/rest/v1/ranking_batches?select=created_at&order=batch_id.desc&limit=1",
+      );
+      expect(requests[0].init?.headers).toEqual({ apikey: "test-anon-key", Authorization: "Bearer test-anon-key" });
+      expect(requests[0].init?.signal).toBe(timeout.mock.results.at(-1)?.value);
+    }
     expect(timeout).toHaveBeenCalledWith(2000);
-    expect(signals[0]).toBe(timeout.mock.results[0].value);
     timeout.mockRestore();
   });
 
-  it("calls the list unpublished only for an empty row list, not a bodyless 404 or a null body", async () => {
-    vi.mocked(getSupabase).mockReturnValue(createClient("https://supabase.test", "test-anon-key", {
-      auth: { persistSession: false },
-      global: { fetch: vi.fn<typeof fetch>(async () => new Response("", { status: 404 })) },
-    }));
-    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches answered HTTP 204 without a row list");
-    reply(null);
-    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches answered HTTP 200 without a row list");
+  it("calls the list unpublished only for HTTP 200 with an empty list", async () => {
+    rows([]);
+    await expect(fetchLatestRankingPublishedAt()).resolves.toBeNull();
+    for (const [status, body] of [
+      [404, "[]"],
+      [404, ""],
+      [401, '{"message":"Invalid API key"}'],
+      [503, '{"message":"upstream unavailable"}'],
+    ] as const) {
+      answer(status, body);
+      await expect(fetchLatestRankingPublishedAt()).rejects.toThrow(`ranking_batches answered HTTP ${status}`);
+      expect(requests).toHaveLength(1);
+    }
+    for (const body of [null, {}, [{ created_at: "2026-12-09T20:36:03Z" }, null]]) {
+      rows(body);
+      await expect(fetchLatestRankingPublishedAt()).rejects.toThrow(
+        "ranking_batches did not answer with a list of at most one row",
+      );
+    }
+  });
+
+  it("rejects a created_at that is not a real timestamptz", async () => {
+    for (const createdAt of [
+      "garbage",
+      null,
+      0,
+      "2026-12-09",
+      "2026-12-09T20:36:03",
+      "2026-02-30T10:00:00+00:00",
+      "2026-12-09T24:00:00Z",
+      "2026-12-09T23:59:60Z",
+    ]) {
+      rows([{ created_at: createdAt }]);
+      await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches returned created_at");
+    }
+    rows([null]);
+    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches returned created_at undefined");
   });
 });
 
