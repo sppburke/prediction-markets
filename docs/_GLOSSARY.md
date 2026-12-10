@@ -325,7 +325,7 @@ Where the docs use vague qualifiers, these are the canonical defaults. They live
 | `history_read_ahead_chunk_bytes` | 65,536 (64 KiB) | **Module const** `HISTORY_READ_AHEAD_CHUNK_BYTES` in the same module. One reused incremental-BLOB buffer per reader for both JSON columns (#873). |
 | `history_read_ahead_lead_generations` | 8 | **Module const** `HISTORY_READ_AHEAD_LEAD_GENERATIONS` in the same module. A generation starts only below verifier position plus this lead; a scheduling bound, not a bound on reclaimable kernel page cache (#873). |
 | `activity_recoverable_retry_secs` | 30 | **Module const** `ACTIVITY_RECOVERABLE_RETRY_SECS` in `pe-bootstrap`'s `cache_migration.rs` (not a TOML/env key). Seconds between in-place retries of a recoverable read failure (transient transport or venue rate limit) under an enabled wallet budget; the venue's own `Retry-After` is honoured when longer. |
-| `activity_wallet_mismatch_max_attempts` | 3 | **Module const** `ACTIVITY_WALLET_MISMATCH_MAX_ATTEMPTS` in `pe-bootstrap`'s `cache_migration.rs` (not a TOML/env key). Total attempts, including the initial read, when an activity page carries another wallet's rows. Retry the same window (whole history for legacy reads) after `activity_recoverable_retry_secs`, with both the wait and retry bounded by the wallet acquisition deadline when enabled. Exhaustion retains the wallet-mismatch exclusion; no other parse or identity failure is retried by this policy. |
+| `activity_wallet_mismatch_max_attempts` | 3 | **Module const** `ACTIVITY_WALLET_MISMATCH_MAX_ATTEMPTS` in `pe-bootstrap`'s `cache_migration.rs` (not a TOML/env key). Total attempts, including the initial read, on wallet mismatch (a page in older contracts; an entirely foreign completed cursor window in acquisition 4). Retry the same window (whole history for legacy reads) after `activity_recoverable_retry_secs`, with both the wait and retry bounded by the wallet acquisition deadline when enabled. Exhaustion retains the wallet-mismatch exclusion; no other parse or identity failure is retried by this policy. |
 | `reconciliation_rate_limit_retry_secs` | 1 | **Crate const** `RECONCILIATION_RATE_LIMIT_RETRY_SECS` in `pe-source-polymarket-public` (not a TOML/env key). HTTP 429 `Retry-After` at or below this is waited out inside `reconciliation_rate_limit_max_retries` by these readers only: the service's Data-API reconciliation fetcher and `pe-bootstrap cache-populate-activity-v2` (#588; on Forge every such answer otherwise ended the collection with exit 75, nine times on 2026-09-17, seven of them between 12:01:08Z and 12:44:24Z), and winner discovery's participant `/trades` reader (#800; one such answer otherwise ended the source for the cycle, in generations 27 and 28). Every other fetcher returns 429 to its caller unretried |
 | `reconciliation_rate_limit_max_retries` | 10 | **Module const** `RECONCILIATION_RATE_LIMIT_MAX_RETRIES` in `source-polymarket-public::fetcher` (not a TOML/env key). Per-page short-429 retries for the opted-in readers named under `reconciliation_rate_limit_retry_secs`, independent of `polymarket_max_retries`; neither budget resets or consumes the other. Ten one-second waits span a venue rate window and are cheaper than the approximately two-minute supervised restart reported on Forge (#588). Persistent short 429s return `SourceError::RateLimited` on the eleventh rate-limited response. Every attempt still reserves a rate-gate slot; non-opted-in and long-429 behavior is unchanged. |
 | `trade_reconciliation_concurrency` | 3 | **Module const** `TRADE_RECONCILIATION_CONCURRENCY` in `service::trade_poller` (not a TOML/env key). Bounded in-flight poller operations: one urgent wallet reconciliation, one backstop or daily-boundary operation, and one anchor refresh or refresh retry. A wallet has at most one operation across all three slots. A queued or selected refresh never excludes a websocket obligation; validation yields before install handoff unless the wallet must re-anchor and no daily boundary is pending (it cannot admit new copy decisions while flagged, and a busy wallet's full-history baseline would otherwise never finish), while a sent install retains wallet ownership through acknowledgement. An unflagged refresh is also cancelled before handoff when an admission with wallets waits for the shared bracket lock, logging `routine refresh yielded to a waiting admission`; while one runs and the poller is scheduling (not draining after a failure or shutdown), it rechecks at least every `trade_poll_interval_secs`, so the cancellation starts within one interval. The admission takes the lock once the refresh unwinds and any earlier holder in line finishes; a flagged refresh and a sent install are never cancelled for an admission. A backstop visit yields to a new same-wallet obligation after any sent bucket commit is acknowledged. Only completed visits count toward poll health; a wallet held by refresh is deferred to the next round. |
@@ -414,13 +414,15 @@ canaries and other deferred v1 consumers still fail if started against the retir
 
 The shared REST API offers four `ActivityRowAcceptance` modes. `mapping_relaxed()` is true
 only for `Acquisition3` and `Acquisition4`; `salvage_enabled()` is true only for
-`StrictWithAnomalies` and `Acquisition4`. Every pe-service activity read selects
+`StrictWithAnomalies` and `Acquisition4`; `foreign_wallet_enabled()` is true only for
+`Acquisition4`. Every pe-service activity read selects
 `StrictWithAnomalies`: all seeder modes (installed and migration boot, admission and refresh) and
 the poller. Forge's activation is [identity 5, acquisition 4 and classifier
 7](#identity-5-acquisition-4-and-classifier-7-822). The websocket parser remains strict.
 
-An anomaly-enabled parser validates wallet (including an optional requested-wallet match), timestamp,
-type and transaction hash before interpreting lexeme-preserved outcome and numeric fields. It
+An anomaly-enabled parser validates wallet (including an optional requested-wallet match except
+under the acquisition-4 foreign-evidence contract), timestamp, type and transaction hash before
+interpreting lexeme-preserved outcome and numeric fields. It
 retains `Price::new` rejection as `price_out_of_range`, REST outcome-mapping failures (including
 numeric indices outside `u16`) as `unmapped_outcome`, and `ExactDecimal` rejection of `price`, `size`
 or `usdcSize` as `unrepresentable_decimal`. Unsupported defects, including independent defects on
@@ -1614,7 +1616,14 @@ page; the combined bound grows by at most 65 × 1,000 rows over v1.
 
 Acquisition 4 selects `ActivityRowAcceptance::Acquisition4` for every read.
 Unrepresentable prices, outcome mappings and exact decimals become non-executable anomalies
-beside normalized rows. Page evidence retains them under `read_sha256`, omitting `anomalies` when
+beside normalized rows. A valid different payload wallet is retained exclusively as
+`foreign_wallet` evidence (with the payload wallet, not the requested wallet) after the row
+passes all other acquisition-4 validation or qualifies for a supported anomaly. Only acquisition-4
+v2 cursor proofs may contain foreign evidence; frozen v1 proofs and other acceptance modes keep
+strict wallet binding. A completed cursor window containing foreign evidence must also contain
+attributable rows (normalized rows or same-wallet anomalies), otherwise it fails as a wallet
+mismatch. Missing or invalid payload wallets remain fatal.
+Page evidence retains anomalies under `read_sha256`, omitting `anomalies` when
 empty. Raw receipt source-row counts and held-row reservations include anomalies; fetched aggregate
 digests, counts and certified history counts remain aggregate-only. Only terminal windows contribute
 rows or anomalies. Forge's identity-5 walk discards an over-cap probe entirely before reading
@@ -1624,7 +1633,9 @@ An anomaly-only acquisition can have positive raw source rows, zero aggregates a
 aggregate digest. Other parse failures retain the existing exclusion/hold behavior.
 
 Classifier 7 replays the full stored aggregate history with certified cumulative drops and the
-wallet's **effective anomaly set**. This set comes from a root-to-head receipt walk using the same
+wallet's **effective anomaly set**. Foreign evidence remains committed and counted in receipt
+source rows but is excluded from this classification set; it cannot affect scope drops,
+first-entry history or ranking. The set comes from a root-to-head receipt walk using the same
 replacement rules as aggregate history: full reads and clearing repairs reset it; incremental
 parts, committed proved partials and their successors add; exclusions without partials add nothing;
 infra exclusions preserve it. The anomaly walk never uses the certificate shortcut. Thus an anomaly

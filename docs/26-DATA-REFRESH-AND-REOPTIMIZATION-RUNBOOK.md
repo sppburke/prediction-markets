@@ -1043,7 +1043,7 @@ Acquisition 4 authenticates both the frozen v1 offset form and the v2 cursor for
 within a receipt. Window sizing, proof rules and in-flight memory are canonical in the
 [identity-5 contract](_GLOSSARY.md#identity-5-acquisition-4-and-classifier-7-822). Missing condition/token
 alone follows acquisition 3/4's relaxed mapping acceptance above. Acquisition 4 additionally
-retains the three anomaly kinds under the [#822 contract](_GLOSSARY.md#identity-5-acquisition-4-and-classifier-7-822). Every non-deferral failed acquisition without a
+retains non-executable anomaly evidence under the [#822 contract](_GLOSSARY.md#identity-5-acquisition-4-and-classifier-7-822). Every non-deferral failed acquisition without a
 partial verifies retained history in the exclusion transaction, in either read mode, except an
 explicit repair's replacement. Partial history parts are verified at finalize when the wallet
 completes. A partial atomically commits proved rows and an excluded `acquisition_failure` receipt
@@ -1298,7 +1298,10 @@ where inputs exist, and always after collection before payout or request creatio
    condition/outcome mapping and decimal tokens rejected by the exact-decimal parser are the
    owner's parser exception for acquisition 3 or earlier: name the wallet and reason every cycle, but neither hold nor take a
    successor for it, even when it has proved windows. Other parse failures (including a response
-   that is not a JSON array) hold. A page carrying another wallet's rows is retried before the wallet is excluded, under
+   that is not a JSON array) hold. Under acquisition 4's v2 cursor contract, a valid row of
+   another wallet is retained as foreign evidence, not attributed to the requested wallet and not
+   itself a hold. A completed window containing only foreign rows still fails as a wallet
+   mismatch and is retried before the wallet is excluded, under
    [`activity_wallet_mismatch_max_attempts`](_GLOSSARY.md#polymarket-public-source-pollingconfig). Then proved partials and historical `DormantDeferred` receipts
    require a successor; no-progress failures, aggregation failures and collisions hold. Name every
    held wallet and reason.

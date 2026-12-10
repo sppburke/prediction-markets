@@ -1424,7 +1424,9 @@ impl HistoryProof {
                         ));
                     }
                     if identity.version == 5 {
-                        anomalies.extend(receipt_anomalies(receipt)?);
+                        anomalies.extend(receipt_anomalies(receipt)?.into_iter().filter(
+                            |anomaly| anomaly.kind != ActivityRowAnomalyKind::ForeignWallet,
+                        ));
                     }
                 }
                 Ok(())
@@ -1681,6 +1683,7 @@ fn validate_pages_v2(
         let mut cursor = None;
         let mut seen = BTreeSet::new();
         let mut rows = 0;
+        let mut foreign_rows = 0;
         for (index, page) in window.iter().enumerate() {
             if page.partition.is_some() || page.row_count > V2_PAGE_LIMIT {
                 return invalid("activity page is outside the frozen read window".to_owned());
@@ -1723,7 +1726,8 @@ fn validate_pages_v2(
             let mut indices = BTreeSet::new();
             for anomaly in &page.anomalies {
                 let second = anomaly.source_time.0.unix_timestamp();
-                if anomaly.wallet.to_string() != wallet
+                let foreign = anomaly.kind == ActivityRowAnomalyKind::ForeignWallet;
+                if (anomaly.wallet.to_string() == wallet) == foreign
                     || second <= lo
                     || second > bounds.end
                     || anomaly.row_index
@@ -1733,6 +1737,9 @@ fn validate_pages_v2(
                     return invalid("activity anomaly is outside its page proof".to_owned());
                 }
                 validate_hex_sha256(&anomaly.raw_row_hash, "activity anomaly raw row hash")?;
+                if foreign {
+                    foreign_rows = checked_activity_count(foreign_rows, 1)?;
+                }
             }
             validate_hex_sha256(&page.raw_page_hash, "raw page hash")?;
             validate_hex_sha256(&page.canonical_page_hash, "canonical page hash")?;
@@ -1742,6 +1749,9 @@ fn validate_pages_v2(
             }
             read.anomalies.extend(page.anomalies.clone());
             cursor.clone_from(&page.next_cursor);
+        }
+        if foreign_rows != 0 && foreign_rows == rows {
+            return invalid("activity window contains only foreign wallet evidence".to_owned());
         }
         read.rows = checked_activity_count(read.rows, rows)?;
         frontier = bounds.end;
@@ -1782,6 +1792,7 @@ fn validate_pages_v1(
         for anomaly in &page.anomalies {
             let second = anomaly.source_time.0.unix_timestamp();
             if !allow_anomalies
+                || anomaly.kind == ActivityRowAnomalyKind::ForeignWallet
                 || anomaly.wallet.to_string() != wallet
                 || second <= lo
                 || second > bounds.end

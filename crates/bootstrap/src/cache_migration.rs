@@ -41,7 +41,7 @@ use pe_source_polymarket_public::{
     SourceActivityGroupComponents, SourceActivityGroupId,
 };
 use pe_source_polymarket_public::{
-    ActivityParseError, ActivityReadError, ActivityWindowInvalidation,
+    ActivityParseError, ActivityReadError, ActivityRowAnomalyKind, ActivityWindowInvalidation,
     CLOB_RESOLUTION_PARSER_VERSION, CLOB_RESOLUTION_SCHEMA_VERSION, ClobCoverageManifest,
     ClobToken, ReconciliationFetcher, activity_window_end_with_acceptance, aggregate_activity_rows,
     fetch_activity_window_semantic_with_acceptance, fetch_complete_activity_semantic,
@@ -2158,6 +2158,24 @@ impl ActivityWalk<'_> {
                 return Ok(V2WindowRead::OverCapacity(*second));
             }
             if !page.has_more {
+                // A complete window must not consist solely of another wallet's history.
+                if read.rows.is_empty()
+                    && read
+                        .anomalies
+                        .iter()
+                        .all(|anomaly| anomaly.kind == ActivityRowAnomalyKind::ForeignWallet)
+                    && let Some(first) = read.anomalies.first()
+                {
+                    return Err(ActivityReadError::Parse(
+                        ActivityParseError::WindowInvalidated(
+                            ActivityWindowInvalidation::WalletMismatch {
+                                row_index: first.row_index,
+                                requested_wallet: self.wallet,
+                                payload_wallet: first.wallet,
+                            },
+                        ),
+                    ));
+                }
                 return Ok(V2WindowRead::Kept(read));
             }
         }
