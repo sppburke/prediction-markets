@@ -139,12 +139,14 @@ describe("latest ranked wallet list publication time", () => {
     timeout.mockRestore();
   });
 
-  it("rejects a bodyless 404, which the client reports as 204 without data, instead of calling it unpublished", async () => {
+  it("calls the list unpublished only for an empty row list, not a bodyless 404 or a null body", async () => {
     vi.mocked(getSupabase).mockReturnValue(createClient("https://supabase.test", "test-anon-key", {
       auth: { persistSession: false },
       global: { fetch: vi.fn<typeof fetch>(async () => new Response("", { status: 404 })) },
     }));
-    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches answered HTTP 204");
+    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches answered HTTP 204 without a row list");
+    reply(null);
+    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches answered HTTP 200 without a row list");
   });
 });
 

@@ -67,16 +67,16 @@ export async function fetchLatestRankingPublishedAt(): Promise<string | null> {
     .order("batch_id", { ascending: false })
     .limit(1)
     .abortSignal(AbortSignal.timeout(2000))
-    .retry(false)
-    .maybeSingle();
+    .retry(false);
   if (error) throw new Error(error.message);
-  // postgrest-js reports a bodyless HTTP 404 as 204 with no data and no error; only a 200 means "no rows".
-  if (status !== 200) throw new Error(`ranking_batches answered HTTP ${status}`);
-  if (data === null) return null;
-  if (typeof data.created_at !== "string" || !TIMESTAMPTZ.test(data.created_at)) {
-    throw new Error(`ranking_batches returned created_at ${JSON.stringify(data.created_at)}`);
+  // Only a 200 carrying a row list answers the question; postgrest-js reports a bodyless HTTP 404 as 204 without data.
+  if (status !== 200 || !Array.isArray(data)) throw new Error(`ranking_batches answered HTTP ${status} without a row list`);
+  if (data.length === 0) return null;
+  const createdAt: unknown = data[0].created_at;
+  if (typeof createdAt !== "string" || !TIMESTAMPTZ.test(createdAt)) {
+    throw new Error(`ranking_batches returned created_at ${JSON.stringify(createdAt)}`);
   }
-  return new Date(data.created_at).toISOString();
+  return new Date(createdAt).toISOString();
 }
 
 /** One wallet's historical-vs-watched row (wallet keys are lowercase). Reads the
