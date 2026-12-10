@@ -24,10 +24,13 @@ export function WalletTabs({
   rows,
   watchedSet,
   openFills,
+  nowSec,
 }: {
   rows: WalletLiveStats[];
   watchedSet: string[] | null;
   openFills: OpenFill[];
+  /** The page's server render time (epoch seconds), for the table's Last trade age. */
+  nowSec: number;
 }) {
   const [tab, setTab] = useState<TabKey>("live");
   const [unrealized, setUnrealized] = useState<Map<string, number>>(new Map());
@@ -121,7 +124,7 @@ export function WalletTabs({
           Watchlist projection unavailable. Retry after the service publishes a consistent snapshot.
         </p>
       ) : (
-        <WalletTable rows={active.rows} unrealized={tab === "live" ? unrealized : undefined} />
+        <WalletTable rows={active.rows} nowSec={nowSec} unrealized={tab === "live" ? unrealized : undefined} />
       )}
     </div>
   );

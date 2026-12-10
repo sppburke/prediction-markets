@@ -25,8 +25,8 @@ type Col = {
   group: "hist" | "live" | "id";
   /** Sort accessor (null sorts last). */
   sort: (r: WalletLiveStats) => number | null;
-  /** Cell renderer. */
-  cell: (r: WalletLiveStats) => React.ReactNode;
+  /** Cell renderer; `nowSec` is the page's server render time (epoch seconds). */
+  cell: (r: WalletLiveStats, nowSec: number) => React.ReactNode;
   align?: "left" | "right";
 };
 
@@ -57,8 +57,9 @@ const COLUMNS: Col[] = [
     label: "Last trade",
     group: "hist",
     sort: (r) => num(r.last_trade_unix),
-    // Relative age is the at-a-glance inactivity read (#357); the absolute UTC date sits in the title.
-    cell: (r) => <span title={formatDate(r.last_trade_unix)}>{formatAge(r.last_trade_unix)}</span>,
+    // Relative age is the at-a-glance inactivity read (#357); the absolute UTC date sits in the title. Measured from
+    // the server render time so the server HTML and the browser's hydration render the same text.
+    cell: (r, nowSec) => <span title={formatDate(r.last_trade_unix)}>{formatAge(r.last_trade_unix, nowSec)}</span>,
   },
   { key: "live_total_fills", label: "Paper fills", group: "live", sort: (r) => num(r.live_total_fills), cell: (r) => formatInt(r.live_total_fills) },
   { key: "live_settled_count", label: "Settled", group: "live", sort: (r) => num(r.live_settled_count), cell: (r) => formatInt(r.live_settled_count) },
@@ -86,9 +87,12 @@ const GROUP_TONE: Record<Col["group"], string> = {
 
 export function WalletTable({
   rows,
+  nowSec,
   unrealized,
 }: {
   rows: WalletLiveStats[];
+  /** The page's server render time (epoch seconds). */
+  nowSec: number;
   /** Lowercase wallet → unrealized P&L (USD). When provided (Watched tab), an Unrealized column is
    * appended; absent for the Historical tab. */
   unrealized?: Map<string, number>;
@@ -162,7 +166,7 @@ export function WalletTable({
                     c.align === "left" ? "text-left" : "text-right"
                   }`}
                 >
-                  {c.cell(r)}
+                  {c.cell(r, nowSec)}
                 </td>
               ))}
             </tr>

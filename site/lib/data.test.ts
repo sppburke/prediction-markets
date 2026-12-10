@@ -114,6 +114,50 @@ describe("latest ranked wallet list publication time", () => {
     reply([{ created_at: "garbage" }]);
     await expect(fetchLatestRankingPublishedAt()).rejects.toThrow(RangeError);
   });
+
+  it("makes one attempt, so a retryable 503 rejects at once, with the 2 s deadline signal", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const signals: (AbortSignal | null | undefined)[] = [];
+    vi.mocked(getSupabase).mockReturnValue(createClient("https://supabase.test", "test-anon-key", {
+      auth: { persistSession: false },
+      global: {
+        fetch: vi.fn<typeof fetch>(async (_input, init) => {
+          signals.push(init?.signal);
+          return new Response(JSON.stringify({ message: "upstream unavailable" }), {
+            status: 503,
+            headers: { "content-type": "application/json", "retry-after": "0" },
+          });
+        }),
+      },
+    }));
+    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("upstream unavailable");
+    expect(signals).toHaveLength(1);
+    expect(timeout).toHaveBeenCalledWith(2000);
+    expect(signals[0]).toBe(timeout.mock.results[0].value);
+    timeout.mockRestore();
+  });
+
+  it("rejects a bodyless 404, which the client reports as 204 without data, instead of calling it unpublished", async () => {
+    vi.mocked(getSupabase).mockReturnValue(createClient("https://supabase.test", "test-anon-key", {
+      auth: { persistSession: false },
+      global: { fetch: vi.fn<typeof fetch>(async () => new Response("", { status: 404 })) },
+    }));
+    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches answered HTTP 204");
+  });
+});
+
+describe("wallet table Last trade age", () => {
+  it("is measured from the page's server render time, so the server HTML and hydration agree", () => {
+    const nowSec = 1_765_312_863;
+    const row = { ...statsRow(1), last_trade_unix: nowSec - 300 };
+    const tabs = renderToStaticMarkup(createElement(WalletTabs, {
+      rows: [row],
+      watchedSet: [row.wallet],
+      openFills: [],
+      nowSec,
+    }));
+    expect(tabs).toContain(">5m ago</span>");
+  });
 });
 
 describe("watchlist projection token guard (#544)", () => {
@@ -227,6 +271,7 @@ describe("dashboard pagination (#757)", () => {
       rows,
       watchedSet: [...watched.wallets],
       openFills: [],
+      nowSec: 1_765_312_863,
     }));
     expect(tabs).toContain("Watched (1001)");
     const renderedWallets = [...tabs.matchAll(/href="\/wallet\/(0x[0-9a-f]+)"/g)]
@@ -406,6 +451,7 @@ describe("overview shows the followed set and paper results, not the ranked univ
       rows,
       watchedSet: [followed],
       openFills: [],
+      nowSec: 1_765_312_863,
     }));
     expect(tabs).toContain("Watched (2)");
     expect(tabs).toContain("Historical (1)");
@@ -422,6 +468,7 @@ describe("overview shows the followed set and paper results, not the ranked univ
       rows,
       watchedSet: null,
       openFills: [],
+      nowSec: 1_765_312_863,
     }));
     expect(tabs).toContain("Watched (—)");
     expect(tabs).toContain("Watchlist projection unavailable");

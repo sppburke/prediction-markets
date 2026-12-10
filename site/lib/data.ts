@@ -53,19 +53,22 @@ export async function fetchWalletStats(): Promise<WalletLiveStats[]> {
 
 /** When the wallet list `latest_ranking` serves was published: the newest `ranking_batches` row's `created_at` (set
  * at the start of its publication transaction) as UTC ISO milliseconds, the precision HTML `datetime` takes; Supabase
- * sends microseconds and an offset. Null when no list is published. The 2 s deadline keeps a stalled request from
- * holding the overview; a timeout, a read error and an unparseable value all throw. */
+ * sends microseconds and an offset. Null when no list is published. One attempt with a 2 s deadline, so this optional
+ * line never holds the overview longer; a timeout, a read error and an unparseable value all throw. */
 export async function fetchLatestRankingPublishedAt(): Promise<string | null> {
   const sb = getSupabase();
   if (!sb) throw new NotConfiguredError();
-  const { data, error } = await sb
+  const { data, error, status } = await sb
     .from("ranking_batches")
     .select("created_at")
     .order("batch_id", { ascending: false })
     .limit(1)
     .abortSignal(AbortSignal.timeout(2000))
+    .retry(false)
     .maybeSingle();
   if (error) throw new Error(error.message);
+  // postgrest-js reports a bodyless HTTP 404 as 204 with no data and no error; only a 200 means "no rows".
+  if (status !== 200) throw new Error(`ranking_batches answered HTTP ${status}`);
   return data === null ? null : new Date(data.created_at).toISOString();
 }
 

@@ -49,6 +49,9 @@ export default async function OverviewPage() {
   // The ranker's publication time of the list `latest_ranking` serves. It can lead the stats below (refreshed every
   // 20 s) and the service's watchlist, so it names the publication, not the table.
   const published = await publishedRead;
+  // One server render time for every relative date below, passed to the client components so their hydration renders
+  // the same text as the server HTML.
+  const nowSec = Date.now() / 1000;
 
   return (
     <div className="space-y-6">
@@ -78,7 +81,7 @@ export default async function OverviewPage() {
         {paper instanceof Error ? (
           <p className="text-xs text-neg">Daily P&L unavailable: {paper.message}</p>
         ) : (
-          <PnlCalendar days={paper.daily} today={centralDay(Date.now() / 1000)} />
+          <PnlCalendar days={paper.daily} today={centralDay(nowSec)} />
         )}
       </Panel>
       <Panel title="Watched paper realized P&L by wallet">
@@ -89,6 +92,7 @@ export default async function OverviewPage() {
           rows={rows}
           watchedSet={watchedSet}
           openFills={paper instanceof Error ? [] : paper.openFills}
+          nowSec={nowSec}
         />
       </Panel>
     </div>
