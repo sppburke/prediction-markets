@@ -136,11 +136,11 @@ export function formatDate(v: Numeric): string {
 /**
  * Epoch *seconds* → coarse relative age ("just now", "5m ago", "3h ago",
  * "8d ago") — the at-a-glance inactivity signal for #357. `nowSec` (epoch
- * seconds) is injectable so the output is deterministic in tests; it defaults
- * to the wall clock for live rendering. Future timestamps (clock skew) clamp
- * to "just now".
+ * seconds) is the moment the age is measured from: a server-rendered age takes
+ * the page's render time, so the browser's hydration prints the same text.
+ * Future timestamps (clock skew) clamp to "just now".
  */
-export function formatAge(v: Numeric, nowSec: number = Date.now() / 1000): string {
+export function formatAge(v: Numeric, nowSec: number): string {
   const n = toNum(v);
   if (n === null) return EM_DASH;
   const secs = nowSec - n;

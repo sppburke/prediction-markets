@@ -3,11 +3,11 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 // The site reads Supabase with the PUBLIC anon/publishable key, subject to the
 // read-only RLS defined in scripts/supabase_schema.sql. The service-role secret
 // key must never appear in this browser-capable module.
-const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
-const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
+export const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
+export const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
 
 /** True when both public env vars are set. */
-export const supabaseConfigured = Boolean(url && anonKey);
+export const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
 
 let client: SupabaseClient | null = null;
 
@@ -17,7 +17,7 @@ let client: SupabaseClient | null = null;
 export function getSupabase(): SupabaseClient | null {
   if (!supabaseConfigured) return null;
   if (!client) {
-    client = createClient(url, anonKey, {
+    client = createClient(supabaseUrl, supabaseAnonKey, {
       auth: { persistSession: false },
     });
   }

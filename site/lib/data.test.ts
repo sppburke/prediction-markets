@@ -1,12 +1,13 @@
 import { createClient } from "@supabase/supabase-js";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { KpiCards } from "../components/KpiCards";
 import { PnlCalendar } from "../components/PnlCalendar";
 import { WalletTabs } from "../components/WalletTabs";
 import {
+  fetchLatestRankingPublishedAt,
   fetchPaperResults,
   fetchWalletStats,
   fetchWatchedSet,
@@ -16,7 +17,12 @@ import {
 import { getSupabase } from "./supabase";
 import type { WalletLiveStats } from "./types";
 
-vi.mock("./supabase", () => ({ getSupabase: vi.fn() }));
+vi.mock("./supabase", () => ({
+  getSupabase: vi.fn(),
+  supabaseConfigured: true,
+  supabaseUrl: " https://supabase.test/ ", // surrounding spaces and a trailing slash, as the client accepts
+  supabaseAnonKey: "test-anon-key",
+}));
 vi.mock("@/lib/daily-pnl", async () => import("./daily-pnl"));
 vi.mock("@/lib/format", async () => import("./format"));
 vi.mock("@/lib/marks", async () => import("./marks"));
@@ -84,6 +90,98 @@ function page<Row>(rows: Row[], key: keyof Row & string, params: URLSearchParams
     .sort((a, b) => byText(String(a[key]), String(b[key])))
     .slice(0, Number(params.get("limit")));
 }
+
+describe("latest ranked wallet list publication time", () => {
+  const requests: { url: string; init?: RequestInit }[] = [];
+  const answer = (status: number, body: string) => {
+    requests.length = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        requests.push({ url: String(input), init });
+        return new Response(body, { status, headers: { "content-type": "application/json" } });
+      }),
+    );
+  };
+  const rows = (body: unknown) => answer(200, JSON.stringify(body));
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("makes one GET for the newest ranking_batches row with the public key, a 2 s deadline and no redirects", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    for (const createdAt of ["2026-12-09T20:36:03.110672+00:00", "2026-12-09T14:36:03.110672-06:00"]) {
+      rows([{ created_at: createdAt }]);
+      timeout.mockClear(); // each request must get its own fresh deadline
+      await expect(fetchLatestRankingPublishedAt()).resolves.toBe("2026-12-09T20:36:03.110Z");
+      expect(requests).toHaveLength(1);
+      expect(requests[0].url).toBe(
+        "https://supabase.test/rest/v1/ranking_batches?select=created_at&order=batch_id.desc&limit=1",
+      );
+      expect(requests[0].init?.method ?? "GET").toBe("GET");
+      expect(requests[0].init?.headers).toEqual({ apikey: "test-anon-key", Authorization: "Bearer test-anon-key" });
+      expect(requests[0].init?.redirect).toBe("manual");
+      expect(timeout).toHaveBeenCalledTimes(1);
+      expect(timeout).toHaveBeenCalledWith(2000);
+      expect(requests[0].init?.signal).toBe(timeout.mock.results[0].value);
+    }
+    timeout.mockRestore();
+  });
+
+  it("calls the list unpublished only for HTTP 200 with an empty list", async () => {
+    rows([]);
+    await expect(fetchLatestRankingPublishedAt()).resolves.toBeNull();
+    for (const [status, body] of [
+      [302, ""],
+      [404, "[]"],
+      [404, ""],
+      [401, '{"message":"Invalid API key"}'],
+      [503, '{"message":"upstream unavailable"}'],
+    ] as const) {
+      answer(status, body);
+      await expect(fetchLatestRankingPublishedAt()).rejects.toThrow(`ranking_batches answered HTTP ${status}`);
+      expect(requests).toHaveLength(1);
+    }
+    for (const body of [null, {}, [{ created_at: "2026-12-09T20:36:03Z" }, null]]) {
+      rows(body);
+      await expect(fetchLatestRankingPublishedAt()).rejects.toThrow(
+        "ranking_batches did not answer with a list of at most one row",
+      );
+    }
+  });
+
+  it("rejects a created_at that is not a real timestamptz", async () => {
+    for (const createdAt of [
+      "garbage",
+      null,
+      0,
+      "2026-12-09",
+      "2026-12-09T20:36:03",
+      "2026-02-30T10:00:00+00:00",
+      "2026-12-09T24:00:00Z",
+      "2026-12-09T23:59:60Z",
+    ]) {
+      rows([{ created_at: createdAt }]);
+      await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches returned created_at");
+    }
+    rows([null]);
+    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("ranking_batches returned created_at undefined");
+  });
+});
+
+describe("wallet table Last trade age", () => {
+  it("is measured from the page's server render time, so the server HTML and hydration agree", () => {
+    const nowSec = 1_796_848_863;
+    const row = { ...statsRow(1), last_trade_unix: nowSec - 300 };
+    const wallClock = vi.spyOn(Date, "now").mockReturnValue((nowSec + 3600) * 1000); // an hour away from nowSec
+    const tabs = renderToStaticMarkup(createElement(WalletTabs, {
+      rows: [row],
+      watchedSet: [row.wallet],
+      openFills: [],
+      nowSec,
+    }));
+    wallClock.mockRestore();
+    expect(tabs).toContain(">5m ago</span>");
+  });
+});
 
 describe("watchlist projection token guard (#544)", () => {
   it("accepts matching tokens and a matching row count, including valid empty", () => {
@@ -196,6 +294,7 @@ describe("dashboard pagination (#757)", () => {
       rows,
       watchedSet: [...watched.wallets],
       openFills: [],
+      nowSec: 1_796_848_863,
     }));
     expect(tabs).toContain("Watched (1001)");
     const renderedWallets = [...tabs.matchAll(/href="\/wallet\/(0x[0-9a-f]+)"/g)]
@@ -375,6 +474,7 @@ describe("overview shows the followed set and paper results, not the ranked univ
       rows,
       watchedSet: [followed],
       openFills: [],
+      nowSec: 1_796_848_863,
     }));
     expect(tabs).toContain("Watched (2)");
     expect(tabs).toContain("Historical (1)");
@@ -391,6 +491,7 @@ describe("overview shows the followed set and paper results, not the ranked univ
       rows,
       watchedSet: null,
       openFills: [],
+      nowSec: 1_796_848_863,
     }));
     expect(tabs).toContain("Watched (—)");
     expect(tabs).toContain("Watchlist projection unavailable");
