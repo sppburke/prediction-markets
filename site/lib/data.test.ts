@@ -118,9 +118,9 @@ describe("latest ranked wallet list publication time", () => {
       expect(requests[0].init?.method ?? "GET").toBe("GET");
       expect(requests[0].init?.headers).toEqual({ apikey: "test-anon-key", Authorization: "Bearer test-anon-key" });
       expect(requests[0].init?.redirect).toBe("manual");
+      expect(timeout).toHaveBeenLastCalledWith(2000);
       expect(requests[0].init?.signal).toBe(timeout.mock.results.at(-1)?.value);
     }
-    expect(timeout).toHaveBeenCalledWith(2000);
     timeout.mockRestore();
   });
 
