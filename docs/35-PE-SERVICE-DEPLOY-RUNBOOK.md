@@ -1244,6 +1244,58 @@ Telegram (empty output is silent).
 - Test: `python3 ~/.hermes/scripts/pe_watchdog.py --dry-run`; `touch ~/.config/pe-watchdog/send-test-alert` sends a
   test line on the next run.
 - Pause with `hermes cron pause <job>`. To remove it, run `hermes cron remove <job>` and delete the files above.
+- **Daily missed-copy watchdog (#821, #918).** The separate Hermes job `pe-watchdog-copies` uses
+  [`watchdog_missed_copies`](_GLOSSARY.md#watchdog_missed_copies) for the schedule, audit day D and read bounds.
+  It reconstructs structural followed membership from the verified active generation's durable `paper.log`,
+  checking the activation manifest and the financial-era manifest's `state`, `activation_id` and
+  `generation_activation_id` before and after the server and Supabase reads, and the Supabase watchlist
+  on both sides of the log read. It compares public first BUYs per wallet and market while followed with Supabase paper BUY
+  fills and indexed, read-only `paper_state.db` decisions. A first BUY in a 15-minute market is copied,
+  refused with a recorded reason, missed, or unresolved; an ambiguous admission/removal second without evidence,
+  unknown recurrence, or an in-scope service copy without a public buy makes the day UNVERIFIED. A returned
+  market without a series recurrence is non-15-minute unless either Gamma's or the public trade's slug contains
+  "15m"; a market not returned is unknown. Live-only fences (removal from live copying without a structural
+  membership change) count as followed: a trade during a fence with no recorded refusal is reported as missed
+  and investigated against the fence record by hand.
+  It writes the full report atomically every run and messages only for NOT CLEAN, UNVERIFIED, or skipped dates
+  (unverified coverage gaps, even on a CLEAN day); the message names D, the verdict, the report path, every
+  identified miss with its wallet, market slug and condition ID, CT trade time, transaction hash, outcome,
+  price and size, and any incomplete-input reasons. UNVERIFIED findings are partial. An unexpected crash
+  exits non-zero for Hermes' failure notice; a completed watchdog run exits 0 even when it alerts.
+  No automatic backfill: investigate a gap with `--report --day D`.
+  The per-minute watchdog is unchanged. #821 closes after seven distinct, consecutive CLEAN reports with no gap,
+  each cited on the issue.
+
+  Files on merlin: `~/.hermes/scripts/missed_copy_check.py`, shared
+  `~/.config/pe-watchdog/watchdog.env` (the Supabase URL and anon key), shared trusted VPS host key in
+  `~/.ssh/known_hosts` and SSH identity `~/.ssh/id_personal`, and
+  `~/.local/state/pe-watchdog/missed-copies/` containing `first-day` and `<D>.md` reports.
+  Install after merge and green `main` CI:
+  1. Stage the merged file at `~/pe-watchdog-install-<sha8>/missed_copy_check.py` outside `.hermes/scripts/`,
+     check its sha256, copy it to a temporary name beside the target, and `mv -T` it into
+     `~/.hermes/scripts/missed_copy_check.py`. The installed sha256 must equal the merged file's. Create the report
+     folder and write the glossary's first expected day into its `first-day` file.
+  2. Using Hermes' interpreter (`~/.hermes/tools/python-3.14.9+20261021-linux-arm64/bin/python3`, with
+     `libzstd.so.1` and `zoneinfo`), run the installed script with `--report --day 2026-12-08` and
+     `--report --day 2026-12-09`. Each must exit 0 with CLEAN on the first line and copied counts of 73 and 184,
+     respectively; `--report` never writes a daily watchdog report.
+  3. Tell the owner before the delivery check. Create three temporary one-shot Hermes jobs with
+     `--no-agent --deliver telegram`: (a) a script printing a labeled TEST alert built from a fixture using
+     the checker's own `format_alert`, longer than 4,096 characters, whose complete evidence must reach the owner;
+     (b) a script exiting non-zero, whose failure notice must reach the owner; (c) a script with successful empty
+     output, which must send nothing (`hermes cron runs` shows it ok). Confirm all three outcomes before proceeding;
+     remove the test jobs and scripts afterwards.
+  4. Create the scheduled job:
+     `hermes cron create "7 8 * * *" --name pe-watchdog-copies --script missed_copy_check.py --no-agent --deliver telegram --timezone America/Chicago --catch-up on`.
+     `hermes cron list` must show exactly one such job and the next run at the scheduled slot. Confirm the first
+     scheduled run on 2026-12-11 leaves the report for the first expected day and alerts only for a problem or gap;
+     the per-minute watchdog keeps running. Hermes runs due jobs in parallel on merlin (both
+     `cron.max_parallel_jobs` and `HERMES_CRON_MAX_PARALLEL` unset when checked 2026-12-10) and allows a script
+     an hour; a missed slot runs once on return (`--catch-up on`). The reviewed check took about 35 s and 450 MB
+     on the dev box on 2026-12-09; merlin had 14 GB available at the install-plan check.
+
+  Pause with `hermes cron pause <job>`. Roll back with `hermes cron remove <job>` and delete only
+  `~/.hermes/scripts/missed_copy_check.py`; nothing else depends on it.
 
 Rollback of the log settings: delete `50-pe-logs.conf` and the `syslog.conf` symlink, then `systemctl restart
 systemd-journald` (stdout streams survive a restart); `systemctl enable --now rsyslog`; restore the two nginx lines,
