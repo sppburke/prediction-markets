@@ -148,7 +148,7 @@ describe("latest ranked wallet list publication time", () => {
 
 describe("wallet table Last trade age", () => {
   it("is measured from the page's server render time, so the server HTML and hydration agree", () => {
-    const nowSec = 1_765_312_863;
+    const nowSec = 1_796_848_863;
     const row = { ...statsRow(1), last_trade_unix: nowSec - 300 };
     const tabs = renderToStaticMarkup(createElement(WalletTabs, {
       rows: [row],
@@ -271,7 +271,7 @@ describe("dashboard pagination (#757)", () => {
       rows,
       watchedSet: [...watched.wallets],
       openFills: [],
-      nowSec: 1_765_312_863,
+      nowSec: 1_796_848_863,
     }));
     expect(tabs).toContain("Watched (1001)");
     const renderedWallets = [...tabs.matchAll(/href="\/wallet\/(0x[0-9a-f]+)"/g)]
@@ -451,7 +451,7 @@ describe("overview shows the followed set and paper results, not the ranked univ
       rows,
       watchedSet: [followed],
       openFills: [],
-      nowSec: 1_765_312_863,
+      nowSec: 1_796_848_863,
     }));
     expect(tabs).toContain("Watched (2)");
     expect(tabs).toContain("Historical (1)");
@@ -468,7 +468,7 @@ describe("overview shows the followed set and paper results, not the ranked univ
       rows,
       watchedSet: null,
       openFills: [],
-      nowSec: 1_765_312_863,
+      nowSec: 1_796_848_863,
     }));
     expect(tabs).toContain("Watched (—)");
     expect(tabs).toContain("Watchlist projection unavailable");
