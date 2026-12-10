@@ -110,6 +110,7 @@ describe("latest ranked wallet list publication time", () => {
     const timeout = vi.spyOn(AbortSignal, "timeout");
     for (const createdAt of ["2026-12-09T20:36:03.110672+00:00", "2026-12-09T14:36:03.110672-06:00"]) {
       rows([{ created_at: createdAt }]);
+      timeout.mockClear(); // each request must get its own fresh deadline
       await expect(fetchLatestRankingPublishedAt()).resolves.toBe("2026-12-09T20:36:03.110Z");
       expect(requests).toHaveLength(1);
       expect(requests[0].url).toBe(
@@ -118,8 +119,9 @@ describe("latest ranked wallet list publication time", () => {
       expect(requests[0].init?.method ?? "GET").toBe("GET");
       expect(requests[0].init?.headers).toEqual({ apikey: "test-anon-key", Authorization: "Bearer test-anon-key" });
       expect(requests[0].init?.redirect).toBe("manual");
-      expect(timeout).toHaveBeenLastCalledWith(2000);
-      expect(requests[0].init?.signal).toBe(timeout.mock.results.at(-1)?.value);
+      expect(timeout).toHaveBeenCalledTimes(1);
+      expect(timeout).toHaveBeenCalledWith(2000);
+      expect(requests[0].init?.signal).toBe(timeout.mock.results[0].value);
     }
     timeout.mockRestore();
   });
@@ -169,12 +171,14 @@ describe("wallet table Last trade age", () => {
   it("is measured from the page's server render time, so the server HTML and hydration agree", () => {
     const nowSec = 1_796_848_863;
     const row = { ...statsRow(1), last_trade_unix: nowSec - 300 };
+    const wallClock = vi.spyOn(Date, "now").mockReturnValue((nowSec + 3600) * 1000); // an hour away from nowSec
     const tabs = renderToStaticMarkup(createElement(WalletTabs, {
       rows: [row],
       watchedSet: [row.wallet],
       openFills: [],
       nowSec,
     }));
+    wallClock.mockRestore();
     expect(tabs).toContain(">5m ago</span>");
   });
 });
