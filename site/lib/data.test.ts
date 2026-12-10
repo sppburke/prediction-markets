@@ -7,6 +7,7 @@ import { KpiCards } from "../components/KpiCards";
 import { PnlCalendar } from "../components/PnlCalendar";
 import { WalletTabs } from "../components/WalletTabs";
 import {
+  fetchLatestRankingPublishedAt,
   fetchPaperResults,
   fetchWalletStats,
   fetchWatchedSet,
@@ -84,6 +85,36 @@ function page<Row>(rows: Row[], key: keyof Row & string, params: URLSearchParams
     .sort((a, b) => byText(String(a[key]), String(b[key])))
     .slice(0, Number(params.get("limit")));
 }
+
+describe("latest ranked wallet list publication time", () => {
+  const reads: string[] = [];
+  const reply = (rows: unknown, error?: string) =>
+    stubSupabase((table, params) => {
+      reads.push(`${table}?${params}`);
+      return error ? { error } : { data: rows };
+    });
+
+  it("reads the newest ranking_batches row and normalizes created_at to UTC milliseconds", async () => {
+    reads.length = 0;
+    for (const createdAt of ["2026-12-09T20:36:03.110672+00:00", "2026-12-09T14:36:03.110672-06:00"]) {
+      reply([{ created_at: createdAt }]);
+      await expect(fetchLatestRankingPublishedAt()).resolves.toBe("2026-12-09T20:36:03.110Z");
+    }
+    expect(reads).toEqual(Array(2).fill("ranking_batches?select=created_at&order=batch_id.desc&limit=1"));
+  });
+
+  it("returns null when no list is published", async () => {
+    reply([]);
+    await expect(fetchLatestRankingPublishedAt()).resolves.toBeNull();
+  });
+
+  it("rejects with the database message, and on an unparseable time", async () => {
+    reply(null, "permission denied for table ranking_batches");
+    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow("permission denied for table ranking_batches");
+    reply([{ created_at: "garbage" }]);
+    await expect(fetchLatestRankingPublishedAt()).rejects.toThrow(RangeError);
+  });
+});
 
 describe("watchlist projection token guard (#544)", () => {
   it("accepts matching tokens and a matching row count, including valid empty", () => {

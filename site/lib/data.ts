@@ -51,17 +51,22 @@ export async function fetchWalletStats(): Promise<WalletLiveStats[]> {
   return fetchPagedRows<WalletLiveStats>(sb, "wallet_live_stats_mv", "*", "wallet");
 }
 
-/** pe-service's current paper watchlist size ("N watched"), or null if not yet published. */
-export async function fetchServiceRuntime(): Promise<ServiceRuntime | null> {
+/** When the wallet list `latest_ranking` serves was published: the newest `ranking_batches` row's `created_at` (set
+ * at the start of its publication transaction) as UTC ISO milliseconds, the precision HTML `datetime` takes; Supabase
+ * sends microseconds and an offset. Null when no list is published. The 2 s deadline keeps a stalled request from
+ * holding the overview; a timeout, a read error and an unparseable value all throw. */
+export async function fetchLatestRankingPublishedAt(): Promise<string | null> {
   const sb = getSupabase();
   if (!sb) throw new NotConfiguredError();
   const { data, error } = await sb
-    .from("service_runtime")
-    .select("watchlist_size, updated_at")
-    .eq("id", 1)
+    .from("ranking_batches")
+    .select("created_at")
+    .order("batch_id", { ascending: false })
+    .limit(1)
+    .abortSignal(AbortSignal.timeout(2000))
     .maybeSingle();
   if (error) throw new Error(error.message);
-  return (data as ServiceRuntime | null) ?? null;
+  return data === null ? null : new Date(data.created_at).toISOString();
 }
 
 /** One wallet's historical-vs-watched row (wallet keys are lowercase). Reads the
