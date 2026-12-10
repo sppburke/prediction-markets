@@ -15,8 +15,10 @@ use pe_core_types::{
 };
 use pe_source_polymarket_public::{
     ActivityAggregationError, ActivityParseContext, ActivityParseError, ActivityRevisionComparison,
-    ActivityTransport, ActivityType, ActivityValidationError, ActivityWindowInvalidation,
-    NormalizedActivity, aggregate_activity_rows, parse_activity_response, parse_activity_row,
+    ActivityRowAcceptance, ActivityRowAnomalyKind, ActivityTransport, ActivityType,
+    ActivityValidationError, ActivityWindowInvalidation, NormalizedActivity,
+    aggregate_activity_rows, parse_activity_response, parse_activity_response_with_acceptance,
+    parse_activity_row,
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -299,44 +301,71 @@ fn unknown_type_is_retained_raw_and_signals_wallet_fence() {
 
 #[test]
 fn wallet_missing_invalid_and_mismatch_invalidate_the_whole_window() {
+    let context = context(ActivityTransport::Rest, 1_788_000_010, 1_788_000_011);
     let mut missing = base_row("TRADE");
     missing.as_object_mut().unwrap().remove("proxyWallet");
-    assert!(matches!(
-        parse_activity_response(
-            &response(&[base_row("TRADE"), missing]),
-            wallet(WALLET),
-            &context(ActivityTransport::Rest, 1_788_000_010, 1_788_000_011)
-        ),
-        Err(ActivityParseError::WindowInvalidated(
-            ActivityWindowInvalidation::MissingWallet { row_index: 1 }
-        ))
-    ));
-
     let mut invalid = base_row("TRADE");
     invalid["proxyWallet"] = json!("not-a-wallet");
-    assert!(matches!(
-        parse_activity_response(
-            &response(&[invalid]),
-            wallet(WALLET),
-            &context(ActivityTransport::Rest, 1_788_000_010, 1_788_000_011)
-        ),
-        Err(ActivityParseError::WindowInvalidated(
-            ActivityWindowInvalidation::InvalidWallet { .. }
-        ))
-    ));
-
+    let foreign_wallet = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let mut mismatch = base_row("TRADE");
-    mismatch["proxyWallet"] = json!("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-    assert!(matches!(
-        parse_activity_response(
-            &response(&[mismatch]),
-            wallet(WALLET),
-            &context(ActivityTransport::Rest, 1_788_000_010, 1_788_000_011)
-        ),
-        Err(ActivityParseError::WindowInvalidated(
-            ActivityWindowInvalidation::WalletMismatch { .. }
-        ))
-    ));
+    mismatch["proxyWallet"] = json!(foreign_wallet);
+    for mode in [
+        ActivityRowAcceptance::Strict,
+        ActivityRowAcceptance::StrictWithAnomalies,
+        ActivityRowAcceptance::Acquisition3,
+        ActivityRowAcceptance::Acquisition4,
+    ] {
+        let parse = |row: Value| {
+            parse_activity_response_with_acceptance(
+                &response(&[base_row("TRADE"), row]),
+                wallet(WALLET),
+                &context,
+                mode,
+            )
+        };
+        assert!(matches!(
+            parse(missing.clone()),
+            Err(ActivityParseError::WindowInvalidated(
+                ActivityWindowInvalidation::MissingWallet { row_index: 1 }
+            ))
+        ));
+        assert!(matches!(
+            parse(invalid.clone()),
+            Err(ActivityParseError::WindowInvalidated(
+                ActivityWindowInvalidation::InvalidWallet { row_index: 1, .. }
+            ))
+        ));
+        if mode == ActivityRowAcceptance::Acquisition4 {
+            let window = parse(mismatch.clone()).unwrap();
+            assert_eq!(window.rows.len(), 1);
+            assert_eq!(window.anomalies.len(), 1);
+            let anomaly = &window.anomalies[0];
+            assert_eq!(anomaly.kind, ActivityRowAnomalyKind::ForeignWallet);
+            assert_eq!(anomaly.wallet, wallet(foreign_wallet));
+            assert_eq!(anomaly.row_index, 1);
+            assert_eq!(anomaly.field, "proxyWallet");
+            assert_eq!(anomaly.source_time, window.rows[0].source_time);
+            assert_eq!(anomaly.transaction_hash, window.rows[0].transaction_hash);
+            assert_eq!(anomaly.activity_type, ActivityType::Trade);
+            assert_eq!(
+                anomaly.raw_row_hash,
+                blake3::hash(&serde_json::to_vec(&mismatch).unwrap())
+                    .to_hex()
+                    .as_str()
+            );
+            assert_eq!(
+                window.aggregates().unwrap(),
+                aggregate_activity_rows(&window.rows).unwrap()
+            );
+        } else {
+            assert!(matches!(
+                parse(mismatch.clone()),
+                Err(ActivityParseError::WindowInvalidated(
+                    ActivityWindowInvalidation::WalletMismatch { row_index: 1, .. }
+                ))
+            ));
+        }
+    }
 }
 
 #[test]

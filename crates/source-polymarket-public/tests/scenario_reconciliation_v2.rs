@@ -472,6 +472,59 @@ async fn v2_5500_rows_finish_at_offset_5000_without_splitting() {
 }
 
 #[test]
+fn v2_reauthentication_authenticates_foreign_wallet_row_evidence() {
+    let request = V2ActivityRequest {
+        row_acceptance: ActivityRowAcceptance::Acquisition4,
+        ..request()
+    };
+    let foreign = trade(30, 1).replace(WALLET, "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let pages = vec![(
+        request.url(BASE, None).unwrap(),
+        envelope(&[trade(30, 0), foreign.clone()], 0, None),
+    )];
+    let proofs = evidence(&pages, &request);
+    let read = reauthenticate_activity_v2(BASE, &request, &raw_pages(&pages), &proofs).unwrap();
+    assert_eq!(read.rows.len(), 1);
+    assert_eq!(read.pages[0].row_count, 2);
+    assert_eq!(read.anomalies.len(), 1);
+    let anomaly = &read.anomalies[0];
+    assert_eq!(anomaly.kind, ActivityRowAnomalyKind::ForeignWallet);
+    assert_eq!(anomaly.wallet, WalletAddress([0xbb; 20]));
+    assert_eq!(anomaly.row_index, 1);
+    assert_eq!(
+        anomaly.raw_row_hash,
+        blake3::hash(foreign.as_bytes()).to_hex().as_str()
+    );
+    for defect in ["wallet", "index", "hash"] {
+        let mut forged = proofs.clone();
+        let anomaly = &mut forged[0].anomalies[0];
+        match defect {
+            "wallet" => anomaly.wallet = WalletAddress([0xcc; 20]),
+            "index" => anomaly.row_index = 0,
+            _ => anomaly.raw_row_hash = "0".repeat(64),
+        }
+        assert!(matches!(
+            reauthenticate_activity_v2(BASE, &request, &raw_pages(&pages), &forged),
+            Err(ActivityReadError::V2Authentication(
+                V2AuthenticationError::EvidenceMismatch { index: 0 }
+            ))
+        ));
+    }
+    let outside = vec![(
+        request.url(BASE, None).unwrap(),
+        envelope(
+            &[foreign.replace(r#""timestamp":30"#, r#""timestamp":1800000001"#)],
+            0,
+            None,
+        ),
+    )];
+    assert!(matches!(
+        reauthenticate_activity_v2(BASE, &request, &raw_pages(&outside), &proofs),
+        Err(ActivityReadError::RowOutsideBounds { .. })
+    ));
+}
+
+#[test]
 fn v2_reauthentication_rejects_forged_evidence_and_broken_cursor_chains() {
     let pages = small_walk();
     let proofs = evidence(&pages, &request());

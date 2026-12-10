@@ -25131,6 +25131,382 @@ async fn activity_wallet_mismatch_retry_respects_deadline_during_wait_and_read()
     }
 }
 
+// The dataset indexes the requested history; rewrite selected payload wallets
+// only after paging so the venue can return another wallet's rows in that history.
+struct ForeignWalletDataset(DatasetFetcher);
+
+impl PageFetcher for ForeignWalletDataset {
+    async fn fetch_page(&self, url: &str) -> Result<Vec<u8>, SourceError> {
+        let raw = self.0.fetch_page(url).await?;
+        let mut body: Value = serde_json::from_slice(&raw).unwrap();
+        for row in body["data"].as_array_mut().unwrap() {
+            if row["transaction_hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("foreign-")
+            {
+                row["proxy_wallet"] = Value::from(WALLET_B);
+            }
+        }
+        Ok(serde_json::to_vec(&body).unwrap())
+    }
+}
+
+fn foreign_wallet_rows(count: usize, foreign_indices: &[usize]) -> Vec<Value> {
+    (0..count)
+        .map(|index| {
+            let prefix = if foreign_indices.contains(&index) {
+                "foreign"
+            } else {
+                "own"
+            };
+            projection_v3_row(
+                "0xa",
+                &format!("{prefix}-{index:08}"),
+                FRESH_END - 20_000 + i64::try_from(index).unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn collect_foreign_wallet_dataset(
+    side: &std::path::Path,
+    generation: u64,
+    end: i64,
+    source: &ForeignWalletDataset,
+) -> pe_bootstrap::cache_migration::ActivityCoverageManifestV2 {
+    pe_bootstrap::cache_migration::populate_activity_fresh_v2_with_clock(
+        &collection_config(side),
+        source,
+        "https://data.example",
+        generation,
+        &[],
+        || Ok(end),
+        end + 1,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+fn foreign_wallet_evidence(proof: &Value) -> Vec<&Value> {
+    proof["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|page| page["anomalies"].as_array().into_iter().flatten())
+        .collect()
+}
+
+#[tokio::test]
+async fn collection_v2_foreign_wallet_three_pages_matches_own_history_and_projection() {
+    let dir = TempDir::new().unwrap();
+    let side = dataset_candidate(&dir, "foreign.db", &[]);
+    let control = dataset_candidate(&dir, "own.db", &[]);
+    let rows = foreign_wallet_rows(2029, &[0]);
+    let source = ForeignWalletDataset(DatasetFetcher {
+        rows: rows.clone(),
+        ..Default::default()
+    });
+    let manifest = collect_foreign_wallet_dataset(&side, 1, FRESH_END, &source).await;
+    let proof = collection_proof(&side, 1, WALLET);
+    assert_eq!(fresh_record(&side)["version"], 5);
+    assert_eq!(proof["acquisition"]["version"], 4);
+    assert_eq!(proof["acquisition"]["disposition"], "complete");
+    assert_eq!(proof["pages"].as_array().unwrap().len(), 3);
+    assert_eq!(proof["source_row_count"], 2029);
+    assert_eq!(proof["aggregate_count"], 2028);
+    assert_eq!(manifest.source_row_count, 2029);
+    assert_eq!(history_v3_wallet_count(&side), 2028);
+    assert!(proof["exclusion_reason"].is_null());
+    let evidence = foreign_wallet_evidence(&proof);
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0]["kind"], "foreign_wallet");
+    assert_eq!(evidence[0]["wallet"], WALLET_B);
+    assert_eq!(evidence[0]["row_index"], 0);
+    assert_eq!(evidence[0]["transaction_hash"], "foreign-00000000");
+    assert_eq!(evidence[0]["field"], "proxyWallet");
+    assert_eq!(source.0.urls.lock().unwrap().len(), 3);
+
+    let own = DatasetFetcher {
+        rows: rows[1..].to_vec(),
+        ..Default::default()
+    };
+    history_v3_collect(&control, &own, 1, FRESH_END, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        collection_decoded_history(&side),
+        collection_decoded_history(&control)
+    );
+    for path in [&side, &control] {
+        projection_v3_payouts(path);
+        let report =
+            pe_bootstrap::cache_migration::finalize_cache_v2_with_projection_chunk_for_test(
+                path,
+                FRESH_END + 1,
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(report.unresolved_anomalies.is_empty());
+        assert!(report.drops_by_cause.is_empty());
+        assert_eq!(forge_822_drops(path, WALLET), serde_json::json!([]));
+        assert_eq!(
+            count(
+                path,
+                "SELECT source_row_count FROM activity_wallet_history_v3"
+            ),
+            2028
+        );
+    }
+    assert_eq!(projection_v3_rows(&side).len(), 1);
+    assert_eq!(projection_v3_rows(&side), projection_v3_rows(&control));
+    // Reopening the history authenticates the retained receipt, including evidence.
+    history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
+        .await
+        .unwrap();
+    assert_eq!(collection_proof(&side, 1, WALLET), proof);
+}
+
+#[tokio::test]
+async fn collection_v2_foreign_wallet_attribution_is_per_completed_window() {
+    for (count, foreign_indices, same_wallet_anomaly) in [
+        (0, vec![], false),
+        (3, vec![0], false),
+        (3, vec![2], false),
+        (2, vec![0], true),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let side = dataset_candidate(&dir, "foreign-window.db", &[]);
+        let mut rows = foreign_wallet_rows(count, &foreign_indices);
+        if same_wallet_anomaly {
+            rows[1]["price"] = Value::from("1.1");
+        }
+        let source = ForeignWalletDataset(DatasetFetcher {
+            rows,
+            v2_page_sizes: vec![1; count],
+            ..Default::default()
+        });
+        collect_foreign_wallet_dataset(&side, 1, FRESH_END, &source).await;
+        let proof = collection_proof(&side, 1, WALLET);
+        assert_eq!(proof["acquisition"]["disposition"], "complete");
+        assert_eq!(proof["source_row_count"], count);
+        assert_eq!(
+            proof["aggregate_count"],
+            count - foreign_indices.len() - usize::from(same_wallet_anomaly)
+        );
+        assert_eq!(
+            foreign_wallet_evidence(&proof).len(),
+            foreign_indices.len() + usize::from(same_wallet_anomaly)
+        );
+        assert_eq!(source.0.urls.lock().unwrap().len(), count.max(1));
+        history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn collection_v2_foreign_wallet_counts_towards_capacity_and_split_coverage() {
+    let dir = TempDir::new().unwrap();
+    let side = dataset_candidate(&dir, "foreign-capacity.db", &[]);
+    let source = ForeignWalletDataset(DatasetFetcher {
+        // Without both foreign rows the probe fits, so discarding it proves
+        // source-row capacity and sizing include the foreign 5,000th row.
+        rows: foreign_wallet_rows(5500, &[4999, 5499]),
+        ..Default::default()
+    });
+    collect_foreign_wallet_dataset(&side, 1, FRESH_END, &source).await;
+    let proof = collection_proof(&side, 1, WALLET);
+    assert_eq!(proof["source_row_count"], 5500);
+    assert_eq!(proof["aggregate_count"], 5498);
+    assert_eq!(
+        proof["pages"][0]["bounds"]["end"],
+        FRESH_END - 20_000 + 4998
+    );
+    assert_eq!(foreign_wallet_evidence(&proof).len(), 2);
+    assert_eq!(history_v3_wallet_count(&side), 5498);
+    assert!(proof["exclusion_reason"].is_null());
+    history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn collection_v2_foreign_wallet_only_tail_window_still_excludes() {
+    let dir = TempDir::new().unwrap();
+    let side = dataset_candidate(&dir, "foreign-tail.db", &[]);
+    let foreign_indices = (4999..5500).collect::<Vec<_>>();
+    let source = ForeignWalletDataset(DatasetFetcher {
+        rows: foreign_wallet_rows(5500, &foreign_indices),
+        ..Default::default()
+    });
+    collect_foreign_wallet_dataset(&side, 1, FRESH_END, &source).await;
+    let proof = collection_proof(&side, 1, WALLET);
+    assert_eq!(proof["exclusion_reason"], wrong_wallet_reason());
+    assert_eq!(proof["acquisition"]["disposition"], "excluded");
+    assert_eq!(proof["acquisition"]["aggregation_status"], "complete");
+    assert_eq!(proof["acquisition"]["fetched_source_row_count"], 4999);
+    assert!(foreign_wallet_evidence(&proof).is_empty());
+    assert_eq!(history_v3_wallet_count(&side), 4999);
+    assert_eq!(
+        proof["pages"].as_array().unwrap().last().unwrap()["bounds"]["end"],
+        FRESH_END - 20_000 + 4998
+    );
+    history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn collection_v2_foreign_wallet_receipt_tampering_rejected() {
+    for (damage, expected) in [
+        ("own_wallet", "activity anomaly is outside its page proof"),
+        ("other_kind", "activity anomaly is outside its page proof"),
+        ("index", "activity read commitment mismatch"),
+        ("hash", "activity read commitment mismatch"),
+        (
+            "all_foreign",
+            "activity window contains only foreign wallet evidence",
+        ),
+        ("receipt_set", "historical receipt-set commitment mismatch"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let side = dataset_candidate(&dir, "foreign-tamper.db", &[]);
+        let source = ForeignWalletDataset(DatasetFetcher {
+            rows: foreign_wallet_rows(2, &[0]),
+            ..Default::default()
+        });
+        collect_foreign_wallet_dataset(&side, 1, FRESH_END, &source).await;
+        let mut proof = collection_proof(&side, 1, WALLET);
+        let page = &mut proof["pages"][0];
+        match damage {
+            "own_wallet" => page["anomalies"][0]["wallet"] = Value::from(WALLET),
+            "other_kind" => page["anomalies"][0]["kind"] = Value::from("price_out_of_range"),
+            "index" => page["anomalies"][0]["row_index"] = Value::from(1),
+            "hash" | "receipt_set" => {
+                page["anomalies"][0]["raw_row_hash"] = Value::from("0".repeat(64))
+            }
+            _ => {
+                let mut second = page["anomalies"][0].clone();
+                second["row_index"] = Value::from(1);
+                page["anomalies"].as_array_mut().unwrap().push(second);
+            }
+        }
+        if damage == "receipt_set" {
+            collection_read_commitment(&mut proof);
+            // Change the receipt and read commitment without resealing the outer commitment.
+            history_v3_damage_connection(&side).execute(
+                "UPDATE activity_wallet_coverage_staging_v2 SET page_evidence_json = ?1, acquisition_json = ?2",
+                params![proof["pages"].to_string(), proof["acquisition"].to_string()],
+            ).unwrap();
+        } else {
+            collection_reseal_receipt(&side, &proof);
+        }
+        let error = history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{damage}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn collection_v1_foreign_wallet_evidence_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let side = dataset_candidate(&dir, "foreign-v1.db", &[]);
+    let source = DatasetFetcher {
+        rows: vec![
+            forge_822_anomaly(0, FRESH_END - 2),
+            projection_v3_row("0xa", "own", FRESH_END),
+        ],
+        ..Default::default()
+    };
+    collection_admit(&side, 1, FRESH_END, &[]).await;
+    let read = pe_source_polymarket_public::fetch_complete_activity_with_acceptance(
+        &source,
+        "https://data.example",
+        WalletAddress::from_hex(WALLET).unwrap(),
+        Some(0),
+        FRESH_END,
+        pe_source_polymarket_public::ActivityRowAcceptance::Acquisition4,
+    )
+    .await
+    .unwrap();
+    let aggregates = read.buckets().unwrap().into_iter().flatten().collect();
+    pe_bootstrap::cache_migration::commit_activity_batch_for_test(
+        &mut Connection::open(&side).unwrap(),
+        WALLET.to_owned(),
+        read.pages,
+        aggregates,
+    )
+    .unwrap();
+    history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
+        .await
+        .unwrap();
+    let mut proof = collection_proof(&side, 1, WALLET);
+    // Even a same-wallet ForeignWallet is invalid in the frozen v1 proof.
+    proof["pages"][0]["anomalies"][0]["kind"] = Value::from("foreign_wallet");
+    collection_read_commitment(&mut proof);
+    collection_reseal_receipt(&side, &proof);
+    let error = history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("activity anomaly is outside its page proof"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn collection_v2_foreign_wallet_exclusion_recovers_in_full_successor() {
+    let dir = TempDir::new().unwrap();
+    let side = dataset_candidate(&dir, "foreign-successor.db", &[]);
+    let wrong = ForeignWalletDataset(DatasetFetcher {
+        rows: foreign_wallet_rows(2, &[0, 1]),
+        v2_page_sizes: vec![1, 1],
+        ..Default::default()
+    });
+    collect_foreign_wallet_dataset(&side, 1, FRESH_END, &wrong).await;
+    let excluded = collection_proof(&side, 1, WALLET);
+    assert_eq!(excluded["exclusion_reason"], wrong_wallet_reason());
+    assert_eq!(excluded["acquisition"]["disposition"], "excluded");
+    assert_eq!(
+        excluded["acquisition"]["aggregation_status"],
+        "not_attempted"
+    );
+    assert!(excluded["pages"].as_array().unwrap().is_empty());
+    assert_eq!(wrong.0.urls.lock().unwrap().len(), 6);
+    assert_eq!(history_v3_wallet_count(&side), 0);
+    history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
+        .await
+        .unwrap();
+
+    let source = ForeignWalletDataset(DatasetFetcher {
+        rows: foreign_wallet_rows(2029, &[0]),
+        ..Default::default()
+    });
+    collect_foreign_wallet_dataset(&side, 2, FRESH_END + 1, &source).await;
+    let proof = collection_proof(&side, 2, WALLET);
+    assert_eq!(proof["acquisition"]["mode"], "full");
+    assert_eq!(proof["acquisition"]["start_exclusive"], 0);
+    assert_eq!(proof["acquisition"]["disposition"], "complete");
+    assert_eq!(proof["aggregate_count"], 2028);
+    assert_eq!(proof["source_row_count"], 2029);
+    assert_eq!(foreign_wallet_evidence(&proof).len(), 1);
+    projection_v3_payouts(&side);
+    finalize_cache_v2_unbound(&side, None, FRESH_END + 2).unwrap();
+    assert_eq!(forge_822_drops(&side, WALLET), serde_json::json!([]));
+    assert_eq!(projection_v3_rows(&side).len(), 1);
+    history_v3_collect(&side, &DatasetFetcher::default(), 2, FRESH_END + 1, &[])
+        .await
+        .unwrap();
+    assert_eq!(collection_proof(&side, 1, WALLET), excluded);
+    assert_eq!(collection_proof(&side, 2, WALLET), proof);
+}
+
 // Data API v2 activity: identity 5 / acquisition 4 retains only complete cursor windows.
 #[tokio::test]
 async fn collection_v2_probe_complete_and_single_second_capacity() {

@@ -315,7 +315,7 @@ impl NormalizedActivity {
     }
 }
 
-/// A complete response whose every row carried the requested wallet identity.
+/// A complete response with normalized rows bound to the requested wallet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedActivityWindow {
     pub requested_wallet: WalletAddress,
@@ -324,7 +324,7 @@ pub struct NormalizedActivityWindow {
     pub anomalies: Vec<ActivityRowAnomaly>,
 }
 
-/// A non-executable row whose numeric or outcome semantics cannot be represented.
+/// A non-executable row retained as evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityRowAnomaly {
     pub row_index: usize,
@@ -348,6 +348,7 @@ pub enum ActivityRowAnomalyKind {
     PriceOutOfRange,
     UnmappedOutcome,
     UnrepresentableDecimal,
+    ForeignWallet,
 }
 
 /// One accepted row or non-executable anomaly.
@@ -437,6 +438,12 @@ impl ActivityRowAcceptance {
     #[must_use]
     pub const fn mapping_relaxed(self) -> bool {
         matches!(self, Self::Acquisition3 | Self::Acquisition4)
+    }
+
+    /// Whether valid foreign wallets are retained as anomaly evidence.
+    #[must_use]
+    pub const fn foreign_wallet_enabled(self) -> bool {
+        matches!(self, Self::Acquisition4)
     }
 
     /// Whether supported representation failures become anomalies.
@@ -693,7 +700,15 @@ pub(crate) fn parse_row_with_acceptance(
     let invalid = |source| ActivityParseError::InvalidRow { row_index, source };
     let mut raw: RawActivity<Box<RawValue>, Box<RawValue>> =
         serde_json::from_str(raw_row).map_err(json_error)?;
-    let wallet = parse_wallet(raw.proxy_wallet.take(), requested_wallet, row_index)?;
+    let wallet = parse_wallet(
+        raw.proxy_wallet.take(),
+        if row_acceptance.foreign_wallet_enabled() {
+            None
+        } else {
+            requested_wallet
+        },
+        row_index,
+    )?;
     let activity_type =
         ActivityType::from(required_string(raw.activity_type.clone(), "type").map_err(invalid)?);
     let transaction_hash = required_string(raw.transaction_hash.clone(), "transactionHash")
@@ -821,6 +836,11 @@ pub(crate) fn parse_row_with_acceptance(
             }
             error => return Err(invalid(error)),
         }
+    }
+    // Foreign identity never excuses an otherwise fatal validation error and
+    // takes precedence over any supported representation anomaly.
+    if requested_wallet.is_some_and(|requested| requested != wallet) {
+        anomaly = Some((ActivityRowAnomalyKind::ForeignWallet, "proxyWallet"));
     }
     if let Some((kind, field)) = anomaly {
         return Ok(ParsedActivityRow::Anomaly(ActivityRowAnomaly {
@@ -1997,6 +2017,7 @@ mod tests {
                 mode.mapping_relaxed(),
                 matches!(mode, Acquisition3 | Acquisition4)
             );
+            assert_eq!(mode.foreign_wallet_enabled(), mode == Acquisition4);
             assert_eq!(
                 mode.salvage_enabled(),
                 matches!(mode, StrictWithAnomalies | Acquisition4)
@@ -2232,6 +2253,22 @@ mod tests {
                 if let Some((field, value)) = defect {
                     bad[field] = serde_json::json!(value);
                 }
+                if field != "proxyWallet" {
+                    let own = serde_json::to_vec(&[bad.clone()]).unwrap();
+                    let mut foreign = bad.clone();
+                    foreign["proxyWallet"] =
+                        serde_json::json!("0x1111111111111111111111111111111111111111");
+                    let foreign = serde_json::to_vec(&[foreign]).unwrap();
+                    let parse = |raw: &[u8]| {
+                        parse_activity_response_with_acceptance(
+                            raw,
+                            wallet(),
+                            &anomaly_context(),
+                            ActivityRowAcceptance::Acquisition4,
+                        )
+                    };
+                    assert_eq!(parse(&foreign).unwrap_err(), parse(&own).unwrap_err());
+                }
                 let raw =
                     serde_json::to_vec(&vec![anomaly_test_row(), bad, anomaly_test_row()]).unwrap();
                 for mode in [
@@ -2240,16 +2277,27 @@ mod tests {
                     ActivityRowAcceptance::StrictWithAnomalies,
                     ActivityRowAcceptance::Acquisition4,
                 ] {
-                    assert!(
-                        parse_activity_response_with_acceptance(
-                            &raw,
-                            WalletAddress([0xaa; 20]),
-                            &anomaly_context(),
-                            mode
-                        )
-                        .is_err(),
-                        "{field}, {defect:?}, {mode:?}"
+                    let parsed = parse_activity_response_with_acceptance(
+                        &raw,
+                        WalletAddress([0xaa; 20]),
+                        &anomaly_context(),
+                        mode,
                     );
+                    if mode == ActivityRowAcceptance::Acquisition4
+                        && field == "proxyWallet"
+                        && value == "0x1111111111111111111111111111111111111111"
+                    {
+                        let parsed = parsed.unwrap();
+                        assert_eq!(parsed.rows.len(), 2);
+                        assert_eq!(parsed.anomalies.len(), 1);
+                        let anomaly = &parsed.anomalies[0];
+                        assert_eq!(anomaly.kind, ActivityRowAnomalyKind::ForeignWallet);
+                        assert_eq!(anomaly.wallet, WalletAddress([0x11; 20]));
+                        assert_eq!(anomaly.field, "proxyWallet");
+                        assert_eq!(anomaly.row_index, 1);
+                    } else {
+                        assert!(parsed.is_err(), "{field}, {defect:?}, {mode:?}");
+                    }
                 }
             }
         }

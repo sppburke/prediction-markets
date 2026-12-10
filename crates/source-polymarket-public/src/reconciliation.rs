@@ -20,8 +20,9 @@ use serde_json::value::RawValue;
 
 use crate::activity::{
     ACTIVITY_PARSER_VERSION, ACTIVITY_SCHEMA_VERSION, ActivityAggregate, ActivityParseContext,
-    ActivityParseError, ActivityRowAcceptance, ActivityRowAnomaly, ActivityTransport, ActivityType,
-    NormalizedActivity, aggregate_activity_rows, parse_activity_response_with_acceptance,
+    ActivityParseError, ActivityRowAcceptance, ActivityRowAnomaly, ActivityRowAnomalyKind,
+    ActivityTransport, ActivityType, NormalizedActivity, aggregate_activity_rows,
+    parse_activity_response_with_acceptance,
 };
 use crate::endpoint::{PolymarketEndpoint, PositionPartition};
 use crate::fetcher::PageFetcher;
@@ -727,15 +728,21 @@ impl ActivityAssetMapping {
                     row.is_combo,
                 )
             })
-            .chain(anomalies.iter().map(|row| {
-                (
-                    &row.activity_type,
-                    &row.condition_id,
-                    &row.asset,
-                    None,
-                    row.is_combo,
-                )
-            }))
+            // Another wallet's row is evidence only; it never classifies this wallet's assets.
+            .chain(
+                anomalies
+                    .iter()
+                    .filter(|row| row.kind != ActivityRowAnomalyKind::ForeignWallet)
+                    .map(|row| {
+                        (
+                            &row.activity_type,
+                            &row.condition_id,
+                            &row.asset,
+                            None,
+                            row.is_combo,
+                        )
+                    }),
+            )
         {
             let classification = if is_combo {
                 PositionClassification::Combo

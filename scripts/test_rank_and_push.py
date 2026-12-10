@@ -3445,6 +3445,39 @@ Path('scope_done').write_text('yes')
                 self.assertEqual(resumed.returncode, 2, resumed.stdout + resumed.stderr)
                 self.assertIn("RANK_AND_PUSH_PREPARED_ONLY=", resumed.stdout)
 
+    def test_foreign_wallet_mismatch_hold_adopts_completed_successor(self):
+        fixed = self._prepare_incremental_fixture(two_file=True)
+        wallet = "0x" + "a" * 40
+        foreign = "0x" + "b" * 40
+        reason = (f"activity page parse failed: activity window invalidated: activity row 0 wallet "
+                  f"{foreign} does not match requested wallet {wallet}")
+        held = self._run(exit_env={"STUB_EXCLUSIONS_1": json.dumps([self._excluded_receipt(reason)]),
+                                   "STUB_RECORD_ACTIVATION": "1"})
+        self._assert_candidate_held(held, wallet + ": " + reason)
+        self.assertEqual(len(self._bootstrap_lines("cache-populate-activity-v2")), 1)
+        side = next(fixed.parent.glob("*.side.db"))
+        # The real Rust scenario proves the full acquisition and authenticates
+        # its receipts; this wrapper fixture exercises adoption without a hold.
+        manual = subprocess.run([str(self.root / "target/release/pe-bootstrap"), "cache-populate-activity-v2",
+                                 "--db", str(side), "--fresh-generation", "2"],
+                                cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(manual.returncode, 0, manual.stderr)
+        resumed = self._run()
+        self.assertEqual(resumed.returncode, 2, resumed.stdout + resumed.stderr)
+        self.assertIn("RANK_AND_PUSH_PREPARED_ONLY=", resumed.stdout)
+        self.assertNotIn("candidate HOLD", resumed.stderr)
+        lines = self._bootstrap_lines("cache-populate-activity-v2")
+        self.assertEqual(len(lines), 2)
+        self.assertIn("--fresh-generation 2", lines[-1])
+        with sqlite3.connect(side) as c:
+            head = json.loads(c.execute("SELECT fresh_collection_json FROM cache_v2_migration_state").fetchone()[0])
+            self.assertEqual(head["generation"], 2)
+            self.assertEqual(head["version"], 5)
+            self.assertEqual(c.execute("SELECT exclusion_reason FROM activity_wallet_coverage_staging_v2 "
+                                       "WHERE generation=1 AND wallet_hex=?", (wallet,)).fetchone()[0], reason)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM activity_wallet_coverage_staging_v2 "
+                                       "WHERE generation=2 AND exclusion_reason IS NOT NULL").fetchone()[0], 0)
+
     def test_unrepresentable_exclusions_are_listed_under_identity_four_and_held_under_identity_five(self):
         from rank_cycle_manifest import (UNREPRESENTABLE_PRICE, UNREPRESENTABLE_MAPPING,
                                          UNREPRESENTABLE_DECIMAL, ACTIVITY_RESPONSE_JSON)
