@@ -62,8 +62,10 @@ export async function fetchWalletStats(): Promise<WalletLiveStats[]> {
  * a value that is not a real timestamptz all throw. */
 export async function fetchLatestRankingPublishedAt(): Promise<string | null> {
   if (!supabaseConfigured) throw new NotConfiguredError();
-  const base = supabaseUrl.replace(/\/+$/, ""); // the client accepts the setting with or without a trailing slash
-  const res = await fetch(`${base}/rest/v1/ranking_batches?select=created_at&order=batch_id.desc&limit=1`, {
+  // The REST address built as the client builds it (`validateSupabaseUrl`: trimmed, then a trailing slash ensured).
+  const base = supabaseUrl.trim();
+  const url = new URL("rest/v1/ranking_batches?select=created_at&order=batch_id.desc&limit=1", base.endsWith("/") ? base : `${base}/`);
+  const res = await fetch(url, {
     headers: { apikey: supabaseAnonKey, Authorization: `Bearer ${supabaseAnonKey}` },
     redirect: "manual",
     signal: AbortSignal.timeout(2000),

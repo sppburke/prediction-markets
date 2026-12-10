@@ -20,7 +20,7 @@ import type { WalletLiveStats } from "./types";
 vi.mock("./supabase", () => ({
   getSupabase: vi.fn(),
   supabaseConfigured: true,
-  supabaseUrl: "https://supabase.test/", // a trailing slash, as the client accepts
+  supabaseUrl: " https://supabase.test/ ", // surrounding spaces and a trailing slash, as the client accepts
   supabaseAnonKey: "test-anon-key",
 }));
 vi.mock("@/lib/daily-pnl", async () => import("./daily-pnl"));
