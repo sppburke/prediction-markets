@@ -33,6 +33,7 @@ DRIFT_SUITES = (
     "test_rank_cycle_manifest.py",
     "test_rank_and_push_loop.py",
     "test_pe_watchdog.py",
+    "test_missed_copy_check.py",
     "test_ranker_duck_parity.py",
     "test_latency_shift_ref_oracle.py",
     "test_probe_gamma_ua.py",
