@@ -388,7 +388,7 @@ class Pagination(AuditFixtures):
                     m.pull_wallet(W, 100, 200, lambda *_: page([trade()], False, cursor))
 
     def test_flagged_combo_trades_are_left_out(self):
-        # A real combo (parlay) row: a 62-digit condition id and no slug.
+        # The shape of real combo (parlay) rows: a 62-digit condition id and no slug.
         unflagged = dict(trade("0x03" + "a" * 60), slug="")
         combo = dict(unflagged, is_combo=True)
         rows, _ = m.pull_wallet(W, 100, 200, lambda *_: page([combo, dict(combo, side="SELL"), trade(ts=111)]))
