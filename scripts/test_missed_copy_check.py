@@ -387,6 +387,17 @@ class Pagination(AuditFixtures):
                 with self.assertRaisesRegex(m.AuditError, "terminal activity page"):
                     m.pull_wallet(W, 100, 200, lambda *_: page([trade()], False, cursor))
 
+    def test_flagged_combo_trades_are_left_out(self):
+        # The shape of real combo (parlay) rows: a 62-digit condition id and no slug.
+        unflagged = dict(trade("0x03" + "a" * 60), slug="")
+        combo = dict(unflagged, is_combo=True)
+        rows, _ = m.pull_wallet(W, 100, 200, lambda *_: page([combo, dict(combo, side="SELL"), trade(ts=111)]))
+        self.assertEqual(rows, [trade(ts=111)])
+        for row, reason in [(unflagged, "invalid condition identity"),
+                            (dict(combo, proxy_wallet=X), "invalid public trade wallet or side")]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(m.AuditError, reason):
+                m.pull_wallet(W, 100, 200, lambda *_: page([row]))
+
     @patch.object(m, "membership", return_value=({W: [(0, 9999999999)]}, "match"))
     @patch.object(m, "pull_wallet", side_effect=m.AuditError("truncated activity pull"))
     @patch.object(m, "ledger", return_value=[])
