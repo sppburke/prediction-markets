@@ -1249,7 +1249,8 @@ Telegram (empty output is silent).
   It reconstructs structural followed membership from the verified active generation's durable `paper.log`,
   checking the activation manifest and the financial-era manifest's `state`, `activation_id` and
   `generation_activation_id` before and after the server and Supabase reads, and the Supabase watchlist
-  on both sides of the log read. It compares public first BUYs per wallet and market while followed with Supabase paper BUY
+  on both sides of the log read. It compares public first BUYs per wallet and market while followed, leaving out
+  combo (parlay) trades, which pe-service never copies, with Supabase paper BUY
   fills and indexed, read-only `paper_state.db` decisions. A first BUY in a 15-minute market is copied,
   refused with a recorded reason, missed, or unresolved; an ambiguous admission/removal second without evidence,
   unknown recurrence, or an in-scope service copy without a public buy makes the day UNVERIFIED. A returned

@@ -470,7 +470,7 @@ earliest time's rows as that earliest listing and still refuses any other mixed-
 | https://docs.polymarket.com/api-reference/core/get-user-activity (v1 route retired, HTTP 410; historical `TAKER_REBATE` check above) | 2026-11-02 | 2027-01-01 |
 | https://docs.polymarket.com/api-reference/data-api/overview.md (linked by the v1 HTTP 410 body) | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/migrate/data-api-v1-to-v2.md | 2026-11-02 | 2027-01-01 |
-| https://data-api.polymarket.com/v2/openapi.json (official spec) | 2026-12-07 | 2027-02-05 |
+| https://data-api.polymarket.com/v2/openapi.json (official spec; `Activity.is_combo` marks combo rows and is omitted from all others) | 2026-12-12 | 2027-02-10 |
 | https://data-api.polymarket.com/v2/activity (bootstrap ASC cursor contract above) | 2026-11-03 | 2027-01-02 |
 | https://data-api.polymarket.com/v2/positions | 2026-11-02 | 2027-01-01 |
 | https://data-api.polymarket.com/v2/trades (condition-feed participant contract above) | 2026-11-03 | 2027-01-02 |

@@ -496,6 +496,8 @@ def pull_wallet(wallet, start, end, fetch=fetch_json):
             if r["type"] == "TRADE":
                 if address(r.get("proxy_wallet")) != wallet or r.get("side") not in ("BUY", "SELL"):
                     raise AuditError("invalid public trade wallet or side")
+                if r.get("is_combo") is True:
+                    continue  # a parlay; pe-service never copies one (crates/position-ledger/src/lib.rs, RawOnly)
                 condition(r.get("condition_id"))
                 if not isinstance(r.get("transaction_hash"), str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", r["transaction_hash"]):
                     raise AuditError("missing public trade tx")
