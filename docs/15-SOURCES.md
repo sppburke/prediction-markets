@@ -87,8 +87,10 @@
 > Retiring those compatibility paths requires an explicit lifecycle revision. No external
 > source was re-checked for this cleanup; historical check dates remain unchanged.
 
-> **Bootstrap `/v2/activity` contract (phase 2).** Last checked: **2026-11-03**;
-> re-verify by **2027-01-02**. The official
+> **Bootstrap `/v2/activity` contract (phase 2).** Last checked: **2026-12-17**;
+> re-verify by **2027-02-15**. The [activity reference](https://docs.polymarket.com/api-reference/feeds/list-account-activity.md)
+> states that for an account's active wallet "the feed holds every wallet's activity; each row's
+> `proxy_wallet` names the wallet it belongs to" (#926: whole 5,000-row windows can be another wallet's). The official
 > [OpenAPI spec](https://data-api.polymarket.com/v2/openapi.json) documents keyset order by
 > `(block_timestamp, sequence_id)`, ASC on request, inclusive `start`/`end`, and `start=1`
 > for full history. Feed cursors carry the seek anchor and page size; every page must repeat
@@ -471,10 +473,10 @@ earliest time's rows as that earliest listing and still refuses any other mixed-
 | https://docs.polymarket.com/api-reference/data-api/overview.md (linked by the v1 HTTP 410 body) | 2026-12-07 | 2027-02-05 |
 | https://docs.polymarket.com/migrate/data-api-v1-to-v2.md | 2026-11-02 | 2027-01-01 |
 | https://data-api.polymarket.com/v2/openapi.json (official spec; `Activity.is_combo` marks combo trades and is omitted from non-combo rows) | 2026-12-12 | 2027-02-10 |
-| https://data-api.polymarket.com/v2/activity (bootstrap ASC cursor contract above) | 2026-11-03 | 2027-01-02 |
+| https://data-api.polymarket.com/v2/activity (bootstrap ASC cursor contract above) | 2026-12-17 | 2027-02-15 |
 | https://data-api.polymarket.com/v2/positions | 2026-11-02 | 2027-01-01 |
 | https://data-api.polymarket.com/v2/trades (condition-feed participant contract above) | 2026-11-03 | 2027-01-02 |
-| https://docs.polymarket.com/api-reference/feeds/list-account-activity.md (v2 wallet activity) | 2026-12-07 | 2027-02-05 |
+| https://docs.polymarket.com/api-reference/feeds/list-account-activity.md (v2 wallet activity; merged account history) | 2026-12-17 | 2027-02-15 |
 | https://docs.polymarket.com/api-reference/service/get-data-freshness | 2026-09-10 | 2026-11-09 |
 | https://docs.polymarket.com/api-reference/data-api/migrating-from-v1 (historical capture; availability claim superseded above) | 2026-09-10 | 2026-11-09 |
 | https://clob.polymarket.com/markets?closed=true | 2026-10-09 | 2026-12-08 |

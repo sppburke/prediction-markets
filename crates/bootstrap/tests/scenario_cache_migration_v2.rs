@@ -24908,6 +24908,13 @@ const IDENTITY_RETRY_PATHS: [IdentityRetryPath; 5] = [
     IdentityRetryPath::V2Window,
 ];
 
+// Only strict wallet binding can mismatch; acquisition 4 keeps another wallet's rows as evidence.
+const MISMATCH_RETRY_PATHS: [IdentityRetryPath; 3] = [
+    IdentityRetryPath::Legacy,
+    IdentityRetryPath::V1Probe,
+    IdentityRetryPath::V1Window,
+];
+
 #[derive(Clone, Copy)]
 enum IdentityRetryReply {
     Transient,
@@ -25010,7 +25017,7 @@ fn wrong_wallet_reason() -> String {
 #[tokio::test(start_paused = true)]
 async fn activity_wallet_mismatch_retry_completes_with_correct_rows() {
     use IdentityRetryReply::{Correct, WrongWallet};
-    for path in IDENTITY_RETRY_PATHS {
+    for path in MISMATCH_RETRY_PATHS {
         let dir = TempDir::new().unwrap();
         let (side, fetcher, first) =
             identity_retry_fixture(&dir, path, &[WrongWallet, Correct]).await;
@@ -25047,7 +25054,7 @@ async fn activity_wallet_mismatch_retry_completes_with_correct_rows() {
 #[tokio::test(start_paused = true)]
 async fn activity_wallet_mismatch_retry_exhaustion_keeps_exclusion_reason() {
     use IdentityRetryReply::WrongWallet;
-    for path in IDENTITY_RETRY_PATHS {
+    for path in MISMATCH_RETRY_PATHS {
         let dir = TempDir::new().unwrap();
         // The canonical default is three total attempts, even without a wallet budget.
         let (side, fetcher, first) = identity_retry_fixture(&dir, path, &[WrongWallet; 3]).await;
@@ -25091,7 +25098,7 @@ async fn activity_wallet_mismatch_retry_does_not_retry_other_parse_failures() {
 async fn activity_wallet_mismatch_retry_respects_deadline_during_wait_and_read() {
     use IdentityRetryReply::{SlowCorrect, WrongWallet};
     use std::time::Duration;
-    for path in IDENTITY_RETRY_PATHS {
+    for path in MISMATCH_RETRY_PATHS {
         for (budget, retry_reply, expected_attempts) in [
             (30, WrongWallet, 1),
             (45, WrongWallet, 2),
@@ -25133,9 +25140,9 @@ async fn activity_wallet_mismatch_retry_respects_deadline_during_wait_and_read()
 
 // The dataset indexes the requested history; rewrite selected payload wallets
 // only after paging so the venue can return another wallet's rows in that history.
-struct ForeignWalletDataset(DatasetFetcher);
+struct ForeignWalletDataset<F = DatasetFetcher>(F);
 
-impl PageFetcher for ForeignWalletDataset {
+impl<F: PageFetcher + Sync> PageFetcher for ForeignWalletDataset<F> {
     async fn fetch_page(&self, url: &str) -> Result<Vec<u8>, SourceError> {
         let raw = self.0.fetch_page(url).await?;
         let mut body: Value = serde_json::from_slice(&raw).unwrap();
@@ -25276,6 +25283,8 @@ async fn collection_v2_foreign_wallet_attribution_is_per_completed_window() {
         (3, vec![0], false),
         (3, vec![2], false),
         (2, vec![0], true),
+        // An account's other wallet can own every row of a window (and of the whole read).
+        (2, vec![0, 1], false),
     ] {
         let dir = TempDir::new().unwrap();
         let side = dataset_candidate(&dir, "foreign-window.db", &[]);
@@ -25334,7 +25343,7 @@ async fn collection_v2_foreign_wallet_counts_towards_capacity_and_split_coverage
 }
 
 #[tokio::test(start_paused = true)]
-async fn collection_v2_foreign_wallet_only_tail_window_still_excludes() {
+async fn collection_v2_foreign_wallet_only_tail_window_completes() {
     let dir = TempDir::new().unwrap();
     let side = dataset_candidate(&dir, "foreign-tail.db", &[]);
     let foreign_indices = (4999..5500).collect::<Vec<_>>();
@@ -25344,19 +25353,175 @@ async fn collection_v2_foreign_wallet_only_tail_window_still_excludes() {
     });
     collect_foreign_wallet_dataset(&side, 1, FRESH_END, &source).await;
     let proof = collection_proof(&side, 1, WALLET);
-    assert_eq!(proof["exclusion_reason"], wrong_wallet_reason());
-    assert_eq!(proof["acquisition"]["disposition"], "excluded");
-    assert_eq!(proof["acquisition"]["aggregation_status"], "complete");
-    assert_eq!(proof["acquisition"]["fetched_source_row_count"], 4999);
-    assert!(foreign_wallet_evidence(&proof).is_empty());
+    assert!(proof["exclusion_reason"].is_null());
+    assert_eq!(proof["acquisition"]["disposition"], "complete");
+    assert_eq!(proof["source_row_count"], 5500);
+    assert_eq!(proof["aggregate_count"], 4999);
+    assert_eq!(foreign_wallet_evidence(&proof).len(), 501);
     assert_eq!(history_v3_wallet_count(&side), 4999);
     assert_eq!(
         proof["pages"].as_array().unwrap().last().unwrap()["bounds"]["end"],
-        FRESH_END - 20_000 + 4998
+        FRESH_END
     );
     history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
         .await
         .unwrap();
+    assert_eq!(collection_proof(&side, 1, WALLET), proof);
+}
+
+fn certified_history(path: &std::path::Path) -> (Option<i64>, Option<i64>, i64, i64) {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT newest_source_unix, newest_trade_unix, aggregate_count, source_row_count
+             FROM activity_wallet_history_v3 WHERE wallet_hex = ?1",
+            [WALLET],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+}
+
+// 2026-12-17 (0x1b99…, 0xa202…): a new wallet's merged account history starts with its other
+// wallet's rows, so the first split window holds no row of the requested wallet.
+#[tokio::test]
+async fn collection_v2_linked_history_prefix_matches_own_history_and_projection() {
+    let dir = TempDir::new().unwrap();
+    let side = dataset_candidate(&dir, "linked-prefix.db", &[]);
+    let control = dataset_candidate(&dir, "linked-own.db", &[]);
+    let rows = foreign_wallet_rows(5600, &(0..5590).collect::<Vec<_>>());
+    let source = ForeignWalletDataset(DatasetFetcher {
+        rows: rows.clone(),
+        ..Default::default()
+    });
+    collect_foreign_wallet_dataset(&side, 1, FRESH_END, &source).await;
+    let proof = collection_proof(&side, 1, WALLET);
+    assert_eq!(proof["acquisition"]["disposition"], "complete");
+    assert!(proof["exclusion_reason"].is_null());
+    assert_eq!(proof["source_row_count"], 5600);
+    assert_eq!(proof["aggregate_count"], 10);
+    assert_eq!(foreign_wallet_evidence(&proof).len(), 5590);
+    let own = DatasetFetcher {
+        rows: rows[5590..].to_vec(),
+        ..Default::default()
+    };
+    history_v3_collect(&control, &own, 1, FRESH_END, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        collection_decoded_history(&side),
+        collection_decoded_history(&control)
+    );
+    for path in [&side, &control] {
+        projection_v3_payouts(path);
+        let report =
+            pe_bootstrap::cache_migration::finalize_cache_v2_with_projection_chunk_for_test(
+                path,
+                FRESH_END + 1,
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(report.unresolved_anomalies.is_empty());
+        assert!(report.drops_by_cause.is_empty());
+    }
+    assert_eq!(certified_history(&side), certified_history(&control));
+    assert_eq!(certified_history(&side).2, 10);
+    assert_eq!(projection_v3_rows(&side), projection_v3_rows(&control));
+    history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
+        .await
+        .unwrap();
+    assert_eq!(collection_proof(&side, 1, WALLET), proof);
+}
+
+// The same shape under the shared held-row limit: the linked-only first window is proved
+// progress, and its successor equals one uninterrupted read.
+#[tokio::test(start_paused = true)]
+async fn collection_v2_linked_history_prefix_partial_successor_equals_uninterrupted() {
+    let dir = TempDir::new().unwrap();
+    let side = dataset_candidate(&dir, "linked-partial.db", &[]);
+    let full = dataset_candidate(&dir, "linked-full.db", &[]);
+    let rows = foreign_wallet_rows(6000, &(0..5990).collect::<Vec<_>>());
+    let source = ForeignWalletDataset(CollectionDataset::new(rows.clone(), 1));
+    collection_admit(&side, 1, FRESH_END, &[]).await;
+    let held = Arc::new(std::sync::atomic::AtomicU64::new(1_995_001));
+    collection_run(&side, &source, FRESH_END, Arc::clone(&held), None)
+        .await
+        .unwrap();
+    assert_eq!(held.load(Ordering::SeqCst), 1_995_001);
+    let partial = collection_proof(&side, 1, WALLET);
+    assert_eq!(partial["acquisition"]["fetched_source_row_count"], 4999);
+    assert_eq!(partial["acquisition"]["fetched_aggregate_count"], 0);
+    assert_ne!(partial["exclusion_reason"], wrong_wallet_reason());
+    let dataset = ForeignWalletDataset(DatasetFetcher {
+        rows,
+        ..Default::default()
+    });
+    collect_foreign_wallet_dataset(&side, 2, FRESH_END + 1, &dataset).await;
+    collect_foreign_wallet_dataset(&full, 1, FRESH_END + 1, &dataset).await;
+    assert_eq!(
+        collection_decoded_history(&side),
+        collection_decoded_history(&full)
+    );
+    assert_eq!(history_v3_wallet_count(&side), 10);
+}
+
+// A read whose every row belongs to the account's other wallet: an incremental read keeps the
+// history already certified, and a full read replaces it with none.
+#[tokio::test]
+async fn collection_v2_linked_only_reads_keep_incremental_and_replace_full_history() {
+    let dir = TempDir::new().unwrap();
+    let side = dataset_candidate(&dir, "linked-only.db", &[]);
+    let own = foreign_wallet_rows(3, &[]);
+    let source = ForeignWalletDataset(DatasetFetcher {
+        rows: own.clone(),
+        ..Default::default()
+    });
+    collect_foreign_wallet_dataset(&side, 1, FRESH_END, &source).await;
+    assert_eq!(history_v3_wallet_count(&side), 3);
+
+    let mut rows = own;
+    rows.push(projection_v3_row("0xa", "foreign-later", FRESH_END + 5));
+    let source = ForeignWalletDataset(DatasetFetcher {
+        rows,
+        ..Default::default()
+    });
+    collect_foreign_wallet_dataset(&side, 2, FRESH_END + 10, &source).await;
+    let incremental = collection_proof(&side, 2, WALLET);
+    assert_eq!(incremental["acquisition"]["mode"], "incremental");
+    assert_eq!(incremental["acquisition"]["disposition"], "complete");
+    assert_eq!(incremental["acquisition"]["fetched_aggregate_count"], 0);
+    assert_eq!(foreign_wallet_evidence(&incremental).len(), 1);
+    assert_eq!(history_v3_wallet_count(&side), 3);
+    history_v3_collect(&side, &DatasetFetcher::default(), 2, FRESH_END + 10, &[])
+        .await
+        .unwrap();
+
+    let source = ForeignWalletDataset(DatasetFetcher {
+        rows: foreign_wallet_rows(3, &[0, 1, 2]),
+        ..Default::default()
+    });
+    pe_bootstrap::cache_migration::populate_activity_fresh_v2_with_clock(
+        &collection_config(&side),
+        &source,
+        "https://data.example",
+        3,
+        &[WALLET.to_owned()],
+        || Ok(FRESH_END + 20),
+        FRESH_END + 21,
+        None,
+    )
+    .await
+    .unwrap();
+    let full = collection_proof(&side, 3, WALLET);
+    assert_eq!(full["acquisition"]["mode"], "full");
+    assert_eq!(full["acquisition"]["disposition"], "complete");
+    assert_eq!(full["aggregate_count"], 0);
+    assert_eq!(foreign_wallet_evidence(&full).len(), 3);
+    assert_eq!(history_v3_wallet_count(&side), 0);
+    history_v3_collect(&side, &DatasetFetcher::default(), 3, FRESH_END + 20, &[])
+        .await
+        .unwrap();
+    assert_eq!(collection_proof(&side, 3, WALLET), full);
 }
 
 #[tokio::test]
@@ -25366,10 +25531,7 @@ async fn collection_v2_foreign_wallet_receipt_tampering_rejected() {
         ("other_kind", "activity anomaly is outside its page proof"),
         ("index", "activity read commitment mismatch"),
         ("hash", "activity read commitment mismatch"),
-        (
-            "all_foreign",
-            "activity window contains only foreign wallet evidence",
-        ),
+        ("all_foreign", "invalid fetched aggregate count shape"),
         ("receipt_set", "historical receipt-set commitment mismatch"),
     ] {
         let dir = TempDir::new().unwrap();
@@ -25393,6 +25555,10 @@ async fn collection_v2_foreign_wallet_receipt_tampering_rejected() {
                 second["row_index"] = Value::from(1);
                 page["anomalies"].as_array_mut().unwrap().push(second);
             }
+        }
+        if damage == "all_foreign" {
+            // A self-consistent read whose retained aggregate contradicts its evidence.
+            collection_read_commitment(&mut proof);
         }
         if damage == "receipt_set" {
             collection_read_commitment(&mut proof);
@@ -25464,21 +25630,24 @@ async fn collection_v1_foreign_wallet_evidence_is_rejected() {
 async fn collection_v2_foreign_wallet_exclusion_recovers_in_full_successor() {
     let dir = TempDir::new().unwrap();
     let side = dataset_candidate(&dir, "foreign-successor.db", &[]);
+    // Generation 1 as the prior binary recorded a foreign-only window (2026-12-17, generation
+    // 122): excluded before any page, with the wallet-mismatch reason.
+    let mut invalid = foreign_wallet_rows(1, &[]);
+    invalid[0]["side"] = Value::from("invalid");
     let wrong = ForeignWalletDataset(DatasetFetcher {
-        rows: foreign_wallet_rows(2, &[0, 1]),
-        v2_page_sizes: vec![1, 1],
+        rows: invalid,
         ..Default::default()
     });
     collect_foreign_wallet_dataset(&side, 1, FRESH_END, &wrong).await;
-    let excluded = collection_proof(&side, 1, WALLET);
-    assert_eq!(excluded["exclusion_reason"], wrong_wallet_reason());
+    let mut excluded = collection_proof(&side, 1, WALLET);
     assert_eq!(excluded["acquisition"]["disposition"], "excluded");
     assert_eq!(
         excluded["acquisition"]["aggregation_status"],
         "not_attempted"
     );
     assert!(excluded["pages"].as_array().unwrap().is_empty());
-    assert_eq!(wrong.0.urls.lock().unwrap().len(), 6);
+    excluded["exclusion_reason"] = Value::from(wrong_wallet_reason());
+    collection_reseal_receipt(&side, &excluded);
     assert_eq!(history_v3_wallet_count(&side), 0);
     history_v3_collect(&side, &DatasetFetcher::default(), 1, FRESH_END, &[])
         .await

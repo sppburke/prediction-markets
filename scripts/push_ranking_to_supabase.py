@@ -32,6 +32,9 @@ PUBLISH_REQUEST_VERSION = 1
 SUPABASE_MAX_RETRIES = 5
 SUPABASE_RETRY_BASE_SECS = 1
 SUPABASE_RETRY_MAX_SECS = 30
+# The publish RPC (the only POST) may run 120 s server-side (supabase_schema.sql); never stop
+# waiting before the server does.
+SUPABASE_PUBLISH_TIMEOUT_SECS = 150
 TEMPFAIL_EXIT = 75
 
 
@@ -276,7 +279,8 @@ def _request_once(method: str, url: str, key: str, body=None, prefer: str | None
         headers["Prefer"] = prefer
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as response:
+        timeout = SUPABASE_PUBLISH_TIMEOUT_SECS if method == "POST" else 30
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             raw = response.read()
             return response.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as error:

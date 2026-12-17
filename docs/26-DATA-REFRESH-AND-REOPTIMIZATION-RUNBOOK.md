@@ -1300,9 +1300,9 @@ where inputs exist, and always after collection before payout or request creatio
    successor for it, even when it has proved windows. Other parse failures (including a response
    that is not a JSON array) hold. Under acquisition 4's v2 cursor contract, a valid row of
    another wallet is retained as foreign evidence, not attributed to the requested wallet and not
-   itself a hold. A completed window containing only foreign rows still fails as a wallet
-   mismatch and is retried before the wallet is excluded, under
-   [`activity_wallet_mismatch_max_attempts`](_GLOSSARY.md#polymarket-public-source-pollingconfig). Then proved partials and historical `DormantDeferred` receipts
+   itself a hold, even when a completed window holds only such rows (an account's merged history,
+   #926). Strict-binding reads retry a wallet mismatch under
+   [`activity_wallet_mismatch_max_attempts`](_GLOSSARY.md#polymarket-public-source-pollingconfig) before the wallet is excluded. Then proved partials and historical `DormantDeferred` receipts
    require a successor; no-progress failures, aggregation failures and collisions hold. Name every
    held wallet and reason.
 4. Take linked successors while a proved partial or historical deferral remains, an active

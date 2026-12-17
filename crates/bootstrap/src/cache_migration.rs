@@ -2085,16 +2085,6 @@ impl ActivityWalk<'_> {
     }
 
     async fn window_v2(&self, lo: i64, hi: i64) -> Result<V2WindowRead, ActivityReadError> {
-        retry_activity_wallet_mismatch(
-            self.wallet_hex,
-            self.deadline,
-            self.window_v2_once(lo, hi).await,
-            async || self.window_v2_once(lo, hi).await,
-        )
-        .await
-    }
-
-    async fn window_v2_once(&self, lo: i64, hi: i64) -> Result<V2WindowRead, ActivityReadError> {
         use pe_source_polymarket_public::{
             ACTIVITY_MAX_OFFSET, ActivitySortDirection, RECONCILIATION_PAGE_LIMIT,
             V2ActivityRequest, V2AuthenticationError, fetch_activity_page_v2,
@@ -2158,24 +2148,8 @@ impl ActivityWalk<'_> {
                 return Ok(V2WindowRead::OverCapacity(*second));
             }
             if !page.has_more {
-                // A complete window must not consist solely of another wallet's history.
-                if read.rows.is_empty()
-                    && read
-                        .anomalies
-                        .iter()
-                        .all(|anomaly| anomaly.kind == ActivityRowAnomalyKind::ForeignWallet)
-                    && let Some(first) = read.anomalies.first()
-                {
-                    return Err(ActivityReadError::Parse(
-                        ActivityParseError::WindowInvalidated(
-                            ActivityWindowInvalidation::WalletMismatch {
-                                row_index: first.row_index,
-                                requested_wallet: self.wallet,
-                                payload_wallet: first.wallet,
-                            },
-                        ),
-                    ));
-                }
+                // A window may hold only rows of another wallet the account owns: the
+                // venue's merged history attributes each row to its own `proxy_wallet`.
                 return Ok(V2WindowRead::Kept(read));
             }
         }

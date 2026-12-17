@@ -44,7 +44,7 @@ pub enum PolymarketOrderType { Gtc, Gtd, Fok, Fak }
 
 The signing module is isolated. Golden tests, no secret logging, explicit L1/L2 authentication boundaries, and payload hashes. Strategies never call signing functions directly.
 
-Polymarket uses signature types and a funder address that can be an EOA, proxy wallet, or Gnosis Safe. Public profile/trade data exposes `proxyWallet`; authenticated trading uses the configured funder. The venue adapter keeps these concepts typed and never assumes the displayed wallet is the same thing as the original funding EOA.
+Polymarket uses signature types and a funder address that can be an EOA, proxy wallet, or Gnosis Safe. Public profile/trade data exposes `proxyWallet`; an account's active-wallet activity history merges every wallet the account owns, row by row ([contract](15-SOURCES.md), #926); authenticated trading uses the configured funder. The venue adapter keeps these concepts typed and never assumes the displayed wallet is the same thing as the original funding EOA.
 
 ### Ordinary live BUY FOKs
 
