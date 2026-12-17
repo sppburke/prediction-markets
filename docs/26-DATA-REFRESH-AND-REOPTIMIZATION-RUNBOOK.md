@@ -148,6 +148,11 @@ published batch 86. From the first format-3 preparation onward, keep a format-3-
 fix forward. Never downgrade a format-3 cache in place. Supabase's additive objects remain installed;
 `cache-restore-prior` is paused integrity recovery, not release rollback.
 
+For #926, the prior binary rejects a receipt whose cursor window holds only foreign-wallet
+evidence. Once the new binary writes one, roll back only by abandoning the unprepared candidate
+through [recovery](#recovery-and-damage-boundaries) before reinstalling the prior pair; after
+preparation, keep a release that reads them and fix forward.
+
 For #784, install at a clean publication boundary (no cycle pointer or request). While still paused,
 run the installed `market-scope` once into a scratch file and record Forge's duration, retries and
 peak memory. Rollback reinstalls the recorded prior pair; its next cycle ranks every market at the
@@ -1300,9 +1305,9 @@ where inputs exist, and always after collection before payout or request creatio
    successor for it, even when it has proved windows. Other parse failures (including a response
    that is not a JSON array) hold. Under acquisition 4's v2 cursor contract, a valid row of
    another wallet is retained as foreign evidence, not attributed to the requested wallet and not
-   itself a hold. A completed window containing only foreign rows still fails as a wallet
-   mismatch and is retried before the wallet is excluded, under
-   [`activity_wallet_mismatch_max_attempts`](_GLOSSARY.md#polymarket-public-source-pollingconfig). Then proved partials and historical `DormantDeferred` receipts
+   itself a hold, even when a completed window holds only such rows (an account's merged history,
+   #926). Strict-binding reads retry a wallet mismatch under
+   [`activity_wallet_mismatch_max_attempts`](_GLOSSARY.md#polymarket-public-source-pollingconfig) before the wallet is excluded. Then proved partials and historical `DormantDeferred` receipts
    require a successor; no-progress failures, aggregation failures and collisions hold. Name every
    held wallet and reason.
 4. Take linked successors while a proved partial or historical deferral remains, an active

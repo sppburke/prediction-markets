@@ -378,6 +378,7 @@ class DefaultsDriftTest(unittest.TestCase):
         self.assertEqual(pr.SUPABASE_MAX_RETRIES, 5)       # ranking_publish_max_retries
         self.assertEqual(pr.SUPABASE_RETRY_BASE_SECS, 1)   # ranking_publish_retry_base_secs
         self.assertEqual(pr.SUPABASE_RETRY_MAX_SECS, 30)   # ranking_publish_retry_max_secs
+        self.assertEqual(pr.SUPABASE_PUBLISH_TIMEOUT_SECS, 150)  # ranking_publish_timeout_secs
 
 
 class BuildEntriesTest(unittest.TestCase):
@@ -768,6 +769,16 @@ class PublishRequestTest(unittest.TestCase):
         self.assertIs(rpc.kwargs["body"]["p_entries"][0]["survives"], True)
         # The post-publication read must ask for the verdict, or it cannot verify it (#518).
         self.assertIn("survives", request_mock.call_args_list[2].args[1])
+
+    def test_only_the_publish_post_waits_past_the_rpc_limit(self) -> None:
+        response = mock.MagicMock()
+        response.__enter__.return_value.status = 200
+        response.__enter__.return_value.read.return_value = b"[]"
+        with mock.patch.object(pr.urllib.request, "urlopen", return_value=response) as urlopen:
+            pr._request_once("POST", "https://x/rest/v1/rpc/publish_ranking_batch_v2", "k", body={})
+            pr._request_once("GET", "https://x/rest/v1/latest_ranking?select=batch_id", "k")
+            pr._request_once("DELETE", "https://x/rest/v1/ranking_batches?batch_id=lte.1", "k")
+        self.assertEqual([call.kwargs["timeout"] for call in urlopen.call_args_list], [150, 30, 30])
 
     def test_rpc_publication_rejects_an_older_latest_batch(self):
         # Batch 42 committed but latest_ranking still exposes batch 41: the read-back must fail.

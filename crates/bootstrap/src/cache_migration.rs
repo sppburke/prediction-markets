@@ -98,6 +98,11 @@ const FRESH_COLLECTION_VERSION: u32 = 1;
 const MAX_ACTIVITY_WALLET_FETCHES: usize = 32;
 /// Shared proved walk rows held through wallet commit (`docs/_GLOSSARY.md`).
 const ACTIVITY_WALK_HELD_ROWS: u64 = 2_000_000;
+/// Anomalies one walk keeps before stopping as a proved partial. A linked wallet's whole history
+/// can be evidence (#926). Observed anomalies serialize to about 550 bytes, so a receipt at this
+/// limit is about 0.56 GB, below SQLite's 1,000,000,000-byte value limit; the limit counts
+/// anomalies, not bytes (`docs/_GLOSSARY.md`).
+pub const ACTIVITY_WALK_MAX_ANOMALIES: usize = 1_000_000;
 /// Wallets whose infra mark no cache still holds (#826); the binary carries the file it was built with.
 const EVER_INFRA_SUPPLEMENT: &str = include_str!("../../../deploy/forge/ever-infra-wallets.txt");
 /// Receipt reason of a wallet excluded because it ever carried an infra mark (#826).
@@ -142,6 +147,7 @@ fn ever_infra_wallets(connection: &Connection) -> Result<BTreeSet<String>, Boots
 struct ActivityCollectionLimits {
     wallet_budget: Option<Duration>,
     held_rows: Arc<AtomicU64>,
+    max_anomalies: usize,
 }
 
 impl From<Option<Duration>> for ActivityCollectionLimits {
@@ -149,6 +155,7 @@ impl From<Option<Duration>> for ActivityCollectionLimits {
         Self {
             wallet_budget,
             held_rows: Arc::new(AtomicU64::new(0)),
+            max_anomalies: ACTIVITY_WALK_MAX_ANOMALIES,
         }
     }
 }
@@ -2075,6 +2082,7 @@ struct ActivityWalk<'a> {
     end: i64,
     deadline: Option<tokio::time::Instant>,
     held: HeldWalkRows,
+    max_anomalies: usize,
     row_acceptance: pe_source_polymarket_public::ActivityRowAcceptance,
 }
 
@@ -2085,16 +2093,6 @@ impl ActivityWalk<'_> {
     }
 
     async fn window_v2(&self, lo: i64, hi: i64) -> Result<V2WindowRead, ActivityReadError> {
-        retry_activity_wallet_mismatch(
-            self.wallet_hex,
-            self.deadline,
-            self.window_v2_once(lo, hi).await,
-            async || self.window_v2_once(lo, hi).await,
-        )
-        .await
-    }
-
-    async fn window_v2_once(&self, lo: i64, hi: i64) -> Result<V2WindowRead, ActivityReadError> {
         use pe_source_polymarket_public::{
             ACTIVITY_MAX_OFFSET, ActivitySortDirection, RECONCILIATION_PAGE_LIMIT,
             V2ActivityRequest, V2AuthenticationError, fetch_activity_page_v2,
@@ -2158,24 +2156,8 @@ impl ActivityWalk<'_> {
                 return Ok(V2WindowRead::OverCapacity(*second));
             }
             if !page.has_more {
-                // A complete window must not consist solely of another wallet's history.
-                if read.rows.is_empty()
-                    && read
-                        .anomalies
-                        .iter()
-                        .all(|anomaly| anomaly.kind == ActivityRowAnomalyKind::ForeignWallet)
-                    && let Some(first) = read.anomalies.first()
-                {
-                    return Err(ActivityReadError::Parse(
-                        ActivityParseError::WindowInvalidated(
-                            ActivityWindowInvalidation::WalletMismatch {
-                                row_index: first.row_index,
-                                requested_wallet: self.wallet,
-                                payload_wallet: first.wallet,
-                            },
-                        ),
-                    ));
-                }
+                // A window may hold only rows of another wallet the account owns: the
+                // venue's merged history attributes each row to its own `proxy_wallet`.
                 return Ok(V2WindowRead::Kept(read));
             }
         }
@@ -2210,11 +2192,14 @@ impl ActivityWalk<'_> {
             // As in v1, the first proved window is attempted even after an expired probe.
             if !read.pages.is_empty()
                 && (self.expired()
-                    || self.held.count.load(Ordering::SeqCst) >= ACTIVITY_WALK_HELD_ROWS)
+                    || self.held.count.load(Ordering::SeqCst) >= ACTIVITY_WALK_HELD_ROWS
+                    || read.anomalies.len() >= self.max_anomalies)
             {
                 reason = Some(
                     if self.expired() {
                         "acquisition budget exhausted"
+                    } else if read.anomalies.len() >= self.max_anomalies {
+                        "activity walk anomaly limit reached"
                     } else {
                         "activity walk held-row limit reached"
                     }
@@ -2494,6 +2479,7 @@ async fn collect_activity_v2(
     let proof_ref = proof.as_ref();
     let wallet_budget = limits.wallet_budget;
     let held_rows = &limits.held_rows;
+    let max_anomalies = limits.max_anomalies;
     let (sender, mut receiver) = mpsc::channel(MAX_ACTIVITY_WALLET_FETCHES);
     let first_error = Arc::new(OnceLock::new());
     let producer_blocked = AtomicU64::new(0);
@@ -2524,6 +2510,7 @@ async fn collect_activity_v2(
                 start: proof.start(&wallet_hex), end: fixed_end_unix, deadline,
                 row_acceptance: proof.identity.row_acceptance(),
                 held: HeldWalkRows { count: Arc::clone(held_rows), rows: 0 },
+                max_anomalies,
             };
             let outcome = if proof.identity.version == 5 {
                 walk.read_v2(proof.skip_probe(&wallet_hex)).await?
@@ -2950,11 +2937,13 @@ pub async fn collect_activity_v2_for_test(
         completed_at_unix,
         Arc::new(AtomicU64::new(0)),
         None,
+        ACTIVITY_WALK_MAX_ANOMALIES,
     )
     .await
 }
 
-/// Collect with a scenario-owned shared row count and non-resetting wallet budget.
+/// Collect with a scenario-owned shared row count, non-resetting wallet budget and walk
+/// anomaly limit.
 #[cfg(feature = "scenario")]
 pub async fn collect_activity_v2_with_limits_for_test(
     connection: Connection,
@@ -2963,6 +2952,7 @@ pub async fn collect_activity_v2_with_limits_for_test(
     completed_at_unix: i64,
     held_rows: Arc<AtomicU64>,
     wallet_budget: Option<Duration>,
+    max_anomalies: usize,
 ) -> Result<ActivityCoverageManifestV2, BootstrapError> {
     let identity = activity_identity(&connection)?;
     collect_activity_v2(
@@ -2975,6 +2965,7 @@ pub async fn collect_activity_v2_with_limits_for_test(
         ActivityCollectionLimits {
             wallet_budget,
             held_rows,
+            max_anomalies,
         },
         None,
     )
