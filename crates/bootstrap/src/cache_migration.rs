@@ -99,8 +99,9 @@ const MAX_ACTIVITY_WALLET_FETCHES: usize = 32;
 /// Shared proved walk rows held through wallet commit (`docs/_GLOSSARY.md`).
 const ACTIVITY_WALK_HELD_ROWS: u64 = 2_000_000;
 /// Anomalies one walk keeps before stopping as a proved partial. A linked wallet's whole history
-/// can be evidence (#926); at most about 600 serialized bytes each, a receipt stays well below
-/// SQLite's 1,000,000,000-byte value limit (`docs/_GLOSSARY.md`).
+/// can be evidence (#926). Observed anomalies serialize to about 550 bytes, so a receipt at this
+/// limit is about 0.56 GB, below SQLite's 1,000,000,000-byte value limit; the limit counts
+/// anomalies, not bytes (`docs/_GLOSSARY.md`).
 pub const ACTIVITY_WALK_MAX_ANOMALIES: usize = 1_000_000;
 /// Wallets whose infra mark no cache still holds (#826); the binary carries the file it was built with.
 const EVER_INFRA_SUPPLEMENT: &str = include_str!("../../../deploy/forge/ever-infra-wallets.txt");

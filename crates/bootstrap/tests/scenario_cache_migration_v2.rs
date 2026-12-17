@@ -25486,8 +25486,14 @@ async fn collection_v2_linked_only_reads_keep_incremental_and_replace_full_histo
         rows: foreign_wallet_rows(3, &[]),
         ..Default::default()
     });
+    use rusqlite::types::Value::{Integer, Null};
+    let own_newest = Integer(FRESH_END - 20_000 + 2);
+    let own_history = [own_newest.clone(), own_newest, Integer(3), Integer(3)];
     for path in [&kept, &replaced, &control] {
         collect_foreign_wallet_dataset(path, 1, FRESH_END, &own).await;
+        projection_v3_payouts(path);
+        finalize_cache_v2_unbound(path, None, FRESH_END + 1).unwrap();
+        assert_eq!(certificate_row(path, WALLET)[1..5], own_history);
     }
     let mut rows = foreign_wallet_rows(3, &[]);
     rows.push(projection_v3_row("0xa", "foreign-later", FRESH_END + 5));
@@ -25526,22 +25532,17 @@ async fn collection_v2_linked_only_reads_keep_incremental_and_replace_full_histo
     assert_eq!(foreign_wallet_evidence(&full).len(), 3);
 
     for path in [&kept, &replaced, &control] {
-        projection_v3_payouts(path);
         finalize_cache_v2_unbound(path, None, FRESH_END + 11).unwrap();
     }
     // The later foreign trade neither adds rows nor advances certified recency.
-    use rusqlite::types::Value::{Integer, Null};
-    let own_newest = Integer(FRESH_END - 20_000 + 2);
-    assert_eq!(
-        certificate_row(&kept, WALLET)[1..5],
-        [own_newest.clone(), own_newest, Integer(3), Integer(3)]
-    );
+    assert_eq!(certificate_row(&kept, WALLET)[1..5], own_history);
     assert_eq!(
         certificate_row(&kept, WALLET),
         certificate_row(&control, WALLET)
     );
+    // The full read replaces the finalized generation-1 history instead of keeping it.
     let empty = certificate_row(&replaced, WALLET);
-    assert_eq!(empty[1..5], [Null, Null, Integer(0), Integer(0)]);
+    assert_eq!(empty[..5], [Integer(2), Null, Null, Integer(0), Integer(0)]);
     for path in [&kept, &replaced] {
         history_v3_collect(path, &DatasetFetcher::default(), 2, FRESH_END + 10, &[])
             .await
