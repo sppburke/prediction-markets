@@ -20238,6 +20238,7 @@ async fn collection_766_insert_or_commit_failure_restores_history_releases_rows_
             FRESH_END + 3,
             Arc::clone(&held),
             Some(std::time::Duration::from_secs(1)),
+            pe_bootstrap::cache_migration::ACTIVITY_WALK_MAX_ANOMALIES,
         )
         .await
         .unwrap_err();
@@ -20684,6 +20685,7 @@ async fn collection_run(
         end + 1,
         held,
         budget,
+        pe_bootstrap::cache_migration::ACTIVITY_WALK_MAX_ANOMALIES,
     )
     .await
 }
@@ -21175,6 +21177,7 @@ async fn collection_747_shared_count_bounds_and_releases_more_than_64_wallets_be
         FRESH_END + 1,
         Arc::clone(&held),
         None,
+        pe_bootstrap::cache_migration::ACTIVITY_WALK_MAX_ANOMALIES,
     );
     let (result, ()) = tokio::join!(run, async {
         while held.load(Ordering::SeqCst) < 2_000_000 + 65 * 5499 {
@@ -25406,6 +25409,10 @@ async fn collection_v2_linked_history_prefix_partial_successor_equals_uninterrup
         partial["acquisition"]["exclusion_reason"],
         "acquisition_failure"
     );
+    assert_eq!(
+        partial["exclusion_reason"],
+        "activity walk held-row limit reached"
+    );
     assert_eq!(partial["acquisition"]["fetched_source_row_count"], 4999);
     assert_eq!(partial["acquisition"]["fetched_aggregate_count"], 0);
     collect_foreign_wallet_dataset(&side, 2, FRESH_END + 1, &source).await;
@@ -25423,6 +25430,48 @@ async fn collection_v2_linked_history_prefix_partial_successor_equals_uninterrup
         collection_decoded_history(&side),
         collection_decoded_history(&full)
     );
+}
+
+// A linked history longer than the walk's anomaly limit stops as a proved partial, keeping the
+// receipt's evidence bounded (#926), and its successor continues after the proved end.
+#[tokio::test]
+async fn collection_v2_linked_history_stops_at_the_anomaly_limit_and_continues() {
+    let dir = TempDir::new().unwrap();
+    let side = dataset_candidate(&dir, "linked-anomaly-limit.db", &[]);
+    let source = ForeignWalletDataset(DatasetFetcher {
+        rows: foreign_wallet_rows(12_000, &(0..11_990).collect::<Vec<_>>()),
+        ..Default::default()
+    });
+    collection_admit(&side, 1, FRESH_END, &[]).await;
+    pe_bootstrap::cache_migration::collect_activity_v2_with_limits_for_test(
+        Connection::open(&side).unwrap(),
+        &source,
+        "https://data.example",
+        FRESH_END + 1,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        None,
+        4_000,
+    )
+    .await
+    .unwrap();
+    let partial = collection_proof(&side, 1, WALLET);
+    assert_eq!(partial["acquisition"]["disposition"], "excluded");
+    assert_eq!(partial["acquisition"]["aggregation_status"], "complete");
+    assert_eq!(
+        partial["exclusion_reason"],
+        "activity walk anomaly limit reached"
+    );
+    assert_eq!(partial["acquisition"]["fetched_source_row_count"], 4999);
+    assert_eq!(foreign_wallet_evidence(&partial).len(), 4999);
+    collect_foreign_wallet_dataset(&side, 2, FRESH_END + 1, &source).await;
+    let successor = collection_proof(&side, 2, WALLET);
+    assert_eq!(successor["acquisition"]["mode"], "incremental");
+    assert_eq!(
+        successor["acquisition"]["start_exclusive"],
+        partial["acquisition"]["fixed_end_unix"]
+    );
+    assert_eq!(successor["acquisition"]["disposition"], "complete");
+    assert_eq!(successor["aggregate_count"], 10);
 }
 
 // A read whose every row belongs to the account's other wallet completes. An incremental read keeps
@@ -25481,12 +25530,17 @@ async fn collection_v2_linked_only_reads_keep_incremental_and_replace_full_histo
         finalize_cache_v2_unbound(path, None, FRESH_END + 11).unwrap();
     }
     // The later foreign trade neither adds rows nor advances certified recency.
+    use rusqlite::types::Value::{Integer, Null};
+    let own_newest = Integer(FRESH_END - 20_000 + 2);
+    assert_eq!(
+        certificate_row(&kept, WALLET)[1..5],
+        [own_newest.clone(), own_newest, Integer(3), Integer(3)]
+    );
     assert_eq!(
         certificate_row(&kept, WALLET),
         certificate_row(&control, WALLET)
     );
     let empty = certificate_row(&replaced, WALLET);
-    use rusqlite::types::Value::{Integer, Null};
     assert_eq!(empty[1..5], [Null, Null, Integer(0), Integer(0)]);
     for path in [&kept, &replaced] {
         history_v3_collect(path, &DatasetFetcher::default(), 2, FRESH_END + 10, &[])
@@ -26602,6 +26656,7 @@ async fn collection_v2_shared_count_bounds_and_releases_more_than_64_wallets_beh
         FRESH_END + 1,
         Arc::clone(&held),
         None,
+        pe_bootstrap::cache_migration::ACTIVITY_WALK_MAX_ANOMALIES,
     );
     let mut run = std::pin::pin!(run);
     tokio::select! {
