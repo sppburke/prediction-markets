@@ -148,6 +148,11 @@ published batch 86. From the first format-3 preparation onward, keep a format-3-
 fix forward. Never downgrade a format-3 cache in place. Supabase's additive objects remain installed;
 `cache-restore-prior` is paused integrity recovery, not release rollback.
 
+For #926, the prior binary rejects a receipt whose cursor window holds only foreign-wallet
+evidence. Once the new binary writes one, roll back only by abandoning the unprepared candidate
+through [recovery](#recovery-and-damage-boundaries) before reinstalling the prior pair; after
+preparation, keep a release that reads them and fix forward.
+
 For #784, install at a clean publication boundary (no cycle pointer or request). While still paused,
 run the installed `market-scope` once into a scratch file and record Forge's duration, retries and
 peak memory. Rollback reinstalls the recorded prior pair; its next cycle ranks every market at the
