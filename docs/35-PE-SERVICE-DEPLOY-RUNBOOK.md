@@ -1233,7 +1233,8 @@ Telegram (empty output is silent).
      any readiness-episode keys and any connection samples, refusals and open problems about either that an earlier
      version left in the state. The state's `last_batch` must then carry `usual_gap_h`
      ([`watchdog_late_batch`](_GLOSSARY.md#watchdog_late_batch)); a run whose batch read failed leaves an earlier
-     version's `last_batch` unchecked, so wait for one whose read succeeds.
+     version's `last_batch` unchecked, so wait for one whose read succeeds, and roll back if none does within 15
+     minutes.
 
   Rollback, also when a check fails: with the job paused and no run left as in step 2, copy the backup of step 1 to a
   temporary name and `mv -T` it into place, remove the flag if it is still there, and resume the job. The previous version
