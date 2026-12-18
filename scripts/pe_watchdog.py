@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import statistics
 import subprocess
 import sys
 import urllib.error
@@ -31,7 +32,11 @@ TEST_FLAG = HOME / ".config/pe-watchdog/send-test-alert"
 RESET_FLAG = HOME / ".config/pe-watchdog/reset-health-episode"
 STATE = HOME / ".local/state/pe-watchdog/state.json"
 CT = ZoneInfo("America/Chicago")
-LATE_HOURS = 11
+# Forge cycles lengthen over time, so the newest ranking batch is late once it is LATE_MARGIN past the usual gap
+# between batches: the median of the newest LATE_GAPS gaps, which, over all of them, a single long gap such as a
+# planned stop barely moves (docs/_GLOSSARY.md watchdog_late_batch).
+LATE_GAPS = 7
+LATE_MARGIN = dt.timedelta(hours=2)
 HOST_TIMEOUT = 120
 PROBE_TIMEOUT = 30
 JOURNAL_LIMIT = 20000
@@ -281,12 +286,13 @@ def read_probe():
 
 
 def observe(conf, state):
-    """Parsed hosts plus health_ok/issues/detail, batch_id/created, batch_error and probe (label -> sample).
+    """Parsed hosts plus health_ok/issues/detail, batch_id/created/usual_gap, batch_error and probe (label -> sample).
 
     Each successful host has records (journal dictionaries) and units (canonical
     unit -> is-active state); a failed host has an error string and may request
     reset_cursor. health_issues is the reason list of a 503 ready=false reply, else None.
-    created is an aware UTC datetime or None. All I/O is outside evaluate.
+    created is an aware UTC datetime or None; usual_gap is the median timedelta between the
+    newest LATE_GAPS + 1 batches, or None. All I/O is outside evaluate.
     """
     with ThreadPoolExecutor(max_workers=3) as pool:
         reads = {h: pool.submit(read_host, h, state.get("cursors", {}).get(h))
@@ -305,21 +311,22 @@ def observe(conf, state):
         except Exception as error:
             health_ok, health_issues = False, None
             health_detail = f"{type(error).__name__}: {error}"[:200]
-        batch_id = created = batch_error = None
+        batch_id = created = usual_gap = batch_error = None
         try:
             key = conf["PE_SUPABASE_ANON_KEY"]
             url = (conf["PE_SUPABASE_URL"].rstrip("/") +
-                   "/rest/v1/ranking_batches?select=batch_id,created_at&order=batch_id.desc&limit=1")
+                   f"/rest/v1/ranking_batches?select=batch_id,created_at&order=batch_id.desc&limit={LATE_GAPS + 1}")
             status, rows = fetch_json(url, {"apikey": key, "Authorization": f"Bearer {key}"}, timeout=10)
-            row = rows[0]
-            created = dt.datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).astimezone(dt.timezone.utc)
-            batch_id = int(row["batch_id"])
+            times = [dt.datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+                     for row in rows]
+            usual_gap = statistics.median(newer - older for newer, older in zip(times, times[1:]))
+            batch_id, created = int(rows[0]["batch_id"]), times[0]
         except Exception as error:
-            batch_id = created = None
+            batch_id = created = usual_gap = None
             batch_error = f"{type(error).__name__}: {error}"[:200]
         return {"hosts": {h: f.result() for h, f in reads.items()}, "probe": probe.result(),
                 "health_ok": health_ok, "health_issues": health_issues, "health_detail": health_detail,
-                "batch_id": batch_id, "created": created, "batch_error": batch_error}
+                "batch_id": batch_id, "created": created, "usual_gap": usual_gap, "batch_error": batch_error}
 
 
 def ct(t):
@@ -628,19 +635,21 @@ def evaluate(state, observation, now):
 
     if not observation["batch_error"]:
         batch_id, created = observation["batch_id"], observation["created"]
-        s["last_batch"] = {"id": batch_id, "created": created.isoformat()}
+        s["last_batch"] = {"id": batch_id, "created": created.isoformat(),
+                           "usual_gap_h": observation["usual_gap"].total_seconds() / 3600}
     last = s.get("last_batch")
-    if last:
+    if last and "usual_gap_h" in last:  # one an earlier version wrote waits for the next good read
         batch_id, created = last["id"], dt.datetime.fromisoformat(last["created"])
         late = s["open"].get("late")
         age_h = (now - created).total_seconds() / 3600
         if not observation["batch_error"] and late and batch_id > late["batch_id"]:
             close_problem("late", f"new ranking batch {batch_id} published at {ct(created)}")
-        elif age_h > LATE_HOURS:
+        elif now - created > dt.timedelta(hours=last["usual_gap_h"]) + LATE_MARGIN:
             unreadable = (f"; newest batch unreadable: {one_line(observation['batch_error'], 200)}"
                           if observation["batch_error"] else "")
-            open_problem("late", f"no new ranking batch for {age_h:.1f} h (last: batch {batch_id} at {ct(created)});"
-                         " the Forge loop may be stalled or stopped" + unreadable, batch_id=batch_id)
+            open_problem("late", f"no new ranking batch for {age_h:.1f} h (last: batch {batch_id} at {ct(created)};"
+                         f" usually {last['usual_gap_h']:.1f} h apart); the Forge loop may be stalled or stopped"
+                         + unreadable, batch_id=batch_id)
     return s, messages + evidence
 
 

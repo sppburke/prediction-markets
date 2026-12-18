@@ -1186,7 +1186,7 @@ Telegram (empty output is silent).
 
 - It messages only for a problem, when that problem clears, for a single event, or for a requested test line: no daily
   or routine status (owner, 2026-11-18). A planned `flag_stop` is silent; if the loop stays stopped, the no-new-batch
-  alert (11 hours after the last batch) still fires.
+  alert ([`watchdog_late_batch`](_GLOSSARY.md#watchdog_late_batch)) still fires.
 - pe-service rereads its settings and its live accounts from Supabase every 30 s. After a failed settings read it keeps
   its last settings; failed accounts or credential-metadata reads block staging new live dispatch seeds, and a failed
   accounts control read also pauses pending targets. A single failed read sends no message by itself;
@@ -1219,8 +1219,8 @@ Telegram (empty output is silent).
   `~/.ssh/known_hosts`, copied from a machine that already trusts them; and, only between an install and the next run,
   `~/.config/pe-watchdog/reset-health-episode`.
 - Install a new script version (also after a rollback). Nothing is left to do when the installed file has the new
-  sha256, the job is not paused and the flag of step 3 is gone. Otherwise these steps, from the first one again after an
-  interruption:
+  sha256, the job is not paused, the flag of step 3 is gone and the state's `last_batch` carries `usual_gap_h`.
+  Otherwise these steps, from the first one again after an interruption:
   1. If the installed file is not the new one, copy it to `pe_watchdog.py.bak-<first 8 digits of its sha256>` beside it.
   2. `hermes cron pause <job>`. A minute later `pgrep -f '.hermes/scripts/pe_watchdog.py'` prints nothing (each Hermes
      run starts a child process that opens the installed file; no manual `hermes cron run` meanwhile) and the state shows
@@ -1231,7 +1231,10 @@ Telegram (empty output is silent).
      `python3 ~/.hermes/scripts/pe_watchdog.py --dry-run` (it neither writes state nor removes the flag) must succeed.
   4. `hermes cron resume <job>`. The next scheduled run must remove the flag and send nothing without a reason. It drops
      any readiness-episode keys and any connection samples, refusals and open problems about either that an earlier
-     version left in the state.
+     version left in the state. The state's `last_batch` must then carry `usual_gap_h`
+     ([`watchdog_late_batch`](_GLOSSARY.md#watchdog_late_batch)); a run whose batch read failed leaves an earlier
+     version's `last_batch` unchecked, so wait for one whose read succeeds, and roll back if none does within 15
+     minutes.
 
   Rollback, also when a check fails: with the job paused and no run left as in step 2, copy the backup of step 1 to a
   temporary name and `mv -T` it into place, remove the flag if it is still there, and resume the job. The previous version
@@ -1239,7 +1242,8 @@ Telegram (empty output is silent).
 - Reads, and nothing else: `ssh pi@forge.tail72525f.ts.net` and `ssh -i ~/.ssh/id_personal sean@82.22.32.225`, each
   running `journalctl --all -o json --no-pager --after-cursor=<stored cursor>` then `systemctl [--user] is-active` for
   the watched units; a second VPS login that runs `curl` once against `https://clob.polymarket.com/` and once against
-  `https://data-api.polymarket.com/` and discards the bodies; plus `/health/ready` and the newest `ranking_batches` row.
+  `https://data-api.polymarket.com/` and discards the bodies; plus `/health/ready` and the newest `ranking_batches` rows
+  ([`watchdog_late_batch`](_GLOSSARY.md#watchdog_late_batch)).
   merlin keeps the owner's full access to both hosts (owner decision, 2026-11-17).
 - Test: `python3 ~/.hermes/scripts/pe_watchdog.py --dry-run`; `touch ~/.config/pe-watchdog/send-test-alert` sends a
   test line on the next run.
