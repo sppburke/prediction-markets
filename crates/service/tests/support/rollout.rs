@@ -596,6 +596,22 @@ async fn until(mut predicate: impl FnMut() -> bool) {
     .await
     .expect("production observation exceeded its bound");
 }
+/// Readiness is awaited within the observation bound, never sampled once: on main CI (2026-12-17) a
+/// restarted service was not yet ready at two seconds of uptime.
+async fn until_ready(client: &reqwest::Client, bind: std::net::SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while !client
+            .get(format!("http://{bind}/health/ready"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the service must reach readiness within its bound");
+}
 /// A rollout fixture lives inside one UTC day (#778): its markets end in the day's last second, and its Start,
 /// recorded at `now - 5`, must not fall on the previous day. The latest accepted start leaves 241 seconds until
 /// 23:59:00, where the inclusive 60-second floor is reached; copying must finish within that headroom.
@@ -866,21 +882,7 @@ async fn run_case(boot_waves: bool, scope_drops: bool, waiting_admission: bool) 
         std::fs::write(&config_path, toml::to_string(&cfg).unwrap()).unwrap();
         let child = Child::start(&config_path);
         let client = reqwest::Client::new();
-        tokio::time::timeout(Duration::from_secs(40), async {
-            loop {
-                if client
-                    .get(format!("http://{bind}/health/ready"))
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().is_success())
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("boot waves must reach successful readiness");
+        until_ready(&client, bind).await;
         until(|| {
             let requests = state.full_history_requests.lock().unwrap();
             wallets[..4].iter().all(|w| {
@@ -946,15 +948,7 @@ async fn run_case(boot_waves: bool, scope_drops: bool, waiting_admission: bool) 
                 })
         })
         .await;
-        assert!(
-            client
-                .get(format!("http://{bind}/health/ready"))
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .is_success()
-        );
+        until_ready(&client, bind).await;
         // PASS: wallet 3 stays admitted with one local unrepresentable_activity_row drop and no
         // executable anomaly output; its later healthy BUY fills. The anomaly page is recorded;
         // restart preserves captured state, and sealed CLI replay reproduces five decisions/fills.
@@ -1270,15 +1264,7 @@ async fn run_case(boot_waves: bool, scope_drops: bool, waiting_admission: bool) 
                 })
         })
         .await;
-        assert!(
-            client
-                .get(format!("http://{bind}/health/ready"))
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .is_success()
-        );
+        until_ready(&client, bind).await;
         let restart_logs = child.stop().await;
         assert!(
             restart_logs.contains("source checkpoint verification completed"),
