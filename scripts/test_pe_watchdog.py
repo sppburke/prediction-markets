@@ -110,7 +110,8 @@ def host_result(host, records=(), **states):
 
 
 def obs(forge_records=(), vps_records=(), forge_state="active", vps_states=None,
-        ok=True, batch=159, created=T0 - dt.timedelta(hours=1), err=None, errors=None, issues=None, probe=None):
+        ok=True, batch=159, created=T0 - dt.timedelta(hours=1), usual_gap=dt.timedelta(hours=9), err=None,
+        errors=None, issues=None, probe=None):
     hosts = {"forge": host_result("forge", forge_records, **{LOOP: forge_state}),
              "vps": host_result("vps", vps_records, **(vps_states or {}))}
     for host, error in (errors or {}).items():
@@ -118,8 +119,17 @@ def obs(forge_records=(), vps_records=(), forge_state="active", vps_states=None,
     detail = ("HTTP 200, ready=True" if ok else
               "; ".join(w.READY_ISSUES.get(i, i) for i in issues) if issues else "HTTP 503, ready=False")
     return {"hosts": hosts, "health_ok": ok, "health_issues": None if ok else issues, "health_detail": detail,
-            "batch_id": None if err else batch, "created": None if err else created, "batch_error": err,
-            "probe": probe or {}}
+            "batch_id": None if err else batch, "created": None if err else created,
+            "usual_gap": None if err else usual_gap, "batch_error": err, "probe": probe or {}}
+
+
+def batch_rows(*gaps_h, newest=159):
+    """Supabase ranking_batches rows, newest first at T0, each the given hours after the next."""
+    rows, created = [], T0
+    for index, gap in enumerate((0, *gaps_h)):
+        created -= dt.timedelta(hours=gap)
+        rows.append({"batch_id": str(newest - index), "created_at": created.isoformat().replace("+00:00", "Z")})
+    return rows
 
 
 def alerts(messages):
@@ -201,16 +211,35 @@ class Rules(unittest.TestCase):
         _, m = self.step(observation=obs(forge_records=[forge("LOOP_STOP reason=flag_missing")], forge_state="inactive"))
         self.assertTrue(m[0].startswith("PROBLEM: Forge loop not running"))
 
-    def test_no_new_batch_strict_eleven_hours_and_newer_resolves(self):
-        old = T0 - dt.timedelta(hours=11)
+    def test_no_new_batch_strictly_past_usual_gap_plus_margin_and_newer_resolves(self):
+        old = T0 - dt.timedelta(hours=11)  # usually 9 h apart, plus the 2 h margin
         s, m = self.step(observation=obs(batch=158, created=old))
         self.assertEqual(m, [])
         s, m = self.step(s, obs(batch=158, created=old), 1)
-        self.assertTrue(m[0].startswith("PROBLEM: no new ranking batch for 11.0 h"))
+        self.assertEqual(m, ["PROBLEM: no new ranking batch for 11.0 h (last: batch 158 at 3:00 AM Nov 17; usually"
+                             " 9.0 h apart); the Forge loop may be stalled or stopped"])
         s, m = self.step(s, obs(batch=158, created=old), 2)
         self.assertEqual(m, [])
         s, m = self.step(s, obs(batch=159, created=T0), 3)
         self.assertTrue(m[0].startswith("RESOLVED: new ranking batch 159"))
+
+    def test_late_follows_the_usual_gap(self):
+        # 2026-12-18: batch 238 came 11.04 h after 237 while batches were usually 10.65 h apart.
+        usual = dt.timedelta(hours=10.65)
+        for age_h, late in ((11.04, False), (12.65, False), (12.66, True)):
+            with self.subTest(age_h=age_h):
+                _, m = self.step(observation=obs(batch=237, created=T0 - dt.timedelta(hours=age_h), usual_gap=usual))
+                self.assertEqual(m, ["PROBLEM: no new ranking batch for 12.7 h (last: batch 237 at 1:20 AM Nov 17;"
+                                     " usually 10.7 h apart); the Forge loop may be stalled or stopped"] if late else [])
+
+    def test_last_batch_an_earlier_version_wrote_waits_for_the_next_good_read(self):
+        old = T0 - dt.timedelta(hours=30)
+        s, m = self.step({"last_batch": {"id": 158, "created": old.isoformat()}}, obs(err="URLError: timed out"))
+        self.assertEqual(m, [])
+        self.assertNotIn("late", s["open"])
+        s, m = self.step(s, obs(batch=158, created=old), 1)
+        self.assertTrue(m[0].startswith("PROBLEM: no new ranking batch for 30.0 h"))
+        self.assertEqual(s["last_batch"], {"id": 158, "created": old.isoformat(), "usual_gap_h": 9})
 
     def test_newer_batch_resolves_even_if_it_is_still_old(self):
         s, _ = self.step(observation=obs(batch=158, created=T0 - dt.timedelta(hours=20)))
@@ -229,15 +258,17 @@ class Rules(unittest.TestCase):
             self.assertEqual(s["last_batch"], last)
             self.assertIn("late", s["open"])
 
-    def test_batch_query_failure_checks_eleven_hours_against_last_known(self):
-        s, _ = self.step(observation=obs(batch=158, created=T0 - dt.timedelta(hours=11)))
+    def test_batch_query_failure_checks_last_known_against_its_usual_gap(self):
+        s, _ = self.step(observation=obs(batch=158, created=T0 - dt.timedelta(hours=13),
+                                         usual_gap=dt.timedelta(hours=11)))
+        s = json.loads(json.dumps(s))  # as main() stores it between runs
         last = copy.deepcopy(s["last_batch"])
         s, m = self.step(s, obs(err="URLError: timed out"))
         self.assertEqual(m, [])
         s, m = self.step(s, obs(err="URLError: timed out"), 1)
         self.assertEqual(len(m), 1)
-        self.assertTrue(m[0].startswith("PROBLEM: no new ranking batch for 11.0 h"))
-        self.assertIn("last: batch 158 at 3:00 AM Nov 17", m[0])
+        self.assertTrue(m[0].startswith("PROBLEM: no new ranking batch for 13.0 h"))
+        self.assertIn("last: batch 158 at 1:00 AM Nov 17; usually 11.0 h apart", m[0])
         self.assertIn("newest batch unreadable: URLError: timed out", m[0])
         self.assertEqual(s["last_batch"], last)
         s, m = self.step(s, obs(batch=159, created=T0), 2)
@@ -1450,21 +1481,35 @@ class Reads(unittest.TestCase):
 
     def test_observe_preserves_quick_batch_request_and_handles_fetch_errors(self):
         conf = {"PE_HEALTH_URL": "http://ready", "PE_SUPABASE_URL": "https://db/", "PE_SUPABASE_ANON_KEY": "anon"}
+        # The gaps before batch 225 (2026-12-15), newest first: the planned stop's 25.97 h is the largest of seven,
+        # so the usual gap is the fourth smallest, 10.52 h (not 10.445 h, the median of the other six).
+        rows = batch_rows(25.97, 10.91, 10.52, 10.37, 10.27, 10.57, 10.24)
+        for row in rows[1:]:
+            row["batch_id"] = str(int(row["batch_id"]) - 5)  # ids skip, as 237 follows 231
         with patch.object(w, "read_host", side_effect=lambda h, c: host_result(h)), patch.object(w, "fetch_json", side_effect=[
-                (200, {"ready": True}), (200, [{"batch_id": "159", "created_at": "2026-11-17T20:00:00Z"}])]) as fetch:
+                (200, {"ready": True}), (200, rows)]) as fetch:
             o = w.observe(conf, {})
         self.assertEqual(o["batch_id"], 159)
         self.assertEqual(o["created"], T0)
+        self.assertEqual(o["usual_gap"], dt.timedelta(hours=10.52))
         self.assertEqual(fetch.call_args_list, [unittest.mock.call("http://ready", timeout=5, error_body=True),
-            unittest.mock.call("https://db/rest/v1/ranking_batches?select=batch_id,created_at&order=batch_id.desc&limit=1",
+            unittest.mock.call("https://db/rest/v1/ranking_batches?select=batch_id,created_at&order=batch_id.desc&limit=8",
                                {"apikey": "anon", "Authorization": "Bearer anon"}, timeout=10)])
-        with patch.object(w, "read_host", side_effect=lambda h, c: host_result(h)), \
-             patch.object(w, "fetch_json", side_effect=[TimeoutError("health"), ValueError("batch")]):
-            o = w.observe(conf, {})
-        self.assertFalse(o["health_ok"])
-        self.assertIn("TimeoutError", o["health_detail"])
-        self.assertIn("ValueError", o["batch_error"])
-        self.assertIsNone(o["created"])
+        for gaps, usual in (((10,), 10), ((10, 11), 10.5)):
+            with self.subTest(gaps=gaps), patch.object(w, "read_host", side_effect=lambda h, c: host_result(h)), \
+                 patch.object(w, "fetch_json", side_effect=[(200, {"ready": True}), (200, batch_rows(*gaps))]):
+                self.assertEqual(w.observe(conf, {})["usual_gap"], dt.timedelta(hours=usual))
+        for reply, error in (((200, []), "StatisticsError"), ((200, batch_rows()), "StatisticsError"),
+                             (ValueError("batch"), "ValueError")):
+            with self.subTest(error=error):
+                with patch.object(w, "read_host", side_effect=lambda h, c: host_result(h)), \
+                     patch.object(w, "fetch_json", side_effect=[TimeoutError("health"), reply]):
+                    o = w.observe(conf, {})
+                self.assertFalse(o["health_ok"])
+                self.assertIn("TimeoutError", o["health_detail"])
+                self.assertIn(error, o["batch_error"])
+                self.assertIsNone(o["created"])
+                self.assertIsNone(o["usual_gap"])
 
     def test_fetch_json_returns_error_bodies_only_on_request_and_closes_them(self):
         feed_body = json.dumps({"ready": False, "issues": FEED}).encode()

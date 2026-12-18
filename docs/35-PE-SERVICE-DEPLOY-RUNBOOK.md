@@ -1186,7 +1186,7 @@ Telegram (empty output is silent).
 
 - It messages only for a problem, when that problem clears, for a single event, or for a requested test line: no daily
   or routine status (owner, 2026-11-18). A planned `flag_stop` is silent; if the loop stays stopped, the no-new-batch
-  alert (11 hours after the last batch) still fires.
+  alert ([`watchdog_late_batch`](_GLOSSARY.md#watchdog_late_batch)) still fires.
 - pe-service rereads its settings and its live accounts from Supabase every 30 s. After a failed settings read it keeps
   its last settings; failed accounts or credential-metadata reads block staging new live dispatch seeds, and a failed
   accounts control read also pauses pending targets. A single failed read sends no message by itself;
@@ -1239,7 +1239,8 @@ Telegram (empty output is silent).
 - Reads, and nothing else: `ssh pi@forge.tail72525f.ts.net` and `ssh -i ~/.ssh/id_personal sean@82.22.32.225`, each
   running `journalctl --all -o json --no-pager --after-cursor=<stored cursor>` then `systemctl [--user] is-active` for
   the watched units; a second VPS login that runs `curl` once against `https://clob.polymarket.com/` and once against
-  `https://data-api.polymarket.com/` and discards the bodies; plus `/health/ready` and the newest `ranking_batches` row.
+  `https://data-api.polymarket.com/` and discards the bodies; plus `/health/ready` and the newest `ranking_batches` rows
+  ([`watchdog_late_batch`](_GLOSSARY.md#watchdog_late_batch)).
   merlin keeps the owner's full access to both hosts (owner decision, 2026-11-17).
 - Test: `python3 ~/.hermes/scripts/pe_watchdog.py --dry-run`; `touch ~/.config/pe-watchdog/send-test-alert` sends a
   test line on the next run.
