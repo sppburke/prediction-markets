@@ -123,12 +123,12 @@ def obs(forge_records=(), vps_records=(), forge_state="active", vps_states=None,
             "usual_gap": None if err else usual_gap, "batch_error": err, "probe": probe or {}}
 
 
-def batch_rows(*gaps_h, newest=159):
-    """Supabase ranking_batches rows, newest first at T0, each the given hours after the next."""
+def batch_rows(*gaps_h):
+    """Supabase ranking_batches rows, newest (159) first at T0, each the given hours after the next."""
     rows, created = [], T0
     for index, gap in enumerate((0, *gaps_h)):
         created -= dt.timedelta(hours=gap)
-        rows.append({"batch_id": str(newest - index), "created_at": created.isoformat().replace("+00:00", "Z")})
+        rows.append({"batch_id": str(159 - index), "created_at": created.isoformat().replace("+00:00", "Z")})
     return rows
 
 
@@ -259,17 +259,19 @@ class Rules(unittest.TestCase):
             self.assertIn("late", s["open"])
 
     def test_batch_query_failure_checks_last_known_against_its_usual_gap(self):
-        s, _ = self.step(observation=obs(batch=158, created=T0 - dt.timedelta(hours=13),
-                                         usual_gap=dt.timedelta(hours=11)))
-        s = json.loads(json.dumps(s))  # as main() stores it between runs
-        last = copy.deepcopy(s["last_batch"])
-        s, m = self.step(s, obs(err="URLError: timed out"))
+        # The usual gap observe() finds before batch 225 (10.52 h), kept across runs as main() stores it.
+        created = T0 - dt.timedelta(hours=12.52)
+        s, m = w.evaluate(QUIET, obs(batch=158, created=created, usual_gap=dt.timedelta(hours=10.52)),
+                          T0 - dt.timedelta(minutes=1))
         self.assertEqual(m, [])
-        s, m = self.step(s, obs(err="URLError: timed out"), 1)
-        self.assertEqual(len(m), 1)
-        self.assertTrue(m[0].startswith("PROBLEM: no new ranking batch for 13.0 h"))
-        self.assertIn("last: batch 158 at 1:00 AM Nov 17; usually 11.0 h apart", m[0])
-        self.assertIn("newest batch unreadable: URLError: timed out", m[0])
+        s = json.loads(json.dumps(s))
+        last = copy.deepcopy(s["last_batch"])
+        s, m = w.evaluate(s, obs(err="URLError: timed out"), T0)
+        self.assertEqual(m, [])
+        s, m = w.evaluate(s, obs(err="URLError: timed out"), T0 + dt.timedelta(seconds=1))
+        self.assertEqual(m, ["PROBLEM: no new ranking batch for 12.5 h (last: batch 158 at 1:28 AM Nov 17; usually"
+                             " 10.5 h apart); the Forge loop may be stalled or stopped; newest batch unreadable:"
+                             " URLError: timed out"])
         self.assertEqual(s["last_batch"], last)
         s, m = self.step(s, obs(batch=159, created=T0), 2)
         self.assertTrue(m[0].startswith("RESOLVED: new ranking batch 159"))
@@ -1484,17 +1486,23 @@ class Reads(unittest.TestCase):
         # The gaps before batch 225 (2026-12-15), newest first: the planned stop's 25.97 h is the largest of seven,
         # so the usual gap is the fourth smallest, 10.52 h (not 10.445 h, the median of the other six).
         rows = batch_rows(25.97, 10.91, 10.52, 10.37, 10.27, 10.57, 10.24)
-        for row in rows[1:]:
-            row["batch_id"] = str(int(row["batch_id"]) - 5)  # ids skip, as 237 follows 231
+        rows[0]["batch_id"] = "164"  # ids skip, as 237 follows 231
         with patch.object(w, "read_host", side_effect=lambda h, c: host_result(h)), patch.object(w, "fetch_json", side_effect=[
                 (200, {"ready": True}), (200, rows)]) as fetch:
             o = w.observe(conf, {})
-        self.assertEqual(o["batch_id"], 159)
+        self.assertIsNone(o["batch_error"])
+        self.assertEqual(o["batch_id"], 164)
         self.assertEqual(o["created"], T0)
         self.assertEqual(o["usual_gap"], dt.timedelta(hours=10.52))
         self.assertEqual(fetch.call_args_list, [unittest.mock.call("http://ready", timeout=5, error_body=True),
             unittest.mock.call("https://db/rest/v1/ranking_batches?select=batch_id,created_at&order=batch_id.desc&limit=8",
                                {"apikey": "anon", "Authorization": "Bearer anon"}, timeout=10)])
+        limit = T0 + dt.timedelta(hours=12.52)  # this observation arms the late check at 10.52 h + 2 h
+        s, m = w.evaluate(QUIET, o, limit)
+        self.assertEqual(m, [])
+        _, m = w.evaluate(s, o, limit + dt.timedelta(seconds=1))
+        self.assertEqual(m, ["PROBLEM: no new ranking batch for 12.5 h (last: batch 164 at 2:00 PM Nov 17; usually"
+                             " 10.5 h apart); the Forge loop may be stalled or stopped"])
         for gaps, usual in (((10,), 10), ((10, 11), 10.5)):
             with self.subTest(gaps=gaps), patch.object(w, "read_host", side_effect=lambda h, c: host_result(h)), \
                  patch.object(w, "fetch_json", side_effect=[(200, {"ready": True}), (200, batch_rows(*gaps))]):

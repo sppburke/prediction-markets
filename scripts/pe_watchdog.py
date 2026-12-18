@@ -32,9 +32,9 @@ TEST_FLAG = HOME / ".config/pe-watchdog/send-test-alert"
 RESET_FLAG = HOME / ".config/pe-watchdog/reset-health-episode"
 STATE = HOME / ".local/state/pe-watchdog/state.json"
 CT = ZoneInfo("America/Chicago")
-# Forge cycles grow with its cache, so the newest ranking batch is late once it is LATE_MARGIN past the usual gap
-# between batches: the median of the newest LATE_GAPS gaps, which one long gap such as a planned stop does not move
-# (docs/_GLOSSARY.md watchdog_late_batch).
+# Forge cycles lengthen over time, so the newest ranking batch is late once it is LATE_MARGIN past the usual gap
+# between batches: the median of the newest LATE_GAPS gaps, which a single long gap such as a planned stop barely
+# moves (docs/_GLOSSARY.md watchdog_late_batch).
 LATE_GAPS = 7
 LATE_MARGIN = dt.timedelta(hours=2)
 HOST_TIMEOUT = 120

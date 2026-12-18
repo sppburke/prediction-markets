@@ -1219,8 +1219,8 @@ Telegram (empty output is silent).
   `~/.ssh/known_hosts`, copied from a machine that already trusts them; and, only between an install and the next run,
   `~/.config/pe-watchdog/reset-health-episode`.
 - Install a new script version (also after a rollback). Nothing is left to do when the installed file has the new
-  sha256, the job is not paused and the flag of step 3 is gone. Otherwise these steps, from the first one again after an
-  interruption:
+  sha256, the job is not paused, the flag of step 3 is gone and the state's `last_batch` carries `usual_gap_h`.
+  Otherwise these steps, from the first one again after an interruption:
   1. If the installed file is not the new one, copy it to `pe_watchdog.py.bak-<first 8 digits of its sha256>` beside it.
   2. `hermes cron pause <job>`. A minute later `pgrep -f '.hermes/scripts/pe_watchdog.py'` prints nothing (each Hermes
      run starts a child process that opens the installed file; no manual `hermes cron run` meanwhile) and the state shows
@@ -1231,7 +1231,9 @@ Telegram (empty output is silent).
      `python3 ~/.hermes/scripts/pe_watchdog.py --dry-run` (it neither writes state nor removes the flag) must succeed.
   4. `hermes cron resume <job>`. The next scheduled run must remove the flag and send nothing without a reason. It drops
      any readiness-episode keys and any connection samples, refusals and open problems about either that an earlier
-     version left in the state.
+     version left in the state. The state's `last_batch` must then carry `usual_gap_h`
+     ([`watchdog_late_batch`](_GLOSSARY.md#watchdog_late_batch)); a run whose batch read failed leaves an earlier
+     version's `last_batch` unchecked, so wait for one whose read succeeds.
 
   Rollback, also when a check fails: with the job paused and no run left as in step 2, copy the backup of step 1 to a
   temporary name and `mv -T` it into place, remove the flag if it is still there, and resume the job. The previous version
