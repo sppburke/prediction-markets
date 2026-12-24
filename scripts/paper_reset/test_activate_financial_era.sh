@@ -165,6 +165,8 @@ require_text "$DRIVER" 'activation_archive_matches_live()'
 
 TEST_TMP=$(mktemp -d)
 trap 'rm -rf "$TEST_TMP"' EXIT
+# `output=$(...)` hides the error text of a run that ends the suite through `set -e`: print it.
+trap '[[ $- != *e* ]] || echo "FAIL: line $LINENO: ${output-}" >&2' ERR
 
 write_shims() {
   local root=$1
@@ -531,7 +533,8 @@ if [[ -f "$state/slow-sqlite" ]]; then
   echo $$ > "$state/slow-sqlite.pid"
   sleep 20
 fi
-exec /usr/bin/sqlite3 "$@"
+# Wait for the fake service's write lock; the real service's WAL database never blocks a reader.
+exec /usr/bin/sqlite3 -cmd '.timeout 5000' "$@"
 SH
   chmod +x "$bin/python3" "$bin/systemctl" "$bin/psql" "$bin/curl" "$bin/sqlite3"
 }
@@ -1988,7 +1991,8 @@ if [[ "$*" == *"$generation/paper_state.db"* && "$*" == *'.backup '* ]]; then
   fi
   : > "$PE_ACTIVATION_TEST_ROOT/test-state/capture-backup-lock-checked"
 fi
-exec /usr/bin/sqlite3 "$@"
+# Wait for the fake service's write lock; the real service's WAL database never blocks a reader.
+exec /usr/bin/sqlite3 -cmd '.timeout 5000' "$@"
 SH
 cat > "$root/bin/sha256sum" <<'SH'
 #!/usr/bin/env bash

@@ -175,7 +175,7 @@ def postgres_suites(stack):
     """Start a throwaway server, load the schemas once, and give each suite its own copy."""
     container = output("docker", "run", "--detach", "--rm", "--env", "POSTGRES_PASSWORD=postgres",
                        "--publish", "127.0.0.1::5432", "postgres:16")
-    stack.callback(output, "docker", "rm", "--force", container)
+    stack.callback(output, "docker", "rm", "--force", "--volumes", container)
     server = f"postgres://postgres:postgres@{output('docker', 'port', container, '5432')}"
     admin, template = f"{server}/postgres", f"{server}/pe_ci_template"
     deadline = time.monotonic() + 60
