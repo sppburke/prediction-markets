@@ -1,4 +1,4 @@
-//! Cross-process mutex and verified activation handoff for Forge cache mutations (#544/#545).
+//! Cross-process mutex and verified activation handoff for Forge cache mutations.
 //!
 //! [`CacheMutationLock`] uses a persistent inode beside the cache
 //! (`<cache_path>.lock`) and an exclusive nonblocking kernel lock. The inode is
@@ -27,7 +27,7 @@ pub struct CacheMutationLock {
 }
 
 /// Cutover guard holding the three persistent Forge locks in the only allowed
-/// order: loop → one-shot run → cache (#544/#545).
+/// order: loop → one-shot run → cache.
 #[derive(Debug)]
 #[must_use = "all Forge activation locks release when the guard is dropped"]
 pub struct ForgeActivationLocks {
@@ -174,7 +174,7 @@ impl CacheMutationLock {
     /// Path component appended to `cache_path` to produce the lock filename.
     const LOCK_FILE_SUFFIX: &'static str = ".lock";
 
-    /// Attempt to acquire the persistent kernel lock for `cache_path` (#544).
+    /// Attempt to acquire the persistent kernel lock for `cache_path`.
     ///
     /// # Errors
     ///
@@ -223,7 +223,6 @@ impl CacheMutationLock {
     }
 }
 
-/// Compute the persistent lock-file path for `cache_path`.
 #[must_use]
 /// The named Forge lock files beside `cache_path`: the ranking loop lock and
 /// the one-shot run lock, in acquisition order.

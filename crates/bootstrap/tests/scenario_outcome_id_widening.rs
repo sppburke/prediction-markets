@@ -1,12 +1,9 @@
-//! Scenario tests for `OutcomeId` widening to `u16` (issue #159).
+//! Scenario tests for `u16`-sized `OutcomeId` values.
 //!
 //! Exercises the cache write/read pipeline and the simulation-style
 //! resolution-match path for Polymarket multi-outcome markets with
-//! `outcomeIndex > 255`. The parse path (`bootstrap::polymarket` DTO + the
-//! `service::trade_parser` DTO) is covered by inline unit tests in those
-//! modules; this file covers the integration points — cache idempotency,
-//! voided-multi-outcome semantics, and the resolution-match equality the
-//! backtest depends on.
+//! `outcomeIndex > 255`. These scenarios cover cache idempotency, voided
+//! multi-outcome semantics and typed resolution-match equality.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -22,7 +19,7 @@ fn tmp_cache(dir: &TempDir) -> WalletCache {
 // ── Scenario 1: cache insert/load round-trip preserves OutcomeId(999) ────────
 //
 // PASS: load_all_resolutions returns OutcomeId(999) for the multi-outcome market.
-// FAIL: row silently dropped (pre-#159 behaviour) or wrong outcome_id loaded.
+// FAIL: row silently dropped or wrong outcome_id loaded.
 
 #[test]
 fn cache_round_trips_outcome_index_999() {
@@ -73,8 +70,8 @@ fn cache_round_trips_u16_max_outcome() {
 
 // ── Scenario 3: voided multi-outcome market stays voided ─────────────────────
 //
-// PASS: insert with None loads as None — `load_all_resolutions` filters it out,
-//       but `resolved_market_ids` still surfaces it so Gamma/Dune don't re-fetch.
+// PASS: `load_all_resolutions` excludes the voided row, while `resolved_market_ids`
+//       includes the market and prevents treating it as unresolved.
 // FAIL: voided row appears in the resolution index.
 
 #[test]
@@ -103,9 +100,8 @@ fn voided_multi_outcome_market_excluded_from_index() {
 
 // ── Scenario 4: simulation-style match against OutcomeId(999) ────────────────
 //
-// Exercises the type-homogeneous comparison at `backtest/src/simulation.rs:421`:
-// after the `.0` deref removal, both sides are `OutcomeId` and a 999-vs-999
-// match yields equality without compiler-silent truncation.
+// Both operands are `OutcomeId`. Equal values above 255 must compare equal
+// without narrowing either operand.
 
 #[test]
 fn outcome_id_equality_match_at_resolution_path() {
@@ -134,8 +130,7 @@ fn idempotency_holds_for_large_outcome_id() {
             "polygon",
         )
         .unwrap();
-    // Different source attempts to overwrite with a different winner —
-    // INSERT OR IGNORE must keep the first.
+    // A conflicting winner from another source cannot overwrite an existing known winner.
     cache
         .insert_resolution_with_source("0xcond_idem", Some(0), 1_700_000_300, 1_700_000_400, "dune")
         .unwrap();

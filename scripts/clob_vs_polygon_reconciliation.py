@@ -65,7 +65,7 @@ CLOB_END_CURSOR = "LTE="
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) pe-bootstrap-clob-reconciliation"}
 
 
-# ── pure helpers (mirror the Rust resolution path) ──────────────────────────────
+# ── Pure reconciliation helpers ───────────────────────────────────────────────
 def normalise_market_id(condition_id: str) -> str:
     """Map a CLOB ``condition_id`` to the ``market_resolutions.market_id`` form.
 
@@ -83,8 +83,8 @@ def normalise_market_id(condition_id: str) -> str:
 def winner_index(tokens: list[dict]) -> int | None:
     """Index of the single ``winner=true`` token, or ``None`` if 0 or >1 win.
 
-    Byte-for-byte mirror of ``crates/bootstrap/src/clob.rs::winner_index`` (CLOB returns
-    tokens in positional outcome order; ``None`` == voided/ambiguous).
+    CLOB tokens are in positional outcome order. This comparison counts truthy flags
+    even when other flags are missing. Rust treats incomplete vectors as pending.
     """
     winners = [i for i, t in enumerate(tokens) if t.get("winner")]
     return winners[0] if len(winners) == 1 else None
@@ -191,18 +191,16 @@ def reconcile(conn: sqlite3.Connection, clob_markets: dict[str, int | None]) -> 
     Mismatches are split into three materially different classes:
 
     * ``winner_contradictions`` — both sides assert a winner and they DIFFER.  This is the
-      safety-critical failure: CLOB would write a *wrong* resolution.  The gate that
-      actually governs whether CLOB is safe as the sole source is
-      ``winner_contradictions == 0``.
+      safety-critical failure because CLOB would assert a different resolution.
+      The safety gate requires ``total_overlap > 0 AND winner_contradictions == 0``.
     * ``clob_null_polygon_set`` — CLOB reports no winner (voided/ambiguous) while polygon
       has one.  Empirically this is the CLOB ``/markets`` endpoint not populating
       ``tokens[].winner`` on *old* markets (the terminal price still encodes the winner).
-      It is benign under issue #369's design: the 1.19M ``source='polygon'`` rows are
-      KEPT and INSERT OR IGNORE never overwrites them, so these markets stay resolved by
-      their retained polygon row; CLOB only needs to be correct for *new* markets.
+      Retained polygon winners keep these markets resolved even when CLOB supplies
+      no winner. The distinction matters when evaluating CLOB for new markets.
     * ``polygon_null_clob_set`` — polygon voided but CLOB has a winner (the inverse).
 
-    ``mismatches`` (the issue's literal metric) = the sum of all three.
+    ``mismatches`` is the sum of all three classes.
     """
     conn.execute("DROP TABLE IF EXISTS temp.clob")
     conn.execute("CREATE TEMP TABLE clob (market_id TEXT PRIMARY KEY, winner_index INTEGER)")
@@ -269,7 +267,6 @@ def reconcile(conn: sqlite3.Connection, clob_markets: dict[str, int | None]) -> 
         "winner_contradictions": winner_contradictions,
         "clob_null_polygon_set": clob_null_polygon_set,
         "polygon_null_clob_set": polygon_null_clob_set,
-        # Kept for fidelity to issue #369's requested output shape.
         "voids_agree": clob_null_polygon_set == 0 and polygon_null_clob_set == 0,
         "contradiction_samples": [
             {"market_id": mid, "polygon": p, "clob": c} for mid, p, c in contradiction_samples
@@ -302,7 +299,6 @@ def main(argv: list[str] | None = None) -> int:
     clob_markets = load_or_fetch(
         args.clob_cache, args.base_url, args.refresh_cache, args.max_pages
     )
-    # reconcile only needs the winner index; drop the cached token count.
     winners = {mid: rec[0] for mid, rec in clob_markets.items()}
     conn = _open_ro(args.db)
     try:
@@ -316,8 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(result, fh, indent=2)
 
-    # Literal gate (issue #369 as written) — fails on old markets the CLOB winner flag
-    # does not cover; reported for fidelity.
+    # The literal gate includes historical markets where CLOB omits the winner flag.
     literal_pass = result["total_overlap"] > 0 and result["mismatches"] == 0
     # Safety gate — the one that governs whether CLOB is safe as the sole source given the
     # 1.19M polygon rows are KEPT: CLOB must never assert a *contradictory* winner.

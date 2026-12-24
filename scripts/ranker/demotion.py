@@ -1,4 +1,4 @@
-"""Per-wallet demotion for the ranker bake-off (issue #421).
+"""Per-wallet demotion for the ranker bake-off.
 
 A ``Demoter`` conforms to the Protocol (``ranker/__init__.py``):
 ``should_demote(wallet, live_pnl, *, as_of) -> bool``. It reads the accumulated forward copy
@@ -6,10 +6,9 @@ P&L (the ``pe-backtest`` injected-set ``pnl_by_period`` handoff) and decides whe
 a PROVEN money-loser. ``policy_knockout_backfill`` / ``policy_hybrid_displacement`` own which
 wallets to evict; this owns the statistical evidence bar.
 
-PR5 ships the empirical-Bernstein demoter (the live-layer copy-trade knockout policy): demote only
-when even the optimistic upper confidence bound on the wallet's per-period edge is negative AND
-realized P&L is negative — i.e. statistically proven to lose, not merely unlucky.
-The Wood-Zohren ``wallet_skill_cpd`` change-point demoter is a pluggable menu drop-in.
+The research demoter requires enough closed periods, a negative upper confidence bound
+on mean period P&L and negative cumulative realized P&L. The service separately uses
+per-fill evidence and trailing-window P&L.
 """
 import math
 
@@ -24,19 +23,12 @@ class EmpiricalBernsteinDemoter:
     bounded-support proxy (P&L per period is bounded by the flat stake x positions).
 
     ``upper = mean + sqrt(2 V ln(2/delta) / n) + 3 R ln(2/delta) / n`` (V = sample variance,
-    R = observed range). Demotion requires ``upper < 0`` — the optimistic estimate is still a loss.
+    R = observed range, or 1.0 when the range is zero). Demotion requires ``upper < 0``.
 
-    # Optional-stopping caveat (#436 C4, accept-and-document): this is a FIXED-n Maurer-Pontil bound,
-    # but ``should_demote`` is queried every walk-forward step on a GROWING n. Re-checking a fixed-n
-    # bound at each step is an optional-stopping / multiple-testing problem, so the nominal ``delta``
-    # is NOT a time-uniform ("anytime-valid") error guarantee over the whole trajectory — the
-    # family-wise false-demotion rate inflates with the number of checks. This is accepted rather than
-    # fixed here: (1) demotion is AND-gated by ``cumulative realized P&L < 0`` and ``min_periods``, so
-    # a single optimistic-CB excursion cannot demote a wallet that is actually making money; (2) a
-    # delayed demotion is low-cost (the wallet keeps a small flat stake until the evidence is
-    # unambiguous); and (3) a time-uniform / stitched confidence sequence (Howard et al.) would be a
-    # live knockout-policy behaviour change, out of scope for this bake-off-harness phase. A
-    # confidence-sequence upgrade is the principled future fix.
+    The Maurer-Pontil bound assumes a fixed sample size. Policies repeatedly evaluate
+    ``demote_set`` as evidence accumulates, so nominal ``delta`` does not provide a
+    time-uniform false-demotion guarantee. The minimum-period and negative cumulative
+    P&L gates limit demotions but do not correct for repeated testing.
     """
 
     name = "empirical_bernstein"
@@ -70,11 +62,9 @@ class EmpiricalBernsteinDemoter:
 
     def demote_set(self, live_pnl: pd.DataFrame, *, as_of: int) -> set:
         """Every wallet the demoter would demote, computed in ONE ``groupby`` over the periods closed
-        by ``as_of`` — replacing the per-incumbent ``should_demote`` call (each an object-dtype
-        ``wallet ==`` rescan of the whole live_pnl, O(wallets x rows) inside the policy's selection
-        loop). BIT-IDENTICAL: ``groupby(sort=False)`` hands each wallet the same closed rows in the same
-        order as the filter, so the per-wallet ``realized_pnl`` series — and the EB decision — is
-        unchanged."""
+        by ``as_of``. Grouping avoids an O(wallets × rows) rescan. ``groupby(sort=False)``
+        preserves the closed rows and their order for each wallet, giving the same
+        empirical-Bernstein decision as the single-wallet predicate."""
         if len(live_pnl) == 0:
             return set()
         closed = live_pnl[live_pnl["period_end"] <= as_of]
@@ -82,5 +72,4 @@ class EmpiricalBernsteinDemoter:
                 if self._demote_from_pnl(g["realized_pnl"].to_numpy(dtype=float))}
 
 
-# Registered by `.name` (issue #421 "Architecture" — each module registered by .name).
 DEMOTER_REGISTRY: "dict[str, type]" = {EmpiricalBernsteinDemoter.name: EmpiricalBernsteinDemoter}

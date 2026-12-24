@@ -1,5 +1,4 @@
-//! Per-wallet realized-edge statistics for the live-watchlist maintenance tick
-//! (#350 WS1, dollar-gate rework per the 2026-07-01 ranker decision record item 3.1).
+//! Per-wallet dollar realized-edge statistics for the live-watchlist maintenance tick.
 //! Pure and deterministic: groups **settled** paper fills by leader (from the local,
 //! authoritative `paper_state.db` `list_fills()` + the in-process [`ResolutionStore`]
 //! — never the best-effort Supabase mirror), reuses [`pe_paper_pnl::realized_edge`]
@@ -16,23 +15,18 @@
 //! range** `R̂ = max − min` as the bounded-support proxy (Maurer-Pontil empirical
 //! variant) — the same series/constant scheme as the CI-tested ranker-harness
 //! template (`scripts/ranker/demotion.py`), keeping the live gate and the harness
-//! in formula parity (the harness↔live parity requirement #440 also carries; note
-//! #440's *scope* text still describes the pre-rework per-share/lifetime semantics
-//! and should be read against this module as the new baseline). The previous
-//! per-share gate with
-//! the fixed worst-case range `R = 2` was structurally unable to fire below 15
-//! settled fills (`term2 = 7·2·ln(2/α)/(3·(n−1)) > 1` for all `n ≤ 14` at α = 0.10,
-//! exceeding the entire per-share support) — a measured live bleed the gate could
-//! never cut.
+//! in formula parity. The observed dollar range avoids a small-sample limitation
+//! of a fixed per-share range `R = 2`. At α = 0.10,
+//! `7·2·ln(2/α)/(3·(n−1)) > 1` for `2 ≤ n ≤ 14`, exceeding the entire
+//! per-share support and preventing a negative upper bound.
 //!
-//! ## Optional-stopping caveat (#440)
+//! ## Optional-stopping caveat
 //!
 //! This remains a FIXED-n Maurer-Pontil bound queried on a growing `n` each tick,
 //! so the nominal `α` is not a time-uniform ("anytime-valid") guarantee over the
 //! trajectory. Accepted here as in the harness: demotion stays AND-gated by the
 //! trailing-window realized-P&L conjunct and `min_trades`, and the docs/19 hard
-//! stop-losses bound damage independently. The confidence-sequence upgrade is
-//! issue #440.
+//! stop-losses bound damage independently.
 
 use std::collections::HashMap;
 
@@ -65,9 +59,8 @@ pub struct WalletEdgeStats {
     /// Lifetime dollar sum of per-fill realized edges — audit/reporting only.
     pub realized_pnl: Decimal,
     /// Dollar sum of per-fill realized edges settled within the trailing window
-    /// (`demotion_pnl_window_secs`) — the demotion safety-net conjunct. A large
-    /// historical winner no longer carries an unbounded bleed allowance: only its
-    /// recent window protects it.
+    /// (`demotion_pnl_window_secs`). A nonnegative window prevents underperformance
+    /// demotion. The confidence bound still uses all settled fills.
     pub windowed_pnl: Decimal,
     /// Lower one-sided empirical-Bernstein CB on the mean per-fill dollar edge.
     pub lower_cb: Option<Decimal>,
@@ -79,9 +72,7 @@ impl WalletEdgeStats {
     /// Underperformance knockout: **all three** must hold — `upper_cb < 0`,
     /// `windowed_pnl < 0`, and `settled_count ≥ min_trades`. The `windowed_pnl < 0`
     /// conjunct is the safety net: a wallet whose trailing-window realized P&L is
-    /// `≥ 0` is **never** demoted, regardless of the CB constants. (Previously the
-    /// conjunct was *lifetime* P&L, which granted a big historical winner an
-    /// unbounded allowance to bleed.)
+    /// `≥ 0` is **never** demoted for underperformance, regardless of the CB constants.
     pub fn should_demote(&self, min_trades: usize) -> bool {
         self.settled_count >= min_trades
             && self.windowed_pnl < Decimal::ZERO
@@ -125,7 +116,6 @@ pub fn wallet_edge_stats(
         let Some(info) = resolutions.settlement_info(&f.market_id) else {
             continue;
         };
-        // Leader must be parseable from the Winner-Follow idempotency key.
         let Some(leader) = ParsedKey::from_key(&f.idempotency_key).leader else {
             continue;
         };
@@ -195,7 +185,6 @@ fn empirical_bernstein_half_width(
     let n_dec = Decimal::from(u64::try_from(n).unwrap_or(u64::MAX));
     let n_minus_1 = Decimal::from(u64::try_from(n - 1).unwrap_or(u64::MAX));
 
-    // Sample mean.
     let sum = sample
         .iter()
         .try_fold(Decimal::ZERO, |acc, &x| acc.checked_add(x))?;
@@ -350,8 +339,8 @@ mod tests {
     }
 
     /// Template-parity vector (constant loser, n = 12): template upper =
-    /// −11.751067 → demotable. Under the OLD per-share R=2 gate this was structurally
-    /// impossible (term2 = 13.98/(n−1) > 1 for all n ≤ 14) — the point of the rework.
+    /// −11.751067 → demotable. A fixed per-share range of 2 would instead give
+    /// `term2 = 13.98/(n−1) > 1` for `2 ≤ n ≤ 14`.
     #[test]
     fn eb_matches_python_template_constant_loser_n12() {
         let sample = vec![dec!(-12.5); 12];
@@ -365,7 +354,7 @@ mod tests {
         assert!(upper < Decimal::ZERO);
     }
 
-    /// A consistent small-sample bleeder (n = 6) now proves out: template upper =
+    /// For six identical losses, the template upper bound is
     /// −11.002134. The observed-range floor (constant sample → R̂ = 1) is what makes
     /// small-n zero-variance evidence usable at all.
     #[test]
@@ -436,7 +425,7 @@ mod tests {
         };
         assert!(!small.should_demote(10));
 
-        // no CB at all (n < 2) → not demoted.
+        // A missing upper bound prevents demotion even with enough settled fills.
         let no_cb = WalletEdgeStats {
             upper_cb: None,
             ..base
@@ -453,22 +442,22 @@ mod tests {
     fn lifetime_loser_with_flat_window_is_not_demoted() {
         let dormant_loser = WalletEdgeStats {
             settled_count: 40,
-            realized_pnl: dec!(-500), // lifetime deep red
-            windowed_pnl: dec!(0),    // nothing settled red in the window
+            realized_pnl: dec!(-500),
+            windowed_pnl: dec!(0),
             lower_cb: Some(dec!(-22)),
             upper_cb: Some(dec!(-3.5)),
         };
         assert!(!dormant_loser.should_demote(10));
     }
 
-    /// The behaviour change of the rework: a large HISTORICAL winner that is bleeding
-    /// in the trailing window IS demotable — lifetime P&L no longer shields it.
+    /// With a synthetic negative upper bound, the predicate checks trailing P&L
+    /// independently of the lifetime sum. The fixture bypasses bound estimation.
     #[test]
     fn historic_winner_bleeding_in_window_is_demotable() {
         let goose_gone_cold = WalletEdgeStats {
             settled_count: 40,
-            realized_pnl: dec!(4110), // lifetime still deep green
-            windowed_pnl: dec!(-60),  // trailing window bleeding
+            realized_pnl: dec!(4110),
+            windowed_pnl: dec!(-60),
             lower_cb: Some(dec!(-22)),
             upper_cb: Some(dec!(-3.5)),
         };
@@ -500,7 +489,7 @@ mod tests {
         };
         assert!(!small.is_proven_winner(10));
 
-        // no CB (n < 2) → not proven.
+        // A missing lower bound prevents winner classification despite sufficient fills.
         let no_cb = WalletEdgeStats {
             lower_cb: None,
             ..winner
@@ -558,8 +547,8 @@ mod tests {
     }
 
     /// Windowing: an old big win settled OUTSIDE the trailing window is excluded from
-    /// `windowed_pnl` (but kept in lifetime `realized_pnl` and in the CB series), so
-    /// the full underperformance knockout can fire on a historic winner now bleeding.
+    /// `windowed_pnl` but retained in lifetime `realized_pnl` and the CB series.
+    /// This isolates the windowed P&L conjunct while the lifetime sum remains positive.
     /// The boundary is inclusive: settled exactly at `now − window` is in-window.
     #[test]
     fn wallet_edge_stats_windows_the_pnl_conjunct() {
@@ -590,8 +579,8 @@ mod tests {
     }
 
     /// End-to-end: 12 consistent −$12.5 settled fills → upper CB < 0 (template
-    /// −11.75) AND windowed P&L < 0 AND n ≥ min_trades → the knockout fires at a
-    /// sample size where the old per-share R=2 gate could never fire (n ≤ 14).
+    /// −11.75) AND windowed P&L < 0 AND n ≥ min_trades → the knockout fires
+    /// even at this small sample size, where a fixed per-share range of 2 would prevent it.
     #[test]
     fn wallet_edge_stats_demotes_a_small_sample_consistent_bleeder() {
         let (_d, store) = store_with(&[("0xm", vec![dec!(0), dec!(1)], dec!(0), NOW - 86_400)]);

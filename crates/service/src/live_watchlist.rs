@@ -1,4 +1,4 @@
-//! Lock-free, hot-swappable live watchlist (issue #339).
+//! Lock-free, hot-swappable live watchlist.
 //!
 //! Wraps a [`Watchlist`] in an [`ArcSwap`] so the trade-handling hot path reads a
 //! cheap, consistent snapshot (one atomic load) while a single background refresh
@@ -6,12 +6,11 @@
 //! same underlying cell, so every consumer (orchestrator, trade poller, refresh loop)
 //! observes the same swaps.
 //!
-//! [`Self::apply_refresh`] is *score-update-only* (issue #350 WS1): it refreshes the scores
-//! of wallets already present and never adds or evicts — the live set is a fixed maintained
-//! working set whose membership is changed only by [`Self::replace`].
-//! [`Self::replace`] is the eviction+backfill primitive (issue #350 WS1): it atomically
-//! drops a set of wallets and backfills replacements up to a cap. It is driven by the
-//! maintenance tick in [`crate::watchlist_maintenance`] (issue #350 WS1 PR-D).
+//! [`LiveWatchlist::apply_refresh`] updates existing entries without adding or evicting wallets.
+//! [`LiveWatchlist::replace`] atomically evicts and backfills up to a cap for membership
+//! changes, including those driven by [`crate::watchlist_maintenance`].
+//! [`LiveWatchlist::remove_fenced`] can remove live entries independently while
+//! preserving structural membership.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -21,7 +20,7 @@ use pe_core_types::WalletAddress;
 use pe_trader_index::{Watchlist, WatchlistEntry, WatchlistTier};
 use tokio::sync::watch;
 
-/// Bounded latest-only dirty signal for the sole Supabase watchlist projection worker (#544).
+/// Bounded latest-only dirty signal for the sole Supabase watchlist projection worker.
 /// Each mutation advances a process-local counter; a slow worker observes only the newest value.
 #[derive(Clone)]
 pub struct ProjectionDirty {
@@ -75,7 +74,7 @@ pub(crate) fn replace_entries(
 /// Hot-swappable handle to the current [`Watchlist`].
 ///
 /// Clones share one underlying cell. Reads ([`Self::snapshot`]) are wait-free; the
-/// single-writer mutators ([`Self::apply_refresh`] and [`Self::replace`]) each perform a
+/// single-writer mutators ([`Self::apply_refresh`], [`Self::replace`] and [`Self::remove_fenced`]) perform a
 /// load-modify-store and must not run concurrently with one another or themselves — the
 /// service serializes them with a shared writer mutex (see [`crate::watchlist_maintenance`]).
 #[derive(Clone)]
@@ -151,14 +150,13 @@ impl LiveWatchlist {
     /// Refresh the scores of wallets already in the live set from `fresh`, atomically publish
     /// the result, and return the (unchanged) entry count.
     ///
-    /// Score-update-only (issue #350 WS1): the live set is a fixed maintained working set, so
-    /// a refresh **never adds** a wallet present only in `fresh` and **never removes** a wallet
-    /// absent from it — membership is changed solely by [`Self::replace`] (the maintenance
-    /// tick). Both behaviours are unit-tested.
+    /// Refresh **never adds** a wallet present only in `fresh` and **never removes**
+    /// a wallet absent from it. Membership changes and live-only exclusions are
+    /// handled separately by [`Self::replace`] and [`Self::remove_fenced`].
     ///
     /// # Precondition
-    /// Single-writer: must not be called concurrently with itself or [`Self::replace`]. One
-    /// refresh task owns the write side; the hot path only reads via [`Self::snapshot`].
+    /// Serialize refresh with other refreshes, [`Self::replace`] and [`Self::remove_fenced`]
+    /// under the shared writer lock. Hot-path readers use [`Self::snapshot`].
     pub fn apply_refresh(&self, fresh: &Watchlist) -> usize {
         let current = self.inner.load_full();
         let mut entries: Vec<WatchlistEntry> = current.entries.clone();
@@ -172,7 +170,6 @@ impl LiveWatchlist {
             if let Some(&i) = index.get(&fe.wallet) {
                 entries[i] = fe.clone(); // update scores in place; never add, never remove
             }
-            // else: a wallet only in `fresh` is ignored — membership changes only via `replace`.
         }
 
         // Maintain the `Watchlist` invariant: entries sorted descending by score.
@@ -196,9 +193,8 @@ impl LiveWatchlist {
     /// Atomically evict the `removed` wallets and backfill from `replacements`, holding
     /// the result to at most `cap` entries, then publish; returns the new total count.
     ///
-    /// This is the eviction+backfill primitive for the maintenance tick (issue #350 WS1).
-    /// The caller reads the complete pinned ranking batch and
-    /// supplies it rank-sorted in `replacements`; `replace` trims them to the working set.
+    /// The caller supplies ranked replacement candidates selected for this membership
+    /// transition. Their order determines which candidates fill the remaining slots.
     ///
     /// Semantics (all unit-tested):
     /// - **evict**: every wallet in `removed` is dropped from the live set (evicting a
@@ -246,7 +242,7 @@ impl LiveWatchlist {
 
     /// Remove wallets from the live projection only (durable fences, boot ineligibility or a
     /// missing boot score) without admitting replacements; structural membership is unchanged.
-    /// Caller holds the structural writer lock (#544).
+    /// Caller holds the structural writer lock.
     pub fn remove_fenced(&self, fenced: &HashSet<WalletAddress>) -> usize {
         if fenced.is_empty() {
             return self.inner.load().entries.len();
@@ -371,9 +367,7 @@ mod tests {
 
     #[test]
     fn apply_refresh_ignores_new_wallets() {
-        // Score-update-only: a wallet present only in `fresh` is NOT admitted — membership
-        // changes solely via `replace` (the maintenance tick). Replaces the old additive
-        // backfill/cap tests removed in #350 WS1.
+        // A score refresh cannot admit a wallet that appears only in `fresh`.
         let live = LiveWatchlist::new(watchlist(vec![entry(wallet(1), 100, 5000)]));
         let n = live.apply_refresh(&watchlist(vec![
             entry(wallet(1), 110, 5500),
@@ -401,7 +395,6 @@ mod tests {
             entry(wallet(1), 100, 5000),
             entry(wallet(2), 90, 4000),
         ]));
-        // fresh omits wallet 2.
         let n = live.apply_refresh(&watchlist(vec![entry(wallet(1), 110, 5500)]));
         assert_eq!(n, 2, "absent wallet retained");
         let snap = live.snapshot();
@@ -526,7 +519,7 @@ mod tests {
     #[test]
     fn replace_keeps_entries_sorted_descending() {
         let live = LiveWatchlist::new(watchlist(vec![entry(wallet(1), 50, 5000)]));
-        // Backfill higher- and lower-scored wallets; result must be sorted desc by score.
+        // Both replacements outrank the survivor. Publication must restore descending score order.
         live.replace(
             &HashSet::new(),
             &[entry(wallet(2), 90, 4000), entry(wallet(3), 70, 3000)],

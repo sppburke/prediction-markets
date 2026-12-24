@@ -1,4 +1,4 @@
-//! Exact Polymarket public-activity normalization and source identity (#544).
+//! Exact Polymarket public-activity normalization and source identity.
 //!
 //! One parser owns the Data API `/activity` row shape for REST, websocket
 //! observations, bootstrap, restart, and replay. Complete fixed-end REST
@@ -16,9 +16,9 @@ use rust_decimal::prelude::ToPrimitive as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
-/// Version of the normalized public-activity schema introduced by #544.
+/// Version of the normalized public-activity schema.
 pub const ACTIVITY_SCHEMA_VERSION: u32 = 2;
-/// Version of the source-owned public-activity parser introduced by #544.
+/// Version of the source-owned public-activity parser.
 pub const ACTIVITY_PARSER_VERSION: u32 = 2;
 
 const ACTIVITY_GROUP_DOMAIN: &[u8] =
@@ -27,7 +27,7 @@ const ACTIVITY_REVISION_DOMAIN: &[u8] =
     b"prediction-edge/source-polymarket-public/activity-semantic-revision/v2\0";
 
 /// Every activity type documented by the Polymarket public Data API, plus a
-/// typed unknown variant that must fence the affected wallet (#544).
+/// typed unknown variant excluded from ordinary position changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ActivityType {
     Trade,
@@ -126,7 +126,7 @@ impl<'de> Deserialize<'de> for ActivityType {
 }
 
 /// Transport provenance retained beside normalized semantics and excluded from
-/// the semantic revision hash (#544).
+/// the semantic revision hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityTransport {
@@ -144,7 +144,7 @@ pub struct ActivityParseContext {
     pub transport: ActivityTransport,
 }
 
-/// Canonical components stored beside every version-two group key (#544).
+/// Canonical components stored beside every version-two group key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SourceActivityGroupComponents {
     pub activity_type: ActivityType,
@@ -287,16 +287,16 @@ impl NormalizedActivity {
     }
 
     /// Return the canonical bytes used as this row's multiset member in a
-    /// semantic revision hash (#544).
+    /// semantic revision hash.
     pub fn semantic_row_encoding(&self) -> Result<Vec<u8>, ActivityIdentityError> {
         semantic_row_encoding(self)
     }
 
     #[must_use]
     pub fn requires_wallet_fence(&self) -> bool {
-        // A zero-share CONVERSION has an arithmetically zero effect and does
-        // not fence; an Unknown type fences regardless of size — its semantics
-        // cannot be trusted to make "zero" meaningful (#544 activation fix 2).
+        // This predicate exempts zero-share CONVERSION because its effect is
+        // arithmetically zero. Unknown semantics cannot establish a zero effect
+        // from size alone.
         match &self.activity_type {
             ActivityType::Conversion => self.share_amount != ShareAmount::ZERO,
             other => other.requires_wallet_fence(),
@@ -305,7 +305,7 @@ impl NormalizedActivity {
 
     /// Ordinary lookup/ranking may see only non-combo, supported mutations
     /// with a nonzero effect — zero-share rows are venue artifacts retained as
-    /// raw evidence only (#544 activation fix 2).
+    /// raw evidence only.
     #[must_use]
     pub fn is_ordinary_position_change(&self) -> bool {
         self.share_amount != ShareAmount::ZERO
@@ -500,8 +500,9 @@ pub fn parse_activity_response_with_acceptance(
     })
 }
 
-/// Parse one raw row. `requested_wallet = None` is for platform-wide websocket
-/// observations; REST reconciliation must use [`parse_activity_response`].
+/// Parse one complete activity row with optional wallet binding. Push payloads
+/// use [`parse_activity_trade_observation`]. REST reconciliation uses
+/// [`parse_activity_response`].
 pub fn parse_activity_row(
     raw: &[u8],
     requested_wallet: Option<WalletAddress>,
@@ -538,9 +539,9 @@ pub fn parse_activity_row_with_acceptance(
 ///
 /// Unlike a complete REST row, the push payload does not carry `type` or
 /// `usdcSize`. Those fields are not invented: the envelope supplies only the
-/// `TRADE` domain, and the observation remains raw evidence plus a group trigger.
-/// Exact aggregate quantities and prices come exclusively from fixed-end REST
-/// reconciliation.
+/// `TRADE` domain. The observation supplies frame-level price and share facts
+/// for admission and triggers reconciliation. Only fixed-end REST reconciliation
+/// supplies complete group aggregates.
 pub fn parse_activity_trade_observation(
     raw: &[u8],
 ) -> Result<ActivityTradeObservation, ActivityParseError> {
@@ -601,7 +602,7 @@ impl FlexibleU16 {
     }
 }
 
-/// Exact-lexeme decimal capture (#544 review): plain serde routes fractional JSON
+/// Exact-lexeme capture is necessary because plain serde routes fractional JSON
 /// numbers through `f64`, silently rounding excess precision (for example
 /// `10000000000000.000001` loses its final atomic share). Capturing the raw token
 /// and parsing it with `Decimal::from_str_exact` preserves every digit; scientific
@@ -1045,7 +1046,7 @@ fn normalize_trade_observation(
         .size
         .ok_or(ActivityValidationError::MissingField { field: "size" })?
         .0;
-    // Exactness is still validated; zero is allowed (raw-only, #544 fix 2).
+    // Zero is allowed as raw-only evidence and still requires exact representation.
     let share_amount = ShareAmount::from_decimal_exact(share_decimal).map_err(|error| {
         ActivityValidationError::InvalidShareAmount {
             value: share_decimal,
@@ -1141,14 +1142,14 @@ fn validate_type_specific(
     row_acceptance: ActivityRowAcceptance,
 ) -> Result<(), ActivityValidationError> {
     // A zero-share position-changing row has an arithmetically zero effect and
-    // is retained raw-only (#544 fix 2): effect-field validation (mapping,
+    // is retained raw-only. Effect-field validation (mapping,
     // side, asset) applies only to rows that can mutate a position.
     if share_amount == ShareAmount::ZERO {
         return Ok(());
     }
     // A combo row cannot mutate the per-outcome ledger — aggregation keeps its
     // combo classification and effect derivation keeps it raw-only — so the
-    // same rule applies. Live capture 2026-09-01 (#544 fix 5): combo REDEEMs
+    // same rule applies. Live capture on 2026-09-01 showed that combo REDEEMs
     // carry the 999 outcome sentinel with no label and no side.
     if is_combo {
         return Ok(());
@@ -1184,9 +1185,9 @@ fn validate_type_specific(
                 });
             }
             // The outcome may be absent: the live venue omits it on some
-            // redemptions (`outcomeIndex` 999 sentinel with no label); the
-            // ledger resolves the burn from funded balances or fails closed
-            // (#544 fix 5). A stamped outcome still requires its label.
+            // redemptions (`outcomeIndex` 999 sentinel with no label). Ordinary
+            // outcome-less redemptions remain raw evidence without debiting
+            // funded balances. A stamped outcome still requires its label.
             if outcome.is_some() && !outcome_label_present {
                 return Err(ActivityValidationError::InvalidConditionOutcomeMapping);
             }
@@ -1291,7 +1292,7 @@ impl ActivityAggregate {
 
     /// Exact volume-weighted trade price, derived from the complete aggregate.
     /// `usdcSize` is deliberately not consulted because it is audit evidence,
-    /// not the ledger/classification price owner (#544).
+    /// not the ledger/classification price owner.
     pub fn volume_weighted_price(&self) -> Result<Price, ActivityAggregationError> {
         if self.share_sum == ShareAmount::ZERO {
             return Err(ActivityAggregationError::ZeroShareSum {
@@ -1435,9 +1436,9 @@ fn aggregate_group(
 }
 
 /// The venue sometimes lists a transaction's fills a second time, every row
-/// repeated 1-8 s later (docs/08, #747). When each later time repeats the
+/// repeated 1-8 s later (docs/08). When each later time repeats the
 /// earliest time's rows exactly, the group is that earliest listing; any other
-/// mix of times stays causally ambiguous (#544). Rows sharing a time are never
+/// mix of times stays causally ambiguous. Rows sharing a time are never
 /// compared, so equal real fills in one transaction still sum.
 fn earliest_listing<'a>(
     group_id: &SourceActivityGroupId,
@@ -1711,7 +1712,7 @@ mod tests {
     #[test]
     fn exact_decimal_preserves_excess_precision_number_token() {
         // Plain-serde f64 routing rounds this to 10000000000000 (loses one atomic
-        // share); the raw-lexeme path must keep it exact (#544 review).
+        // share). The raw-lexeme path must keep it exact.
         let row = r#"{"size":10000000000000.000001}"#;
         #[derive(Deserialize)]
         struct Probe {
@@ -1742,8 +1743,7 @@ mod tests {
 
     #[test]
     fn share_amount_rejects_decimal_max_without_panicking() {
-        // Decimal::MAX * ATOMIC_SCALE overflowed with a panicking multiply before
-        // the checked_mul fix (#544 review).
+        // Scaling Decimal::MAX to atomics must return an overflow error without panicking.
         assert!(ShareAmount::from_decimal_exact(Decimal::MAX).is_err());
     }
 
@@ -1788,7 +1788,7 @@ mod tests {
     fn a_fill_listed_again_later_counts_once_at_the_earliest_time() {
         // Live capture 2026-10-07 (wallet 0x9f47f1…, tx 0x0493b71e…): the venue lists one
         // fill twice, the copy 2 s later; on-chain the shares moved once, in block
-        // 64,272,719 at 1731582862 (#747).
+        // 64,272,719 at 1731582862.
         let original = r#"{"proxyWallet":"0x9f47f1fcb1701bf9eaf31236ad39875e5d60af93","timestamp":1731582862,"conditionId":"0x339ea91e747d04777adfb737a264debeddd1b90f527abe02ce2cbee395455169","type":"TRADE","size":48.93,"usdcSize":1.02753,"transactionHash":"0x0493b71ef43397afe8291d7353ad9aad6c2166e9c99eeebea65d64bb8e326836","price":0.021,"asset":"35255375360012657117305792246090443224690221462734865996427532233323562581158","side":"SELL","outcomeIndex":0,"outcome":"Yes"}"#;
         let rows = [
             listed_row(original),
@@ -1872,7 +1872,7 @@ mod tests {
     #[test]
     fn zero_share_position_changing_rows_are_raw_only_not_errors() {
         // Live capture 2026-09-01 (wallet 0xfd9b76…, 108 such rows): zero-burn
-        // REDEEM legs for empty outcome sides. Zero effect ⇒ raw-only (#544).
+        // REDEEM legs for empty outcome sides. Zero effect ⇒ raw-only.
         let row = r#"{"proxyWallet":"0xfd9b763674cb096cacec059fcfe60ae82aae09e8","timestamp":1783529873,"conditionId":"0x945561381b820840a1876a9bbacc5e702c50a91ac40936870988d00159d281d6","type":"REDEEM","size":0,"usdcSize":0,"transactionHash":"0x83e3a30760ec2c4cc7a59a44cd54c64f486e8da924427ee7c46c2eb240ac26af","price":0,"asset":"","side":"","outcomeIndex":0}"#;
         let context = ActivityParseContext {
             source_id: SourceId("polymarket-activity-test".to_owned()),
@@ -1924,7 +1924,7 @@ mod tests {
         // ("A AND B") redemption carries outcomeIndex 999 with an empty
         // outcome label, an empty side, and a zero-padded composite condition
         // id. A combo row cannot mutate the per-outcome ledger, so it is
-        // retained raw-only instead of failing the page (#544 fix 5).
+        // retained raw-only instead of failing the page.
         let row = r#"{"proxyWallet":"0xc0f89d4e30b3ab40ab1f1979ebdcf8a02c39ae2e","timestamp":1788267565,"conditionId":"0x03b3a79f3835495dcd640b7b083a15aff70000000000000000000000000000","type":"REDEEM","size":61.365568,"usdcSize":61.365568,"transactionHash":"0x26d6a3534b70404ec37034669852f22ccbfea587a381cc745088011779e53ac1","price":0,"asset":"1674361054535973225327180188452138060703688165104420239139655208134273662976","side":"","outcomeIndex":999,"outcome":"","isCombo":true}"#;
         let context = ActivityParseContext {
             source_id: SourceId("polymarket-activity-test".to_owned()),
@@ -1946,7 +1946,7 @@ mod tests {
 
         // The same sentinel also appears on ordinary redemptions (191 of
         // 299,175 live rows, 17 of 79 watchlist wallets): they parse with no
-        // outcome and the ledger resolves the burn from funded balances.
+        // outcome and remain raw evidence without debiting funded balances.
         let ordinary = row.replace("\"isCombo\":true", "\"isCombo\":false");
         let parsed = parse_activity_row(ordinary.as_bytes(), Some(wallet), &context).unwrap();
         assert!(!parsed.is_combo);
@@ -1959,7 +1959,7 @@ mod tests {
         // ordinary binary-market redemption whose outcome the venue did not
         // stamp — outcomeIndex 999, empty label, empty side, empty asset,
         // winner-priced payout (usdcSize == size). 191 such rows across 17 of
-        // 79 live watchlist wallets (#544 fix 5).
+        // 79 live watchlist wallets.
         let row = r#"{"proxyWallet":"0xe8ca3f758c93f44f3ec210542ab78afb7c0bcccb","timestamp":1784121881,"conditionId":"0x39e04bf6b09df29f9846fcf08aeb1cb364b498c0eaa2526e17cb8ca82fdc0a5b","type":"REDEEM","size":192.1,"usdcSize":192.1,"transactionHash":"0xb66608c7462c05cda63304cc28a36ade79618cd02038f325ef0736568607bf5c","price":0,"asset":"","side":"","outcomeIndex":999,"outcome":""}"#;
         let context = ActivityParseContext {
             source_id: SourceId("polymarket-activity-test".to_owned()),

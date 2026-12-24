@@ -1,12 +1,9 @@
-//! datadash.xyz cohort wallet discovery (issue #365).
+//! datadash.xyz cohort wallet discovery.
 //!
-//! Adds the public datadash.xyz cohort API as a wallet-discovery source
-//! as an optional source. It
-//! ingests the distinct wallet addresses from
-//! every datadash cohort *except* the configured exclusions (by exact id or exact
-//! title) and any cohort whose advertised `numWallets` exceeds the magnitude cap,
-//! adding only wallets not already in `wallet_cache.db` (the bulk upsert OR-merges
-//! source bits, so re-adding an existing wallet just tags `SRC_DATADASH`).
+//! This optional source collects distinct addresses from public datadash.xyz
+//! cohorts, excluding exact configured IDs and titles and cohorts above the
+//! advertised `numWallets` cap. Bulk upserts insert new wallets and OR-merge
+//! `SRC_DATADASH` into existing wallets, subject to the tombstone guard.
 //!
 //! ## API contract (reverse-engineered, verified live 2026-06-17 — not documented)
 //!
@@ -25,9 +22,8 @@
 //!
 //! datadash contributes wallet *addresses* only. Cohort labels/scores are never
 //! stored — provenance is the [`SRC_DATADASH`] source bit alone. Ingested wallets
-//! earn their place via the same independent backfill + ranking as every other
-//! wallet; the live-decision gate is the downstream ranker → `export-watchlist` →
-//! pe-service path, not this ingest.
+//! undergo independent collection and ranking. The ranking pipeline publishes
+//! to Supabase for service consumption. Discovery alone grants no trading approval.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -256,9 +252,9 @@ pub struct DatadashDiscoveryReport {
     pub cohorts_listed: usize,
     /// Cohorts that passed exclusion + magnitude filters (attempted for ingest).
     pub cohorts_kept: usize,
-    /// Valid addresses collected across kept cohorts, before dedup.
+    /// Lowercased entries with a `0x` prefix and 42 bytes, before deduplication.
     pub raw_addresses: usize,
-    /// Distinct wallets upserted with `SRC_DATADASH`.
+    /// Distinct collected addresses before the cache's tombstone gate.
     pub unique_wallets: usize,
     /// Wallets newly activated by [`pile::apply_activation_rules`].
     pub activated: usize,
@@ -281,16 +277,15 @@ fn cohort_is_excluded(
 /// with [`SRC_DATADASH`], and apply activation rules.
 ///
 /// Resilience contract:
-/// - A single cohort's `ListCohortWallets` failure is `warn!`-logged and skipped;
-///   the sweep still succeeds from the cohorts that returned wallets (AC6).
-/// - Returns [`BootstrapError::Datadash`] if `ListCohorts` fails, or if every
-///   kept cohort yields zero valid addresses — never a silent empty upsert (AC5).
+/// - A `ListCohortWallets` failure logs a warning and stops that cohort's
+///   pagination. Addresses from successful pages remain available.
+/// - Returns [`BootstrapError::Datadash`] if `ListCohorts` fails or the sweep
+///   collects no addresses passing the prefix and length checks.
 ///   The network/parse/empty paths all return the `Datadash` variant so the
 ///   caller's soft-fail ([`crate::winner_discovery`]) catches every datadash
 ///   *outage*. DB errors from the shared cache (`upsert_wallets_bulk`,
 ///   `apply_activation_rules`) propagate as their native `Sqlite`/`Cache` variant
-///   (fatal, matching `leaderboard_discovery`) — a broken cache is not a datadash
-///   outage and must halt the run.
+///   and halt the run. A broken cache must never be treated as a datadash outage.
 ///
 /// # Precondition
 /// `cache` must be open and writable; the caller holds the `CacheMutationLock`.
@@ -312,8 +307,7 @@ pub async fn run_datadash_discovery<F: CohortFetcher + Send + Sync>(
     .await
 }
 
-/// Discovery variant used by the full pipeline to defer global activation to
-/// its single controlled batch.
+/// Discovery wrapper with an explicit policy for immediate or deferred activation.
 pub async fn run_datadash_discovery_with_policy<F: CohortFetcher + Send + Sync>(
     fetcher: &F,
     exclude_ids: &[String],
@@ -356,9 +350,8 @@ pub(crate) async fn collect_datadash<F: CohortFetcher + Send + Sync>(
         }
         cohorts_kept += 1;
 
-        // Page through the cohort defensively. Every live cohort is < the page
-        // limit (one call each); the loop only iterates if a cohort ever exceeds
-        // `DATADASH_PAGE_LIMIT`.
+        // A full page requires another request, even when the cohort size is
+        // exactly `DATADASH_PAGE_LIMIT`. Only a short page proves completion.
         let mut offset = 0u32;
         loop {
             match fetcher
@@ -575,7 +568,7 @@ mod tests {
         (vec![EXCLUDE_ID.to_owned()], vec![EXCLUDE_TITLE.to_owned()])
     }
 
-    /// AC1 — exclusion is exact id OR exact title, never substring; the distinct
+    /// Exclusion matches an exact ID or exact title, never a substring. The distinct
     /// PnL>$100k cohort is kept.
     #[tokio::test]
     async fn exclusion_exact_id_or_title_never_substring() {
@@ -621,7 +614,7 @@ mod tests {
         assert_eq!(ingested.len(), 12);
     }
 
-    /// AC2 — a cohort whose `numWallets` exceeds the cap is skipped before fetch.
+    /// A cohort whose `numWallets` exceeds the cap is skipped before fetch.
     #[tokio::test]
     async fn magnitude_cap_skips_oversized_cohort() {
         let (_d, mut cache) = tmp_cache();
@@ -653,7 +646,7 @@ mod tests {
         );
     }
 
-    /// AC3 — addresses are lowercased; non-`0x`/non-42-char entries are dropped.
+    /// Addresses are lowercased. Entries without a `0x` prefix or 42-byte length are dropped.
     #[tokio::test]
     async fn address_hygiene_lowercases_and_rejects_invalid() {
         let (_d, mut cache) = tmp_cache();
@@ -695,7 +688,7 @@ mod tests {
         );
     }
 
-    /// AC4 — a wallet in multiple kept cohorts is upserted once; reruns are
+    /// A wallet in multiple kept cohorts is upserted once. Reruns are
     /// idempotent (source_bits OR-merge, no duplicate rows).
     #[tokio::test]
     async fn cross_cohort_dedup_and_idempotent_rerun() {
@@ -739,7 +732,7 @@ mod tests {
         );
     }
 
-    /// AC5 — every kept cohort empty → `Err(Datadash)`, never a silent upsert.
+    /// Empty results across all kept cohorts return `Err(Datadash)`.
     #[tokio::test]
     async fn all_empty_returns_datadash_err() {
         let (_d, mut cache) = tmp_cache();
@@ -758,7 +751,7 @@ mod tests {
         assert!(pass, "expected Err(Datadash); got {r:?}");
     }
 
-    /// AC5 (variant) — every cohort excluded → `Err(Datadash)`.
+    /// Excluding every cohort returns `Err(Datadash)`.
     #[tokio::test]
     async fn all_excluded_returns_datadash_err() {
         let (_d, mut cache) = tmp_cache();
@@ -777,7 +770,7 @@ mod tests {
         assert!(pass, "expected Err(Datadash); got {r:?}");
     }
 
-    /// AC6 — a single cohort's fetch failure is skipped; the sweep still succeeds.
+    /// A single cohort's fetch failure need not prevent the sweep from succeeding.
     #[tokio::test]
     async fn per_cohort_failure_is_skipped_sweep_succeeds() {
         let (_d, mut cache) = tmp_cache();
@@ -801,7 +794,7 @@ mod tests {
         assert!(pass, "expected kept=2, unique=3; got {r:?}");
     }
 
-    /// AC7 — datadash wallets bypass the 100-trade activation gate immediately.
+    /// Datadash wallets bypass the 100-trade gate under immediate activation.
     #[tokio::test]
     async fn datadash_wallets_activate_immediately() {
         let (_d, mut cache) = tmp_cache();

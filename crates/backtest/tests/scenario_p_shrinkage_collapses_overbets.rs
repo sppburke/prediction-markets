@@ -1,8 +1,8 @@
 //! Scenario: Bayesian shrinkage on `p` collapses overbet positions.
 //!
 //! Structure:
-//! - Phase 1 (days 0–4, markets 0–2): three qualifying wins.  Leader is NOT yet
-//!   on the watchlist.  At day 5 the leader has 3 closed winning trades and
+//! - During days 0–4, three qualifying wins on markets 0–2 establish the
+//!   leader's history. At day 5 the leader has 3 closed winning trades and
 //!   qualifies for the active tier (`active_min_closed_trades = 3`).
 //! - Phase 2 (days 5–26, markets 3–22): twenty winning round-trips.  Leader IS
 //!   on the watchlist.  Both runs copy each buy; positions close two days later.
@@ -129,10 +129,10 @@ fn base_config(dir: &TempDir) -> BacktestConfig {
 /// Build the leader's trade history.
 ///
 /// Phase 1 — 3 qualifying wins (markets 0–2, days 0–4).
-///   Not copied: leader is below the active tier threshold.
-///   After day 5 the leader has 3 closed trades on 3 distinct markets → qualifies.
+///   These BUYs precede the first completed round-trip. By day 5 the leader
+///   has 3 closed trades on 3 distinct markets and qualifies for the active tier.
 ///
-/// Phase 2 — 20 winning round-trips (markets 3–22, days 5–44).
+/// Phase 2 — 20 winning round-trips (markets 3–22, days 5–26).
 ///   Copied: leader is on the watchlist.  Each BUY is followed by a SELL two days later
 ///   so positions close within the simulation window, generating realized PnL.
 fn generate_leader_trades(leader: WalletAddress) -> Vec<RawTrade> {

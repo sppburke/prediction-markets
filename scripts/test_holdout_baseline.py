@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
-Comprehensive deterministic test suite for scripts/holdout_baseline.py (issue #162).
+Deterministic test suite for scripts/holdout_baseline.py.
 
-Covers every pure post-processing function on synthetic fixtures -- no live
-backtest runs, no network, no clock dependence. The one part not exercised here
-is the `run_backtest` subprocess boundary (a thin `subprocess.run` wrapper);
-`analyse_run` is exercised end-to-end against a synthetic ndjson + sqlite cache.
+Exercises post-processing on synthetic fixtures without live backtests, network access
+or clock dependence. `analyse_run` runs end-to-end against synthetic NDJSON and a
+SQLite cache. The subprocess and CLI boundaries and `format_summary` are outside this suite.
 
 Run:  python3 scripts/test_holdout_baseline.py
 """
@@ -401,7 +400,7 @@ class TestMaxDrawdown(unittest.TestCase):
 
 class TestReconcile(unittest.TestCase):
     def _records(self):
-        # within-sim: +6.0, -? ... use simple numbers.
+        # The two within-simulation records contribute +6 and +5. The +7 closes past the horizon.
         return [
             _rec("sold", 0.4, 10, 1.0, 1.0, date(2026, 4, 5), date(2026, 4, 9),
                  True),                                       # 10*(1.0-0.4)=6
@@ -449,7 +448,6 @@ class TestDeriveFlatConfig(unittest.TestCase):
         parsed = __import__("tomllib").loads(out)
         self.assertEqual(parsed["strategy"]["flat_usd_per_trade"], "25.00")
         self.assertEqual(parsed["strategy"]["slippage_rate"], "0.01")
-        # exactly one assignment line, not two
         self.assertEqual(out.count("flat_usd_per_trade"), 1)
 
     def test_append_when_no_strategy_table(self):
@@ -460,7 +458,7 @@ class TestDeriveFlatConfig(unittest.TestCase):
         self.assertEqual(parsed["bankroll_usd"], "10000")
 
     def test_does_not_touch_nested_strategy_subtable(self):
-        # A `[strategy.something]` header must not be mistaken for `[strategy]`.
+        # Inserting the strategy setting must leave the following `[other]` table intact.
         base = '[strategy]\nslippage_rate = "0.02"\n\n[other]\nx = 1\n'
         out = hb.derive_flat_config(base, "25.00")
         parsed = __import__("tomllib").loads(out)
@@ -550,7 +548,7 @@ class TestAnalyseRunIntegration(unittest.TestCase):
         self.assertEqual(tw["n_unresolved"], 2)   # RT5,6
         self.assertEqual(tw["copy_count"], 3)
 
-        # Decomposition over RT1,RT2,RT3 -- hand-computed in the test plan.
+        # The hand-computed decomposition includes only RT1, RT2 and RT3.
         dec = tw["decomposition"]
         self.assertEqual(dec["n"], 3)
         self.assertEqual(dec["total_contracts"], 35)

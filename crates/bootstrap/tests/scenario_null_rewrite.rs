@@ -1,19 +1,18 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Scenario: Null-schedule rewrite pass (issue #137 Sub-PR 2; batched in #382).
+//! Scenario: batched null-schedule rewrite pass.
 //!
-//! Operator-level end-to-end exercise of `GammaFetcher::rewrite_null_schedules` mirrored against the
-//! realistic mix the live cache contains today:
+//! Exercise `GammaFetcher::rewrite_null_schedules` with synthetic closed-market responses.
 //!
-//! - Trade-set markets with **NULL `end_date_unix`** from the broken plain-URL path — the rewrite
-//!   targets. Empirical curl: 99% are populated by `&closed=true`, 1% genuinely return `endDate=null`.
+//! - Trade-set markets with **NULL `end_date_unix`** are rewrite targets. The fixtures cover
+//!   both a populated `endDate` and a missing `endDate`.
 //! - Trade-set markets that already have a **populated `end_date_unix`** — must NOT be touched
 //!   (regression guard on the cache method's `WHERE end_date_unix IS NULL` clause).
 //! - Non-trade-set markets in `market_schedules` from the CLOB global walk — must NOT be passed to
 //!   the rewrite call by the caller's scope filter (lib.rs intersects with the trade set).
 //!
-//! As of #382 the pass batches via the shared `GammaMarketsClient`, so fixtures are keyed on the
+//! The pass batches via the shared `GammaMarketsClient`, so fixtures are keyed on the
 //! repeat-key `&closed=true&limit=500` batch URLs (chunked by `GAMMA_BATCH_SIZE`, input order).
 //! Determinism: no live network — `FixtureFetcher` serves canned responses keyed by URL.
 
@@ -42,7 +41,7 @@ fn closed_batch_url(ids: &[String]) -> String {
 }
 
 /// Map the batched closed URLs for `ids` (chunked in order). Every id is a closed market; `end_iso`
-/// returns `Some(iso)` for a populated `endDate` or `None` for the genuine `endDate=null` case.
+/// returns `Some(iso)` for a populated `endDate` or `None` to omit the field.
 fn closed_responses(
     ids: &[String],
     end_iso: impl Fn(&str) -> Option<&str>,
@@ -90,7 +89,7 @@ async fn mixed_trade_set_rewrites_only_populatable_nulls() {
         null_populatable.push(id);
     }
 
-    // 20 NULL rows that &closed=true returns with endDate=null (the 1/100 empirical case).
+    // Twenty NULL rows whose closed-market fixtures omit endDate.
     let mut null_no_enddate: Vec<String> = Vec::with_capacity(20);
     for i in 0..20 {
         let id = format!("0xnullbare{i:04}");
@@ -98,8 +97,8 @@ async fn mixed_trade_set_rewrites_only_populatable_nulls() {
         null_no_enddate.push(id);
     }
 
-    // 20 rows already populated by an earlier source. The rewrite pass MUST leave these untouched —
-    // guarded by `WHERE end_date_unix IS NULL` in the cache method.
+    // The caller excludes the twenty populated rows from the rewrite input.
+    // Their original timestamps must survive.
     let mut populated_preserved: Vec<String> = Vec::with_capacity(20);
     let preserved_ts = 1_705_276_800_i64; // 2024-01-15T00:00:00Z
     for i in 0..20 {
@@ -140,7 +139,6 @@ async fn mixed_trade_set_rewrites_only_populatable_nulls() {
         "exactly the 60 populatable rows must be rewritten; no-endDate rows contribute 0"
     );
 
-    // Verify each cohort's post-state.
     let schedules = cache.load_all_schedules().unwrap();
     for id in &null_populatable {
         let sched = schedules
@@ -174,7 +172,7 @@ async fn mixed_trade_set_rewrites_only_populatable_nulls() {
 }
 
 /// PASS criterion:
-///   The `all_market_ids ∩ null_schedule_market_ids` scope (mirroring lib.rs stage 6f) never
+///   The `all_market_ids ∩ null_schedule_market_ids` scope used by the caller never
 ///   produces requests for markets outside the trade set, and every in-scope market is rewritten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trade_set_intersection_scope_excludes_non_traded_markets() {
@@ -257,7 +255,8 @@ async fn empty_scope_is_noop() {
         .unwrap();
     cache.insert_schedule("0xb", None, 1_700_000_002).unwrap();
 
-    // No fixture URLs mapped — any HTTP request would Fatal-error out.
+    // No fixture URLs are mapped. A missing response alone cannot prove zero requests
+    // because the batch client can classify fatal fetches as unfetched.
     let gamma = GammaFetcher::new(BASE_URL.to_owned(), FixtureFetcher::new(HashMap::new()));
     let rewritten = gamma.rewrite_null_schedules(&[], &mut cache).await.unwrap();
     assert_eq!(rewritten, 0);

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Read-only BTC feed bake-off v2 + Polymarket CLOB book — PRECISE TIMINGS.
 
-Every record carries (a) our receipt time on a single high-res monotonic clock,
-stamped at byte-receipt BEFORE JSON parse (so cross-feed comparison is apples to
-apples), and (b) the venue's own source timestamp where provided. Persists all
-ticks to CSV; reports cadence, basis, per-venue staleness, feed<->feed lead-lag,
+Feed messages use a shared monotonic receipt clock sampled before JSON parsing
+to make cross-feed timings comparable. Venue timestamps are retained when available.
+Book records capture quote changes. Market metadata is collected separately.
+The analysis reports cadence, basis, per-venue staleness, feed<->feed lead-lag,
 move-triggered first-arrival, and BTC-move -> Polymarket-book reprice lag.
 
-stdlib only + curl for SSE. Writes only under ~/feed-bakeoff.
+Uses the standard library and curl for SSE. OUT defaults to ~/feed-bakeoff/run.
 Usage:  python3 feed_bakeoff_v2.py            # collect DUR secs then analyze
         python3 feed_bakeoff_v2.py analyze     # re-analyze existing CSVs only
 """

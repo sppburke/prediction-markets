@@ -1,17 +1,15 @@
-//! Scenario tests for the leaderboard-snapshots filter (issue #85).
+//! Scenario tests for the leaderboard-snapshots filter.
 //!
 //! Each test exercises a distinct semantic of the snapshot pool:
 //!
 //! 1. `wallet_outside_snapshot_emits_no_signals` — a wallet absent from every
 //!    snapshot is fully excluded; no copy positions are taken.
-//! 2. `weekly_pool_swap_changes_active_leaders` — wallet `x` is in week 1's
-//!    snapshot but not week 2's; `y` is in week 2's but not week 1's. Copies
-//!    of `x` only happen during week 1; copies of `y` only during week 2.
-//! 3. `wallet_present_throughout_emits_throughout` — a wallet in every snapshot
-//!    is treated as a continuous leader across week boundaries.
-//! 4. `position_opened_in_week1_persists_after_drop` — wallet drops out of
-//!    later snapshots; existing copy position remains until the leader sells
-//!    (matches live "stop new entries, keep existing positions" semantics).
+//! 2. `weekly_pool_swap_changes_active_leaders` checks that Carol appears among
+//!    copied leaders when the snapshot pool switches from Alice to Carol.
+//! 3. `wallet_present_throughout_emits_throughout` checks for closed copies
+//!    when the wallet appears in both snapshots.
+//! 4. `position_opened_in_week1_persists_after_drop` checks nonnegative final
+//!    bankroll with a pool removal scheduled after the last trade date.
 //! 5. `empty_snapshots_falls_back_to_full_history` — empty snapshot index
 //!    runs the simulation with the full wallet pool (legacy behavior).
 //! 6. `simulation_date_before_first_snapshot_emits_nothing` — when the
@@ -213,9 +211,9 @@ async fn wallet_outside_snapshot_emits_no_signals() {
 
 // ── Scenario 2 ────────────────────────────────────────────────────────────────
 
-/// PASS: alice is in week-1 snapshot only; carol is in week-2 snapshot only.
-///       Carol must be copied at least once after the week-2 boundary.
-/// FAIL: carol absent from copied_leaders, or alice copied at/after week 2.
+/// PASS: Carol appears in the copied leaders after the pool changes from
+///       Alice on day 65 to Carol on day 134.
+/// FAIL: Carol is absent from `copied_leaders`.
 #[tokio::test]
 async fn weekly_pool_swap_changes_active_leaders() {
     let alice = wallet(ALICE_HEX);
@@ -256,8 +254,8 @@ async fn weekly_pool_swap_changes_active_leaders() {
 
 // ── Scenario 3 ────────────────────────────────────────────────────────────────
 
-/// PASS: a wallet present in every snapshot is treated as a continuous leader.
-/// FAIL: gap days where the wallet's signals are filtered out.
+/// PASS: a wallet present in both snapshots produces at least one closed copy.
+/// FAIL: `total_copies == 0`.
 #[tokio::test]
 async fn wallet_present_throughout_emits_throughout() {
     let alice = wallet(ALICE_HEX);
@@ -293,10 +291,9 @@ async fn wallet_present_throughout_emits_throughout() {
 
 // ── Scenario 4 ────────────────────────────────────────────────────────────────
 
-/// PASS: a position opened during week 1 (when alice is in the snapshot) is NOT
-///       force-closed when alice falls off in week 2; it remains open until the
-///       leader sells (or stays open at horizon).
-/// FAIL: open_at_sim_end == 0 AND no exit fill exists.
+/// PASS: the final bankroll is nonnegative with Alice's removal scheduled
+///       after the last trade date.
+/// FAIL: the final bankroll is negative. This fixture ends before the removal.
 #[tokio::test]
 async fn position_opened_in_week1_persists_after_drop() {
     let alice = wallet(ALICE_HEX);

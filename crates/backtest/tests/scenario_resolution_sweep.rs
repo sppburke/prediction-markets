@@ -1,4 +1,4 @@
-//! Scenario tests for the resolution sweep (issue #87).
+//! Scenario tests for the resolution sweep.
 //!
 //! Each test exercises a distinct semantic of the per-day resolution sweep:
 //!
@@ -8,7 +8,7 @@
 //! 4. `anomaly_guard_preserves_position_with_early_resolution` — resolved_at < bought_on → not closed.
 //! 5. `empty_resolution_index_leaves_all_positions_open` — empty index → sweep is a no-op.
 //! 6. `resolution_data_reduces_open_at_sim_end` — with vs without index comparison.
-//! 7. `sequential_markets_each_swept_independently` — two markets closed sequentially.
+//! 7. `sequential_markets_each_swept_independently` — two separately resolved markets close in one sweep.
 //! 8. `sweep_and_leader_sell_same_day_no_double_close` — simultaneous sweep + leader sell is safe.
 
 #![cfg(feature = "scenario")]

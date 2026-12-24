@@ -142,7 +142,7 @@ fn kf(d: Decimal) -> KellyFraction {
     KellyFraction::new(d).unwrap()
 }
 
-/// Build a NormalLeaderFollow BUY signal at price 0.40.
+/// Build an entry BUY signal at price 0.40.
 fn thin_edge_signal() -> LeaderSignal {
     let leader = TraderId(wallet(WINNER_HEX));
     LeaderSignal {
@@ -162,7 +162,7 @@ fn thin_edge_signal() -> LeaderSignal {
     }
 }
 
-/// Clean risk snapshot: all exposures zero, source healthy, no anti-gaming flags.
+/// Zero exposure and PnL with the copy-latency kill switch inactive.
 fn clean_risk_snapshot() -> RiskSnapshot {
     RiskSnapshot {
         leader_exposure_bps: BasisPoints(0),
@@ -448,14 +448,12 @@ async fn parallel_sweep_matches_sequential() {
         ranker_config: &ranker,
     };
 
-    // Sequential reference.
     let mut sequential: Vec<KellySweepRun> = Vec::new();
     for &kf in &fractions {
         sequential.push(run_one_kelly_fraction(kf, &ctx).unwrap());
     }
     sequential.sort_unstable_by_key(|r| r.kelly_fraction);
 
-    // Parallel under test.
     let mut parallel: Vec<KellySweepRun> = fractions
         .par_iter()
         .map(|&kf| run_one_kelly_fraction(kf, &ctx))
@@ -512,9 +510,7 @@ async fn parallel_sweep_matches_sequential() {
 ///       sharpe_ratio, max_drawdown_pct, bankroll_final)` after sorting by fraction.
 /// FAIL: any field differs across the two runs.
 ///
-/// Note: does NOT compare serialized JSON bytes — `WinnerFollowReport.per_operator_pnl`
-/// is a `HashMap<String, Decimal>` which iterates in `RandomState`-driven order, making
-/// byte-identical serialization impossible without a `BTreeMap` migration (out of scope).
+/// The comparison covers the listed report fields and excludes serialized JSON bytes.
 #[tokio::test]
 async fn parallel_sweep_is_deterministic() {
     let winner = wallet(WINNER_HEX);
@@ -656,7 +652,6 @@ async fn parallel_sweep_output_sorted_by_fraction() {
     for (run, exp) in runs.iter().zip(expected.iter()) {
         assert_eq!(run.kelly_fraction, *exp);
     }
-    // Strictly increasing.
     for i in 1..runs.len() {
         assert!(
             runs[i - 1].kelly_fraction < runs[i].kelly_fraction,
@@ -672,8 +667,7 @@ async fn parallel_sweep_output_sorted_by_fraction() {
 // ── Scenario 9 ─────────────────────────────────────────────────────────────────
 
 /// Single-fraction edge case: a sweep with exactly one fraction must produce
-/// exactly one run; rayon par_iter over a 1-element slice degenerates to a single
-/// task on the calling thread.
+/// exactly one run regardless of which Rayon worker executes it.
 ///
 /// PASS: a 1-fraction sweep produces 1 run with the expected fraction.
 /// FAIL: any other run count, or fraction mismatch.

@@ -1,4 +1,4 @@
-//! Scenario tests for `BacktestConfig` TOML loading and env-var overlay (issue #113).
+//! Scenario tests for `BacktestConfig` TOML loading and env-var overlay.
 //!
 //! Each test exercises a distinct semantic of the figment-based config loader:
 //!
@@ -12,12 +12,13 @@
 //! 5. `kelly_sweep_csv_env` — `PE_BACKTEST_KELLY_SWEEP=0.25,0.50` parses into two fractions.
 //! 6. `kelly_sweep_toml_array` — TOML `kelly_sweep_fractions = [0.10, 0.50]` is read as an array.
 //! 7. `strategy_sub_table_loaded` — `[strategy]` TOML sub-table sets `slippage_rate`.
-//! 8. `output_dir_alias` — `PE_BACKTEST_OUTPUT_DIR` maps to `output_dir` via alias.
+//! 8. `output_dir_alias` — stripping `PE_BACKTEST_` and lowercasing maps the key to `output_dir`.
 //! 9. `missing_output_dir_fails` — `load(None)` without `output_dir` in any source returns an error.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-// env::set_var / remove_var are unsafe in Rust 1.80+; nextest provides process isolation.
+// Rust 2024 requires unsafe calls to env::set_var and remove_var.
+// Nextest isolates each test in its own process.
 #![allow(unsafe_code)]
 
 use std::io::Write as _;
@@ -28,7 +29,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tempfile::NamedTempFile;
 
-/// Isolated environment for a single test — captures/restores env vars and directory.
+/// Restores environment variables changed by a test.
 struct EnvGuard {
     to_restore: Vec<(String, Option<String>)>,
 }
@@ -265,7 +266,7 @@ slippage_rate = "0.02"
 
 /// PASS: `PE_BACKTEST_OUTPUT_DIR` env var (stripped by `PE_BACKTEST_` prefix) maps to the
 ///       `output_dir` field, and the path is correctly set.
-/// FAIL: the alias is not recognised and loading fails or produces a wrong path.
+/// FAIL: prefix mapping fails to load the configured output path.
 #[test]
 fn output_dir_alias() {
     let mut env = EnvGuard::new();

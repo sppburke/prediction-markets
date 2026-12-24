@@ -1,4 +1,4 @@
--- Online expansion for #714 account-cap retirement.
+-- Online expansion for account-cap retirement.
 -- Install before the cap-free site and service. This keeps the eight-argument RPC
 -- and the cap column available to old callers until the canonical contraction.
 -- Reapplying this script is safe while the old schema is present.

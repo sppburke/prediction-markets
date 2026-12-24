@@ -2,26 +2,20 @@
 """
 72hr buy-and-hold wallet ranking + variance-minimizing group selection.
 
-The single authoritative pass-1 ranker (issue #370 consolidated the former
-streaming/non-streaming pair into this one file — "streaming" is no longer a
-variant, it is just how the ranker works).
+The pass-one ranker streams qualifying positions to disk for pass two.
 
-Memory-safe inline scan: each wallet's summary stats are computed during a
-per-wallet indexed `trades` scan; every qualifying first-buy position is streamed
-to qualifying_positions_72hr.csv on disk (including `outcome_id`, which pass-2
-`latency_shift_rerank.py` requires); and compact per-wallet arrays are retained in
-RAM ONLY for wallets that clear eligibility + the edge floor (a few hundred) — all
-the group-Sharpe stage needs. Peak RAM ~= market maps + per-wallet summaries
-(~1 GB), roughly flat in the universe size, instead of the tens of GB an
-all-positions DataFrame would need over the full ~496 K-wallet universe (which
-OOMs at production scale), so it scales to the entire trade history.
+Schema one uses a per-wallet SQLite scan or a DuckDB extraction and retains
+edge-qualified arrays for group selection. Schema two streams the certified
+projection in wallet order and skips group selection. Both paths write
+qualifying_positions_72hr.csv with the outcome_id required by pass two.
 
 Pipeline (see docs/26 and docs/_GLOSSARY.md):
 
   Universe  : EITHER `--universe <file>` (one 0x-wallet per line) OR
-              `--universe-from-trades` (every distinct wallet_hex in `trades`;
-              have-trade-data => in-universe, issue #370 — the ranker's own filters
-              then decide the cohort). Exactly one of the two is required.
+              `--universe-from-trades` (distinct trade wallets for schema one,
+              certified projection wallets for schema two). Exactly one is required.
+  Schema one uses the following stages. Schema two defers horizon and price
+  eligibility to pass two and omits group selection.
   Stage 1   : per (wallet, market) take the FIRST-EVER buy (the entry). Keep it
               only if, at entry time, min_ttr <= time-to-resolution < TTR_HOURS, the
               market is resolved, the entry date is in the analysis window, and the
@@ -31,11 +25,11 @@ Pipeline (see docs/26 and docs/_GLOSSARY.md):
               won else 0.  net = (payoff - eff)/eff, eff = min(price+slip, 0.999).
   Stage 3   : eligibility = avg >= MIN_AVG_PER_MONTH qualifying entries per ACTIVE
               month AND active in >= MIN_ACTIVE_MONTHS of the window AND n >= MIN_TRL
-              qualifying positions (run28 production zeroes the per-month gates and
-              uses --min-trl 20 alone; docs/_GLOSSARY ranker_prod_min_trl).  Rank eligible
-              wallets by recency-weighted net t-stat (issue #366 decay: a trade one
-              `--half-life-days` old weighs 0.5; <= 0 disables decay = flat = legacy,
-              bitwise-identical via the weighted_stats uniform-weight short-circuit).
+              qualifying positions. Setting the monthly gates to zero leaves the
+              track-record requirement (docs/_GLOSSARY.md, ranker_prod_min_trl). Rank
+              eligible wallets by recency-weighted net t-stat. A trade one
+              `--half-life-days` old weighs 0.5. A nonpositive half-life disables decay
+              and preserves legacy parity through the weighted_stats uniform-weight path.
               -> ranked_72hr_buyandhold
   Stage 4   : from the edge-floored eligible pool, greedily select TARGET_N wallets
               that MAXIMISE the equal-weight copy-portfolio's group Sharpe over a
@@ -87,7 +81,7 @@ def log(msg: str) -> None:
 class Params:
     db: str
     universe: str | None      # universe-file path; None when --universe-from-trades
-    universe_from_trades: bool  # if True, universe = all distinct wallet_hex in `trades` (#370)
+    universe_from_trades: bool  # schema one uses trades, schema two uses the verified projection
     out_dir: str
     win_start: int          # unix, inclusive (entry date)
     win_end: int            # unix, exclusive
@@ -105,7 +99,7 @@ class Params:
     price_max: float        # entry-price band upper bound (inclusive)
     half_life_days: float   # recency-decay half-life in days; <= 0 disables decay (flat = legacy)
     as_of: int              # decay age anchor (unix); trades older than this decay, future clip to weight 1.0
-    market_scope: frozenset = field(repr=False)  # condition ids scored (#784); everything else is dropped
+    market_scope: frozenset = field(repr=False)  # only these condition IDs are scored
 
 
 def parse_args() -> Params:
@@ -224,8 +218,7 @@ def _valid_wallets(values) -> list[str]:
 
 
 def load_universe_from_trades(conn: sqlite3.Connection, limit: int) -> list[str]:
-    """Universe = every distinct wallet_hex in `trades` (have-trade-data => in-universe,
-    issue #370)."""
+    """Use distinct valid wallet addresses from schema-one `trades` before eligibility filtering."""
     wallets = _valid_wallets(conn.execute("SELECT DISTINCT wallet_hex FROM trades"))
     if limit > 0:
         wallets = wallets[:limit]
@@ -338,12 +331,12 @@ def process_wallet_positions(w, positions, prm, writer, summaries, floor_pos):
     """Score one wallet's QUALIFYING first-buy positions and emit its CSV rows +
     summary + floor entry. Shared by the SQLite and DuckDB extraction paths so
     `eff`/`gross`/`net` and the decayed `weighted_stats` run through exactly one code
-    path (issue #375 bit-parity). `positions` is a list of dicts with keys market_id,
+    path for bitwise parity. `positions` is a list of dicts with keys market_id,
     outcome_id, entry_ts, ttr, price (float), contracts, payoff (float), resolved_at —
     already filtered. Returns the number of positions scored.
 
-    # Precondition: positions are pre-filtered (window / ttr / resolved / price / band).
-    Only markets in the 15-minute scope are scored (#784): one rule for every engine.
+    Schema-one positions already satisfy window, TTR, resolution and price filters.
+    Schema two defers horizon and price eligibility. Both paths enforce the supplied market scope.
     """
     positions = [p for p in positions if p["market_id"] in prm.market_scope]
     if not positions:
@@ -354,7 +347,7 @@ def process_wallet_positions(w, positions, prm, writer, summaries, floor_pos):
     prices: list[float] = []
     ttrs: list[int] = []
     resolveds: list[int] = []
-    entry_tss: list[int] = []  # raw entry timestamps -> recency-decay weights (#366)
+    entry_tss: list[int] = []  # raw entry timestamps determine recency weights
     months: set[tuple[int, int]] = set()
     rows_out: list[tuple] = []
     for p in positions:
@@ -363,7 +356,7 @@ def process_wallet_positions(w, positions, prm, writer, summaries, floor_pos):
         gross = (payoff - price) / price if price != 0 else float("nan")
         # realistic price-aware entry slippage (module docstring Stage 2): cross the
         # spread by up to `slip`, never paying more than ~$1; hold-to-resolution has
-        # no exit cost (settles at $1/$0).
+        # no modeled exit cost. Schema-two payouts can also settle at $0.50.
         eff = min(price + prm.slip, 0.999)
         net = (payoff - eff) / eff if eff != 0 else float("nan")
         nets.append(net)
@@ -423,9 +416,8 @@ def process_wallet_positions(w, positions, prm, writer, summaries, floor_pos):
 def scan_and_filter_sqlite(conn, w, prm, res, sched, diag):
     """SQLite path: per-wallet first-buy scan + the qualification filters, returning
     the list of qualifying position dicts that `process_wallet_positions` consumes.
-    Identical filtering to the pre-#375 inline loop — the only change is that the
-    qualifying rows are collected into a list instead of being scored in place."""
-    # #530 Phase C: equal-timestamp ties break on source_trade_id (PK, unique) so
+    Qualification precedes scoring so both extraction engines share the scoring path."""
+    # Equal-timestamp ties break on source_trade_id (PK, unique) so
     # the first-buy pick is deterministic and identical across engines/runs. The
     # tie-break runs IN THIS LOOP — the ORDER BY stays timestamp-only so the
     # (wallet_hex, timestamp_unix) index keeps serving it without a temp sort.
@@ -444,7 +436,6 @@ def scan_and_filter_sqlite(conn, w, prm, res, sched, diag):
 
     positions: list[dict] = []
     for mid, (oid, price_str, contracts, ts, _stid) in first.items():
-        # entry date must be in window
         if not (prm.win_start <= ts < prm.win_end):
             diag["out_of_window"] += 1
             continue
@@ -494,7 +485,7 @@ def main() -> int:
     os.makedirs(prm.out_dir, exist_ok=True)
     log(f"params: {prm}")
 
-    # Open the read-only cache first: --universe-from-trades enumerates from it.
+    # Read the cache schema before selecting the universe source and extraction engine.
     conn = sqlite3.connect(f"file:{prm.db}?mode=ro", uri=True)
     # One snapshot for the completeness filter and the per-wallet history scans
     # below it, so a backfill committing in between cannot supply rows for a
@@ -520,7 +511,7 @@ def main() -> int:
         log(f"universe: {len(wallets)} wallets ({universe_label})")
 
     wallets = exclude_partial_backfills(conn, wallets, schema_version)
-    # Never a candidate (#826); an archived projection keeps their prints in the tape.
+    # Infrastructure wallets are never candidates. Archived projections retain their prints.
     infra = ever_infra_wallets(conn)
     if excluded := [wallet for wallet in wallets if wallet in infra]:
         log(f"[infra-excluded] {len(excluded)} wallet(s) that ever carried an infra mark: {' '.join(excluded)}")
@@ -533,7 +524,7 @@ def main() -> int:
         log("empty universe after completeness filter")
         return 76
 
-    # Pick the extraction engine (DuckDB Parquet read-layer or SQLite fallback, #375).
+    # Schema one permits a SQLite fallback when the DuckDB snapshot is unavailable.
     # Market maps (resolutions + schedules) are only needed by the SQLite path; the
     # DuckDB path joins them in SQL over the Parquet snapshot.
     if schema_version < 2:
@@ -557,9 +548,9 @@ def main() -> int:
     total_qualified = 0
 
     if engine is not None:
-        # DuckDB read-layer (#375): the heavy scan + first-buy dedup + filters run in
-        # SQL over the Parquet snapshot; the SHARED Python tail scores every wallet, so
-        # eff/gross/net + weighted_stats are byte-identical to the SQLite path.
+        # Schema one deduplicates and filters in SQL over Parquet for parity with
+        # SQLite; schema two reads certified first entries. Both share the Python
+        # scoring tail.
         log("extraction engine: DuckDB (Parquet read-layer, #375)")
         def position(row):
             return {

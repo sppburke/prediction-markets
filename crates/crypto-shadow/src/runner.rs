@@ -1,7 +1,7 @@
 //! Live orchestration (`run`) and offline report generation.
 //!
 //! `run` is the live path: it opens the DB, stamps run provenance + vantage,
-//! probes endpoint RTT, enumerates markets, spawns the two WS tasks, and drives
+//! probes endpoint RTT, enumerates markets, spawns the five WS tasks, and drives
 //! the join loop (extracted into `drive`) until an injected `shutdown` fires. It
 //! is **not** exercised by the offline CI gate (no network); its building blocks
 //! (decoders, join, db, report) and the `drive` select loop are.
@@ -36,26 +36,25 @@ pub struct RunSummary {
 /// Per-source decode-error tallies + the max CLOB inter-frame gap returned by
 /// [`drive`]. Decode failures increment a counter surfaced as a bounded periodic
 /// summary (never a per-frame log line), so a load test can assert the count
-/// without scraping logs and a 72k-frame run does not emit 72k warnings. The
-/// frame-batch commit count moved to [`WriterStats`] (issue #317: the decoupled
-/// writer owns it).
+/// without scraping logs and a 72k-frame run does not emit 72k warnings.
+/// The decoupled writer reports frame-batch commits through [`WriterStats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct DriveStats {
     decode_errors_chainlink: u64,
     decode_errors_clob: u64,
     decode_errors_exchange: u64,
     /// Largest gap (ms) between consecutive CLOB frames over the run, with the
-    /// final `now − last` gap folded in at loop exit (issue #317), so a CLOB feed
+    /// final `now − last` gap folded in at loop exit, so a CLOB feed
     /// that dies near run-end is visible. Stamped to `meta` as `max_clob_gap_secs`
     /// — a tape-validity PASS gate (< 300s).
     max_clob_gap_ms: i64,
 }
 
 /// Per-source frames-dropped counters, shared with the WS producer tasks
-/// (issue #311). A producer increments its counter when the frame channel is
+/// during capture. A producer increments its counter when the frame channel is
 /// full; `drive` surfaces non-zero tallies in the bounded periodic summary and
 /// [`run`] stamps them into `meta` (`frames_dropped_<source>`) at run end. Any
-/// non-zero mid-run value is run-invalidating for the #310 sweep, not cosmetic.
+/// non-zero mid-run value invalidates the tape for the offline sweep.
 #[derive(Debug, Clone, Default)]
 struct DropCounters {
     chainlink: Arc<AtomicU64>,
@@ -67,7 +66,7 @@ struct DropCounters {
 
 impl DropCounters {
     /// `(meta key, current value)` per source, for the `meta` stamp. Keys come
-    /// from the shared [`FRAMES_DROPPED_META_KEYS`] so the #310 sweep's
+    /// from the shared [`FRAMES_DROPPED_META_KEYS`] so the offline sweep's
     /// tape-validity read cannot drift from what is stamped here.
     fn snapshot(&self) -> [(&'static str, u64); 5] {
         let values = [
@@ -81,7 +80,7 @@ impl DropCounters {
     }
 }
 
-/// A unit of persistence work for the decoupled DB-writer task (issue #317).
+/// A unit of persistence work for the decoupled DB-writer task.
 /// Both variants carry owned, `Send + 'static` data (`String`, owned `ClobTrade`,
 /// `&'static str` series), so the message crosses cleanly to the blocking writer.
 enum WriteCmd {
@@ -103,11 +102,11 @@ struct WriterStats {
     frames_written: u64,
 }
 
-/// One iteration's selected event in `drive`'s inner (fair) select (issue #317).
+/// One iteration's selected event in `drive`'s inner fair select.
 /// Separating it from the outer biased shutdown branch keeps shutdown winning,
 /// while the inner `rx`/`refresh`/`flush` select is non-biased so the refresh +
-/// prune + drop-log arm no longer starves exactly under saturation (the fully
-/// `biased;` loop's failure mode).
+/// prune + drop-log arm can run under saturation. Giving `rx` fixed priority
+/// could starve maintenance while frames arrive continuously.
 enum DriveEvent {
     Frame(FeedFrame),
     RxClosed,
@@ -115,16 +114,15 @@ enum DriveEvent {
     Flush,
 }
 
-/// Dedicated blocking DB-writer (issue #317). Drains `write_rx` and commits each
-/// [`WriteCmd`] to SQLite **off** the socket-drain task, so `drive` never blocks
-/// on a `rusqlite` transaction. Hosted on `tokio::task::spawn_blocking`, so
+/// The dedicated DB writer commits each [`WriteCmd`] off the socket-drain
+/// task. Market refreshes still perform synchronous SQLite upserts in `drive`.
+/// The writer runs on `tokio::task::spawn_blocking`, so
 /// `blocking_recv` is valid (it runs off the async worker pool).
 ///
 /// **Fail-fast**: the first `DbError` returns `Err(Error::Db(..))` immediately,
-/// preserving the issue #311 invariant that a tape with silent holes is worse
-/// than a stopped run (the write no longer happens inline under `?` in `drive`,
-/// so `run` recovers this error from the awaited writer handle and propagates it
-/// in preference to the channel-closed signal `drive` sees). On clean channel
+/// because silent gaps invalidate the tape. `run` recovers the database error
+/// from the awaited writer handle and gives it precedence over the closed
+/// channel observed by `drive`. On clean channel
 /// close (all senders dropped) returns `Ok(WriterStats)`. There is deliberately
 /// **no** `write_errors` counter — a fail-fast writer has at most one (fatal)
 /// error, so a counter would imply the disallowed continue-on-error semantics.
@@ -166,7 +164,7 @@ pub async fn run(
     let gamma = BtcMarketFetcher::new(config.gamma_base_url.clone(), fetcher);
 
     let mut markets = gamma.fetch_markets(&config.series()).await?;
-    // Admission guard (issue #311): Gamma's `closed=false` lags `range_end_ms`,
+    // Gamma's `closed=false` lags `range_end_ms`,
     // so boot must not subscribe already-dead markets or let them crowd the
     // `max_open_markets` window — same predicate as the refresh arm and prune.
     let boot_now_ms = now_unix_ms();
@@ -223,8 +221,8 @@ pub async fn run(
     );
     drop(tx); // only the WS tasks hold senders now
 
-    // Decoupled DB-writer (issue #317): `drive` sends batched `WriteCmd`s here so
-    // the socket-drain task never blocks on a `rusqlite` transaction. Bounded
+    // Offload frame and observation transactions to the writer. Refreshes
+    // still upsert market metadata synchronously. Bounded
     // channel; backpressure is `send().await` (never a silent drop in-pipeline).
     let (write_tx, write_rx) = mpsc::channel::<WriteCmd>(config.write_channel_capacity);
     let writer = {
@@ -252,7 +250,7 @@ pub async fn run(
     .await;
     // Close the writer channel so its `blocking_recv` returns None → Ok(stats).
     drop(write_tx);
-    // Error precedence (issue #317): the writer's fail-fast `DbError` is the true
+    // The writer's fail-fast `DbError` is the true
     // cause and wins over the channel-closed signal `drive` observed. Only a clean
     // writer join proceeds to stamp `meta` + build the deferred indexes.
     let writer_stats = match writer.await {
@@ -285,8 +283,8 @@ pub async fn run(
         "max_clob_gap_secs",
         &(drive_stats.max_clob_gap_ms / 1000).to_string(),
     )?;
-    // Build the deferred `clob_trades` indexes once, now that capture is done
-    // (issue #317) — a cleanly-finished tape ends with the same indexes as before.
+    // Build the deferred `clob_trades` indexes after capture so their
+    // maintenance cannot compete with frame persistence.
     db.build_clob_trade_indexes()?;
 
     Ok(RunSummary {
@@ -296,26 +294,25 @@ pub async fn run(
 }
 
 /// Drive the join loop over inbound frames until `rx` closes or `shutdown`
-/// resolves. Extracted from [`run`] (which owns the network preamble that errors
-/// under the no-network gate) so the select loop is testable offline: an
+/// resolves. [`run`] owns the network preamble so the select loop can be
+/// tested offline. An
 /// injected `shutdown`, a controlled `rx`, and a `FixtureFetcher`-backed `gamma`
 /// exercise every arm with no live socket.
 ///
-/// The loop is a **nested** select (issue #317): an outer `biased;` select polls
-/// `shutdown` first (so it still wins over a still-draining `rx`, mirroring the
+/// The loop uses a **nested** select. An outer `biased;` select polls
+/// `shutdown` first (so it wins over a still-draining `rx`, mirroring the
 /// shutdown idiom in `crates/service/src/orchestrator.rs`), then a **fair** inner
-/// select over `rx`/`refresh`/`flush` — so the refresh + prune + drop-log arm no
-/// longer starves under sustained load (the prior fully-`biased;` failure mode).
-/// `rx.recv()` is cancel-safe, so a shutdown that drops the in-flight inner
-/// branch loses no buffered frame.
+/// select over `rx`/`refresh`/`flush` so maintenance can run under sustained
+/// load. Cancelling `rx.recv()` consumes no frame. Shutdown flushes frames
+/// already processed by `drive` while leaving unread channel entries undrained.
 ///
-/// Persistence is **batched + decoupled** (issues #311, #317): raw frames and
+/// Persistence is **batched and decoupled**. Raw frames and
 /// trade prints buffer in-memory and are enqueued as one [`WriteCmd::FrameBatch`]
 /// to the [`writer_loop`] task every `flush_interval_ms` OR `flush_max_frames`,
 /// whichever first, plus once after the loop exits — so `drive` itself never
 /// touches SQLite on the hot path. The persistence invariant is "every received
-/// frame is persisted by the time [`run`] finishes draining the writer" (was "by
-/// loop exit"). A writer `DbError` is fail-fast: it closes the write channel,
+/// frame is persisted by the time [`run`] finishes draining the writer".
+/// A writer `DbError` closes the write channel immediately,
 /// `drive` breaks, and `run` surfaces the true error from the writer handle.
 #[allow(clippy::too_many_arguments)] // single orchestration loop; each arg is a distinct live dependency.
 async fn drive<F: PageFetcher + Send + Sync>(
@@ -341,9 +338,9 @@ async fn drive<F: PageFetcher + Send + Sync>(
     tokio::pin!(shutdown);
     loop {
         // Outer biased select: shutdown wins. Inner select (the async block) is
-        // fair, so refresh/flush no longer starve under load (issue #317).
-        // `rx.recv()`/`Interval::tick()` are cancel-safe, so dropping the inner
-        // branch when shutdown fires loses no frame or tick.
+        // fair, giving refresh and flush a turn under load. Cancelling a
+        // pending receive or tick consumes nothing. Shutdown deliberately
+        // leaves unread channel entries undrained.
         let event = tokio::select! {
             biased;
             _ = &mut shutdown => {
@@ -364,7 +361,7 @@ async fn drive<F: PageFetcher + Send + Sync>(
         match event {
             DriveEvent::RxClosed => break,
             DriveEvent::Frame(frame) => {
-                // Max CLOB inter-frame gap (issue #317): the tail (now − last) is
+                // For the maximum CLOB inter-frame gap, the tail (now − last) is
                 // folded at loop exit so a feed that dies near run-end shows too.
                 if frame.source == FeedSource::Clob {
                     if let Some(prev) = last_clob_received_ms {
@@ -376,11 +373,10 @@ async fn drive<F: PageFetcher + Send + Sync>(
                     last_clob_received_ms = Some(frame.received_ms);
                 }
                 match frame.source {
-                    // Chainlink is the deferred settlement reader: decode to
-                    // exercise the corrected decoder + tally, but emit no
-                    // observations — the realized-outcome join needs the
-                    // sponsored key (issue #300 AC2.3). The raw frame is
-                    // buffered below for offline recompute.
+                    // Decode Chainlink frames for error accounting and retain
+                    // them for offline recompute. Exchange consensus triggers
+                    // observations, and Gamma supplies realized outcomes
+                    // without a sponsored Chainlink key.
                     FeedSource::Chainlink => {
                         if chainlink_ws::parse_chainlink_frame(&frame.raw).is_err() {
                             stats.decode_errors_chainlink += 1;
@@ -423,7 +419,7 @@ async fn drive<F: PageFetcher + Send + Sync>(
                     }
                     // Exchange trigger feeds drive the consensus median + move
                     // detector; a fired move emits observations. They ride the
-                    // same FIFO `WriteCmd` channel (issue #317), enqueued before
+                    // same FIFO `WriteCmd` channel, enqueued before
                     // the causal raw frame's `FrameBatch`, so the "may precede
                     // their causal raw frames by up to one flush window" ordering
                     // is preserved — an offline recompute over a crashed tail is a
@@ -458,9 +454,8 @@ async fn drive<F: PageFetcher + Send + Sync>(
             DriveEvent::Refresh => {
                 // Best-effort market refresh + the bounded periodic summaries
                 // (tied to the refresh cadence, not the frame rate). The inner
-                // select is fair (issue #317), so this arm gets a turn even under
-                // sustained inbound load — the prior fully-`biased;` loop starved
-                // it exactly when pruning mattered most.
+                // select is fair so continuous inbound traffic cannot take fixed
+                // priority over pruning and drop reporting.
                 log_decode_errors(&stats, "cumulative");
                 log_dropped_frames(drops, "cumulative");
                 let now_ms = now_unix_ms();
@@ -468,11 +463,10 @@ async fn drive<F: PageFetcher + Send + Sync>(
                     Ok(fresh) => {
                         // Tokens the join has never seen need a fresh CLOB
                         // subscription, else a market enumerated after startup
-                        // (e.g. a new 5m expiry) never receives book frames — the
-                        // startup-only-subscription bug that made the first 4hr
-                        // run mostly unscorable (#300).
+                        // (e.g. a new 5m expiry) never receives book frames and
+                        // its observations cannot be scored against a book.
                         //
-                        // Admission guard (issue #311): the shared expiry
+                        // The shared expiry
                         // predicate filters BEFORE the `take`, so an expired
                         // market Gamma still lists (`closed=false` lag) is
                         // neither re-admitted after a prune nor allowed to
@@ -504,11 +498,11 @@ async fn drive<F: PageFetcher + Send + Sync>(
                         }
                         if !new_tokens.is_empty() {
                             let count = new_tokens.len();
-                            // Add-delivery gating (issue #311): register the new
+                            // Register the new
                             // markets only once their subscribe command is
                             // accepted. On `false`, `knows_token` stays false,
-                            // so the add self-retries next tick — without this,
-                            // a dropped Add was a permanent unsubscribe.
+                            // so the add self-retries next tick. Registering
+                            // earlier would suppress retries after a dropped Add.
                             if clob_sub.add_tokens(new_tokens) {
                                 for m in new_markets {
                                     state.upsert_market(m.clone());
@@ -524,7 +518,7 @@ async fn drive<F: PageFetcher + Send + Sync>(
                                 );
                             }
                         }
-                        // Prune expired markets (issue #311), delivery-gated the
+                        // Prune expired markets, delivery-gated the
                         // same way: state mutates only after the Prune command
                         // is accepted, so a dropped command retries next tick.
                         let expired = state.expired_condition_ids(now_ms, config.prune_grace_ms);
@@ -558,7 +552,7 @@ async fn drive<F: PageFetcher + Send + Sync>(
     // any buffered frames. Best-effort — if the writer already exited on a
     // `DbError`, the send fails and `run` surfaces the true error from the handle.
     let _ = send_batch(write_tx, &mut tick_buf, &mut trade_buf).await;
-    // Tail-fold the final CLOB gap (issue #317): now − last seen.
+    // Include the final CLOB silence (now − last seen) in the maximum gap.
     if let Some(prev) = last_clob_received_ms {
         let tail = now_unix_ms() - prev;
         if tail > stats.max_clob_gap_ms {
@@ -593,8 +587,8 @@ async fn send_batch(
 }
 
 /// Emit a bounded frames-dropped summary (one line per call, only when
-/// non-zero) — the saturation tell that was invisible in the v2 run's per-frame
-/// warns. Any non-zero mid-run value invalidates the tape for the #310 sweep.
+/// non-zero) so saturation remains visible without per-frame log flooding.
+/// Any non-zero mid-run value invalidates the tape for the offline sweep.
 fn log_dropped_frames(drops: &DropCounters, phase: &str) {
     let snapshot = drops.snapshot();
     if snapshot.iter().any(|(_, v)| *v > 0) {
@@ -610,8 +604,8 @@ fn log_dropped_frames(drops: &DropCounters, phase: &str) {
     }
 }
 
-/// Emit a bounded decode-error summary (one line per call, only when non-zero),
-/// replacing the per-frame warning that spammed ~72k lines under load.
+/// Emit at most one line per call for nonzero decode errors to prevent
+/// per-frame log flooding under load.
 fn log_decode_errors(stats: &DriveStats, phase: &str) {
     if stats.decode_errors_chainlink > 0
         || stats.decode_errors_clob > 0
@@ -662,10 +656,9 @@ pub async fn resolve(config: &ShadowConfig) -> Result<usize, Error> {
         info!("shadow: no observed markets to resolve");
         return Ok(0);
     }
-    // Defensive self-identifying UA on the `&closed=true` resolution client (issue #382),
-    // matching the bootstrap Gamma clients. The Phase-0 probe showed a bare client is not
-    // 403'd here, so this is hardening, not a correctness fix; `BtcMarketFetcher`'s
-    // `closed=false` enumeration (gamma.rs) keeps the bare client.
+    // The `&closed=true` resolution client uses the bootstrap Gamma clients'
+    // self-identifying user agent as a precaution. Open-market enumeration
+    // through `BtcMarketFetcher` uses the default client.
     let gamma_client = reqwest::Client::builder()
         .user_agent(pe_source_polymarket_public::GAMMA_BROWSER_UA)
         .build()
@@ -791,7 +784,7 @@ mod tests {
         }
     }
 
-    /// Spawn the real `writer_loop` on a fresh write channel (issue #317). Used by
+    /// Spawn the real `writer_loop` on a fresh write channel. Used by
     /// the **non-paused** persistence tests, where a live `spawn_blocking` writer
     /// is safe to run concurrently with `drive`.
     fn spawn_test_writer(
@@ -815,7 +808,7 @@ mod tests {
     }
 
     /// A regular async sink (`tokio::spawn`, NOT `spawn_blocking`, so it does not
-    /// inhibit the paused-clock auto-advance — issue #317) that counts the
+    /// inhibit the paused-clock auto-advance) that counts the
     /// `FrameBatch`es it receives into a shared counter.
     fn spawn_counting_sink(
         mut write_rx: mpsc::Receiver<WriteCmd>,
@@ -832,7 +825,7 @@ mod tests {
         (handle, count)
     }
 
-    // AC1.4(a): under a flood of undecodable frames, `drive` returns the exact
+    // Under a flood of undecodable frames, `drive` returns the exact
     // per-source error count, persists every raw frame, and emits no per-frame
     // log line (summary only).
     #[tokio::test]
@@ -856,7 +849,7 @@ mod tests {
             // tx dropped here → rx closes once drained, ending the loop.
         });
 
-        // Live writer join-first shape (issue #317): non-paused, so a concurrent
+        // The clock is not paused, so a concurrent
         // `spawn_blocking` writer is safe. A `pending` shutdown never fires, so
         // the rx arm runs to completion.
         let (write_tx, writer) = spawn_test_writer(Arc::clone(&db));
@@ -879,7 +872,7 @@ mod tests {
 
         assert_eq!(stats.decode_errors_clob, injected);
         assert_eq!(stats.decode_errors_chainlink, 0);
-        // Every frame is persisted by the writer (batched, issues #311/#317) —
+        // The writer persists every frame in batches —
         // including frames whose decode failed: the recovery path.
         assert_eq!(
             db.raw_tick_count().unwrap(),
@@ -892,7 +885,7 @@ mod tests {
         );
     }
 
-    // AC1.4(b): a ready `shutdown` wins over a still-draining rx (`biased;`).
+    // A ready `shutdown` wins over a still-draining rx (`biased;`).
     #[tokio::test]
     async fn drive_shutdown_wins_over_draining_rx() {
         let dir = tempfile::tempdir().unwrap();
@@ -909,8 +902,8 @@ mod tests {
         }
         let _keep_open = tx; // keep the sender alive: rx stays "still-draining"
 
-        // Counting sink (issue #317): the stronger no-drain check is that the
-        // writer channel received ZERO `WriteCmd`s, not just that `flushes == 0`.
+        // The sink counts enqueued `FrameBatch` commands independently of
+        // SQLite commits. These malformed CLOB frames cannot emit observations.
         let (write_tx, write_rx) = mpsc::channel::<WriteCmd>(64);
         let (sink, sink_count) = spawn_counting_sink(write_rx);
         let stats = drive(
@@ -942,7 +935,7 @@ mod tests {
         println!("PASS: drive_shutdown_wins_over_draining_rx");
     }
 
-    // Issue #311: frames buffered when shutdown fires (below both the size and
+    // Frames buffered when shutdown fires (below both the size and
     // interval triggers) are persisted by the post-loop flush.
     #[tokio::test(start_paused = true)]
     async fn drive_flushes_on_shutdown_with_buffered_frames() {
@@ -960,7 +953,7 @@ mod tests {
         }
         let _keep_open = tx; // rx never closes; 8 < 256 so no size trigger
 
-        // Spawn-writer-AFTER-drive (issue #317): no `spawn_blocking` task is alive
+        // Start the writer after `drive` so no `spawn_blocking` task is alive
         // during `drive`, so the paused clock's 10ms shutdown sleep auto-advances
         // normally (a live blocking task would inhibit it → deadlock). The frames
         // are drained into the buffer first (shutdown timer pending at t=0) and
@@ -995,9 +988,9 @@ mod tests {
         println!("PASS: drive_flushes_on_shutdown_with_buffered_frames");
     }
 
-    // Issue #311/#317: the interval flush enqueues buffered frames MID-RUN (no
-    // size trigger, shutdown far away). After the writer split the persistence is
-    // the writer's job, so this asserts the interval flush *fired* (one
+    // The interval flush must enqueue buffered frames mid-run, before either
+    // the size trigger or shutdown. The writer owns persistence, so this test
+    // checks that the interval flush fired (one
     // `FrameBatch` reached the channel) before any size trigger, via a counting
     // sink — a regular async task that does not inhibit the paused clock.
     #[tokio::test(start_paused = true)]
@@ -1056,7 +1049,7 @@ mod tests {
         println!("PASS: drive_flushes_on_interval_without_size_trigger");
     }
 
-    // Issue #311/#317 AC: a 100k-frame flood through `drive` → write channel →
+    // A 100k-frame flood through `drive` → write channel →
     // real `spawn_blocking` writer persists EVERY frame. The producer uses
     // awaited `send` (deterministic backpressure, never drops); `drive` likewise
     // backpressures on the write channel. The writer's flush-count assertion
@@ -1120,7 +1113,7 @@ mod tests {
         );
     }
 
-    // Issue #317: `drive` tracks the largest gap between consecutive CLOB frames
+    // `drive` tracks the largest gap between consecutive CLOB frames
     // (stamped to `meta` as `max_clob_gap_secs`, a tape-validity PASS gate). The
     // receive times are in the recent past (`base = now − 5000`), so the
     // loop-exit tail fold (`now − last`, a few ms) stays well under the 4000ms
@@ -1170,7 +1163,7 @@ mod tests {
         );
     }
 
-    // Issue #311 (V2): an Add the sub-channel cannot accept must NOT register
+    // An Add the sub-channel cannot accept must NOT register
     // the market — `knows_token` stays false, so the next refresh tick retries;
     // once the channel has room, the market registers.
     #[tokio::test(start_paused = true)]
@@ -1206,7 +1199,7 @@ mod tests {
         let _keep_open = tx;
         let drops = DropCounters::default();
         // The write channel is unused here (no frames injected), but `drive`
-        // requires it (issue #317); a held receiver keeps it open.
+        // requires it. A held receiver keeps it open.
         let (write_tx, _write_rx) = mpsc::channel::<WriteCmd>(64);
         let drive_fut = drive(
             &db,
@@ -1241,7 +1234,7 @@ mod tests {
         println!("PASS: refresh_add_is_delivery_gated_and_retries");
     }
 
-    // Issue #311 (S3): a Prune the sub-channel cannot accept must NOT mutate
+    // A Prune the sub-channel cannot accept must NOT mutate
     // the join state — the market stays in `expired_condition_ids`, so the next
     // refresh tick retries; once delivered, the market is removed.
     #[tokio::test(start_paused = true)]
@@ -1278,7 +1271,7 @@ mod tests {
         let _keep_open = tx;
         let drops = DropCounters::default();
         // The write channel is unused here (no frames injected), but `drive`
-        // requires it (issue #317); a held receiver keeps it open.
+        // requires it. A held receiver keeps it open.
         let (write_tx, _write_rx) = mpsc::channel::<WriteCmd>(64);
         let drive_fut = drive(
             &db,

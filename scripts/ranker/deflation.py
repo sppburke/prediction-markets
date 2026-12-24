@@ -1,4 +1,4 @@
-"""Multiple-testing deflation for the ranker bake-off (issue #421).
+"""Multiple-testing deflation for the ranker bake-off.
 
 The bake-off scores many wallets AND many configs; both are multiple-testing, so a raw
 Sharpe/edge that looks significant is inflated by selection (the winner's-curse this harness
@@ -6,7 +6,7 @@ exists to kill). The Deflated Sharpe Ratio (Bailey & Lopez de Prado, JPM 2014) c
 observed SR for the number of trials N, non-normality (skew/kurtosis), and sample length.
 
 Conforms to the ``Deflator`` Protocol: per-wallet (``n_trials`` = candidate count) AND
-grid-level (``n_trials`` = the pre-registered ``N_GRID``).
+grid-level (``n_trials`` = full pre-screen multiplicity, including unscored alternatives).
 """
 import math
 
@@ -80,5 +80,4 @@ class DeflatedSharpe:
         return out
 
 
-# Registered by `.name` (issue #421 "Architecture" — each module registered by .name).
 DEFLATOR_REGISTRY: "dict[str, type]" = {DeflatedSharpe.name: DeflatedSharpe}

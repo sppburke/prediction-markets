@@ -1,6 +1,5 @@
-//! Pure, deterministic risk gate. Takes a typed `RiskSnapshot` (no live queries) and returns
-//! `RiskApproved` or a `RiskBlock` variant with the reason. No I/O, no network, deterministic
-//! from the snapshot.
+//! Pure, deterministic risk evaluation from a typed `RiskSnapshot`, without I/O or network access.
+//! Returns `RiskDecision::Approved` or `RiskDecision::Blocked` carrying a `RiskBlock` reason.
 
 pub mod block;
 pub mod engine;
@@ -26,7 +25,7 @@ pub const CANARY_PER_TRADE_CAP_BPS: BasisPoints = BasisPoints(50);
 pub const CANARY_MAX_ORDER_DEBIT: CollateralAmount = CollateralAmount::from_atomic(1_000_000);
 pub const CANARY_MAX_ALLOWANCE: CollateralAmount = CollateralAmount::from_atomic(8_000_000);
 
-/// Canonical `docs/19` absolute-loss kill-switch threshold.
+/// Absolute-loss kill-switch threshold for `DrawdownPolicy::Stops`.
 pub const KILL_SWITCH_DRAWDOWN_BPS: i32 = -1_000;
 pub const KILL_ONLY_DRAWDOWN_BPS: i32 = -3_000;
 pub const INTRADAY_STOP_BPS: i32 = -200;
@@ -90,7 +89,7 @@ use rust_decimal::prelude::ToPrimitive as _;
 /// Clamp `contracts` so the notional cost stays within `cap_bps / 10_000` of `bankroll`.
 ///
 /// Returns 0 when `cap_bps ≤ 0`, `bankroll ≤ 0`, or `price ≤ 0` (no trade can be sized).
-/// When `available_bankroll < price`, returns 0 — no fractional contracts.
+/// When the capped bankroll amount is below `price`, returns zero whole contracts.
 ///
 /// # Precondition
 /// `price` must be the per-contract limit price (same value used in Kelly sizing).
@@ -123,7 +122,7 @@ pub fn clamp_contracts_to_cap(
 /// `liquidity_min_required_usd_default` for canonical defaults.
 ///
 /// # Precondition
-/// `fill_price` must be the per-contract limit price used in Kelly sizing.
+/// `fill_price` is the per-contract execution price used to convert the liquidity budget to contracts.
 pub fn clamp_contracts_to_liquidity(
     contracts: u64,
     liquidity_usd: Decimal,
@@ -164,12 +163,12 @@ mod tests_liquidity_clamp {
 
     #[test]
     fn passthrough_when_take_fraction_disabled() {
-        // take_fraction = 0 → gate disabled, return original regardless of other values.
+        // With a positive fill price, zero take fraction disables the liquidity cap.
         assert_eq!(
             clamp_contracts_to_liquidity(123, dec!(5000), dec!(0), dec!(200), dec!(0.50)),
             123
         );
-        // Even with liquidity below floor, gate-disabled wins precedence over below-floor.
+        // Both a disabled gate and below-floor liquidity permit passthrough at a positive price.
         assert_eq!(
             clamp_contracts_to_liquidity(456, dec!(50), dec!(0), dec!(200), dec!(0.50)),
             456
@@ -178,7 +177,6 @@ mod tests_liquidity_clamp {
 
     #[test]
     fn passthrough_when_liquidity_below_min_required() {
-        // Below noise floor: passthrough.
         assert_eq!(
             clamp_contracts_to_liquidity(100, dec!(199.99), dec!(0.05), dec!(200), dec!(0.50)),
             100
@@ -203,7 +201,7 @@ mod tests_liquidity_clamp {
             clamp_contracts_to_liquidity(1000, dec!(5000), dec!(0.05), dec!(200), dec!(0.50)),
             500
         );
-        // Exact-value worked example from issue #128: liquidity=100, take=0.01, fill=0.50
+        // Exact-value example with liquidity=100, take=0.01, fill=0.50
         // → 100*0.01/0.50 = 2.0 → floor = 2.
         assert_eq!(
             clamp_contracts_to_liquidity(1000, dec!(100), dec!(0.01), dec!(50), dec!(0.50)),
@@ -219,7 +217,6 @@ mod tests_liquidity_clamp {
             clamp_contracts_to_liquidity(100, dec!(1000), dec!(1.0), dec!(200), dec!(0.25)),
             100
         );
-        // 10000 proposed → clamped to 4000.
         assert_eq!(
             clamp_contracts_to_liquidity(10_000, dec!(1000), dec!(1.0), dec!(200), dec!(0.25)),
             4000

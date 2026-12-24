@@ -4,17 +4,17 @@
 //! (`paper-state`) is the crash-safe runtime mirror, reconciled to the log by
 //! `event_seq`. It holds:
 //!
-//! - `seen_trades` — permanent input dedup keyed by `source_trade_id`.
+//! - `seen_trades` — input dedup keyed by `source_trade_id`, subject to wallet retention.
 //! - `fills` — output dedup keyed by `idempotency_key`, with the originating `event_seq`.
 //! - `positions` — our own net paper positions per `(market, outcome)`.
 //! - `leader_positions` — scalar mirror of the in-memory leader `PositionLedger`.
 //! - `bankroll` — single-row drawdown-aware current bankroll.
-//! - `poll_cursors` — per-wallet last-seen `observed_at` unix timestamp.
+//! - `poll_cursors` — per-wallet delivery and activity clocks in Unix seconds.
 //! - `meta` — `last_applied_event_seq` reconciliation cursor.
 //! - `settled_markets` — durable settled-markets set; the resolution double-credit guard.
-//! - `fill_market_snapshots` — best-effort fill-time market-liquidity snapshots (WS2, issue #350).
+//! - `fill_market_snapshots` — best-effort fill-time market-liquidity snapshots.
 //!
-//! Two write shapes are exposed, each a single transaction:
+//! The legacy trade path exposes two single-transaction write shapes,
 //! [`PaperStateDb::commit_seen_no_fill`] (a processed trade that produced no order)
 //! and [`PaperStateDb::commit_fill`] (a processed trade that produced a paper fill).
 //! [`PaperStateDb::reconcile_fill`] replays a logged fill whose SQLite commit was
@@ -204,18 +204,19 @@ pub enum PaperStateError {
     FinancialConflict(String),
 }
 
-/// One leader's net position in a `(market, outcome)`, mirroring the in-memory
-/// `PositionState`. The service tier groups these into `PositionSnapshot`s.
-/// Typed no-copy disposition for a stale observation from either transport (#530/#546).
+/// Typed record of why an observation or reconciled group was admitted
+/// for bookkeeping without staging a copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoCopyDisposition {
     /// `"rest_poll"`, `"activity_ws"`, or `"reconciled_rest"`.
     pub provenance: String,
-    /// Observation age at admission (now − trade timestamp), seconds.
+    /// Observation age at admission in seconds. Reconciled fallback records
+    /// use zero when no measured age is supplied.
     pub age_secs: i64,
     /// Short machine-readable reason, e.g. `"stale_fallback_past_copy_budget"`.
     pub reason: String,
-    /// Wall-clock admission time (audit only; never a decision input).
+    /// Audit timestamp in Unix seconds. Reconciled fallback records use
+    /// the group's source epoch instead of a wall-clock admission time.
     pub recorded_at_unix: i64,
 }
 
@@ -246,7 +247,7 @@ pub struct ActivityFrameDecisionIndex {
     pub copy_latency_budget_secs: u64,
 }
 
-/// Durable terminal/apply record for one reconciled activity group (#544).
+/// Durable terminal/apply record for one reconciled activity group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityDispositionRecord {
     pub source_trade_id: SourceTradeId,
@@ -270,7 +271,7 @@ pub struct ActivityGroupState {
     pub semantic_revision: String,
     pub source_epoch: i64,
     pub disposition: String,
-    /// Canonical applied-effect document recorded with the group (#565).
+    /// Canonical applied-effect document recorded with the group.
     pub proof_json: String,
 }
 
@@ -303,7 +304,7 @@ pub struct WalletHistoryStatusRecord {
     pub updated_at_unix: i64,
 }
 
-/// One accepted five-step activity/current-position bracket (#544).
+/// One accepted five-step activity/current-position bracket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PositionValidationRecord {
     pub wallet: WalletAddress,
@@ -345,7 +346,8 @@ pub struct WalletCoverage {
     pub anchored_at_unix: Option<i64>,
 }
 
-/// One append-only venue-authoritative position anchor.
+/// One venue-authoritative position anchor. Retention can blank superseded
+/// proofs and remove anchors for retired wallets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PositionAnchorRow {
     pub wallet: WalletAddress,
@@ -567,7 +569,8 @@ pub struct PendingTerminalEvidence<'a> {
     pub updated_at_unix: i64,
 }
 
-/// Staging closes legacy decisions; generation five retains an open paper-outcome owner.
+/// Staging closes legacy decisions. Continuation versions 5 through 7
+/// retain an open paper-outcome owner.
 #[derive(Debug, Clone, Copy)]
 pub enum DispatchStagingEvidence<'a> {
     LegacyTerminal(PendingTerminalEvidence<'a>),
@@ -654,18 +657,18 @@ pub struct LegacyHistoryImport {
     pub already_imported: bool,
 }
 
-/// Outcome of a local fill commit (#511). Both arms carry the post-commit bankroll.
+/// Outcome of a local fill commit. Both arms carry the post-commit bankroll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FillCommitOutcome {
     /// The fill applied (or was an already-applied duplicate key; no double-count).
     Applied(Decimal),
-    /// The market is already settled: seen + typed flip written, no fill applied —
+    /// The market is settled. Record seen and any supplied typed flip without applying a fill —
     /// a fill here could never be credited (`settle_and_credit` retries credit zero).
     RefusedSettled(Decimal),
 }
 
 /// One settled market, read back from the `settled_markets` table to hydrate the
-/// resolution double-credit guard (issue #343 step 0). `outcome_prices_json` is the
+/// resolution double-credit guard. `outcome_prices_json` is the
 /// caller-owned JSON-encoded vector of text decimals, returned verbatim — this crate
 /// does not interpret it. `credit_applied` follows the crate's text-decimal convention.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -739,7 +742,7 @@ pub enum FinancialApplyOutcome {
 }
 
 /// A fill-time market-liquidity snapshot row in the `fill_market_snapshots` table
-/// (WS2 of issue #350): one best-effort row per BUY fill, keyed by the fill's
+/// with one best-effort row per BUY fill, keyed by the fill's
 /// `idempotency_key`. `liquidity`/`volume` are the Gamma scalars; the CLOB-derived
 /// `absorbable_usd_100bps` and raw `ask_levels_json` are `None` on a `/book` failure
 /// (a partial, Gamma-only row). Serves as both the
@@ -757,7 +760,7 @@ pub struct FillMarketSnapshot {
     pub captured_at_unix: i64,
 }
 
-/// Flip instruction folded into a paper-outcome commit (#508 Decision 10): the staged
+/// Flip instruction folded into a paper-outcome commit. The staged
 /// dispatch seed `dispatch_id` flips `pending_paper → ready` with this typed
 /// `paper_outcome` (`"fill"` or `"no_fill:<reason>"`) in the same transaction.
 #[derive(Debug, Clone, Copy)]
@@ -766,7 +769,7 @@ pub struct DispatchFlip<'a> {
     pub paper_outcome: &'a str,
 }
 
-/// One frozen live target inside a staged dispatch seed (#508). Order in
+/// One frozen live target inside a staged dispatch seed. Order in
 /// [`DispatchSeedRecord::targets`] IS the frozen execution order (primary first, then
 /// `(execution_order, account_id)`); `exec_rank` is assigned from that order at staging.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -776,7 +779,7 @@ pub struct DispatchTargetSeed {
     pub credential_key_id: String,
 }
 
-/// A complete dispatch aggregate to stage (#508 Decision 10): the frozen normalized
+/// A complete dispatch aggregate to stage consists of the frozen normalized
 /// signal + configuration/decision identity (`signal_json`, caller-owned JSON stored
 /// verbatim) and the frozen ordered target list. Staged BEFORE the paper outcome can
 /// become durable; idempotent on `dispatch_id` (redelivery reuses the staged seed).
@@ -831,7 +834,7 @@ const ASSET_IDENTITY_LOOKUP: &str = "SELECT token, condition_id, outcome, source
      FROM asset_identities WHERE generation = ?1 AND token IN (SELECT value FROM json_each(?2))";
 
 /// Every distinct source-log sequence that recorded an asset identity, ascending. It reads only the covering index
-/// `idx_asset_identities_source_log_sequence`, so the hourly retention read holds the shared connection briefly.
+/// `idx_asset_identities_source_log_sequence`, keeping the daily source-retention read brief.
 const ASSET_IDENTITY_SOURCE_SEQUENCES: &str =
     "SELECT DISTINCT source_log_sequence FROM asset_identities ORDER BY source_log_sequence";
 
@@ -842,10 +845,10 @@ const ASSET_IDENTITY_CONDITION_LOOKUP: &str = "SELECT token, condition_id, outco
 pub struct PaperStateDb {
     conn: Mutex<Connection>,
     /// A second connection to the same file, used only for the retention job's warm reads, so they
-    /// never hold the shared connection (#813). It never writes or checkpoints.
+    /// never hold the shared connection. It never writes or checkpoints.
     maintenance: Mutex<Connection>,
     /// A third connection, used only for WAL checkpoints, so their disk syncs never hold the shared
-    /// connection or the maintenance one (#754). It writes no rows.
+    /// connection or the maintenance one. It writes no rows.
     checkpoint: Mutex<Connection>,
     /// Set only after this instance has committed and checkpointed the rollback boundary.
     scope_drop_boundary_synced: AtomicBool,
@@ -1145,7 +1148,7 @@ impl PaperStateDb {
     }
 
     /// Read every row [`Self::retire_wallet`] deletes for `wallet` on the maintenance connection, so
-    /// its transaction finds them cached (#813). Advisory: the removal still rechecks and selects fresh.
+    /// its transaction finds them cached. Warming is advisory. Removal rechecks and selects fresh rows.
     pub fn warm_retirement(&self, wallet: WalletAddress) -> Result<(), PaperStateError> {
         let wallet_hex = wallet.to_string();
         for table in TRADE_ROW_TABLES {
@@ -1326,7 +1329,8 @@ impl PaperStateDb {
     /// A freshly created database (or one predating versioning, `user_version == 0`)
     /// is stamped with [`SCHEMA_VERSION`]. A database at [`LEGACY_EXACT_MIGRATION_VERSION`]
     /// has its whole-contract financial columns migrated in place, losslessly, and is then
-    /// stamped with [`SCHEMA_VERSION`]. Any other `user_version` is rejected with
+    /// stamped with [`SCHEMA_VERSION`]. The current version is also accepted.
+    /// Any other `user_version` is rejected with
     /// [`PaperStateError::SchemaVersionMismatch`] rather than silently mis-read.
     pub fn open(path: &Path) -> Result<Self, PaperStateError> {
         let mut conn = Connection::open_with_flags(
@@ -1419,7 +1423,7 @@ impl PaperStateDb {
     }
 
     /// Stop SQLite's automatic WAL checkpoints inside shared-connection commits; the caller then runs
-    /// [`Self::checkpoint_wal`] (#813). Returns the setting read back.
+    /// [`Self::checkpoint_wal`]. Returns the setting read back.
     pub fn stop_auto_checkpoint(&self) -> Result<i64, PaperStateError> {
         Ok(self.with(|conn| {
             conn.pragma_update_and_check(None, "wal_autocheckpoint", 0, |row| row.get(0))
@@ -1427,7 +1431,7 @@ impl PaperStateDb {
     }
 
     /// One passive WAL checkpoint on the checkpoint connection, so its disk syncs hold neither the
-    /// shared connection nor the maintenance one (#754). It copies what it can: a reader or a
+    /// shared connection nor the maintenance one. It copies what it can. A reader or a
     /// concurrent commit can limit it, and a checkpoint in another process can make it report busy
     /// and copy nothing; the next one continues. Only an SQL error fails it.
     pub fn checkpoint_wal(&self) -> Result<(), PaperStateError> {
@@ -1472,18 +1476,18 @@ impl PaperStateDb {
     /// Open an existing database without DDL, migration, or write permission.
     ///
     /// Qualification verification uses this entry point so merely producing a report cannot
-    /// create a database, advance a projection, or modify a schema (#545). Only the current
+    /// create a database, advance a projection, or modify a schema. Only the current
     /// [`SCHEMA_VERSION`] is admitted.
     pub fn open_read_only(path: &Path) -> Result<Self, PaperStateError> {
         Self::open_read_only_accepting(path, &[SCHEMA_VERSION])
     }
 
     /// Open an existing database read-only, admitting an installed main still at
-    /// [`LEGACY_EXACT_MIGRATION_VERSION`] as well as the current version (#567).
+    /// [`LEGACY_EXACT_MIGRATION_VERSION`] as well as the current version.
     ///
     /// Nothing is migrated: callers must read only tables the exact-financial migration leaves
     /// unchanged. The financial-era `prepare` command uses this before Start, while the installed
-    /// pre-#545 binary still owns the file.
+    /// legacy whole-contract binary still owns the file.
     pub fn open_read_only_allowing_unmigrated(path: &Path) -> Result<Self, PaperStateError> {
         Self::open_read_only_accepting(path, &[SCHEMA_VERSION, LEGACY_EXACT_MIGRATION_VERSION])
     }
@@ -1792,8 +1796,9 @@ impl PaperStateDb {
 
     // ── Input dedup ────────────────────────────────────────────────────────────
 
-    /// Whether this `source_trade_id` has already been processed. Checked as the
-    /// first action in the trade handler, before any ledger mutation.
+    /// Whether this `source_trade_id` has already been processed. The trade
+    /// handler checks after recording freshness and before ledger mutation.
+    /// A pending continuation can resume even when the trade is already seen.
     pub fn is_seen(&self, source_trade_id: &SourceTradeId) -> Result<bool, PaperStateError> {
         self.with(|conn| {
             let found: Option<i64> = conn
@@ -2057,10 +2062,10 @@ impl PaperStateDb {
 
     // ── Write shapes ─────────────────────────────────────────────────────────
 
-    /// Commit a processed trade that produced **no** order (classify-`None`,
-    /// `NoEdge`, `Shadow`, a dispatch failure, or a live fill). One transaction:
-    /// `mark_seen` + `upsert_leader_position`. No event-log frame was written, so
-    /// there is no `event_seq` to advance.
+    /// Commit a processed trade without a local paper fill, including a live
+    /// fill or a refusal. Mark it seen and update the leader mirror unless a
+    /// frame decision owns the trade. This transaction does not advance the
+    /// paper event-log cursor.
     pub fn commit_seen_no_fill(
         &self,
         source_trade_id: &SourceTradeId,
@@ -2071,7 +2076,7 @@ impl PaperStateDb {
 
     /// [`Self::commit_seen_no_fill`] that also flips a staged dispatch seed
     /// `pending_paper → ready` with a **typed** no-fill outcome in the same transaction
-    /// (#508 Decision 10). With `flip = None` the behavior is byte-identical to the
+    /// as the seen mark. With `flip = None` the behavior is byte-identical to the
     /// plain no-fill commit (the zero-live-target path stays untyped and untouched).
     pub fn commit_seen_no_fill_with_flip(
         &self,
@@ -2104,10 +2109,9 @@ impl PaperStateDb {
         })
     }
 
-    /// Commit a stale REST-fallback trade with its typed no-copy disposition (#530):
-    /// `mark_seen` + `upsert_leader_position` + the disposition row, one transaction.
-    /// The trade is fully admitted for bookkeeping — the held delivery cursor advances
-    /// through `is_seen` exactly as for any processed trade — but no copy is staged.
+    /// Atomically mark a trade seen and record its typed no-copy disposition.
+    /// Update the leader mirror unless a frame decision owns the trade.
+    /// No copy is staged. Delivery cursor advancement is handled separately.
     pub fn commit_seen_no_copy(
         &self,
         source_trade_id: &SourceTradeId,
@@ -2532,7 +2536,7 @@ impl PaperStateDb {
         Ok(())
     }
 
-    /// Commit one complete wallet epoch-second atomically (#544).
+    /// Commit one complete wallet epoch-second atomically.
     ///
     /// The caller supplies the post-bucket exact leader rows and every durable
     /// group/gate/history/pending/fence disposition. The delivery cursor advances
@@ -2907,7 +2911,7 @@ impl PaperStateDb {
         })
     }
 
-    /// Persist the result of a complete reconciled-history obligation (#544).
+    /// Persist the result of a complete reconciled-history obligation.
     ///
     /// Source ingestion owns the proof; membership only consumes this durable status.
     pub fn record_reconciled_history_status(
@@ -2921,9 +2925,8 @@ impl PaperStateDb {
     }
 
     /// Promote SEEDED history rows to complete for wallets whose causal bracket
-    /// was just accepted (#544 activation fix). The bracket's complete fixed-end
-    /// activity catch-up is the reconciliation the plan requires to extend and
-    /// validate the one-time sidecar seed; a wallet with NO seed row stays
+    /// was just accepted. The bracket's complete fixed-end activity catch-up
+    /// extends and validates the one-time sidecar seed. A wallet with NO seed row stays
     /// incomplete (fail-closed — runtime admission owns unseeded wallets).
     pub fn mark_seeded_history_validated(
         &self,
@@ -3250,7 +3253,8 @@ impl PaperStateDb {
         })
     }
 
-    /// Exact immutable anchor selected by an admission or replay capture.
+    /// Read the selected anchor by wallet and sequence. Retention can blank
+    /// a superseded proof or remove the retired wallet's anchors.
     pub fn position_anchor(
         &self,
         wallet: &WalletAddress,
@@ -3325,7 +3329,8 @@ impl PaperStateDb {
         })
     }
 
-    /// Load the monotonic fence set before membership/producers/replay.
+    /// Load active fences before membership, producers or replay. Authoritative
+    /// recovery can clear a fence atomically with its replacement anchor.
     pub fn wallet_fences(&self) -> Result<Vec<WalletFenceRecord>, PaperStateError> {
         self.with(|conn| {
             let mut statement = conn.prepare(
@@ -3358,7 +3363,7 @@ impl PaperStateDb {
 
     /// Replace the pre-activation census while the side main is still the sole
     /// write target. Canonical JSON and its BLAKE3 bind source bounds, cursors,
-    /// obligations, fences, wallet identities, and the binary identity (#544).
+    /// obligations, fences, wallet identities, and the binary identity.
     pub fn record_migration_activation_facts(
         &self,
         facts: &serde_json::Value,
@@ -3438,7 +3443,7 @@ impl PaperStateDb {
     }
 
     /// Complete continuation history for deterministic replay and boot-time terminal verification
-    /// (#584): the orchestrator replays every terminal row at boot, while open recovery separately
+    /// by the orchestrator. It replays every terminal row at boot, while open recovery separately
     /// resumes only open rows.
     pub fn decision_pending_history(&self) -> Result<Vec<DecisionPendingRow>, PaperStateError> {
         self.with(|conn| {
@@ -3584,9 +3589,11 @@ impl PaperStateDb {
     /// Select the immutable decision evidence named by an ordered source-prefix replay.
     ///
     /// The complete selection occurs in one read transaction. Source-keyed projections are
-    /// accepted only when both the immutable base group and terminal continuation bind the
-    /// requested semantic revision. The returned version-one document is compact JSON with one
-    /// trailing line feed; callers hash these exact bytes for `QualificationSealed` (#545).
+    /// checked against the requested semantic revision. Group decisions require the
+    /// immutable base group and terminal continuation. Frame decisions use the terminal
+    /// continuation and matching admission gate without a base group. The version-one
+    /// document is compact JSON with one trailing line feed. Callers hash these exact
+    /// bytes for `QualificationSealed`.
     pub fn seal_decision_evidence(
         &self,
         keys: &[(SourceTradeId, String)],
@@ -3602,7 +3609,7 @@ impl PaperStateDb {
     }
 
     /// Seal the selected keys and atomically recheck the service's classification of every
-    /// receipt-bearing version-three/four row inside the sealed source prefix. The selection and
+    /// receipt-bearing row of versions 3 through 7 inside the sealed source prefix. The selection and
     /// every companion read share one SQLite read transaction, so a missing, open, additional, or
     /// revision-mismatched selected row cannot be
     /// hidden by a self-consistent projection read.
@@ -4006,7 +4013,7 @@ impl PaperStateDb {
     }
 
     /// Record the post-commit inputs and terminal transition. A same-value retry
-    /// is idempotent; a different terminal replay fails closed (#544 revision 3).
+    /// is idempotent. A different terminal replay fails closed.
     pub fn close_decision_pending(
         &self,
         source_trade_id: &SourceTradeId,
@@ -4179,17 +4186,17 @@ impl PaperStateDb {
     }
 
     /// Commit a processed trade that produced a paper fill. One transaction:
-    /// `mark_seen` + `upsert_leader_position` + `record_fill` + `update_position`
-    /// + `update_bankroll` + `set_last_applied_event_seq(fill_seq)`.
+    /// mark the trade seen and update the leader mirror unless a frame decision owns it.
+    /// A newly inserted fill updates the position, bankroll and reconciliation cursor.
     ///
     /// The fill is recorded with `INSERT OR IGNORE` on `idempotency_key`: if a
-    /// fill with that key already exists (the 1-second idempotency-bucket collision
-    /// of issue #282 Open risk #6), the position and bankroll are **not** applied
-    /// twice. `mark_seen`/`upsert_leader` still run, since they concern this trade.
+    /// fill with that key already exists, including a 1-second idempotency-bucket
+    /// collision, the position and bankroll are applied only once. The seen mark
+    /// and any applicable leader update still belong to this trade.
     ///
     /// Returns the commit outcome; both arms carry the post-commit bankroll so the
-    /// caller can keep its in-memory copy in sync (#511: `RefusedSettled` = the market
-    /// already settled — seen + typed flip written, no fill applied).
+    /// caller can keep its in-memory copy in sync. `RefusedSettled` records the
+    /// seen mark and any supplied refusal flip without applying a fill.
     pub fn commit_fill(
         &self,
         source_trade_id: &SourceTradeId,
@@ -4201,9 +4208,9 @@ impl PaperStateDb {
     }
 
     /// [`Self::commit_fill`] that also flips a staged dispatch seed `pending_paper → ready`
-    /// in the same transaction (#508 Decision 10), recording the `fill` outcome on the
-    /// aggregate row. With `flip = None` the behavior is byte-identical to the plain fill
-    /// commit.
+    /// in the same transaction. A settled-market refusal substitutes the typed
+    /// `no_fill:market_settled` outcome for the supplied flip. With `flip = None`
+    /// the behavior matches the plain fill commit.
     pub fn commit_fill_with_flip(
         &self,
         source_trade_id: &SourceTradeId,
@@ -4240,7 +4247,7 @@ impl PaperStateDb {
             if !tx_is_frame_decision(&tx, source_trade_id)? {
                 tx_upsert_leader(&tx, leader)?;
             }
-            // #511: no fill may enter a settled market — the resolution for it already ran
+            // No fill may enter a settled market — the resolution for it already ran
             // and can never credit the position (`settle_and_credit` retries credit zero).
             // Checked INSIDE the transaction: the single-connection mutex serializes this
             // against the local settle txn, so there is no check-then-commit window.
@@ -4285,7 +4292,7 @@ impl PaperStateDb {
     }
 
     /// Terminal disposition for a frame the authority refused (settled market) or a
-    /// runtime settled-refusal (#511): seen + optional leader mirror + typed dispatch
+    /// runtime settled-refusal. Record seen, any applicable leader mirror, any supplied dispatch
     /// flip + `last_applied = max(·, seq)` — no fills row, no money. Boot replay then
     /// early-skips the frame forever, and the Supabase watermark successor-advances
     /// over it. `leader` is `None` on the boot path (the frame does not carry the
@@ -4326,7 +4333,7 @@ impl PaperStateDb {
         })
     }
 
-    /// Convergence transaction for an authority-confirmed fill (#511): mirror the
+    /// For an authority-confirmed fill, this convergence transaction mirrors the
     /// CANONICAL row the `commit_fill_v2` RPC returned — on `existing`, the canonical
     /// `event_seq` differs from the current frame's — and SET the bankroll to the
     /// authority-returned value (never re-derived locally). One transaction: seen +
@@ -4398,8 +4405,8 @@ impl PaperStateDb {
         })
     }
 
-    /// `true` when a fill row exists for `idempotency_key` (#511: dispatch recovery
-    /// flips by disposition — fills row = "fill"; disposed row-less frame = refused).
+    /// `true` when a fill row exists for `idempotency_key`. Dispatch recovery
+    /// treats a fill row as "fill" and a disposed frame without a row as refused.
     pub fn fill_exists(&self, idempotency_key: &str) -> Result<bool, PaperStateError> {
         self.with(|conn| {
             let found: Option<i64> = conn
@@ -4418,15 +4425,14 @@ impl PaperStateDb {
     /// `record_fill` + `update_position` + `update_bankroll` + `set_last_applied`
     /// in one transaction, guarded so no fill is applied twice:
     ///
-    /// - if `fill_seq <= last_applied_event_seq`, the fill is already mirrored — skip;
+    /// - if `fill_seq <= last_applied_event_seq`, the frame is already disposed — skip;
     /// - otherwise `INSERT OR IGNORE` on `idempotency_key` — a duplicate key means
     ///   the position/bankroll were already applied, so only the cursor advances.
     ///
-    /// `seen_trades`/`leader_positions` are **not** restored here (they are never
-    /// written to the event log); a mid-crash trade's leader-ledger effect and
-    /// seen-mark self-heal when the poll backstop re-delivers it (the `fills`
-    /// PK then blocks a duplicate fill). Since #511 that redelivery is GUARANTEED:
-    /// the poll cursor never advances past an unseen trade (#282 Open risk #7, closed).
+    /// This replay does not restore `seen_trades` or `leader_positions`. If the
+    /// trade is delivered again, normal processing can restore its bookkeeping
+    /// while the `fills` primary key prevents a duplicate fill. A poll cursor
+    /// alone does not guarantee redelivery of an observation behind it.
     ///
     /// Returns `true` if this call newly applied the fill.
     pub fn reconcile_fill(
@@ -4436,7 +4442,7 @@ impl PaperStateDb {
     ) -> Result<bool, PaperStateError> {
         self.with(|conn| {
             let tx = conn.transaction()?;
-            // `last_applied` is `None` until the first fill is mirrored, so a fill at the
+            // `last_applied` is `None` until the first disposition, so a fill at the
             // 0-based first event-log seq is not mistaken for "already applied".
             if let Some(last_applied) = tx_last_applied(&tx)?
                 && fill_seq.0 <= last_applied
@@ -4444,7 +4450,7 @@ impl PaperStateDb {
                 tx.commit()?;
                 return Ok(false);
             }
-            // #511: never resurrect a fill into a settled market — the resolution already ran
+            // Never resurrect a fill into a settled market — the resolution already ran
             // and can never credit it. Advance the cursor (terminal disposition) without
             // applying. Covers legacy replay and `--rebuild-state` (which restores
             // `settled_markets` from its backup before replaying).
@@ -4464,7 +4470,7 @@ impl PaperStateDb {
         })
     }
 
-    // ── Live dispatch aggregate (#508 Decision 10) ───────────────────────────
+    // ── Live dispatch aggregate ───────────────────────────
 
     /// Durably stage a dispatch aggregate (seed + frozen ordered targets) in one
     /// transaction, state `pending_paper`. Idempotent: a seed already staged under this
@@ -4557,9 +4563,9 @@ impl PaperStateDb {
         })
     }
 
-    /// Standalone `pending_paper → ready` flip (boot stuck-seed finalization, #508
-    /// Decision 10). The transactional trade-path flip rides
-    /// [`Self::commit_fill_with_flip`] / [`Self::commit_seen_no_fill_with_flip`] instead.
+    /// Standalone `pending_paper → ready` flip for boot recovery and active-era
+    /// fills after `FinancialFinal`. Legacy transactional flips use
+    /// [`Self::commit_fill_with_flip`] or [`Self::commit_seen_no_fill_with_flip`].
     /// Returns `true` when this call performed the flip; `false` when the seed was
     /// already `ready` (idempotent). A missing seed is an invariant breach.
     pub fn flip_dispatch_ready(
@@ -4757,7 +4763,7 @@ impl PaperStateDb {
         })
     }
 
-    /// Delete terminal aggregates finalized more than `retention_secs` ago (#508:
+    /// Delete terminal aggregates finalized more than `retention_secs` ago (see
     /// `dispatch_seed_retention_days`, `_GLOSSARY.md`). Returns the pruned seed count.
     pub fn prune_terminal_dispatch(
         &self,
@@ -4815,7 +4821,7 @@ impl PaperStateDb {
     /// Credit `amount` to the bankroll (e.g. on market resolution payout).
     ///
     /// # Precondition
-    /// Idempotency is the caller's responsibility: use [`ResolutionStore`] to ensure
+    /// Idempotency is the caller's responsibility. Use the caller's `ResolutionStore` to ensure
     /// this is called at most once per market. `credit_bankroll` itself does not track
     /// which markets have been settled.
     pub fn credit_bankroll(&self, amount: Decimal) -> Result<Decimal, PaperStateError> {
@@ -4833,12 +4839,12 @@ impl PaperStateDb {
         })
     }
 
-    /// Overwrite the bankroll to `value` unconditionally (issue #397 boot pull): the
+    /// Overwrite the bankroll with `value` unconditionally so an
     /// authoritative Supabase value becomes the local-cache value. Unlike
     /// [`credit_bankroll`](Self::credit_bankroll) (a delta) or
     /// [`init_bankroll`](Self::init_bankroll) (insert-or-ignore), this is a direct setter
-    /// for mirroring the authoritative store into SQLite. Not used on the non-authoritative
-    /// path, where the bankroll only ever moves through `commit_fill`/`credit_bankroll`.
+    /// for mirroring a value into SQLite. Authoritative boot replaces bankroll and
+    /// positions together through [`Self::replace_authoritative_state`].
     pub fn set_bankroll(&self, value: Decimal) -> Result<(), PaperStateError> {
         self.with(|conn| {
             conn.execute(
@@ -4850,7 +4856,6 @@ impl PaperStateDb {
         })
     }
 
-    /// Number of fills recorded in the `fills` table.
     pub fn fills_count(&self) -> Result<usize, PaperStateError> {
         self.with(|conn| {
             let n: i64 = conn.query_row("SELECT COUNT(*) FROM fills", [], |row| row.get(0))?;
@@ -4861,7 +4866,7 @@ impl PaperStateDb {
     }
 
     /// Number of genuinely OPEN positions: net-nonzero rows whose market has not settled
-    /// (#516) — the same semantic as `/paper/positions` and portfolio valuation. The
+    /// — the same semantic as `/paper/positions` and portfolio valuation. The
     /// `positions` table itself is cumulative by design: settlement credits the bankroll
     /// and records `settled_markets` but never zeroes/deletes position rows, because
     /// `apply_resolution_v2` computes the credit FROM those rows at settlement time.
@@ -4924,7 +4929,8 @@ impl PaperStateDb {
         })
     }
 
-    /// Exact lifetime fill history in Prepared/event-log order. Risk continues to use the bounded
+    /// All retained fills in Prepared/event-log order. Financial-era reset clears prior
+    /// fills. Risk continues to use the bounded
     /// transactional [`FinancialSnapshot`]; this reader preserves endpoint and maintenance scope.
     pub fn list_fills(&self) -> Result<Vec<FillRow>, PaperStateError> {
         self.with(|conn| {
@@ -4986,26 +4992,24 @@ impl PaperStateDb {
 
     // ── Reconciliation cursor ────────────────────────────────────────────────
 
-    /// The highest event-log `seq` whose fill has been mirrored into SQLite.
-    /// Defaults to `EventSeq(0)` before any fill has been committed.
+    /// The local event-log disposition cursor, including settled refusals.
+    /// Defaults to `EventSeq(0)` when no disposition has advanced it.
     pub fn last_applied_event_seq(&self) -> Result<EventSeq, PaperStateError> {
         self.with(|conn| Ok(EventSeq(read_last_applied(conn)?.unwrap_or(0))))
     }
 
     /// Absent-vs-zero variant of [`last_applied_event_seq`](Self::last_applied_event_seq)
-    /// (#511): `None` = no disposition has ever advanced the cursor (fresh DB), which is
+    /// where `None` means no disposition has advanced the cursor, which is
     /// distinct from `Some(0)` = seq 0 disposed. Dispatch recovery uses this to avoid
     /// misreading an undisposed seq-0 frame as a settled refusal.
     pub fn last_applied_event_seq_opt(&self) -> Result<Option<EventSeq>, PaperStateError> {
         self.with(|conn| Ok(read_last_applied(conn)?.map(EventSeq)))
     }
 
-    /// The highest event-log `seq` whose fill has been applied to the **authoritative
-    /// Supabase** `commit_fill` RPC (issue #397). `None` = the meta row is ABSENT — no
-    /// fill has ever been confirmed (fresh DB, or after a SQLite loss, forcing a safe
-    /// full idempotent replay that INCLUDES seq 0). `Some(EventSeq(0))` is distinct:
-    /// seq 0 itself is confirmed (#510 — the absent-vs-zero split lets catch-up and the
-    /// runtime successor gate treat the first frame correctly). Kept separate from
+    /// The legacy Supabase catch-up watermark covers processed event-log frames,
+    /// including non-fill frames and settled refusals. `None` means the metadata
+    /// row is absent, so idempotent catch-up includes sequence zero.
+    /// `Some(EventSeq(0))` means sequence zero is already covered. Kept separate from
     /// [`last_applied_event_seq`](Self::last_applied_event_seq) so a local-only
     /// reconcile never advances the Supabase catch-up cursor.
     pub fn last_supabase_applied_event_seq(&self) -> Result<Option<EventSeq>, PaperStateError> {
@@ -5021,10 +5025,9 @@ impl PaperStateDb {
         })
     }
 
-    /// Persist the Supabase authoritative catch-up watermark (issue #397). Set to the
-    /// event-log head at cutover (so the first authoritative boot's catch-up is a no-op),
-    /// advanced as boot catch-up confirms each fill against Supabase, and advanced at
-    /// runtime by `commit_fill_authoritative` on each confirmed successor fill (#510).
+    /// Persist the legacy Supabase catch-up watermark. Cutover seeds it at the
+    /// event-log head. Boot recovery advances it sequentially over non-fill frames
+    /// and completed local dispositions, including settled refusals.
     pub fn set_supabase_applied_event_seq(&self, seq: EventSeq) -> Result<(), PaperStateError> {
         self.with(|conn| {
             conn.execute(
@@ -5036,7 +5039,7 @@ impl PaperStateDb {
         })
     }
 
-    // ── #545 exact financial protocol ──────────────────────────────────────
+    // ── Exact financial protocol ──────────────────────────────────────
 
     /// Atomically begin the financial era with an empty exact paper book.
     ///
@@ -5338,7 +5341,8 @@ impl PaperStateDb {
     }
 
     /// Reconstruct the coherent financial view at `cutoff_unix` from causal fill and resolution
-    /// facts. Current projection tables are never reused for historical cash or positions.
+    /// facts. Starting cash is recovered by reversing all recorded debits and credits
+    /// from the current bankroll. Historical positions are reconstructed from fills.
     /// Only open positions at the cutoff, settlements in `(cutoff-7d, cutoff]`, and fills
     /// belonging to either set are returned.
     pub fn financial_snapshot(
@@ -5561,10 +5565,9 @@ impl PaperStateDb {
         })
     }
 
-    /// Upsert one of our own net paper positions (issue #397 boot pull): mirror an
-    /// authoritative Supabase `paper_positions` row into the local cache. On the
-    /// non-authoritative path positions only move through `commit_fill`; this setter
-    /// exists solely so the boot pull can overwrite the cache with the Supabase value.
+    /// Overwrite one local net paper position by market and outcome. This does
+    /// not remove other rows. Authoritative boot replaces the entire snapshot
+    /// through [`Self::replace_authoritative_state`].
     pub fn upsert_position(
         &self,
         market_id: &MarketId,
@@ -5591,7 +5594,7 @@ impl PaperStateDb {
         })
     }
 
-    /// Atomically replace the complete authoritative bankroll/positions snapshot (#544).
+    /// Atomically replace the complete authoritative bankroll/positions snapshot.
     ///
     /// All keys and integer conversions are validated before the transaction begins. The single
     /// transaction then replaces the bankroll, deletes every prior position, and inserts the
@@ -5604,7 +5607,7 @@ impl PaperStateDb {
         self.replace_authoritative_state_inner(bankroll, positions, None)
     }
 
-    /// Scenario seam for proving rollback after an injected mid-replacement failure (#544).
+    /// Scenario seam for proving rollback after an injected mid-replacement failure.
     #[cfg(feature = "scenario")]
     pub fn replace_authoritative_state_failing_after(
         &self,
@@ -5671,7 +5674,8 @@ impl PaperStateDb {
 
     // ── Poll cursors ─────────────────────────────────────────────────────────
 
-    /// Last-seen `observed_at` unix timestamp for `wallet`, or `None`.
+    /// Delivery cursor for `wallet` in Unix seconds, or `None` when unseeded.
+    /// Admission can seed it before any trade is observed.
     pub fn cursor(&self, wallet: &WalletAddress) -> Result<Option<i64>, PaperStateError> {
         self.with(|conn| {
             let ts: Option<i64> = conn
@@ -5685,7 +5689,7 @@ impl PaperStateDb {
         })
     }
 
-    /// Advance `wallet`'s poll cursor to `ts_unix`.
+    /// Advance `wallet`'s poll cursor monotonically, keeping a later existing timestamp.
     pub fn set_cursor(&self, wallet: &WalletAddress, ts_unix: i64) -> Result<(), PaperStateError> {
         self.with(|conn| {
             conn.execute(
@@ -5700,8 +5704,8 @@ impl PaperStateDb {
 
     /// Atomically advance several poll cursors in one SQLite transaction.
     ///
-    /// Membership transitions use this before publishing newly admitted wallets, so either every
-    /// admission has a bounded activity cursor or none of the cursor batch is committed.
+    /// Each existing cursor advances by `MAX`. Membership admission instead uses
+    /// [`Self::seed_cursors_if_absent`] to preserve held delivery cursors.
     pub fn set_cursors(&self, cursors: &[(WalletAddress, i64)]) -> Result<(), PaperStateError> {
         self.with(|conn| {
             let tx = conn.transaction()?;
@@ -5720,7 +5724,7 @@ impl PaperStateDb {
         })
     }
 
-    /// Newest trade timestamp ever observed for `wallet` (#511 activity clock), or
+    /// Latest activity clock for `wallet`, including admission seeds, or
     /// `None` (no row / unmigrated / never observed). Feeds the inactivity knockout;
     /// callers fall back to [`cursor`](Self::cursor) on `None`.
     pub fn activity(&self, wallet: &WalletAddress) -> Result<Option<i64>, PaperStateError> {
@@ -5736,7 +5740,7 @@ impl PaperStateDb {
         })
     }
 
-    /// MAX-advance `wallet`'s activity clock (#511). UPDATE-only: a wallet with no
+    /// MAX-advance `wallet`'s activity clock. UPDATE-only so a wallet with no
     /// cursor row keeps none (a fabricated delivery cursor would unhold an unbounded
     /// first fetch); the knockout treats a missing row as just-admitted, which is safe.
     pub fn set_activity(
@@ -5753,7 +5757,7 @@ impl PaperStateDb {
         })
     }
 
-    /// Seed `wallet`'s delivery cursor ONLY when it has none (#511): an existing cursor
+    /// Seed `wallet`'s delivery cursor ONLY when it has none. An existing cursor
     /// — held or not — is already a valid lower bound and must never be jumped by a
     /// startup/admission seed. Seeds the activity clock too (MAX via the insert value).
     pub fn seed_cursor_if_absent(
@@ -5821,16 +5825,9 @@ impl PaperStateDb {
         })
     }
 
-    /// Atomically record a settled market (guard-insert) and, **only when the row is
-    /// newly inserted**, credit the bankroll — one transaction, mirroring the Supabase
-    /// `apply_resolution` RPC (issue #397). Returns the resulting bankroll (unchanged
-    /// when the market was already settled, so a retry credits **zero**).
-    ///
-    /// This is the local mirror of the authoritative `apply_resolution`: the resolution
-    /// tick calls the RPC first, then this. Gating the credit on the settled-row insert
-    /// (not just `ON CONFLICT DO NOTHING` on the marker) is what makes a reload-then-retry
-    /// idempotent — the marker no-ops but the credit must not re-run.
-    /// Copy the `settled_markets` rows from another paper-state DB (#511 rebuild): the
+    /// Copy settlement markers from another paper-state DB without crediting
+    /// the bankroll. Return the number of source rows read, including existing
+    /// markets skipped by `ON CONFLICT DO NOTHING`. The
     /// rebuild wipes the DB before replaying, which would discard the very authority that
     /// lets replay refuse fills into settled markets. Restores rows verbatim (idempotent).
     pub fn restore_settled_markets_from(&self, other: &Path) -> Result<usize, PaperStateError> {
@@ -5871,7 +5868,7 @@ impl PaperStateDb {
         })
     }
 
-    /// Legacy-mode settle (#511): compute the credit **inside** the settle transaction
+    /// Legacy-mode settlement computes the credit **inside** the settle transaction
     /// from freshly-read positions, closing the read-then-settle TOCTOU (a fill
     /// committing between an outside read and the settle could never be credited).
     /// `credit_fn` is pure; it sees the market's positions as of this transaction.
@@ -6335,7 +6332,6 @@ fn validate_activity_bucket(bucket: &ActivityBucketCommit) -> Result<(), PaperSt
     Ok(())
 }
 
-/// Map a `dispatch_seeds` row into [`DispatchSeedRow`].
 fn row_to_dispatch_seed(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchSeedRow> {
     Ok(DispatchSeedRow {
         dispatch_id: row.get(0)?,
@@ -6362,7 +6358,7 @@ fn row_to_dispatch_target(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchT
 }
 
 /// Flip a staged dispatch seed `pending_paper → ready` inside the caller's transaction
-/// (#508 Decision 10). `false` = the seed was already `ready` (an idempotent redelivery
+/// with the paper outcome. `false` means the seed was already `ready` (an idempotent redelivery
 /// re-commit); a missing seed is an invariant breach — the flip may only ever target an
 /// existing staged seed (recovery never reconstructs dispatch state).
 fn tx_flip_dispatch_ready(
@@ -6698,7 +6694,7 @@ fn tx_read_bankroll(tx: &Transaction<'_>) -> Result<Decimal, PaperStateError> {
     }
 }
 
-/// `last_applied = max(last_applied, seq)` — monotone disposition advance (#511):
+/// `last_applied = max(last_applied, seq)` ensures monotone disposition advance because
 /// canonical/refused dispositions must never regress the replay cursor.
 fn tx_set_last_applied_max(tx: &Transaction<'_>, seq: EventSeq) -> Result<(), PaperStateError> {
     let current = tx_last_applied(tx)?.unwrap_or(0);
@@ -6711,7 +6707,7 @@ fn tx_set_last_applied_max(tx: &Transaction<'_>, seq: EventSeq) -> Result<(), Pa
     Ok(())
 }
 
-/// SET the bankroll to an authority-provided canonical value (#511) — never derived.
+/// Set the bankroll to the authority-provided canonical value without deriving it locally.
 fn tx_set_bankroll(tx: &Transaction<'_>, bankroll: Decimal) -> Result<(), PaperStateError> {
     tx.execute(
         "INSERT INTO bankroll (id, bankroll_str) VALUES (?1, ?2) \
@@ -6721,7 +6717,7 @@ fn tx_set_bankroll(tx: &Transaction<'_>, bankroll: Decimal) -> Result<(), PaperS
     Ok(())
 }
 
-/// `true` when `market_id` is in `settled_markets` — the #511 fill-refusal guard,
+/// `true` when `market_id` is in `settled_markets` — the fill-refusal guard,
 /// transaction-scoped so the single-connection mutex serializes it with settles.
 fn tx_is_settled(tx: &Transaction<'_>, market_id: &MarketId) -> Result<bool, PaperStateError> {
     let found: Option<i64> = tx
@@ -6734,7 +6730,7 @@ fn tx_is_settled(tx: &Transaction<'_>, market_id: &MarketId) -> Result<bool, Pap
     Ok(found.is_some())
 }
 
-/// The market's position rows as of this transaction (#511 in-txn resolution credit).
+/// The market's position rows as of the transaction that computes resolution credit.
 fn tx_positions_for_market(
     tx: &Transaction<'_>,
     market_id: &MarketId,
@@ -6776,7 +6772,7 @@ fn tx_set_last_applied(tx: &Transaction<'_>, seq: EventSeq) -> Result<(), PaperS
     Ok(())
 }
 
-/// `None` when no fill has been mirrored yet; `Some(seq)` for the highest applied seq.
+/// `None` before the first recorded disposition. `Some(seq)` includes settled refusals.
 fn tx_last_applied(tx: &Transaction<'_>) -> Result<Option<u64>, PaperStateError> {
     let raw: Option<i64> = tx
         .query_row(
@@ -7358,7 +7354,7 @@ fn read_financial_fills_window(
     Ok(result)
 }
 
-/// Repair only the installed two-transport provenance constraint (#588). Current tables, including
+/// Repair only the installed two-transport provenance constraint. Current tables, including
 /// tables with unrelated CHECK constraints, keep their original DDL and rows.
 fn migrate_legacy_no_copy_provenance(
     conn: &mut Connection,
@@ -7405,7 +7401,7 @@ fn migrate_legacy_no_copy_provenance(
     Ok(())
 }
 
-/// One-time, lossless v2 whole-contract financial migration (#545). The legacy columns are read
+/// One-time, lossless v2 whole-contract financial migration. The legacy columns are read
 /// only here and the tables are rebuilt without integer mirrors. SQLite transactional DDL leaves
 /// both the old tables and `user_version = 2` intact on any failure.
 fn migrate_v2_financial_columns(conn: &mut Connection) -> Result<(), PaperStateError> {
@@ -9409,7 +9405,7 @@ mod tests {
         let found: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        // a9155b7's open check accepts exactly 0, 2, or 3.
+        // The compatibility check admits unversioned, whole-contract and current schemas.
         assert!(found == 0 || found == 2 || found == 3);
         assert_eq!(SCHEMA_VERSION, 3);
         assert_eq!(found, 3);
@@ -9613,7 +9609,6 @@ mod tests {
             let db = PaperStateDb::open(&path).unwrap();
             drop(db);
         }
-        // Tamper with the on-disk version.
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "user_version", 999_i64).unwrap();
         drop(conn);
@@ -10754,7 +10749,6 @@ mod tests {
         assert!(!db.is_seen(&id).unwrap());
         db.commit_seen_no_fill(&id, &leader(5, 0)).unwrap();
         assert!(db.is_seen(&id).unwrap());
-        // Leader position mirrored.
         let rows = db.leader_positions().unwrap();
         assert_eq!(rows, vec![leader(5, 0)]);
     }
@@ -10988,7 +10982,7 @@ mod tests {
             EventSeq(1),
         )
         .unwrap();
-        // Open before settlement (#516: the count is open-only, not all-time rows)…
+        // Before settlement the position counts as open…
         assert_eq!(db.positions_count().unwrap(), 1);
         db.record_settled_market(&market(), "[\"1\",\"0\"]", dec!(5), 1_700_000_000)
             .unwrap();
@@ -11150,7 +11144,7 @@ mod tests {
 
     #[test]
     fn set_bankroll_overwrites_unconditionally() {
-        // Boot pull (issue #397): the authoritative value overwrites the local cache.
+        // The direct setter overwrites the cached bankroll even when a value exists.
         let (_dir, db) = db();
         db.init_bankroll(dec!(1000)).unwrap();
         db.set_bankroll(dec!(4242.50)).unwrap();
@@ -11279,7 +11273,7 @@ mod tests {
     #[test]
     fn supabase_watermark_round_trips_and_absent_is_none() {
         let (_dir, db) = db();
-        // Absent row = None (include seq 0 in catch-up); Some(0) is a distinct state (#510).
+        // An absent row includes seq 0 in catch-up. Some(0) is a distinct state.
         assert_eq!(db.last_supabase_applied_event_seq().unwrap(), None);
         db.set_supabase_applied_event_seq(EventSeq(0)).unwrap();
         assert_eq!(
@@ -11391,7 +11385,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].idempotency_key, "k4");
     }
-    // ── Live dispatch aggregate (#508 Decision 10) ───────────────────────────
+    // ── Live dispatch aggregate ───────────────────────────
 
     fn seed(id: &str, targets: &[&str]) -> DispatchSeedRecord {
         DispatchSeedRecord {
@@ -11525,7 +11519,8 @@ mod tests {
             "idempotent"
         );
         assert!(db.unfinalized_ready_dispatch_seeds().unwrap().is_empty());
-        // Retention: not yet pruned inside the window, pruned past it (targets cascade).
+        // Retention keeps aggregates inside the window and explicitly deletes
+        // their targets before pruning expired seeds in the same transaction.
         assert_eq!(db.prune_terminal_dispatch(2_500, 1_000).unwrap(), 0);
         assert_eq!(db.prune_terminal_dispatch(5_000, 1_000).unwrap(), 1);
         assert!(db.dispatch_seed("d5").unwrap().is_none());
@@ -11562,7 +11557,7 @@ mod tests {
 
     #[test]
     fn seeded_history_promotes_only_existing_incomplete_rows() {
-        // #544 activation fix: an accepted bracket promotes the conservative
+        // An accepted bracket promotes the conservative
         // sidecar seed to complete; an unseeded wallet gains no row at all.
         let dir = tempfile::tempdir().unwrap();
         let db = PaperStateDb::open(&dir.path().join("p.db")).unwrap();
@@ -11712,8 +11707,10 @@ mod tests {
         ));
     }
 
-    /// PASS: the transaction checks all V3/V4 receipts including commitment and websocket against the service classification, then seals only selected keys.
-    /// FAIL: omitted/extra in-prefix keys or a selected key outside that set is accepted; historical evidence bytes change.
+    /// PASS: the transaction checks receipts for versions 3 through 7 against
+    /// the service classification and seals only selected keys, producing the
+    /// same bytes as sealing those keys directly.
+    /// FAIL: missing, extra or out-of-scope keys are accepted, or the encodings differ.
     #[test]
     fn source_prefix_seal_checks_the_service_in_prefix_classification() {
         let (_dir, db) = db();
@@ -12139,8 +12136,6 @@ mod tests {
         assert_eq!(after.settlements_7d.len(), 1);
     }
 
-    /// I16-C8-CONFLICT-LOCAL
-    ///
     /// Preconditions: one exact fill and its resolution have committed under one Start and
     /// monotonically adjacent Prepared sequences.
     /// PASS: every immutable fill identity/economic field and every resolution
@@ -12612,7 +12607,7 @@ mod tests {
         assert_eq!(integer_mirrors, 0);
     }
 
-    /// The pre-#545 schema, verbatim, as an installed main still at the exact-migration version.
+    /// Verbatim schema-v2 fixture for an installed main awaiting the exact-financial migration.
     const SCHEMA_V2: &str = include_str!("../tests/fixtures/paper_state_schema_v2.sql");
 
     fn installed_schema_two_fixture(dir: &std::path::Path) -> std::path::PathBuf {
@@ -12995,10 +12990,10 @@ mod tests {
         }
     }
 
-    /// PASS: an installed pre-#545 main (the verbatim checked-in schema at `user_version = 2`) is
+    /// PASS: an installed main using the verbatim checked-in schema at `user_version = 2` is
     /// migrated in place by the first writable open: whole-contract columns become exact strings,
     /// the untouched tables keep their rows and storage classes, and the file is stamped current.
-    /// FAIL: the real installed layout differs from the partial fixtures the migration was tested on.
+    /// FAIL: migration of the installed schema loses data, changes untouched storage classes or leaves the wrong version.
     #[test]
     fn installed_schema_two_main_migrates_losslessly_in_place() {
         let dir = tempfile::tempdir().unwrap();
@@ -13056,7 +13051,7 @@ mod tests {
 
     /// PASS: the read-only opener used before Start admits an installed schema-2 main without
     /// writing a byte; the strict opener still rejects it; neither admits an unknown version.
-    /// FAIL: a read-only open migrates, or the qualifier's strict guard was widened (#567).
+    /// FAIL: a read-only open migrates or the qualifier's strict guard accepts a legacy schema.
     #[test]
     fn read_only_openers_admit_or_reject_the_exact_migration_version() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,5 +1,5 @@
-// Renders one wallet's unrealized P&L (#398 WS3, step 19). `undefined` (marks not yet loaded, or
-// no open position) renders an em-dash via formatUsd(null).
+// A missing wallet value renders an em dash through formatUsd. This includes pending marks,
+// no open fills and wallets with no usable marks.
 import { formatUsd, signClass, type Numeric } from "@/lib/format";
 
 export function UnrealizedPnlCell({ value }: { value: Numeric }) {

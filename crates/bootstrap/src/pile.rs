@@ -1,7 +1,6 @@
-//! Wallet pile orchestration (issue #166).
+//! Wallet pile orchestration.
 //!
-//! Free functions over `&mut WalletCache` that implement the activation rule
-//! and the staleness queries used by the `backfill` subcommand.
+//! Wallet activation rules and staleness queries over `WalletCache`.
 //!
 //! Bit definitions for `wallets.source_bits`:
 //!
@@ -9,13 +8,13 @@
 //! |---:|---:|---|
 //! | 0 | 0b0000001 | `wallet_set.json` |
 //! | 1 | 0b0000010 | `trades` table (DB-resident) |
-//! | 2 | 0b0000100 | _(removed #335 — was Dune CSV; gap kept, persisted)_ |
-//! | 3 | 0b0001000 | _(removed #335 — was Dune incremental; gap kept, persisted)_ |
+//! | 2 | 0b0000100 | Reserved for persisted legacy Dune CSV flags |
+//! | 3 | 0b0001000 | Reserved for persisted legacy Dune incremental flags |
 //! | 4 | 0b0010000 | Polymarket leaderboard |
-//! | 5 | 0b0100000 | _(removed — was Radion; gap kept, persisted)_ |
+//! | 5 | 0b0100000 | Reserved for persisted legacy Radion flags |
 //! | 6 | 0b1000000 | 502-gap |
-//! | 7 | 0b10000000 | datadash.xyz cohorts (#365) |
-//! | 8 | 0b1_0000_0000 | 15-minute market participants (#800) |
+//! | 7 | 0b10000000 | datadash.xyz cohorts |
+//! | 8 | 0b1_0000_0000 | Ranking-scope market participants |
 //!
 //! Canonical `wallet_hex` form: `"0x" + 40 lowercase hex chars` (matches
 //! `WalletAddress::Display`). All callers must normalise before inserting.
@@ -45,27 +44,23 @@ pub enum ActivationPolicy {
     Deferred,
 }
 
-/// Default staleness window.
 pub const BACKFILL_STALENESS_SECS: i64 = 86_400; // 1 day
 
 // Source bit masks (kept as `i64` so they line up with the SQLite column type).
 pub const SRC_WALLET_SET_JSON: i64 = 0b0000001;
 pub const SRC_TRADES: i64 = 0b0000010;
-// bit2 (0b0000100) and bit3 (0b0001000) were SRC_DUNE_CSV / SRC_DUNE_INCREMENTAL,
-// removed in #335. The gap is intentional — `source_bits` is persisted in the
-// live `wallet_cache.db`; do not renumber the surviving bits.
+// Bits 2 and 3 are reserved for legacy Dune CSV and incremental flags.
+// `source_bits` is persisted in `wallet_cache.db`, so never renumber surviving bits.
 pub const SRC_LEADERBOARD: i64 = 0b0010000;
-// bit5 (0b0100000) was SRC_RADION, removed when the Radion discovery source was
-// retired (its upstream `traders/analysis` endpoint was removed). The gap is
-// intentional — `source_bits` is persisted in the live `wallet_cache.db`; do not
-// renumber the surviving bits or reuse this bit.
+// Bit 5 is reserved for persisted legacy Radion flags in `wallet_cache.db`.
+// Never reuse it or renumber the surviving source bits.
 pub const SRC_GAP502: i64 = 0b1000000;
-/// datadash.xyz cohort discovery (issue #365). Bypasses the activation gate like
+/// datadash.xyz cohort discovery. Bypasses the activation gate like
 /// the other curation-list sources.
 pub const SRC_DATADASH: i64 = 0b10000000;
 
 /// Maker and taker wallets in the ranking market scope. Preferred activation
-/// tier; lifts proven-loser tombstones and inherited flags, preserving infra tombstones.
+/// tier. Lifts proven-loser tombstones while preserving infra flags and tombstones.
 pub const SRC_MARKET_PARTICIPANT: i64 = 0b1_0000_0000;
 
 /// Curated sources admitted immediately or preferred in a controlled batch.
@@ -148,8 +143,7 @@ pub fn write_activation_audit_csv(
 
 /// Select active wallets due for Polymarket backfill (1-day staleness).
 ///
-/// `limit = 0` returns every due wallet (no cap). Used by each loop cycle's
-/// backfill stage.
+/// `limit = 0` returns every due wallet without a cap.
 pub fn select_backfill_due(
     cache: &WalletCache,
     now_unix: i64,
@@ -331,8 +325,6 @@ mod tests {
     #[test]
     fn activation_by_trade_count_only_after_threshold() {
         let (_dir, mut cache) = tmp_cache();
-        // Insert wallet via UPSERT and bump trade_count via the helper. Below
-        // threshold = NOT activated.
         cache
             .upsert_wallet(&hex(1), SRC_TRADES, false, None, None, None)
             .unwrap();
@@ -340,7 +332,6 @@ mod tests {
         let activated = apply_activation_rules(&mut cache).unwrap();
         assert_eq!(activated, 0);
 
-        // Equal to threshold = activated.
         cache.conn_for_test_set_trade_count(&hex(1), PILE_ACTIVATION_MIN_TRADES);
         let activated = apply_activation_rules(&mut cache).unwrap();
         assert_eq!(activated, 1);
@@ -419,11 +410,9 @@ mod tests {
 
     #[test]
     fn retired_radion_bit_no_longer_bypasses_count_gate() {
-        // Regression guard for the Radion retirement: bit 32 was SRC_RADION and used
-        // to bypass the trade-count activation gate (the `source_bits & 32` clause in
-        // `apply_activation_rules`). After retirement that clause is gone, so a wallet
-        // tagged only with the retired bit 32 and no trades must NOT activate — the
-        // symmetric counterpart to `retired_radion_bit_no_longer_lifts` (tombstones).
+        // The persisted legacy Radion mask (32) must neither bypass the trade-count
+        // activation gate nor lift a tombstone. A wallet with only this mask and
+        // no trades stays inactive.
         let (_dir, mut cache) = tmp_cache();
         cache
             .upsert_wallet(&hex(11), 0b0100000, false, None, None, None)

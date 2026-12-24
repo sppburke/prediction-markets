@@ -1,5 +1,5 @@
 //! Offline `(bps × ms × cooldown × top_n)` strategy sweep over a captured run's
-//! `raw_ticks` tape (issue #310). Deterministic, no network; runs on a **copy**
+//! `raw_ticks` tape. The deterministic, offline sweep runs on a **copy**
 //! of a run DB (`--db`), never the live one.
 //!
 //! Replay is "`drive()` without the network": one streaming decode pass
@@ -9,8 +9,8 @@
 //! books are resolved from the per-frame [`book_index`] at the fire's tape
 //! position and the observation is rebuilt through the same pure
 //! `compute_observation` live uses. Markets register at their **activation id**
-//! (first raw CLOB frame referencing either token), reproducing live's
-//! registration timing; the reference cell's divergence from the live
+//! (first decoded book update or trade print for either token). This can lag
+//! live registration. The reference cell's divergence from the live
 //! `observations` table is measured and reported, never assumed away.
 
 mod book_index;
@@ -87,7 +87,8 @@ impl SweepArgs {
 }
 
 /// Run the full sweep: decode once, replay the reference cell + 480 grid cells,
-/// assemble the tape-validity block. Pure given the DB contents.
+/// assemble the tape-validity block. Results depend on both the database
+/// contents and the invocation's reference-cell configuration.
 pub fn sweep(config: &ShadowConfig, args: &SweepArgs) -> Result<SweepOutput, Error> {
     let db = ShadowDb::open_readonly(&args.db)?;
     let markets = db.all_markets()?;
@@ -111,8 +112,8 @@ pub fn sweep(config: &ShadowConfig, args: &SweepArgs) -> Result<SweepOutput, Err
         .iter()
         .map(|m| (m.condition_id.clone(), m.clone()))
         .collect();
-    // Activation order: markets register as the tape crosses their first CLOB
-    // frame, regardless of which venue ticks the cell retains.
+    // Markets activate at their first decoded CLOB book update or trade print,
+    // regardless of which exchange ticks the cell retains.
     let mut activations: Vec<(i64, String)> = tape
         .activation_by_condition
         .iter()

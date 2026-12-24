@@ -1,4 +1,4 @@
-// Gate every non-static, non-auth route behind any authenticated session (#508 Phase C).
+// Gate every non-static, non-auth route behind an authenticated session.
 // Account/live handlers re-resolve their stronger authorization through lib/authz.ts.
 export { auth as middleware } from "@/auth";
 

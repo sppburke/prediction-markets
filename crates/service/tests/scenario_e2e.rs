@@ -1,19 +1,15 @@
 //! Scenario: source fixtures → orchestrator lifecycle verification.
 //!
 //! Scenarios:
-//!   1. e2e_clean_exit    — trade from watchlisted wallet processed; orchestrator exits cleanly
-//!      when both channels close.
-//!   2. graceful_shutdown — trades buffered before shutdown are drained before orchestrator exits.
-//!   3. normal_leader_follow_order_intent_equivalence — a watchlisted NormalLeaderFollow trade
-//!      drives the surviving classify→evaluate path to a frozen `OrderIntent` (operator-free
-//!      idempotency key), proving the operator/cluster signal-collapse (#326) preserved the
-//!      ordinary copy path end-to-end.
+//!   1. `e2e_clean_exit` commits a watchlisted trade bucket and closes the control channel.
+//!   2. Shutdown scenarios distinguish coordinated drain from premature control-channel
+//!      closure and verify that weak senders do not hold the drain open.
+//!   3. `normal_leader_follow_order_intent_equivalence` classifies a watchlisted trade
+//!      and evaluates it with flat sizing against a frozen `OrderIntent` and seven-field
+//!      idempotency key.
 //!
-//! Note: scenarios 1–2 use the Phase 0B placeholder (p = c = leader_price in evaluate.rs), so the
-//! strategy returns NoEdge and no paper fills are written; they verify orchestrator lifecycle
-//! correctness (no hang, no panic) rather than fill counts. Scenario 3 uses a flat-sizing config to
-//! force a deterministic order. Fill assertions through the orchestrator land in Phase 0C when the
-//! model engine provides calibrated probabilities.
+//! The lifecycle fixtures run before financial Start and check owner exit and paper-log
+//! initialization. The order-intent scenario invokes strategy evaluation directly.
 
 #![cfg(feature = "scenario")]
 #![allow(
@@ -56,8 +52,6 @@ use tokio::sync::mpsc;
 
 mod support;
 use support::send_trade_bucket;
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn wallet_a() -> WalletAddress {
     serde_json::from_str("\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"").unwrap()
@@ -119,14 +113,13 @@ fn make_paper_state(dir: &TempDir) -> Arc<PaperStateDb> {
     state
 }
 
-/// Copy-entry gate disabled for lifecycle tests: fail-open (no band since #339).
-/// Paired with an empty history map so every first Entry is admitted.
+/// The gate uses the fixture wallet's reconciled history. Missing wallet history
+/// still fails closed.
 fn disabled_entry_gate() -> CopyEntryGateConfig {
     CopyEntryGateConfig
 }
 
-/// Mid-price cache with no fixtures: every fetch misses → the current-price gate
-/// fails closed, so no fill is produced (these lifecycle tests assert no fills).
+/// These pre-Start lifecycle fixtures require no live price evidence.
 fn empty_mid_cache() -> MidPriceCache<FixtureFetcher> {
     MidPriceCache::with_fetcher(FixtureFetcher::new(HashMap::new()), String::new())
 }
@@ -154,8 +147,8 @@ fn clean_snapshot() -> RiskSnapshot {
 // ── Scenario 1: e2e_clean_exit ────────────────────────────────────────────────
 //
 // PASS: one IncomingTrade from a watchlisted wallet is processed; orchestrator
-//       exits cleanly when both channels close (no hang, no panic).
-//       paper.log has the 5-byte header written at executor init.
+//       exits cleanly when the control channel closes (no hang, no panic).
+//       paper.log is at least the five-byte header length.
 // FAIL: orchestrator hangs (test timeout) or panics.
 
 #[tokio::test]
@@ -178,7 +171,6 @@ async fn scenario_e2e_clean_exit() {
             min_resolution_horizon_secs: 0,
             max_fill_price: Decimal::ZERO,
             min_fill_price: Decimal::ZERO,
-            // #486: pin the pre-feature haircut basis so these e2e fills stay byte-identical.
             price_impact_cap_bps: 100,
             entry_gate_config: disabled_entry_gate(),
             runtime_config: None,
@@ -204,7 +196,6 @@ async fn scenario_e2e_clean_exit() {
     drop(control_tx);
     run.await.unwrap();
 
-    // Assert paper.log was created (executor initialised) and orchestrator exited cleanly.
     let log_path = dir.path().join("paper.log");
     let len = std::fs::metadata(&log_path).unwrap().len();
     assert!(
@@ -255,7 +246,6 @@ async fn assert_orchestrator_drain_order(drain_first: bool) {
             min_resolution_horizon_secs: 0,
             max_fill_price: Decimal::ZERO,
             min_fill_price: Decimal::ZERO,
-            // #486: pin the pre-feature haircut basis so these e2e fills stay byte-identical.
             price_impact_cap_bps: 100,
             entry_gate_config: disabled_entry_gate(),
             runtime_config: None,
@@ -292,7 +282,7 @@ async fn assert_orchestrator_drain_order(drain_first: bool) {
             .expect("the retained sender must not block phase observation")
             .unwrap();
     }
-    // Issue #599: a weak holder (the live fanout in production) must not keep the drain open.
+    // A weak holder (the live fanout in production) must not keep the drain open.
     let weak_holder = control_tx.downgrade();
     drop(control_tx);
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), run)
@@ -317,7 +307,6 @@ async fn assert_orchestrator_drain_order(drain_first: bool) {
     }
     assert!(weak_holder.upgrade().is_none());
 
-    // Both orderings initialized the executor and joined the owner.
     let log_path = dir.path().join("paper.log");
     let len = std::fs::metadata(&log_path).unwrap().len();
     assert!(
@@ -330,7 +319,7 @@ async fn assert_orchestrator_drain_order(drain_first: bool) {
 //
 // PASS: a watchlisted NormalLeaderFollow trade drives classify_trade → evaluate to
 //       an OrderIntent whose side/limit_price/contracts and operator-free idempotency
-//       key match the frozen pre-collapse expectation (flat $50 / $0.65 = 76 contracts;
+//       key match the frozen expectation (flat $50 / $0.65 = 76 contracts;
 //       key = `wf|{leader}|trade_a1|{market}|0|buy|1704067200`, exactly 7 fields).
 // FAIL: any field differs, the key carries an 8th (operator) segment, or no order is
 //       produced.
@@ -341,7 +330,6 @@ fn scenario_normal_leader_follow_order_intent_equivalence() {
     let watchlist = make_watchlist(wallet);
     let trade = make_trade(wallet);
 
-    // 1. Surviving classification path: watchlist-gated NormalLeaderFollow.
     let signal = classify_trade(
         &trade,
         None,
@@ -372,7 +360,6 @@ fn scenario_normal_leader_follow_order_intent_equivalence() {
         )
         .expect("NormalLeaderFollow flat-sized order");
 
-    // 3. Frozen behavioral contract for the surviving copy path.
     assert_eq!(intent.side, Side::Buy);
     assert_eq!(
         intent.limit_price,
@@ -384,8 +371,7 @@ fn scenario_normal_leader_follow_order_intent_equivalence() {
         "flat $50 / price $0.65 = floor(76.9) = 76 contracts"
     );
 
-    // Idempotency key is the canonical operator-free 7-field form (the `|{operator}`
-    // branch — which only ever fired for ClusterCoordination — is gone).
+    // The canonical idempotency key has seven fields and no operator suffix.
     let expected_key = format!(
         "wf|{}|trade_a1|0x1111111111111111111111111111111111111111|0|buy|1704067200",
         signal.leader

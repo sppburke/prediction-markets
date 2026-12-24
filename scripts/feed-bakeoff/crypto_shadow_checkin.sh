@@ -4,16 +4,14 @@
 #   (default)  LIVE-SAFE — process / disk / watchdog / run.log greps ONLY.
 #              Touches NEITHER the SQLite DB NOR the network. Safe to run at
 #              any cadence while the capture is live.
-#   --post     Full #311 + #317 AC queries + resolve + report. REFUSES to run while
+#   --post     Tape-validity queries, resolution and reporting. Refuses to run while
 #              the capture process exists (override with --force, which WILL
 #              invalidate the tape — see below).
 #
-# WHY THE SPLIT (incident 2026-06-10 04:48Z): the old single-mode script ran
-# `resolve` (a SQLite WRITER) and full-scan reads against the LIVE DB. SQLite
-# allows one writer at a time, so the drive loop's batched flush blocked behind
-# the resolve transaction, the bounded frame channel filled, and 3,284 frames
-# dropped — non-zero frames_dropped_* is run-invalidating per the #311
-# contract. Mid-run telemetry must come from run.log and the filesystem only.
+# SQLite permits one writer at a time. Running `resolve` or full scans during capture
+# can stall the drive loop's batched flush long enough to fill the bounded frame channel.
+# Any nonzero frames_dropped_* invalidates the run. Mid-run telemetry must come from
+# run.log and the filesystem only.
 set -u
 cd ~/crypto-shadow || exit 1
 DB=crypto_shadow.db
@@ -83,19 +81,18 @@ SELECT 'OBS_DOWN_WITH_NO_ASK='||count(*) FROM observations WHERE move_direction=
 SELECT 'RAW_TICKS='||MAX(id) FROM raw_ticks;
 SELECT 'MARKETS_SEEN='||count(*) FROM markets;
 SELECT 'RESOLUTIONS='||count(*) FROM resolutions;" 2>/dev/null
-# Issue #311 validation AC. frames_dropped_* is stamped into meta AFTER drive
-# returns (run end); MISSING keys mean a crashed capture — not-clean, never 0
-# (the #310 sweep stamps that case 'unknown'). Any non-zero value invalidates
-# the tape. CLOB_5M_STALENESS_S > 300 at run end = the 5m capture died.
+# The runner stamps frames_dropped_* after drive returns. Missing keys leave validity
+# unknown and must never count as zero. Any nonzero value invalidates the tape.
+# At run end, the latest 5m CLOB trade must be less than 300 seconds old.
 AC_KEYS=$(sqlite3 "$DB" "SELECT key||'='||value FROM meta WHERE key LIKE 'frames_dropped_%';" 2>/dev/null)
 if [ -z "$AC_KEYS" ]; then
   echo "FRAMES_DROPPED=MISSING (crashed capture? not-clean per #310 tape-validity)"
 else
   echo "$AC_KEYS"
 fi
-# Issue #317 AC2: max CLOB inter-frame gap (secs), stamped to meta at clean run
-# end like frames_dropped_*. MISSING = crashed capture (not-clean); >= 300 = a
-# CLOB feed died mid-run (fails crypto_shadow_tape_validity_max_gap_secs=300).
+# The maximum CLOB inter-frame gap is recorded in seconds at clean run end.
+# Missing metadata leaves the gap unverified, including on older tapes. A gap of
+# 300 seconds or more fails crypto_shadow_tape_validity_max_gap_secs.
 MAX_GAP=$(sqlite3 "$DB" "SELECT value FROM meta WHERE key='max_clob_gap_secs';" 2>/dev/null)
 if [ -z "$MAX_GAP" ]; then
   echo "MAX_CLOB_GAP_SECS=MISSING (crashed capture? not-clean per #317 AC)"

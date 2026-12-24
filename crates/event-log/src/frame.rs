@@ -43,7 +43,7 @@ pub fn write_frame(w: &mut impl Write, json_bytes: &[u8]) -> Result<u64, LogErro
 
     let len = u32::try_from(compressed.len())
         .map_err(|_| LogError::Compress("compressed frame exceeds 4 GiB".into()))?;
-    // Enforce the scan-side bound at write time (#544 review): a frame the writer
+    // Enforce the scan-side bound at write time because a frame the writer
     // accepts must always be one its own scanner re-admits, or an append could
     // succeed and then make the log unopenable.
     if len > MAX_FRAME_BYTES {
@@ -64,7 +64,7 @@ pub fn write_frame(w: &mut impl Write, json_bytes: &[u8]) -> Result<u64, LogErro
 /// Read one frame from `r` starting at `byte_offset`.
 ///
 /// Returns `Ok(Some(json_bytes))` on success, `Ok(None)` on clean EOF (no bytes read for this frame),
-/// or a `FrameReadError` on truncation, CRC failure, or I/O error.
+/// or a `FrameReadError` on truncation, excessive length, CRC failure, decompression failure or I/O error.
 pub(crate) fn read_frame_observed(
     r: &mut impl Read,
     byte_offset: u64,

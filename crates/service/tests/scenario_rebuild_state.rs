@@ -1,10 +1,10 @@
-//! Scenario: --rebuild-state correctness (issue #282 Phase 4, AC12).
+//! Scenario coverage for legacy `--rebuild-state` reconciliation.
 //!
-//! Verifies that a fresh paper-state DB reconciled from the event log produces
-//! the same fills/positions/bankroll as the original DB built via `commit_fill`.
-//! This is the core guarantee of `--rebuild-state`.
+//! Compare the rebuilt bankroll, fill count, applied sequence, position count, and
+//! first position's long quantity with the original database. Rebuilding must not
+//! synthesize dispatch targets.
 //!
-//! Run with: cargo nextest run -p pe-service --features scenario scenario_rebuild_state
+//! Run with: cargo nextest run -p pe-service --features scenario --test scenario_rebuild_state
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -99,10 +99,8 @@ fn exact_record(fill: &LegacyPaperFill) -> FillRecord {
     }
 }
 
-/// Scenario: rebuild from event log matches original DB state.
-///
-/// PASS: fresh DB reconciled from event log has identical fills, positions, bankroll.
-/// FAIL: any field discrepancy between original and rebuilt DB.
+/// Rebuilding two legacy fills must reproduce the bankroll, fill count, applied sequence,
+/// position count, and first position's long quantity.
 #[test]
 fn rebuild_state_matches_original() {
     println!("Scenario: rebuild_state — fresh DB replay matches original");
@@ -121,7 +119,6 @@ fn rebuild_state_matches_original() {
 
     let mut writer = Writer::open(&log_path).unwrap();
 
-    // BUY 10 @ 0.40
     let i1 = intent("k1", Side::Buy, 10, dec!(0.40));
     let (f1, seq1) =
         append_legacy_fill(&mut writer, i1, Price::new(dec!(0.40)).unwrap(), ts.clone());
@@ -129,7 +126,6 @@ fn rebuild_state_matches_original() {
     orig.commit_fill(&SourceTradeId("tx1".to_string()), &leader(10), &r1, seq1)
         .unwrap();
 
-    // BUY 5 @ 0.60
     let i2 = intent("k2", Side::Buy, 5, dec!(0.60));
     let (f2, seq2) = append_legacy_fill(&mut writer, i2, Price::new(dec!(0.60)).unwrap(), ts);
     let r2 = exact_record(&f2);
@@ -194,7 +190,7 @@ fn rebuild_state_empty_log_gives_initial_bankroll() {
     println!("PASS: missing log → bankroll={initial}, applied=0");
 }
 
-/// #508 Decision 10: `--rebuild-state` (an event-log replay into a FRESH DB) must never
+/// `--rebuild-state` (an event-log replay into a FRESH DB) must never
 /// synthesize dispatch state — the frozen aggregate lives only in the original SQLite and
 /// recovery may only flip existing staged seeds, never reconstruct targets from current
 /// accounts or configuration.
@@ -208,7 +204,7 @@ fn rebuild_never_synthesizes_dispatch_targets() {
     let log_path = dir.path().join("paper.log");
     let rebuild_db_path = rebuild_dir.path().join("paper_state_rebuilt.db");
 
-    // Original run: one fill through the executor + a staged, flipped dispatch seed.
+    // The original database commits a directly appended legacy fill and flips a staged dispatch seed.
     let db = PaperStateDb::open(&db_path).unwrap();
     db.init_bankroll(dec!(1000)).unwrap();
     let mut writer = Writer::open(&log_path).unwrap();
@@ -244,7 +240,6 @@ fn rebuild_never_synthesizes_dispatch_targets() {
     .unwrap();
     assert!(db.dispatch_seed("wf|k508").unwrap().is_some());
 
-    // Rebuild into a fresh DB from the event log alone.
     let rebuilt = PaperStateDb::open(&rebuild_db_path).unwrap();
     rebuilt.init_bankroll(dec!(1000)).unwrap();
     let applied = reconcile_paper_state(&log_path, &rebuilt).unwrap();

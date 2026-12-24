@@ -1,6 +1,6 @@
 //! `pe-execution-core` — auditable execution primitives for the prediction-edge system.
 //!
-//! The isolated canary actor remains unchanged. The ordinary-live modules expose a separate
+//! The canary actor is isolated from ordinary live execution. The ordinary-live modules expose a separate
 //! two-phase executor, account-tagged journal, and redemption state machine for service wiring.
 
 #![forbid(unsafe_code)]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drift guard for the honesty layer (issue #421, PR2).
+"""Drift guard for the honesty layer.
 
 Covers: AFML average-uniqueness de-biasing of co-trading overlap; the LANDMINE-2 look-ahead
 guard + walk-forward split; PBO discriminating overfit from genuine; Romano-Wolf (StepM) and
@@ -58,11 +58,10 @@ class UniquenessWeightsTest(unittest.TestCase):
             uniqueness_weights(ss)
 
     def test_uniform_overlap_does_not_reduce_n_eff(self) -> None:
-        # #445 defect 6 (contract): AFML uniqueness is a RELATIVE (mean-1) weight, not an absolute
+        # AFML uniqueness is a relative (mean-1) weight rather than an absolute
         # sample-size penalty. When every wallet's labels overlap identically the normalized weights
         # are all equal, so weighted_stats takes the uniform short-circuit and n_eff == n — uniform
-        # overlap is NOT penalized (no double-counting vs the unweighted statistic). Locks the
-        # retained behavior so a future absolute-overlap penalty is a deliberate change.
+        # overlap carries no extra penalty relative to the unweighted statistic.
         ss = pd.DataFrame({
             "wallet": ["A", "A", "A", "B", "B", "B"],
             "entry_ts": [0, 0, 0, 0, 0, 0],
@@ -117,7 +116,7 @@ class UniquenessWeightsTest(unittest.TestCase):
 
 class LookAheadGuardTest(unittest.TestCase):
     def test_assert_no_lookahead(self) -> None:
-        assert_no_lookahead(pd.DataFrame({"resolved_at": [5, 8, 10]}), as_of=10)  # ok
+        assert_no_lookahead(pd.DataFrame({"resolved_at": [5, 8, 10]}), as_of=10)
         with self.assertRaises(ValueError):
             assert_no_lookahead(pd.DataFrame({"resolved_at": [5, 15]}), as_of=10)
 
@@ -132,10 +131,10 @@ class LookAheadGuardTest(unittest.TestCase):
         self.assertEqual(set(ins["entry_ts"]), {50, 150})
         self.assertEqual(set(fwd["entry_ts"]), {350, 450})
         self.assertEqual(list(ins.index), [0, 1])                      # fresh RangeIndex
-        assert_no_lookahead(ins, as_of=300)                            # guarantee holds
+        assert_no_lookahead(ins, as_of=300)
 
     def test_split_walkforward_arms_the_guard(self) -> None:
-        # B1 (#436): split_walkforward arms assert_no_lookahead on the HOT PATH (not just in tests),
+        # split_walkforward invokes assert_no_lookahead on the production path,
         # so a future refactor that reintroduced a post-as_of row into the in-sample track fails
         # loudly here. Verify the guard is invoked on the produced in-sample track at the cutoff.
         ss = pd.DataFrame({"wallet": list("ab"), "entry_ts": [50, 150],
@@ -175,16 +174,16 @@ class PBOTest(unittest.TestCase):
         self.assertGreater(pbo_noise, pbo_gen)
 
     def test_flat_matrix_is_degenerate_nan(self) -> None:
-        # A7 (#436): every config identical -> near-zero cross-config dispersion -> PBO undefined.
-        # The old `<=`-rank tie rule silently returned 0.0 (reads as "not overfit").
+        # Identical configurations have zero cross-config dispersion, making PBO undefined.
+        # Counting every tie with `<=` would yield a misleading 0.0 and imply no overfit.
         flat = _matrix({f"c{j}": [1.0] * 16 for j in range(5)})
         out = PBO(s_groups=8).assess(flat, n_configs=5)
         self.assertTrue(np.isnan(out["pbo"].iloc[0]))
         self.assertTrue(bool(out["degenerate"].iloc[0]))
 
     def test_tie_free_matrix_unchanged_by_midrank(self) -> None:
-        # A7 (#436): on tie-free data the strict-better + fractional-tie midrank reduces exactly to
-        # the legacy `worse + 1`, so the genuine-dominant case still scores PBO 0.0 (not degenerate).
+        # On tie-free data the fractional-tie midrank reduces exactly to `worse + 1`,
+        # so a genuinely dominant configuration has a defined PBO of 0.0.
         genuine = _matrix({f"c{j}": ([1.0] * 16 if j == 0 else [float(j) * 0.1] * 16)
                            for j in range(5)})
         out = PBO(s_groups=8).assess(genuine, n_configs=5)
@@ -262,10 +261,10 @@ class BrownGoetzmannTest(unittest.TestCase):
         self.assertTrue(res["go"])
 
     def test_zero_mass_point_does_not_manufacture_go(self) -> None:
-        # C3 (#436): a large net-edge zero mass-point (60 wallets at exactly 0 = the median) plus a
-        # few non-zero winners. The old `> median` lumped every zero into the LOSER cell with the
-        # winners staying winners -> wl=lw=0 -> cpr=inf -> spurious GO. Dropping the median-tied zeros
-        # leaves no genuine losers (an empty class), so no persistence can be certified -> go=False.
+        # Sixty wallets tie at the zero median alongside a few nonzero winners. A strict
+        # `> median` split would label every zero a loser and produce wl=lw=0, cpr=inf
+        # and a spurious GO. Dropping the ties leaves no genuine losers, so the empty
+        # class prevents persistence certification and go=False.
         idx = [f"z{i}" for i in range(60)] + [f"w{i}" for i in range(10)]
         p1 = pd.Series([0.0] * 60 + [1.0] * 10, index=idx)
         p2 = pd.Series([0.0] * 60 + [1.0] * 10, index=idx)
@@ -318,11 +317,10 @@ class AKMWinnersTest(unittest.TestCase):
             akm_inference_on_winners([], [])
 
     def test_near_tie_falls_back_to_unconditional(self) -> None:
-        # A5 (2026-07-01 decision record): a winner-vs-runner-up gap below
-        # AKM_NEAR_TIE_SIGMA*s makes the truncated-normal law numerically ill-posed
-        # (CDF underflow -> brentq returns a degenerate point CI; run24: gap 0.00049 sigma
-        # produced ci_lo == ci_hi). Such near-ties must return the honest UNCONDITIONAL
-        # normal CI: conditional=False, median == naive, non-degenerate width ~2*1.96*s.
+        # Below AKM_NEAR_TIE_SIGMA*s, CDF underflow can make brentq return a degenerate
+        # point interval for the truncated-normal law, even at a gap of 0.00049 sigma.
+        # Such near-ties require an unconditional normal interval with conditional=False,
+        # median == naive and non-degenerate width ~2*1.96*s.
         est = [1.0 + 1e-6, 1.0, -0.5]
         out = akm_inference_on_winners(est, [1.0, 1.0, 1.0])
         self.assertFalse(out["conditional"])
@@ -330,9 +328,9 @@ class AKMWinnersTest(unittest.TestCase):
         self.assertGreater(out["ci_hi"] - out["ci_lo"], 3.0)  # ~3.92 at alpha=0.05
 
     def test_run28_underflow_zone_falls_back_to_unconditional(self) -> None:
-        # run28 regression (docs/33 §2): a 0.003*SE gap sat ABOVE the old 1e-3 guard but
-        # inside the CDF underflow zone -> degenerate point CI (AKM median_unbiased ==
-        # ci_lo == ci_hi == -6889). The widened 0.08 guard must catch it.
+        # A 0.003*SE gap is below AKM_NEAR_TIE_SIGMA*SE. The unconditional fallback
+        # prevents CDF underflow from collapsing the conditional median and both interval
+        # endpoints to the same spurious value.
         est = [1.003, 1.0, -0.5]
         out = akm_inference_on_winners(est, [1.0, 1.0, 1.0])
         self.assertFalse(out["conditional"])
@@ -345,7 +343,7 @@ class AKMWinnersTest(unittest.TestCase):
         self.assertTrue(out["conditional"])
 
     def test_named_winner_that_is_the_max_is_conditional(self) -> None:
-        # A5 (#436): pointing at the actual argmax -> the conditional truncated-normal shrinkage.
+        # Selecting the actual argmax permits conditional truncated-normal shrinkage.
         est = np.array([3.0, 1.0, 0.5])
         out = akm_inference_on_winners(est, np.ones(3), winner=0)
         self.assertEqual(out["winner"], 0)
@@ -353,7 +351,7 @@ class AKMWinnersTest(unittest.TestCase):
         self.assertLess(out["median_unbiased"], out["naive_estimate"])
 
     def test_named_winner_below_max_falls_back_unconditional(self) -> None:
-        # A5 (#436): the awarded winner need not be the argmax; when it is not, the "selected==max"
+        # The awarded winner can differ from the argmax. In that case the "selected==max"
         # event does not hold -> report the honest UNCONDITIONAL CI, not a spurious shrinkage.
         est = np.array([3.0, 1.0, 0.5])
         out = akm_inference_on_winners(est, np.ones(3), winner=1)
@@ -362,7 +360,7 @@ class AKMWinnersTest(unittest.TestCase):
         self.assertEqual(out["median_unbiased"], 1.0)           # naive (no truncation correction)
 
     def test_zero_se_winner_is_point_ci(self) -> None:
-        # F3 (#436 Phase F): a zero-SE winner makes the truncated-normal law a step function
+        # A zero-SE winner makes the truncated-normal law a step function
         # (ill-posed for brentq) -> a degenerate point CI [y, y], reported unconditional.
         est = np.array([3.0, 1.0, 0.5])
         out = akm_inference_on_winners(est, np.array([0.0, 1.0, 1.0]), winner=0)
@@ -373,12 +371,10 @@ class AKMWinnersTest(unittest.TestCase):
         self.assertEqual(out["median_unbiased"], 3.0)
 
     def test_exact_top_tie_falls_back_unconditional(self) -> None:
-        # #445 defect 7: an EXACT top tie (the named/argmax winner == the runner-up estimate) has no
-        # "selected == STRICT max" event, so the truncated-normal conditioning is ill-posed at the
-        # boundary (`y == lower` pins the CDF at its truncation point; the probe returned a spurious
-        # median/CI near -7.29). Fall back to the honest UNCONDITIONAL normal CI, not a degenerate
-        # brentq solve. (Contract #445: exact ties are unconditional unless a tie-aware selection
-        # event is implemented; it is not in this remediation.)
+        # An exact top tie has no strict-maximum selection event. At `y == lower`, the CDF
+        # is pinned at the truncation point and brentq can return a spurious median and
+        # interval near -7.29. Without tie-aware conditioning, exact ties require the
+        # unconditional normal interval.
         est = np.array([1.0, 1.0, 0.0])              # winner 0 ties runner-up (est[1] == 1.0)
         out = akm_inference_on_winners(est, np.ones(3), winner=0)
         self.assertEqual(out["winner"], 0)
@@ -389,7 +385,7 @@ class AKMWinnersTest(unittest.TestCase):
         self.assertAlmostEqual(out["ci_hi"], 1.0 + z)
 
     def test_argmax_tie_default_winner_is_unconditional(self) -> None:
-        # #445 defect 7: same tie via the DEFAULT argmax path (winner=None -> argmax picks index 0,
+        # The same tie occurs on the default argmax path (winner=None -> argmax picks index 0,
         # which ties index 1) -> still unconditional, not an ill-posed conditional solve.
         out = akm_inference_on_winners(np.array([2.0, 2.0]), np.ones(2))
         self.assertFalse(out["conditional"])

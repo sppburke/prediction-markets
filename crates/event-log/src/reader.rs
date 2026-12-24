@@ -35,7 +35,7 @@ impl Reader {
         path: impl AsRef<Path>,
     ) -> Result<impl Iterator<Item = Result<(u64, EventSeq, EventEnvelope), LogError>>, LogError>
     {
-        // Verify through physical EOF before exposing frame 0. This prevents a consumer from
+        // Verify through physical EOF before exposing the first retained frame. This prevents a consumer from
         // mutating replay state from a valid prefix before discovering corrupt interior bytes.
         Scanner::verify(path.as_ref())?;
         ReplayIter::open(path.as_ref(), None)
@@ -71,7 +71,7 @@ impl Reader {
         }
     }
 
-    /// Verify the complete file and report its exact resolved-path/physical-tail binding.
+    /// Verify the retained log through EOF and report its resolved-path/physical-tail binding.
     pub fn verified_tail(path: impl AsRef<Path>) -> Result<LogTailBinding, LogError> {
         Scanner::verify(path)
     }

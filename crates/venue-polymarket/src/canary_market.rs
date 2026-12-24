@@ -297,7 +297,7 @@ pub fn parse_book(
 }
 
 /// The canary's all-or-nothing ladder: exactly `requested_shares` inside the band, priced by
-/// the shared planner (#508 Phase A). A thin wrapper over
+/// the shared planner. A thin wrapper over
 /// [`crate::ladder::plan_exact_shares`] so reviewed canary behavior cannot drift: this
 /// wrapper keeps the canary's staleness bound ([`crate::ladder::LADDER_MAX_AGE_MS`]) and
 /// minimum-order check, and maps every planner failure onto the pre-existing

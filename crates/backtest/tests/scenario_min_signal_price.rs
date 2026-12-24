@@ -1,11 +1,9 @@
-//! Scenario tests for the `min_signal_price` BUY floor (issue #466 follow-up).
+//! Scenario tests for the `min_signal_price` BUY floor.
 //!
 //! `BacktestConfig::min_signal_price = Some(floor)` skips any BUY whose
 //! slippage-adjusted `fill_price` is `< floor` — the symmetric LOWER band to
-//! `max_signal_price`. Together they confine the #421 bake-off's forward copy to
-//! the config's criteria price band `[price_min, price_max]`, so the forward
-//! evaluation copies under the SAME band the wallets were selected with (without
-//! it the forward copy ignored the lower band entirely). Gated on `fill_price`
+//! `max_signal_price`. Together they use the bake-off selection thresholds to
+//! constrain forward copies to `[price_min, price_max)`. Both gates use `fill_price`
 //! (the price actually paid), in the BUY arm, before the flat-USD / Kelly paths.
 //!
 //! Scenarios:
@@ -117,7 +115,7 @@ fn base_config(
         kelly_p_extra_per_missing_snapshot: 0,
         liquidity_take_fraction: dec!(0),
         liquidity_min_required_usd: dec!(200),
-        flat_usd: Some(dec!(1)), // deterministic 1-contract fills
+        flat_usd: Some(dec!(1)), // fixed all-in budget independent of Kelly sizing
         no_buy_within_horizon_days: None,
         require_known_expiry: false,
         max_positions_per_market: None,
@@ -215,7 +213,7 @@ fn floor_none_allows_all() {
 
 #[test]
 fn band_confines_to_range() {
-    // floor 0.30 + cap 0.70 = the criteria band [0.30, 0.70].
+    // The inclusive floor and exclusive cap admit fills in [0.30, 0.70).
     assert!(
         buy_fills_for(Some(dec!(0.30)), Some(dec!(0.70)), 910, dec!(0.20)).is_empty(),
         "below band → blocked"

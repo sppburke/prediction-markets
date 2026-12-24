@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drift guard for the reference estimator ``eb_shrinkage_skill`` (issue #421, PR1).
+"""Drift guard for the reference estimator ``eb_shrinkage_skill``.
 
 Asserts the two core empirical-Bayes shrinkage properties on a deterministic synthetic
 population (no RNG): (1) skilled wallets rank above null wallets, and (2) for the SAME raw
@@ -81,7 +81,8 @@ class EBShrinkageTest(unittest.TestCase):
 
 class DegenerateInputTest(unittest.TestCase):
     def test_single_candidate_returns_rank_one_not_empty(self) -> None:
-        # < 2 candidates -> prior var is NaN; the floor must keep it deterministic (not empty).
+        # With fewer than two valid candidates, the EB prior variance uses its absolute floor
+        # so a scoreable singleton still receives a deterministic rank.
         ss = _suff_stats([("solo", 3, 2)])
         out = EBShrinkageSkill().score(ss, as_of=0, weights=np.ones(len(ss)))
         self.assertEqual(len(out), 1)
@@ -89,24 +90,23 @@ class DegenerateInputTest(unittest.TestCase):
 
 
 class EBTau2RobustnessTest(unittest.TestCase):
-    """#436 C1: short-track (n<=4, huge se^2) wallets must not drive the EB prior variance tau^2
-    negative and flatten the ranking. The old `Var(means) - mean(se^2)` MoM subtracts the UNWEIGHTED
-    mean sampling variance, which several noisy n=2 wallets inflate until prior_var < 0; `max(., 1e-9)`
-    then collapses shrink to ~0 and EVERY posterior saturates to ~`norm.cdf(mu0 / sqrt(1e-9))` == 1.0,
-    so the ranking degenerates to insertion order. The DerSimonian-Laird precision-weighted tau^2
-    weights each wallet by 1/se^2, so the noisy wallets cannot drag it down and EDGE wins. (Skilled are
-    inserted LAST here, so the old insertion-order collapse would rank them at the BOTTOM.)"""
+    """Short-track wallets (n<=4, large se^2) must not flatten the EB ranking.
+    In `Var(means) - mean(se^2)`, noisy n=2 wallets can inflate the unweighted sampling
+    variance enough to make the estimate negative. Clamping it to 1e-9 can drive shrinkage
+    near zero and saturate posterior scores at `norm.cdf(mu0 / sqrt(1e-9))` ≈ 1.
+    DerSimonian-Laird weights each wallet by 1/se^2 to limit that influence. Skilled wallets
+    are inserted last so an insertion-order tie would place them at the bottom."""
 
     def setUp(self) -> None:
         noisy = [(f"noisy{i}", 2, 1) for i in range(10)]    # n=2, 1 win: mean ~ overall mean, huge se^2
-        specs = (noisy + [("precise_null", 400, 200)]       # high-n zero-edge: tiny se, no edge
+        specs = (noisy + [("precise_null", 400, 200)]       # Precise 50% win rate with negative net edge after slippage.
                  + [(w, 50, 25) for w in NULLS]              # 50% baseline
                  + [(w, 50, 35) for w in SKILLED])           # 70% real edge, inserted LAST
         self.ss = _suff_stats(specs)
         self.scores = EBShrinkageSkill().score(self.ss, as_of=0, weights=np.ones(len(self.ss)))
 
     def test_skilled_outrank_a_high_precision_null(self) -> None:
-        # The collapse ranks purely by 1/se (precision), so a high-n zero-edge null beats real edge.
+        # A precise 50%-win wallet must remain below skilled wallets despite its small sampling error.
         null_rank = self.scores.loc["precise_null", "rank"]
         self.assertTrue((self.scores.loc[SKILLED, "rank"] < null_rank).all())
 
@@ -114,14 +114,14 @@ class EBTau2RobustnessTest(unittest.TestCase):
         self.assertEqual(set(self.scores.nsmallest(4, "rank").index), set(SKILLED))
 
     def test_ranking_not_flattened(self) -> None:
-        # Not collapsed: skilled posteriors clear the zero-edge null by a wide margin (the old collapse
-        # saturated every score to ~1.0, so this gap would vanish).
+        # Skilled posteriors must clear the precise 50%-win wallet by a wide margin.
+        # Saturating every score near 1.0 would erase that gap.
         self.assertGreater(self.scores.loc[SKILLED, "score"].min(), 0.9)
         self.assertLess(self.scores.loc["precise_null", "score"], 0.8)
 
 
 class EBMu0MembershipTest(unittest.TestCase):
-    """#445 defect 8 (contract): the EB prior mean ``mu0`` is a cross-sectional LOCATION estimate over
+    """The EB prior mean ``mu0`` is a cross-sectional location estimate over
     the WHOLE candidate universe, so a zero-dispersion (unscoreable) wallet's mean STILL enters
     ``mu0`` — even though that wallet is dropped from scoring (excluded from ``tau^2`` / posterior,
     which need a finite sampling variance). Locks the retained asymmetry so changing ``mu0``
@@ -159,7 +159,7 @@ class TStatBaselineTest(unittest.TestCase):
 
 
 class GuKoenkerNPMLETest(unittest.TestCase):
-    """Headline NPMLE: skilled rank above null, and more evidence beats the same raw win-rate."""
+    """NPMLE ranks skilled wallets above nulls and a 70% record over 60 trades above 75% over eight."""
 
     def setUp(self) -> None:
         specs = ([(w, 60, 42) for w in SKILLED] + [(w, 60, 30) for w in NULLS]
@@ -184,9 +184,9 @@ class GuKoenkerNPMLETest(unittest.TestCase):
 
 
 class GuKoenkerNumericsTest(unittest.TestCase):
-    """#436 C2: log-space EM/scoring (no underflow of a far-from-grid precise wallet), a deterministic
-    `grid == 0` boundary (split mass), monotone EM log-likelihood, and a verdict invariant to the
-    iteration cap."""
+    """Log-space EM avoids underflow for a precise wallet between grid nodes. A node at zero
+    splits its mass deterministically. EM log-likelihood must be monotone and wallet rankings
+    must agree across the tested iteration caps."""
 
     def test_loglik_monotone_non_decreasing(self) -> None:
         # The EM marginal log-likelihood never falls (catches a broken E/M step).
@@ -200,7 +200,7 @@ class GuKoenkerNumericsTest(unittest.TestCase):
         # The numba EM kernel is numerically-equivalent to the numpy/scipy reference EM
         # (`_npmle_em_pyloop`): the converged posterior scores match well within the EM's own
         # approximation tolerance (the component gate accepts 1e-4 vs an independent SLSQP NPMLE), so
-        # the wallet RANKING — the only property the bake-off verdict depends on — is unchanged.
+        # the resulting wallet ranking must also match. Stateful weighting can depend on score magnitudes.
         import ranker.estimators as est
         rng = np.random.default_rng(7)
         n = 300
@@ -221,16 +221,16 @@ class GuKoenkerNumericsTest(unittest.TestCase):
 
     def test_far_from_grid_precise_wallet_not_underflowed(self) -> None:
         # A precise wallet (tiny se) whose mean falls BETWEEN grid nodes: the LINEAR likelihood row
-        # underflows to all-zero, so the old EM scored it 0.0 regardless of skill. Log space keeps the
+        # underflows to all-zero, which can erase the wallet's skill signal. Log space keeps the
         # responsibilities finite, so this strongly-positive precise wallet scores ~1, not 0.
         x = np.concatenate([np.linspace(-1.0, 1.0, 20), [0.5 + 0.5 / 63 / 2]])
         se = np.concatenate([np.full(20, 0.3), [3e-4]])
         grid = np.linspace(x.min(), x.max(), 64)
         i = len(x) - 1
         linear_row = norm.pdf((x[i] - grid) / se[i]) / se[i]
-        self.assertTrue(bool((linear_row == 0).all()))      # the underflow the linear EM hit
+        self.assertTrue(bool((linear_row == 0).all()))      # Complete linear-likelihood underflow.
         scores, _ = _npmle_scores(x, se, grid, max_iter=2000, tol=1e-8)
-        self.assertGreater(scores[i], 0.99)                 # not 0.0
+        self.assertGreater(scores[i], 0.99)
 
     def test_grid_zero_boundary_mass_is_split(self) -> None:
         # A grid node landing exactly on 0 splits its mass 0.5/0.5, so a wallet at 0 in symmetric data
@@ -250,7 +250,7 @@ class GuKoenkerNumericsTest(unittest.TestCase):
             out = GuKoenkerNPMLE(max_iter=max_iter).score(ss, as_of=0, weights=np.ones(len(ss)))
             return list(out.sort_values("rank").index)
 
-        self.assertEqual(ranking(500), ranking(4000))       # verdict invariant to the cap
+        self.assertEqual(ranking(500), ranking(4000))
 
 
 def _clv_ss(specs, col: str = "close_proxy") -> pd.DataFrame:
@@ -312,7 +312,7 @@ class TrueCLVTest(unittest.TestCase):
 
 
 class ClvDiagnosticTest(unittest.TestCase):
-    """#466: clv_diagnostic reduces _weighted_clv_tstat to one t-stat per close source and reports
+    """clv_diagnostic reduces _weighted_clv_tstat to one t-stat per close source and reports
     INDEPENDENT per-source coverage (close_proxy vs true_clv_close are independent joins), short-
     circuiting to (nan, 0.0) for both sources on the never-live / empty-followed-set guards."""
 
@@ -361,12 +361,11 @@ class ClvDiagnosticTest(unittest.TestCase):
 
 
 class FloatFragilitySDFloorTest(unittest.TestCase):
-    """#436 A10 follow-up: np.std(ddof=1) of a mathematically-constant net/CLV series is exactly 0.0
-    at some n but ~1e-16 at others (mean-rounding in the computational-variance formula), so a bare
-    ``sd > 0`` admitted a 6-position win streak with a t-stat ~2e16 and ranked it #1. ``_SD_FLOOR``
-    drops these zero-dispersion wallets across ALL FIVE estimators — extending the deliberate n=5
-    zero-dispersion drop the existing tests pin to the n>=6 float-noise case. (n=6 verified to give a
-    non-zero sd ~1e-16 through ``weighted_stats``, so each drop here fails on a bare ``> 0``.)"""
+    """Mean rounding can give a mathematically constant net or CLV series an np.std(ddof=1)
+    of exactly zero at n=5 and about 1e-16 at n=6. A bare ``sd > 0`` can then rank a
+    six-position win streak first with a spurious t-statistic near 2e16.
+    ``_SD_FLOOR`` must exclude both cases across all five estimators. The six-position
+    fixture produces nonzero floating-point noise through ``weighted_stats``."""
 
     def test_constant_series_sd_is_float_noise_below_floor(self) -> None:
         # The fragility, through the estimators' actual stat path: a constant 6-position net series
@@ -375,7 +374,7 @@ class FloatFragilitySDFloorTest(unittest.TestCase):
         net = ((ss["payoff"] - ss["_eff"]) / ss["_eff"]).to_numpy()
         _, sd, _, _ = weighted_stats(net, np.ones(6))
         self.assertGreater(sd, 0.0)                   # n=6: float noise, NOT exactly 0 -> `>0` admits
-        self.assertLess(sd, _SD_FLOOR)                # ...but below the dispersion floor
+        self.assertLess(sd, _SD_FLOOR)
 
     def test_tstat_drops_six_position_streak(self) -> None:
         ss = _suff_stats([("perfect6", 6, 6), ("a", 12, 7), ("b", 12, 5)])

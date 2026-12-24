@@ -1,7 +1,7 @@
-//! Named production-task supervision and coordinated shutdown (#544).
+//! Named production-task supervision and coordinated shutdown.
 //!
-//! The supervisor classifies *owner exit*, not recoverable per-cycle errors. Every Tokio task
-//! spawned by the ordinary `pe-service` binary is registered here before it starts. A critical
+//! The supervisor classifies *owner exit* separately from recoverable per-cycle errors.
+//! Top-level service owners register here before starting and manage their own child tasks. A critical
 //! owner that exits while its shutdown phase is still [`ShutdownPhase::Running`] records one
 //! sticky typed failure; best-effort owners record degradation without failing readiness.
 
@@ -17,13 +17,13 @@ use tokio::task::{AbortHandle, Id, JoinSet};
 
 /// Application deadline shared with the existing service shutdown contract.
 ///
-/// The isolated canary already uses a 45-second application deadline; the ordinary service now
-/// uses the same bound so its joins finish before an outer service-manager kill backstop.
+/// The ordinary service and isolated canary share a 45-second application deadline so
+/// joins can finish before the outer service-manager kill backstop.
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(45);
 
 /// Hard bound on post-abort joins and the final join sweep. Aborted tasks
 /// normally finish in milliseconds; a task that cannot be joined within this
-/// bound is pinned in synchronous work and the process exits instead (#544).
+/// bound is pinned in synchronous work and the process exits instead.
 pub const POST_ABORT_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Production owner name. The spelling is the stable `status.json` contract.
@@ -535,8 +535,8 @@ impl TaskSupervisor {
         })
     }
 
-    /// Abort named owners at the application deadline, then observe their join completions.
-    /// Every abort is followed by a join; no owner is left detached.
+    /// Abort named owners at the application deadline and observe joins up to the
+    /// post-abort bound. Owners still running remain subject to the final join sweep.
     pub async fn abort_and_join(&mut self, names: &[TaskName]) {
         for name in names {
             if let Some(abort) = self.aborts.get(name) {
@@ -547,7 +547,7 @@ impl TaskSupervisor {
         }
         // Tokio abort is observed only at a yield point: a task pinned in
         // synchronous work never completes, so the post-abort join must carry
-        // its own hard bound or shutdown is unbounded (#544 review).
+        // its own hard bound or shutdown is unbounded.
         let bound = tokio::time::Instant::now() + POST_ABORT_JOIN_BOUND;
         while names.iter().any(|name| self.is_running(*name)) {
             match tokio::time::timeout_at(bound, self.observe_next()).await {
@@ -566,7 +566,7 @@ impl TaskSupervisor {
     }
 
     /// Join every remaining owner, hard-bounded: a non-yielding task cannot
-    /// hold the process open past the deadline (#544 review). Returns `false`
+    /// hold the process open past the deadline. Returns `false`
     /// when the bound expired with owners still unjoined — the caller exits the
     /// process rather than waiting forever (durable state recovers on restart).
     pub async fn join_all_bounded(&mut self) -> bool {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Drift guard for the CLV source-comparison module (issue #429 PR2).
+"""Drift guard for the CLV source-comparison module.
 
-Covers the pure (no-network, no-DB) functions that drive the PR3 policy decision: hourly
+Covers the pure, network-free and DB-free functions behind source selection, including hourly
 bucketing, usability, source alignment + correlation, the true-CLV close lookup, the rank-signal
 math, and the ``decide_policy`` branch logic. The DB/CLOB I/O paths are exercised by the operator
 run that produces ``clv_source_comparison_results.md`` (this guard keeps the math honest in CI).

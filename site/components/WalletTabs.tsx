@@ -1,7 +1,7 @@
 "use client";
 
-// Watched / Historical wallet tabs (#398 WS3, #508 Phase C terminology) + the portfolio
-// Unrealized-P&L KPI. On mount this fetches current marks for every open fill from /api/marks and computes
+// Watched and Historical wallet tabs with the portfolio unrealized-P&L KPI. On mount,
+// the component requests distinct open market-outcome marks from /api/marks and computes
 // per-wallet + portfolio unrealized P&L = Σ fillPnl(fill, mark) (lib/marks.ts): net of each fill's
 // recorded entry fee, with the same economics as the realized P&L in `wallet_live_stats`.
 //
@@ -44,7 +44,7 @@ export function WalletTabs({
     const keys = [...new Set(openFills.map((f) => `${f.market_id}:${f.outcome_id}`))];
     if (keys.length === 0) return;
     let cancelled = false;
-    // POST body, not a query string: one key per open fill outgrows the 8 KB request line (lib/marks.ts).
+    // Even deduplicated market-outcome keys can exceed the 8 KB request-line limit, so use a POST body.
     fetch("/api/marks", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -64,7 +64,7 @@ export function WalletTabs({
         setUnrealized(byWallet);
       })
       .catch(() => {
-        /* best-effort: cells stay em-dash */
+        /* Preserve the current values on fetch failure. Before the first success, cells show an em dash. */
       });
     return () => {
       cancelled = true;

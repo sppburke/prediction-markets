@@ -17,10 +17,8 @@ pub enum RiskDecision {
 
 /// Evaluate whether a proposed trade passes all risk gates.
 ///
-/// Checks are applied in priority order: kill switches first, drawdown stops,
-/// latency, then the per-trade size cap and pure-wallet
-/// concentration caps last. (Operator/funder/cluster/anti-gaming gates were
-/// removed in the wallet-isolation purge, #326.)
+/// Check absolute loss first, then applicable drawdown stops, copy latency,
+/// the per-trade size cap and finally any configured wallet concentration caps.
 pub fn evaluate_risk(s: &RiskSnapshot) -> RiskDecision {
     // 1. Absolute kill switch (strategy-wide; manual review required to resume)
     if s.absolute_pnl_bps.0 <= s.drawdown_policy.absolute_loss_bps() {
@@ -46,14 +44,14 @@ pub fn evaluate_risk(s: &RiskSnapshot) -> RiskDecision {
         return RiskDecision::Blocked(RiskBlock::CopyLatencyKillSwitch);
     }
 
-    // 5. Per-trade size cap (defense-in-depth; clamp_contracts_to_cap normally prevents this)
+    // 5. Independently enforce the recorded per-trade cap on the planned proposal.
     if s.proposed_trade_bps.0 > s.per_trade_cap_bps {
         return RiskDecision::Blocked(RiskBlock::PerTradeSizeExceeded);
     }
 
     // 6. Concentration caps (add proposed trade to existing exposure). Enforced only when the
-    //    snapshot carries caps: `None` = un-enforced by owner decision (#508 Phase A; the
-    //    production copy path). Backtest and tests keep `ConcentrationCaps::CANONICAL`.
+    //    snapshot carries caps. Production copy uses `None` to disable enforcement.
+    //    Backtest and tests retain `ConcentrationCaps::CANONICAL`.
     if let Some(caps) = s.concentration_caps {
         let proposed = s.proposed_trade_bps.0;
 
@@ -187,11 +185,10 @@ mod tests {
 
     #[test]
     fn concentration_enforced_only_when_caps_are_carried() {
-        // #508 Phase A regression: an impact-sized $230 order at a $10,000 bankroll is
-        // 230 bps. With the canonical caps it breaches the 200 bps market cap; with
-        // `None` (un-enforced by owner decision — the production posture) it is approved.
+        // A $230 order on a $10,000 bankroll is 230 bps. It breaches the canonical
+        // 200 bps market cap but passes when production supplies `None`.
         let mut s = clean_snapshot();
-        s.per_trade_cap_bps = 10_000; // per_trade_cap=unlimited (#508 Phase A)
+        s.per_trade_cap_bps = 10_000; // Unlimited per-trade cap.
         s.proposed_trade_bps = BasisPoints(230);
         assert_eq!(
             evaluate_risk(&s),
@@ -199,7 +196,7 @@ mod tests {
         );
         s.concentration_caps = None;
         assert_eq!(evaluate_risk(&s), RiskDecision::Approved);
-        // Drawdown/latency kill switches still fire with non-zero inputs regardless.
+        // Disabling concentration caps leaves the absolute-loss kill switch active.
         s.absolute_pnl_bps = BasisPoints(-1_000);
         assert_eq!(
             evaluate_risk(&s),

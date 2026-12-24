@@ -1,4 +1,4 @@
-//! Binary identity and staging-preflight scenarios (#544).
+//! Binary identity and staging-preflight scenarios.
 
 #![allow(clippy::unwrap_used)]
 

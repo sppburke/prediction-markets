@@ -1,5 +1,4 @@
-//! Strategy scorers over replayed fires: buy-hold (PR1), scalp (PR2), and
-//! maker/MM (PR3) — issue #310.
+//! Strategy scorers for buy-hold, scalp and maker/MM over replayed fires.
 
 use std::collections::{BTreeMap, HashMap};
 

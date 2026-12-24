@@ -20,7 +20,8 @@ use crate::{
 /// `snapshot_at` is the timestamp of the underlying trade snapshot; it anchors the
 /// look-back window (`now_unix = snapshot_at.0.unix_timestamp()`).
 ///
-/// Pure and deterministic: same inputs always produce the same watchlist.
+/// Each tier is sorted by descending score. Equal scores have unspecified wallet order,
+/// which can affect membership at the capacity boundary.
 pub fn build_watchlist(
     ledgers: &[TraderLedger],
     snapshot_at: SourceTimestamp,
@@ -30,7 +31,6 @@ pub fn build_watchlist(
     let active_window_start = now_unix - (config.active_window_days as i64) * 86_400;
     let incubator_window_start = now_unix - (config.incubator_window_days as i64) * 86_400;
 
-    // Group ledgers by wallet (reconstruction emits one ledger per wallet).
     let groups = group_by_wallet(ledgers);
 
     let mut active_entries: Vec<WatchlistEntry> = Vec::new();
@@ -47,7 +47,6 @@ pub fn build_watchlist(
             continue;
         }
 
-        // Merge all closed trades from all ledgers in the group.
         let all_trades: Vec<&ClosedTrade> = group_ledgers
             .iter()
             .flat_map(|l| l.closed_trades.iter())
@@ -102,7 +101,6 @@ pub fn build_watchlist(
         }
     }
 
-    // Sort each tier descending by leader_score_bps, then cap.
     active_entries.sort_by_key(|e| std::cmp::Reverse(e.leader_score_bps.0));
     active_entries.truncate(config.active_watchlist_size);
 

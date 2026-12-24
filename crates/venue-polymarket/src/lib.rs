@@ -4,7 +4,7 @@
 //!
 //! # Modules
 //!
-//! The retired V1 signing, retrying POST, and status-polling path is intentionally absent.
+//! Order preparation uses V2 signing and a one-shot POST. Redemption transport has separate status polling.
 
 #![forbid(unsafe_code)]
 

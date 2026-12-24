@@ -3,12 +3,10 @@
 //! core exercised by unit tests and the offline scenario test.
 //!
 //! The observation **trigger** is an outsized move on the exchange-consensus
-//! median ([`crate::consensus`]): exchange trade ticks update the per-venue
-//! median; when the [`MoveDetector`] fires, one observation is emitted per
-//! active market, pricing the move's signal direction against the latest book
-//! net of the verified `crypto_fees_v2` taker fee. The Chainlink feed is the
-//! deferred settlement reader and does not drive observations here (issue #300
-//! Phase 2 / AC2.3).
+//! median ([`crate::consensus`]). Exchange ticks update each venue's latest
+//! price. When the [`MoveDetector`] fires, each active market produces one
+//! observation with gross and fee-adjusted YES edges and separate NO quotes
+//! for down-move scoring. Chainlink frames do not trigger observations.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -21,7 +19,7 @@ use crate::types::{BookUpdate, BtcMarketMeta, EdgeObservation, ExchangeTick, Mov
 
 /// Whether a market is expired at `now_ms`: strictly past its window end by
 /// more than `grace_ms` (the grace keeps late settlement prints attributable).
-/// The **single** expiry definition (issue #311), shared by the runner's
+/// The **single** expiry definition, shared by the runner's
 /// admission guard (startup + refresh enumeration) and
 /// [`JoinState::expired_condition_ids`] (prune) so the two boundaries cannot
 /// drift — a market Gamma still lists as open (`closed=false` lags
@@ -184,7 +182,6 @@ impl JoinState {
         self.markets.insert(meta.condition_id.clone(), meta);
     }
 
-    /// Number of tracked markets.
     pub fn market_count(&self) -> usize {
         self.markets.len()
     }
@@ -192,7 +189,7 @@ impl JoinState {
     /// Condition ids of tracked markets that [`market_expired`] judges expired
     /// at `now_ms` — the runner's prune candidates. A market stays in this set
     /// until [`Self::remove_market`] runs, so an undelivered prune command
-    /// self-retries on the next refresh tick (issue #311 delivery gating).
+    /// self-retries on the next refresh tick.
     pub fn expired_condition_ids(&self, now_ms: i64, grace_ms: i64) -> Vec<String> {
         self.markets
             .values()
@@ -298,7 +295,6 @@ impl JoinState {
                 .or_insert(median);
         }
 
-        // Gate emission on a detected outsized move in the consensus median.
         let Some(mv) = self.detector.observe(t, median) else {
             return Vec::new();
         };
@@ -425,8 +421,8 @@ mod tests {
     #[test]
     fn down_move_prices_the_no_book() {
         let m = meta();
-        let yes = book("0.48", "0.52", 2_000); // YES side
-        let no = token_book("tok-no", "0.46", "0.50", 2_000); // NO side
+        let yes = book("0.48", "0.52", 2_000);
+        let no = token_book("tok-no", "0.46", "0.50", 2_000);
         // A down move: median below the window-open reference → prob_up = 0.
         let obs = compute_observation(
             &m,
@@ -612,8 +608,8 @@ mod tests {
     #[test]
     fn move_outside_any_window_emits_nothing() {
         let mut state = JoinState::new(vec![meta()], params());
-        // Ticks before range_start (1000): a move fires on the detector but no
-        // market is active, so nothing is emitted.
+        // All ticks precede range_start (1000). The median moves only 2.5 bps,
+        // below the 3 bps threshold, so this fixture also has no detector fire.
         assert!(
             state
                 .on_exchange_tick(&etick(ExchangeVenue::Bybit, dec!(60000), 500), 500)

@@ -94,7 +94,7 @@ with open(sys.argv[1], 'rb') as f:
         remaining -= len(block)
 """
 
-# One bounded indexed SELECT per wallet; joins are primary-key lookups.
+# Two bounded reads per wallet cover activity groups and independently recorded decisions.
 # No time scan of no_copy_dispositions. No transaction is held across wallets.
 REMOTE_LEDGER = """
 import json, sqlite3, sys

@@ -87,7 +87,7 @@ fn ac_snapshot_reflects_state() {
             .map(|s| Decimal::from_str(s).unwrap()),
         Some(dec!(996))
     );
-    // #516: `open_positions` counts genuinely open positions (net-nonzero AND market
+    // `open_positions` counts genuinely open positions (net-nonzero AND market
     // not settled). The seeded fill's market IS settled, so the truthful count is 0.
     assert_eq!(snap.open_positions, 0);
     assert_eq!(snap.fills_total, 1);
@@ -135,7 +135,6 @@ fn ac_write_is_atomic_and_valid_json() {
     let snap = build_snapshot(&db, "paper", true, 1, 1_700_000_000, 25, &[], 100, 0, None);
     write_snapshot(&path, &snap).unwrap();
 
-    // PASS: the file exists, no temp left behind, and parses to the expected shape.
     assert!(path.exists());
     assert!(
         !path.with_extension("json.tmp").exists(),
@@ -173,7 +172,7 @@ fn ac_live_block_reports_freshness() {
     let mut snapshot = LiveAccountsSnapshot::from_rows(rows, &creds);
     snapshot.fetched_at_unix = Some(1_700_000_400);
 
-    // PASS: the exact live JSON contract (#514) — fetched_at_unix, stale, seed depths,
+    // PASS: the exact live JSON contract — fetched_at_unix, stale, seed depths,
     // and per-account rows. Age 100 s < the 120 s bound ⇒ fresh.
     let snap = build_snapshot(
         &db,

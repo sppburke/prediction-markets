@@ -14,7 +14,7 @@ use crate::frame::{
 };
 use crate::{LogError, RetentionAuthority};
 
-/// Exact identity of a completely verified append-only log prefix (#544).
+/// Exact identity of a completely verified append-only log prefix.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LogTailBinding {
     /// Canonical absolute path resolved from the configured path.
@@ -42,7 +42,7 @@ pub struct ScanOutcome {
     pub incomplete_tail: Option<IncompleteTail>,
 }
 
-/// Stateless entry point for physical log verification (#544).
+/// Stateless entry point for physical log verification.
 pub struct Scanner;
 
 impl Scanner {
@@ -54,7 +54,7 @@ impl Scanner {
         inspect_open(path, &file)
     }
 
-    /// Require the whole physical file to be verified through EOF.
+    /// Require a valid header and a verified chain from the retention boundary or genesis through EOF.
     pub fn verify(path: impl AsRef<Path>) -> Result<LogTailBinding, LogError> {
         let outcome = Self::inspect(path)?;
         match outcome.incomplete_tail {
@@ -68,8 +68,8 @@ impl Scanner {
 
     /// Verify a recorded prefix and the complete current suffix in one pass.
     ///
-    /// The boundary verdict is deferred until the scan reaches a clean end, so a typed frame
-    /// failure in the suffix takes precedence over a boundary mismatch (#572).
+    /// A retained-prefix mismatch is reported after a clean scan so suffix frame errors
+    /// take precedence. Retired bindings require an authenticated pin before the walk.
     pub fn verify_prefix(binding: &LogTailBinding) -> Result<LogTailBinding, LogError> {
         let file = File::open(&binding.path)?;
         let mut observer = |_: u64, _: &EventEnvelope| {};
@@ -84,7 +84,7 @@ impl Scanner {
         Ok(outcome.verified_tail)
     }
 
-    /// Verify and observe only the frames that begin below a sealed physical tail (#574).
+    /// Verify and observe only the frames that begin below a sealed physical tail.
     ///
     /// Returns `None` when the file ends before the tail, a frame crosses it, or its terminal
     /// sequence and hash do not match. Physical frame failures below the tail remain errors.
@@ -141,8 +141,8 @@ impl Scanner {
         check_cancelled(cancel)?;
         let file = File::open(path)?;
         if resume.is_some() {
-            // Bounded callers retain the original header check; only the writer's explicit
-            // Defer mode skips the trusted prefix entirely.
+            // A bounded resume checks the header even when the checkpoint supplies the chain state.
+            // The writer's Defer mode skips bulk prefix verification but may still read retention pins.
             let mut reader = BufReader::new(&file);
             reader.seek(SeekFrom::Start(0))?;
             verify_file_header(path, &mut reader)?;
@@ -161,7 +161,7 @@ impl Scanner {
         Ok(outcome.verified_tail)
     }
 
-    /// Hash exactly a claimed physical prefix. No frames are decoded by this check.
+    /// Hash raw bytes from the retention boundary, or offset zero, to `physical_tail` without decoding frames.
     pub fn hash_prefix(path: &Path, physical_tail: u64) -> Result<blake3::Hasher, LogError> {
         Self::hash_prefix_cancellable(path, physical_tail, None)
     }
@@ -479,7 +479,7 @@ pub(crate) fn inspect_open(path: &Path, file: &File) -> Result<ScanOutcome, LogE
     Ok(outcome)
 }
 
-/// Walk an already-open handle without mutating it (#572). The writer holds the exclusive lock
+/// Walk an already-open handle without mutating it. The writer holds the exclusive lock
 /// when a repair may follow; `verify_prefix` and `walk_prefix` walk a plain read handle.
 ///
 /// Frame verification has one owner. The prefix verdict is returned separately so the writer can

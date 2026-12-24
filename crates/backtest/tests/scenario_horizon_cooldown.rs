@@ -13,8 +13,8 @@
 //!    baseline.
 //! 2. `cooldown_disabled_unchanged` — regression: `None` reproduces the
 //!    baseline BUY count.
-//! 3. `cooldown_sell_path_unaffected` — SELLs in the cooldown window still
-//!    close the matching open positions (`total_copies > 0`).
+//! 3. `cooldown_sell_path_unaffected` checks for SELL fills and closed
+//!    copies during a run with cooldown enabled.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -218,9 +218,8 @@ async fn cooldown_disabled_unchanged() {
 
 // ── Scenario 3 ────────────────────────────────────────────────────────────────
 
-/// PASS: SELLs still close positions during the cooldown window —
-///       `total_copies > 0` proves the SELL path is unaffected by the gate.
-/// FAIL: `total_copies == 0` → cooldown accidentally skipping SELLs too.
+/// PASS: a run with cooldown enabled produces SELL fills and closed copies.
+/// FAIL: no SELL fills or no closed copies are recorded.
 #[tokio::test]
 async fn cooldown_sell_path_unaffected() {
     let (report, fills) = run(Some(14));

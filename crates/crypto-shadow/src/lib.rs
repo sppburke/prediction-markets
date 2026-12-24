@@ -3,7 +3,7 @@
 //! Measures whether a latency-arb edge survives Polymarket's verified
 //! `crypto_fees_v2` taker fee on short-horizon BTC up/down markets (5m & 15m).
 //! Shadow/paper only — it places **no orders** and its dependency closure
-//! excludes execution/venue/strategy/risk crates (see issue #297). The measured
+//! excludes execution/venue/strategy/risk crates. The measured
 //! edge is observation-side, location-dependent, and an upper bound that
 //! excludes order execution latency; always read it alongside the `meta`
 //! vantage point.

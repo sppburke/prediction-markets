@@ -198,7 +198,7 @@ fn serve(venue: Arc<Mutex<Venue>>) -> String {
                 {
                     (200, json!({"events":[]}))
                 } else {
-                    // #871: the embedded series is what gate F reads; a test slug there fails the walk.
+                    // Gate F reads the embedded series. A test slug there fails the walk.
                     let slug = if venue.series_failure == Some("embedded") {
                         "polyv2-soak-btc-up-or-down-15m"
                     } else {
@@ -460,7 +460,7 @@ fn participant_state(db: &Path) -> (i64, Option<String>) {
     )
 }
 
-/// #871 FAIL: a kept series' event embedding a test-series slug lets split collection exit nonzero (the wrapper
+/// FAIL: a kept series' event embedding a test-series slug lets split collection exit nonzero (the wrapper
 /// would then run ordinary discovery) or record anything but terminal 75, its audit loses `failed:gamma`, or apply
 /// returns anything but 75 or changes participant state.
 #[test]

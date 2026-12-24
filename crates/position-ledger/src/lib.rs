@@ -20,7 +20,7 @@ use pe_core_types::{
 };
 use pe_source_polymarket_public::{ActivityAggregate, ActivityRowAnomaly, ActivityType};
 
-/// One exact, reconciled position effect derived from a complete activity group (#544).
+/// One exact, reconciled position effect derived from a complete activity group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerMutation {
     pub source_trade_id: SourceTradeId,
@@ -30,7 +30,7 @@ pub struct LedgerMutation {
     pub effect: LedgerEffect,
 }
 
-/// Venue-metadata proof that rebinds a stamped activity identity (#555).
+/// Venue-metadata proof that rebinds a stamped activity identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityCorrection {
     pub stamped: MarketOutcomeId,
@@ -39,7 +39,7 @@ pub struct IdentityCorrection {
 }
 
 /// Supported ledger effects. Non-mutating rows are retained so a complete
-/// bucket can prove every group reached a durable disposition (#544).
+/// bucket can prove every group reached a durable disposition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerEffect {
     Trade {
@@ -87,8 +87,8 @@ const LEDGER_EFFECT_DOCUMENT_VERSION_V1: u64 = 1;
 const LEDGER_EFFECT_DOCUMENT_VERSION_V2: u64 = 2;
 const LEDGER_EFFECT_DOCUMENT_VERSION_V3: u64 = 3;
 
-/// One four-decimal `/positions` quantum. Per EVIDENCE_FIXFWD.md F1,
-/// redeem residuals `1..=99` clamp while a residual of 100 fences.
+/// One four-decimal `/positions` quantum. Redeem residuals of 1–99 atomic units
+/// clamp to zero. Residuals at or above the limit return `LedgerError::Underflow`.
 pub const REDEEM_RESIDUAL_LIMIT_ATOMIC: u64 = 100;
 
 /// The result of applying one ledger effect, including any bounded redeem
@@ -99,7 +99,7 @@ pub struct AppliedEffect {
     pub clamped_residual: Option<u64>,
 }
 
-/// Versioned persisted form of a [`LedgerEffect`] (issue #555): the exact
+/// A versioned [`LedgerEffect`] document preserves the exact
 /// normalized mutation stored beside each activity-group disposition so a
 /// wallet ledger replays from anchors plus groups with zero network.
 #[derive(Serialize, Deserialize)]
@@ -226,8 +226,7 @@ impl From<LedgerEffectDto> for LedgerEffect {
 }
 
 impl LedgerEffect {
-    /// Return correction evidence parsed from or destined for a version-two
-    /// effect document.
+    /// Return correction evidence for a version-two or version-three effect document.
     #[must_use]
     pub const fn correction(&self) -> Option<&IdentityCorrection> {
         match self {
@@ -313,8 +312,8 @@ impl LedgerEffect {
     }
 
     /// Canonical JSON document persisted with an activity-group disposition.
-    /// Field order is the declaration order above, so the encoding is
-    /// deterministic for equal effects.
+    /// Encoding through `serde_json::Value` sorts object keys, giving equal effects
+    /// deterministic document bytes.
     pub fn to_document(&self) -> Result<String, LedgerEffectDocumentError> {
         AppliedEffect {
             effect: self.clone(),
@@ -415,8 +414,8 @@ impl AppliedEffect {
             effect,
             clamped_residual,
         };
-        // Exact decoding: the input must be the canonical encoding of what it
-        // decoded to, which rejects extra fields on any variant.
+        // Compare the parsed JSON value with the canonical effect encoding to reject
+        // extra fields while allowing insignificant input whitespace and key order.
         if serde_json::to_string(&value).map_err(malformed)? != applied.to_document()? {
             return Err(LedgerEffectDocumentError::Malformed {
                 message: "document is not the canonical encoding of its effect".to_owned(),
@@ -690,9 +689,9 @@ impl LedgerError {
 ///
 /// # Precondition
 ///
-/// `position()` returns the state after all trades ingested so far. Calling it
-/// before any trade has been ingested returns `None` for every wallet — this is
-/// the correct sentinel, not an error.
+/// `position()` returns the wallet's current snapshot, including restored state.
+/// A fresh empty ledger returns `None` for every wallet. A missing snapshot is
+/// a valid sentinel.
 #[cfg_attr(not(test), derive(Clone))]
 pub struct PositionLedger {
     snapshots: HashMap<WalletAddress, PositionSnapshot>,
@@ -838,7 +837,7 @@ impl PositionLedger {
     }
 
     /// Apply every group atomically. Any invalid mapping/effect/arithmetic leaves
-    /// the original ledger byte-equivalent (#544).
+    /// the original ledger byte-equivalent.
     pub fn apply_all_or_none(
         &mut self,
         mutations: &[LedgerMutation],
@@ -978,11 +977,9 @@ impl PositionLedger {
         Ok(Some(residual))
     }
 
-    /// Restore the exact pre-trade state for one `(wallet, market-outcome)` — the
-    /// inverse of a single `ingest` whose pre-trade `(long, short)` was captured by the
-    /// caller (#511 pre-frame rollback: an abandoned-unseen admission must leave the
-    /// ledger byte-identical so redelivery classifies identically). `prev = None` means
-    /// the trade created the entry — remove it.
+    /// Restore the captured pre-trade quantities for one wallet and market-outcome
+    /// when abandoning an admission before its frame is recorded. `prev = None` removes
+    /// the position entry but retains the wallet snapshot, even if it becomes empty.
     pub fn restore(
         &mut self,
         wallet: WalletAddress,
@@ -1026,7 +1023,7 @@ impl PositionLedger {
         &self.snapshots
     }
 
-    /// Required for replay reconciliation; deferred to Phase 1.
+    /// Compatibility no-op. Calling this method leaves all wallet positions unchanged.
     pub fn rewind_to(&mut self, _ts: SourceTimestamp) {}
 }
 
@@ -1089,7 +1086,7 @@ impl Default for PositionLedger {
     }
 }
 
-/// Pure first-entry classification for one trade in a complete wallet-second (#545).
+/// Pure first-entry classification for one trade in a complete wallet-second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryClassification {
@@ -1211,7 +1208,7 @@ pub struct ScopedSecond {
     pub problem_second: bool,
     /// New drops, sorted by scope, with the smallest `(trigger.0, cause)` per scope.
     pub problems: Vec<ScopeProblem>,
-    /// Unresolvable problems and token-less TRADEs, counted by activity type.
+    /// Ignored evidence IDs paired with activity types, sorted by source trade ID.
     pub ignored: Vec<(SourceTradeId, ActivityType)>,
     /// Valid mutations outside all drops, in canonical source-trade order.
     pub apply: Vec<LedgerMutation>,
@@ -3688,7 +3685,7 @@ mod restore_tests {
                 .positions
                 .contains_key(&key)
         );
-        // Existing position: capture, mutate via a partially-covering BUY, restore exactly.
+        // A BUY that covers the entire short and opens a long must still be reversible.
         ledger.ingest(&trade(4, Side::Sell)).unwrap(); // short 4
         let prev = ledger
             .position(&wallet)

@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Scenario: CLOB token-order cross-check quarantines mispriced markets (issue #429).
+//! Scenario: CLOB token-order cross-check quarantines mispriced markets.
 //!
 //! The full-universe token→condition map (with positional `outcome_index`) the
 //! true_clv join relies on is correct only if CLOB `/markets` `tokens[]` order
@@ -10,8 +10,8 @@
 //! a token whose CLOB array position differs from its stored Gamma
 //! `outcome_index` proves the two orderings disagree.
 //!
-//! This scenario seeds a Gamma-sourced map (as the `events` sweep would write it,
-//! now with `outcome_index`), then runs a CLOB closed-markets fixture in which one
+//! This scenario seeds a Gamma-sourced map with the `events` sweep's positional
+//! `outcome_index`, then runs a CLOB closed-markets fixture in which one
 //! market's tokens are in DIVERGING order and another is fresh/consistent.
 //!
 //! PASS: the diverging market is quarantined — its prior token rows are left

@@ -78,7 +78,7 @@ def main() -> int:
             "last_trade_unix": None,
             "survives": False,
         },
-        # #518: a legacy durable request predates the verdict key entirely. `jsonb_to_recordset`
+        # A legacy durable request omits the verdict key entirely. `jsonb_to_recordset`
         # null-fills the absent column, so the row stores SQL NULL and — being neither true nor
         # false — can never authorize live admission through the fail-closed reader filter.
         {
@@ -117,7 +117,7 @@ def main() -> int:
         if counts != "1|3|3":
             raise AssertionError(f"expected one complete latest batch, got {counts!r}")
 
-        # #518: the ranker verdict round-trips through the RPC exactly — true, false, and an
+        # The ranker verdict round-trips through the RPC exactly — true, false, and an
         # absent key as SQL NULL. This is the only proof that the publication path persists the
         # column, so it must run against a real Postgres (this script SKIPs without one).
         verdicts = psql(
@@ -225,7 +225,7 @@ def test_v2(url, suffix, batch, entries):
         anon_groups = psql(url, "set role anon; select count(*) from ranking_neg_risk_group_spans;").stdout.splitlines()[-1]
         if anon_groups != "2":
             raise AssertionError("anon cannot read group spans")
-        # #822: classifier 7 publishes the new cause without changing the RPC shape.
+        # Classifier 7 publishes the unrepresentable cause without changing the RPC shape.
         anomaly_drop = {**drops[0], "cause": "unrepresentable"}
         anomaly_id = int(psql(url, call(keys[14], [anomaly_drop],
                                        batch_row={**current, "classifier_version": 7})).stdout.strip())

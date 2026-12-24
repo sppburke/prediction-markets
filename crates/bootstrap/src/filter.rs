@@ -24,11 +24,11 @@ pub struct FilterConfig {
     pub min_closed_trades: usize,
     /// Minimum win-rate percent (exclusive: must exceed this percentage).
     pub min_win_rate_pct: u8,
-    /// Recency window in calendar days: at least one trade must have been
-    /// opened within this many days of `snapshot_at_unix`.
+    /// At least one closed trade must have opened at or after the snapshot
+    /// timestamp minus this many 86,400-second days.
     pub active_window_days: u32,
-    /// Maximum average hours from first entry on a market to that market's
-    /// resolution; filters out late entrants (exclusive: average must be < this).
+    /// Exclusive upper bound in hours on the mean hold duration of winning
+    /// closed trades with positive duration. Longer holds fail the filter.
     pub max_avg_hours_to_resolution: u32,
 }
 
@@ -46,14 +46,13 @@ impl Default for FilterConfig {
 /// Returns `true` when `ledger` passes all four bootstrap post-filter conditions.
 ///
 /// Conditions:
-/// 1. `> min_closed_trades` distinct closed trades.
-/// 2. Win rate `> min_win_rate_pct` (integer arithmetic, no f64).
-/// 3. At least one trade opened within `active_window_days` calendar days before
-///    `snapshot_at_unix`.
-/// 4. Average hold duration on winning trades (opened_at → closed_at) is
-///    `< max_avg_hours_to_resolution` hours. Only winning trades where
-///    `closed_at_unix > opened_at_unix` contribute (the historical
-///    `resolved_at > first_trade_time` quality guard).
+/// 1. More than `min_closed_trades` entries in the closed-trade ledger.
+/// 2. Win rate `> min_win_rate_pct` using integer arithmetic.
+/// 3. At least one closed trade opened at or after `snapshot_at_unix` minus
+///    `active_window_days` × 86,400 seconds.
+/// 4. Mean winning hold duration is `< max_avg_hours_to_resolution` hours.
+///    Only positive-duration winning trades contribute. If none qualify,
+///    the duration check is skipped.
 ///
 /// # Precondition
 /// `min_win_rate_pct` must be in 0–100; values above 100 always return `false`.
@@ -61,12 +60,10 @@ impl Default for FilterConfig {
 pub fn passes_filter(ledger: &TraderLedger, snapshot_at_unix: i64, config: &FilterConfig) -> bool {
     let total = ledger.closed_trades.len();
 
-    // Condition 1: must have strictly more than min_closed_trades.
     if total <= config.min_closed_trades {
         return false;
     }
 
-    // Condition 2: win rate > min_win_rate_pct (integer arithmetic, no f64).
     let wins = ledger
         .closed_trades
         .iter()
@@ -76,7 +73,6 @@ pub fn passes_filter(ledger: &TraderLedger, snapshot_at_unix: i64, config: &Filt
         return false;
     }
 
-    // Condition 3: at least one trade opened within the active window.
     let cutoff_unix = snapshot_at_unix
         .saturating_sub(i64::from(config.active_window_days).saturating_mul(86_400));
     if !ledger
@@ -87,7 +83,6 @@ pub fn passes_filter(ledger: &TraderLedger, snapshot_at_unix: i64, config: &Filt
         return false;
     }
 
-    // Condition 4: average hold on winning trades < max_avg_hours_to_resolution.
     // Only count trades where closed_at_unix > opened_at_unix (guards against
     // data artifacts where settlement and entry share the same timestamp).
     let (winning_count, total_hold_secs) = ledger

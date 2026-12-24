@@ -870,7 +870,6 @@ class Watchdog(AuditFixtures):
         (self.folder / "first-day").write_text(self.day.isoformat() + "\n")
 
     def report(self, n=0, issues=()):
-        # Use real classify/render, distinct wallets/markets/trades.
         first = {(wallet := "0x" + f"{i+1:040x}", cid := "0x" + f"{i+1:064x}"):
                  [dict(trade(cid, 1797228000+i, "0x" + f"{i+100:064x}", wallet=wallet),
                        slug=f"btc-15m-{i}", outcome=f"Outcome-{i}", price=0.4+i/100, size=20+i)]

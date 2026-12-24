@@ -1,4 +1,4 @@
-//! Off-hot-path liquidity-at-fill capture worker (issue #350 WS2 PR-H).
+//! Off-hot-path liquidity-at-fill capture worker.
 //!
 //! After a BUY paper fill commits, the orchestrator enqueues a [`SnapshotRequest`] onto a
 //! bounded, drop-on-full channel ([`SnapshotHandle`]); [`run_snapshot_worker`] drains it and
@@ -37,7 +37,7 @@ const BPS_DENOMINATOR: u64 = 10_000;
 #[derive(Debug, Clone)]
 pub struct SnapshotRequest {
     /// `fills(idempotency_key)` of the BUY fill this snapshot describes. The relationship is
-    /// documentary — the sidecar declares no SQL foreign key (see PR-F).
+    /// documentary — the sidecar declares no SQL foreign key.
     pub idempotency_key: String,
     /// Market whose Gamma snapshot + CLOB book is captured.
     pub market_id: MarketId,
@@ -85,7 +85,7 @@ impl SnapshotHandle {
     }
 }
 
-/// Buy-only enqueue seam (capture is buy-only per issue #350 WS2). Enqueues a snapshot request
+/// Buy-only enqueue seam. Enqueues a snapshot request
 /// iff `side` is [`Side::Buy`] **and** a `handle` is configured; a SELL — or a `None` handle
 /// (capture disabled) — enqueues nothing. Non-blocking (drop-on-full via [`SnapshotHandle`]).
 pub fn enqueue_if_buy(
@@ -131,11 +131,9 @@ pub fn absorbable_usd_within_bps(book: &OrderBook, bps: u64) -> Option<Decimal> 
     Some(total)
 }
 
-// NOTE (#508 Phase A): the former `absorbable_contracts_within_bps` — the #398 WS2 gate's
-// contract-count sum — was removed with the gate's move to the budget-based ladder planner
-// (`pe_venue_polymarket::plan_sized_buy`), which owns the within-band quantity, VWAP, and
-// worst-case debit. `absorbable_usd_within_bps` stays: it feeds the analytics column
-// `absorbable_usd_100bps`, not the gate.
+// `pe_venue_polymarket::plan_sized_buy` owns the gate's within-band quantity, VWAP,
+// and worst-case debit. `absorbable_usd_within_bps` supplies only the analytics
+// column `absorbable_usd_100bps`.
 
 /// Serialize the ask side as a compact JSON array of `{price, size}` string-decimals for
 /// ad-hoc capacity queries. `None` only on a serialization failure (unreachable for this
@@ -337,7 +335,6 @@ mod tests {
     #[test]
     fn enqueue_if_buy_none_handle_is_noop() {
         let market: MarketId = "0xcond".parse().unwrap();
-        // No panic, no effect when capture is disabled.
         enqueue_if_buy(None, Side::Buy, "k", &market, OutcomeId(0), 1);
     }
 }

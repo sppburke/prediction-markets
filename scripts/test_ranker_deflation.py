@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drift guard for the deflation module (issue #421, PR2).
+"""Drift guard for the deflation module.
 
 Asserts the Deflated Sharpe Ratio behaves per Bailey-LdP 2014: the false-strategy threshold and
 DSR are monotone in the number of trials (more trials -> a higher bar -> lower DSR), DSR rewards

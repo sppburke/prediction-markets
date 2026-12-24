@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drift guard for the bake-off selectors (issue #421, PR5).
+"""Drift guard for the bake-off selectors.
 
 ``top_k`` takes the k best-ranked at weight 1.0 and ignores state; ``online_exp_weights`` carries
 an EWMA across steps, concentrates weight on higher smoothed scores, and conforms to the stateful
@@ -28,7 +28,7 @@ class TopKTest(unittest.TestCase):
     def test_picks_best_ranked_weight_one(self) -> None:
         scores = _scores({"a": 0.9, "b": 0.5, "c": 0.7, "d": 0.1})
         fs, state = TopK().select(scores, k=2, state="carried")
-        self.assertEqual(set(fs["wallet"]), {"a", "c"})          # top-2 by score
+        self.assertEqual(set(fs["wallet"]), {"a", "c"})          # The two lowest rank values win.
         self.assertTrue((fs["weight"] == 1.0).all())
         self.assertEqual(state, "carried")                       # stateless passthrough
 
@@ -60,7 +60,7 @@ class OnlineExpWeightsTest(unittest.TestCase):
         self.assertEqual(set(fs2["wallet"]), {"a", "b"})
 
     def test_k_zero_returns_empty_not_error(self) -> None:
-        # F3 (#436 Phase F): k<=0 must short-circuit to an empty set; without the guard the empty
+        # k<=0 must short-circuit to an empty set. Without the guard the empty
         # top-array's .max() raises ValueError on a zero-size reduction.
         sel = OnlineExpWeights()
         fs, state = sel.select(_scores({"a": 1.0, "b": 0.5}), k=0, state=None)

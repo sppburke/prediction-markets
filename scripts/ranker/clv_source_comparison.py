@@ -1,32 +1,29 @@
 #!/usr/bin/env python3
-"""CLV source comparison — the issue #429 PR2 "investigate fuller sources first" gate.
+"""Compare CLOB and trade-derived price sources for closing-line value.
 
 Over a liquidity x recency-stratified sample of resolved-with-winner markets, measure whether
 the true-CLV pre-resolution price series should come from CLOB ``/prices-history``, a
 trades-derived hourly-bucket series, both, or neither — and whether ``true_clv`` adds wallet-
-ranking signal over the existing ``proxy_clv``. Emits a structured JSON/CSV report and a
-markdown policy memo that **gates PR3** (PR3 builds only the price-series source(s) this memo
-selects; "CLOB-only, skip the trades pass" is an explicit, expected outcome).
+ranking signal over ``proxy_clv``. Emits a JSON report and Markdown policy memo
+recommending which price sources to use, including a CLOB-only option.
 
-Reads the **live SQLite cache directly** rather than the ``ranker_duck`` Parquet snapshot
-because PR2 needs ``token_conditions`` (token_id <-> outcome_index, #429 PR1) and
-``market_liquidity`` — neither is in the Parquet export — plus current resolutions; the
-analysis is sample-scoped, so ``idx_trades_market_id`` keeps the per-market trade reads fast.
-The CLOB series is live-fetched because ``market_price_history`` is not populated yet (PR3).
+Reads current resolutions, token-to-outcome mappings and liquidity from SQLite.
+The Parquet export can include ``token_conditions`` but lacks ``market_liquidity``.
+The sample uses indexed per-market trade reads and fetches CLOB series directly.
 
-The five measurements (issue #429 PR2):
+The comparison reports five measurements.
   (a) CLOB coverage     — markets with a usable >=3-point CLOB series in [close_ref-72h, close_ref].
   (b) trades coverage   — markets with a >=3 hourly-bucket trades series in the same window.
   (c) source agreement  — on the intersection, CLOB-vs-trades-last correlation + median abs diff
                           (flag if median abs diff > ~0.05: trade-price-vs-mid bias).
-  (d) unrecoverable     — markets with an empty CLOB series AND < 3 trades (proxy_clv-only floor).
+  (d) unrecoverable     — markets with no usable CLOB series and fewer than three trades.
   (e) incremental signal — Spearman of per-wallet mean-CLV ranking under true_clv (CLOB close)
                           vs proxy_clv (last pre-resolution trade); low rank-corr => true_clv adds
                           signal worth building, high => proxy_clv already suffices.
 
 ``proxy_clv`` reference price matches ``scripts/ranker/suff_stats.py`` (``close_proxy`` =
-last trade price strictly before ``resolved_at``). ``true_clv`` reference matches the issue #429
-PR4 plan (last CLOB point at ``t <= close_ref``, ``close_ref = end_date_unix ?? resolved_at_unix``).
+last trade price strictly before ``resolved_at``). This comparison uses the last CLOB point
+at ``t <= close_ref``, where ``close_ref = end_date_unix ?? resolved_at_unix``.
 
 Run:
     .venv-analysis/bin/python -m scripts.ranker.clv_source_comparison \\
@@ -53,8 +50,8 @@ import pandas as pd
 CLV_WINDOW_SECS = 259_200  # prices_history_window_secs (72h pre-close window)
 FIDELITY_MIN = 60  # clob_prices_history_fidelity_minutes (hourly buckets)
 BUCKET_SECS = FIDELITY_MIN * 60
-MIN_SERIES_POINTS = 3  # PR2(a): a "usable" series needs >=3 points
-MIN_TRADES_FLOOR = 3  # PR2(d): "<3 trades" is the unrecoverable floor
+MIN_SERIES_POINTS = 3  # minimum points for a usable series
+MIN_TRADES_FLOOR = 3  # fewer trades plus unusable CLOB coverage means unrecoverable
 MID_BIAS_FLAG = (
     0.05  # clv_compare_mid_bias_max: median abs diff above this = trade-vs-mid bias
 )
@@ -172,7 +169,7 @@ def topk_overlap(rank_a: dict[str, float], rank_b: dict[str, float], k: int) -> 
 
 @dataclass
 class PolicyDecision:
-    """The PR3-gating verdict + the rationale derived from the measured metrics."""
+    """Price-source recommendation and its rationale from the measured metrics."""
 
     policy: str  # clob_only | clob_primary_with_trades_fill | trades_only | proxy_clv_suffices
     rationale: str
@@ -186,12 +183,12 @@ def decide_policy(
     median_abs_diff: float,
     true_vs_proxy_spearman: float,
 ) -> PolicyDecision:
-    """Map the measured metrics to a PR3 price-series policy (deterministic, documented).
+    """Map measured metrics deterministically to a price-series policy.
 
     Order of questions:
       1. Does true_clv even differ from proxy_clv? If the wallet ranking is near-identical
          (Spearman >= ``PROXY_SUFFICES_SPEARMAN``), the CLOB series buys ~nothing over the
-         proxy_clv we already have -> ``proxy_clv_suffices`` (PR3's price series is low priority).
+         existing proxy, yielding ``proxy_clv_suffices``.
       2. **Bias guard (precondition for using trades AT ALL):** trades-last is a usable SOURCE
          only if it tracks the CLOB series — ``median_abs_diff <= MID_BIAS_FLAG``. A NaN diff (no
          intersection to verify against) counts as unverified, i.e. not sound. This gates BOTH
@@ -201,8 +198,7 @@ def decide_policy(
          ``trades_only``.
       4. If trades is sound AND adds usable coverage CLOB lacks (>= ``TRADES_FILL_MIN_PP``) ->
          ``clob_primary_with_trades_fill``.
-      5. Otherwise -> ``clob_only`` (build the CLOB series, skip the trades pass — the issue's
-         expected outcome; also the verdict when trades is biased/unverified).
+      5. Otherwise use ``clob_only``, including when the trades series is biased or unverified.
     """
     near_identical = (
         not np.isnan(true_vs_proxy_spearman)
@@ -278,10 +274,9 @@ def fetch_clob_series(
 ) -> list[tuple[int, float]]:
     """Fetch one token's CLOB ``/prices-history`` window as ``[(t, p)]``.
 
-    Mirrors ``crates/source-polymarket-public/src/clob_prices_history.rs``: an empty list means
-    "no series in the window" OR a 4xx for an unknown/closed token — both the empty case, never an
-    error (so one bad token cannot abort the analysis). Other network errors also degrade to empty
-    with a stderr note (a best-effort measurement, not a pipeline).
+    An empty list can indicate no series or an HTTP error, including a server error.
+    HTTP errors are silent. Handled transport and decoding errors also return an empty
+    list with a stderr diagnostic so a single failed token need not abort the sample.
     """
     url = (
         f"{base}/prices-history?market={token_id}"
@@ -310,7 +305,7 @@ def fetch_clob_series(
 
 # ── SQLite reads (sample-scoped; use indexes) ─────────────────────────────────────────────────
 def open_cache(path: str) -> sqlite3.Connection:
-    """Open the wallet cache read-only (URI mode), so a concurrent writer cannot be blocked."""
+    """Open the wallet cache in read-only URI mode to prevent accidental mutation."""
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     if int(conn.execute("PRAGMA user_version").fetchone()[0]) == -2:
         conn.close()
@@ -322,8 +317,8 @@ def stratified_sample(conn: sqlite3.Connection, size: int, seed: int) -> pd.Data
     """Liquidity x recency-stratified sample of resolved-with-winner markets.
 
     Returns ``[market_id, resolved_at, close_ref, liquidity]``. ``close_ref`` =
-    ``COALESCE(market_schedules.end_date_unix, market_resolutions.resolved_at_unix)`` (the issue
-    #429 PR4 close reference). Stratifies into ``LIQUIDITY_STRATA x RECENCY_STRATA`` cells and
+    ``COALESCE(market_schedules.end_date_unix, market_resolutions.resolved_at_unix)``.
+    Stratifies into ``LIQUIDITY_STRATA x RECENCY_STRATA`` cells and
     draws proportionally so thin/old markets are not under-represented.
     """
     rows = conn.execute(
@@ -375,9 +370,9 @@ def stratified_sample(conn: sqlite3.Connection, size: int, seed: int) -> pd.Data
 def tokens_for_markets(
     conn: sqlite3.Connection, market_ids: list[str]
 ) -> dict[str, list[tuple[int, str]]]:
-    """``{market_id: [(outcome_index, token_id), ...]}`` from ``token_conditions`` (#429 PR1).
+    """``{market_id: [(outcome_index, token_id), ...]}`` from ``token_conditions``.
 
-    Skips rows with a NULL ``outcome_index`` (legacy/unmapped) — the PR3/PR4 join skips them too.
+    Skip legacy or unmapped NULL outcome indices to match the price-series join.
     """
     out: dict[str, list[tuple[int, str]]] = {}
     for chunk in _chunks(market_ids, 900):
@@ -440,9 +435,9 @@ def measure_market(
     """Compute one market's CLOB/trades coverage + diffs, and append its (wallet, proxy, true) CLV
     rows to ``clv_rows`` for the cross-market measurement (e).
 
-    A market is CLOB-usable if ANY of its outcome tokens has a >=3-point series in the window;
-    trades-usable if the bucketed trades series has >=3 buckets (on any outcome). The window is
-    ``[close_ref - 72h, close_ref]``.
+    CLOB usability counts returned points for each token before window bucketing.
+    Trade usability counts occupied hourly buckets per outcome in
+    ``[close_ref - 72h, close_ref]``. Any qualifying outcome suffices.
     """
     win_start = close_ref - CLV_WINDOW_SECS
     token_by_outcome = {idx: tok for idx, tok in tokens}
@@ -490,7 +485,7 @@ def _append_clv_rows(
 
     ``proxy_clv`` = ``close_proxy - entry`` (close_proxy = last trade price with ts < resolved_at;
     matches suff_stats). ``true_clv`` = ``true_close - entry`` (true_close = last CLOB point with
-    t <= close_ref; matches the #429 PR4 plan). Rows with no proxy or no CLOB close are skipped.
+    t <= close_ref). Rows with no proxy or no CLOB close are skipped.
     """
     pre = trades[trades["ts"] < resolved_at]
     if pre.empty:
@@ -653,7 +648,7 @@ def _summarize(
     clv_rows: list[tuple[str, float, float]],
     args: argparse.Namespace,
 ) -> dict:
-    """Aggregate per-market results into the five PR2 measurements + the policy decision."""
+    """Aggregate per-market results into the five measurements and price-source recommendation."""
     clob_usable = sum(r.clob_usable for r in results)
     trades_usable = sum(r.trades_usable for r in results)
     either_usable = sum(r.clob_usable or r.trades_usable for r in results)

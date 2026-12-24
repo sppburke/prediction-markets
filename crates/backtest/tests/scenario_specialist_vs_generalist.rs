@@ -11,8 +11,9 @@
 //!               scaled_wins = 30×30/30 = 30
 //!               shrunk_p = (30+10)/(30+20) = 40/50 = 0.800
 //!
-//! Both leaders then run 20 shared winning Phase 2 round-trips. The generalist receives
-//! a higher Kelly fraction at every copy → larger positions → larger realized PnL.
+//! Both leaders then run 20 shared winning round-trips at the same Kelly multiplier.
+//! The specialist's smaller initial effective sample reduces early allocations.
+//! The estimates can converge as the specialist trades more distinct markets.
 //!
 //! PASS: generalist_pnl > specialist_pnl AND both > 0.
 //! FAIL: N_eff shrinkage failed to differentiate the two leaders.

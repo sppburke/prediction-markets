@@ -1,13 +1,12 @@
-"""Selectors for the ranker bake-off — pick/weight the followed set (issue #421).
+"""Selectors choose and weight the followed set for the ranker bake-off.
 
 Each selector conforms to the ``Selector`` Protocol (``ranker/__init__.py``):
 ``select(scores, *, k, state) -> (FollowSet, state)``. ``FollowSet`` is a ``{wallet, weight}``
 frame (hard top-k -> weight 1.0; soft/online -> continuous). ``state`` is opaque and carries
 across walk-forward steps for the stateful/online members; the hard selectors ignore it.
 
-PR5 ships ``top_k`` (the greedy baseline) and ``online_exp_weights`` (the online soft selector
-backing ``policy_online_weighting``); the corr-aware / conformal / TTTS menu members are
-pluggable drop-ins behind the same Protocol (issue #421 "v1 build scope").
+``top_k`` is the hard-set baseline. ``online_exp_weights`` supplies continuous weights
+for ``policy_online_weighting``. Both implement the same protocol.
 """
 import numpy as np
 import pandas as pd
@@ -20,8 +19,8 @@ def _follow_set(wallets: list, weights: np.ndarray) -> FollowSet:
 
 
 class TopK:
-    """Hard top-k by rank (issue #421 ``greedy_max_group_sharpe`` baseline shape): take the ``k``
-    best-ranked wallets, each at weight 1.0. Stateless — ``state`` passes through untouched."""
+    """Take the ``k`` best-ranked wallets at weight 1.0. The selector is stateless
+    and returns ``state`` unchanged."""
 
     name = "top_k"
 
@@ -32,7 +31,7 @@ class TopK:
 
 
 class OnlineExpWeights:
-    """Online soft selector (issue #421 ``boa_weighting`` / online-aggregation family): carry an
+    """Online soft selector. Carry an
     EWMA of each wallet's score across walk-forward steps, then weight the top-k by an
     exponential (softmax) of the smoothed score, scaled to sum to the set size so the soft set's
     total mass matches a hard top-k of ``k`` wallets at weight 1.0.
@@ -40,14 +39,13 @@ class OnlineExpWeights:
     ``state`` is the ``dict[wallet -> smoothed_score]`` carried between steps (a fresh wallet
     seeds at its current score). This is the selector that ``policy_online_weighting`` IS.
 
-    # Note: a simplified stand-in (its two knobs eta/alpha aside) for the full BOA /
-    # sleeping-experts members, which remain menu items. Deterministic — no RNG.
+    The EWMA and softmax calculation is deterministic and uses no RNG.
     """
 
     name = "online_exp_weights"
 
     def __init__(self, eta: float = 4.0, alpha: float = 0.5):
-        self.eta = eta          # softmax temperature (higher -> more concentrated)
+        self.eta = eta          # inverse softmax temperature, higher values concentrate weight
         self.alpha = alpha      # EWMA weight on the current step's score
 
     def select(self, scores: WalletScores, *, k: int,
@@ -57,8 +55,8 @@ class OnlineExpWeights:
             wallet: self.alpha * float(sc) + (1.0 - self.alpha) * prev.get(wallet, float(sc))
             for wallet, sc in scores["score"].items()
         }
-        if not smoothed or k <= 0:                    # F3 guard (#436 Phase F): k<=0 -> empty top ->
-            return _follow_set([], np.empty(0)), smoothed   # top.to_numpy().max() on [] would raise
+        if not smoothed or k <= 0:                    # an empty top set has no maximum for softmax
+            return _follow_set([], np.empty(0)), smoothed
         s = pd.Series(smoothed)
         top = s.nlargest(min(k, len(s)))
         z = np.exp(self.eta * (top.to_numpy() - top.to_numpy().max()))
@@ -66,7 +64,6 @@ class OnlineExpWeights:
         return _follow_set(top.index.to_list(), weights), smoothed
 
 
-# Registered by `.name` (issue #421 "Architecture" — each module registered by .name).
 SELECTOR_REGISTRY: "dict[str, type]" = {
     cls.name: cls for cls in (TopK, OnlineExpWeights)
 }

@@ -1,4 +1,4 @@
-//! The single streaming decode pass of the normative replay loop (issue #310):
+//! The replay loop uses one streaming decode pass.
 //! `raw_ticks` in `id` (tape) order → materialized exchange [`SweepEvent`]s
 //! (small), a per-frame [`BookIndex`], per-market **activation ids**, and
 //! [`DecodeStats`] — logged, never silent.
@@ -51,8 +51,8 @@ pub struct DecodeStats {
 pub(super) struct Tape {
     pub events: Vec<SweepEvent>,
     pub books: BookIndex,
-    /// `condition_id -> tape id` of the first raw CLOB frame referencing either
-    /// of the market's tokens — the replay's registration gate.
+    /// `condition_id -> tape id` of the first decoded book update or trade
+    /// print for either market token. This gates replay registration.
     pub activation_by_condition: HashMap<String, i64>,
     pub stats: DecodeStats,
 }
@@ -101,8 +101,8 @@ pub(super) fn load_and_decode(db: &ShadowDb, markets: &[BtcMarketMeta]) -> Resul
                     Ok(Some(trade)) => {
                         // A trade print also "references" the token: it can be
                         // the activation frame (rare — snapshots usually land
-                        // first after subscribe). The trade itself is unused in
-                        // PR1 (scalp/MM are PR2/PR3).
+                        // first after subscribe). This pass uses the print for
+                        // activation. Maker scoring reads persisted `clob_trades`.
                         if let Some(condition) = token_to_condition.get(&trade.token_id) {
                             activation.entry(condition.clone()).or_insert(row.id);
                         }

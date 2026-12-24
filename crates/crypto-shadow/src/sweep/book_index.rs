@@ -1,6 +1,6 @@
 //! Per-frame per-token book index — the replay analogue of live book state.
 //!
-//! **Per-frame, not change-only** (issue #310, round-2 plan review): live
+//! **Per-frame, not change-only** indexing is essential because live
 //! `on_book_update` wholesale-replaces the stored book *and its `received_ms`*
 //! on every frame (`join.rs`), including unchanged top-of-book `price_change`s
 //! (deeper-level moves) and reconnect re-snapshots — and
@@ -32,7 +32,8 @@ struct IndexedBook {
 
 #[derive(Debug, Default)]
 struct TokenBooks {
-    /// Entries in tape order (append-only; `tape_id` strictly increasing).
+    /// Entries in append-only tape order. Multiple updates from one frame can
+    /// share a `tape_id`, so the sequence is nondecreasing.
     entries: Vec<IndexedBook>,
     /// Set when the cap was hit; later frames for this token are dropped.
     capped: bool,
@@ -47,7 +48,6 @@ pub(super) struct BookIndex {
 }
 
 impl BookIndex {
-    /// New index with the given per-token entry cap.
     pub(super) fn new(per_token_cap: usize) -> Self {
         Self {
             per_token: HashMap::new(),
@@ -88,7 +88,7 @@ impl BookIndex {
         }
         let last = token.entries.get(idx - 1)?;
         if token.capped && idx == token.entries.len() && tape_id > last.tape_id {
-            // Past the cap horizon: frames were dropped, the latest book is
+            // Past the cap horizon, later frames may be missing. The latest book is
             // unknown — unscored beats silently stale.
             return None;
         }
@@ -104,9 +104,9 @@ impl BookIndex {
     }
 
     /// The latest book for `token_id` received at or before `received_ms` on
-    /// the **node clock** — the scalp/MM scorers' exit-side lookup (`fire+H`).
-    /// Valid per token because all of a token's frames come from the single
-    /// CLOB producer task, so per-token `received_ms` is monotone. Same cap
+    /// the **node clock** for scalp exits at `fire+H`. Binary search assumes
+    /// nondecreasing per-token `received_ms`. The single CLOB task preserves
+    /// arrival order, but the wall clock can move backward. Same cap
     /// semantics as [`Self::book_at_tape`]: past the cap horizon, `None`.
     pub(super) fn book_at_time(
         &self,
@@ -169,7 +169,6 @@ mod tests {
         ix.push(8, 1_300, &update("y", Some("0.48"), Some("0.52"))); // unchanged frame still re-stamps
         // Before any entry -> None.
         assert_eq!(ix.book_at_tape("y", 4), None);
-        // At the first entry.
         let (b, recv) = ix.book_at_tape("y", 5).unwrap();
         assert_eq!((b.best_ask, recv), (Some(Price(dec!(0.52))), 1_200));
         // Between entries resolves the earlier one; after both, the later one —
@@ -216,7 +215,8 @@ mod tests {
             ix.book_at_time("y", 1_000).unwrap().0.best_bid,
             Some(Price(dec!(0.48)))
         );
-        // Between entries -> the earlier one; at/after the second -> the later.
+        // Between entries use the earlier book. The second is valid exactly
+        // at its timestamp, which is also the cap horizon.
         assert_eq!(ix.book_at_time("y", 4_999).unwrap().1, 1_000);
         assert_eq!(ix.book_at_time("y", 5_000).unwrap().1, 5_000);
         // Past the cap horizon: unknown, not stale.

@@ -16,7 +16,7 @@ import {
   toNum,
 } from "./format";
 
-// Issue #343 PR3 hard AC: no raw full-precision NUMERIC string reaches the DOM.
+// No raw full-precision NUMERIC string may reach the DOM.
 // These are the exact full-precision strings @supabase/supabase-js returns for
 // NUMERIC columns — the formatter must round them to the declared precision.
 const RAW_USD = "1579.97989245199679481500";

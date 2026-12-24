@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """
-Holdout baseline harness — Phase 1 of the 4-phase validation plan (issue #162).
+Holdout baseline harness for backtest fill analysis.
 
-Builds a clean train<=2026-03 / test=2026-04 holdout baseline on the current
-candidate universe, in two sizing modes (Kelly and flat_usd_per_trade), and
-records the exact additive PnL decomposition for each.
+Runs two backtest configurations and decomposes reconstructed PnL for entries
+in the requested test window. The training cutoff is descriptive metadata.
 
 WHY THIS EXISTS
 ---------------
-Every edge measurement so far overlaps the parameter-tuning period -- there is
-no honest out-of-sample number. The production backtest is already walk-forward:
-on each simulation day D the ranker only sees trades with timestamp < D
-(`ranker_cutoff_unix` in crates/backtest/src/simulation.rs). So positions
-*entered* in April 2026 were selected by a ranker trained only on <=March data.
-The train-side split is therefore structurally enforced in Rust; this harness
-does not (and cannot) re-assert it -- it asserts only the test-side split.
+The backtest advances its trading history through the day before each simulation
+date. Later test entries can therefore use earlier test-period trades. This
+harness restricts entry dates but does not freeze the ranker at --train-cutoff.
 
 This harness runs the backtest, slices the round-trips *entered* in the test
 window, and applies the exact additive decomposition (the same identity as
@@ -27,9 +22,9 @@ scripts/pnl_decomposition.py):
 
 TWO MODES
 ---------
-#161 (PR #163) landed `WinnerFollowConfig.flat_usd_per_trade`. The harness runs
-the backtest twice -- Kelly (the baseline --config) and flat (the same config
-with `[strategy].flat_usd_per_trade` set) -- and decomposes each independently.
+The second run writes the legacy `[strategy].flat_usd_per_trade` key. Current
+WinnerFollowConfig uses `sizing_mode`, and the backtest's flat-stake shortcut
+reads `flat_usd`. This harness does not establish that the two sizing modes differ.
 The two runs' position sets may legitimately diverge (different sizing ->
 different bankroll path -> different liquidity-clamp / insufficient-bankroll
 outcomes); neither is assumed identical to the other.
@@ -59,9 +54,7 @@ HARNESS_VERSION = "1"
 SHARPE_ANNUALISATION = math.sqrt(365.0)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Pure data helpers (unit-tested)
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 def parse_day(s):
@@ -108,9 +101,9 @@ def read_fills(ndjson_path):
 def load_resolutions(db_path):
     """Return {market_id: (winning_outcome_id, resolved_at_unix)} from the cache.
 
-    `winning_outcome_id` is NULL for voided / non-binary markets -- those map to
-    `(None, resolved_at_unix)` and are treated as unresolved by the decomposition
-    (matches scripts/pnl_decomposition.py, which skips `win is None`).
+    A NULL `winning_outcome_id` maps to `(None, resolved_at_unix)` and is treated
+    as unresolved, matching scripts/pnl_decomposition.py. Multi-outcome markets
+    can have a positional winner.
     """
     con = sqlite3.connect(db_path)
     if int(con.execute("PRAGMA user_version").fetchone()[0]) == -2:
@@ -211,7 +204,7 @@ def classify_round_trip(rt, resolutions):
     res = resolutions.get(market)
     winning_outcome = res[0] if res is not None else None
     if winning_outcome is None:
-        # Market absent from cache, or voided/non-binary (NULL winner).
+        # Missing market and NULL winner both leave the resolution payoff unknown.
         return {**base, "exit_kind": "unresolved", "r": None, "x": None,
                 "close_dt": None, "within_sim": close is not None}
 
@@ -243,9 +236,8 @@ def select_test_window(records, test_start, test_end):
 def decompose(records):
     """Exact additive decomposition over a list of *resolved* round-trip records.
 
-    Records with `exit_kind == 'unresolved'` MUST be filtered out before calling
-    this -- they have no `r`. Returns a dict; on an empty input returns a
-    well-formed zero result (n == 0) rather than dividing by zero.
+    Unresolved records have no `r` and are filtered internally. An empty resolved
+    sample returns a zero result (n == 0) to avoid division by zero.
     """
     resolved = [rec for rec in records if rec["exit_kind"] != "unresolved"]
     n = len(resolved)
@@ -276,9 +268,8 @@ def decompose(records):
 
 
 def decompose_by_operator(records):
-    """Per-operator decomposition. Winner-Follow ranks at the operator level
-    (CLAUDE.md), so the baseline carries an operator-keyed breakdown. Wallets
-    with no resolved operator identity bucket under "unknown".
+    """Group historical fills by optional `operator_id`, using "unknown" when absent.
+    Winner-Follow ranks per wallet. Current backtest fills carry no operator ID.
     """
     groups = defaultdict(list)
     for rec in records:
@@ -345,11 +336,10 @@ def reconcile(all_records, report_total_pnl_usd):
 
     `total` decomposes every resolved round-trip (cache-driven, includes
     positions the sim left open at its horizon). `total_within_sim` decomposes
-    only round-trips the sim itself closed (`within_sim` -- a `sell` or
-    `resolution` row exists); those are exactly the positions report.json's
-    `total_pnl_usd` counts, so the two MUST agree to rounding. The
-    `open_past_horizon` delta is the contribution of cache-resolved positions
-    the sim left open.
+    cache-resolved round-trips with a simulated close. The comparison can differ
+    from `total_pnl_usd` because the simulation includes modeled opening fees and
+    can realize sales without a cached winner. `open_past_horizon` measures the
+    contribution of cache-resolved positions left open by the simulation.
 
     Returns (result_dict, ok: bool). `ok` is False if the within-sim identity
     breaks beyond tolerance -- the caller turns that into a hard failure.
@@ -380,14 +370,13 @@ def reconcile(all_records, report_total_pnl_usd):
 
 
 def derive_flat_config(base_toml_text, flat_usd_per_trade):
-    """Return `base_toml_text` with `[strategy].flat_usd_per_trade` set.
+    """Set the legacy `[strategy].flat_usd_per_trade` key in `base_toml_text`.
 
     rust_decimal's default serde reads a Decimal from a quoted string in TOML
     (verified: crates/backtest/tests/scenario_config.rs uses
-    `slippage_rate = "0.02"`), so the value is written quoted. The transform is
-    line-based to preserve the rest of the file byte-for-byte -- a dict
-    round-trip would have to re-serialise tagged enums like `PerTradeCap` and is
-    far more fragile. The result is validated by `tomllib.loads` before return.
+    `slippage_rate = "0.02"`), so the value is written quoted. Line-based editing
+    avoids re-serialising tagged enums such as `PerTradeCap`. It normalizes line
+    endings and adds a final newline. `tomllib.loads` checks TOML syntax.
     """
     value_line = f'flat_usd_per_trade = "{flat_usd_per_trade}"'
     lines = base_toml_text.splitlines()
@@ -402,10 +391,8 @@ def derive_flat_config(base_toml_text, flat_usd_per_trade):
             break
 
     if strategy_idx is None:
-        # No [strategy] table -- append one.
         new_lines = lines + ["", "[strategy]", value_line]
     else:
-        # Find the table body span and look for an existing assignment.
         body_end = len(lines)
         for j in range(strategy_idx + 1, len(lines)):
             if is_table_header(lines[j]):
@@ -423,13 +410,11 @@ def derive_flat_config(base_toml_text, flat_usd_per_trade):
             new_lines.insert(strategy_idx + 1, value_line)
 
     result = "\n".join(new_lines) + "\n"
-    tomllib.loads(result)  # validate -- raises tomllib.TOMLDecodeError on garbage
+    tomllib.loads(result)
     return result
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Orchestration (subprocess boundary -- exercised end-to-end, not unit-tested)
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 def run_backtest(backtest_bin, config_path, output_dir, cache_path):
@@ -634,8 +619,8 @@ def main(argv=None):
     print(format_summary(artifact))
     print(f"\n[holdout] artifact written: {artifact_path}", file=sys.stderr)
 
-    # Reconciliation is a methodology gate: a broken within-sim identity means
-    # the reconstruction is wrong, so fail loudly rather than emit a bad baseline.
+    # The artifact has already been written. A failed reconciliation makes the run
+    # unsuccessful so callers can reject the baseline.
     failed = [m for m, r in modes.items() if not r["reconciles"]]
     if failed:
         print(f"[holdout] RECONCILIATION FAILED for: {', '.join(failed)}",

@@ -62,8 +62,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    // Infra marks are permanent (#826). The removed command must not fall through to the
-    // positional-config default below, which would run `all` on the configured cache.
+    // Infra marks are permanent. Reject the old command explicitly before dispatch.
     if first_arg == Some("clear-infra-exclusion") {
         tracing::error!("clear-infra-exclusion was removed: infra marks are permanent (#826)");
         std::process::exit(1);
@@ -74,20 +73,19 @@ async fn main() {
     }
 
     // ── Subcommand dispatch ──────────────────────────────────────────────────
-    // Precedence: named subcommands > flag-style args > positional TOML path.
+    // Named subcommands and --print-config are supported. A positional TOML path alone is refused.
     //
     // Exit-code vocabulary (commands emit a subset, not uniform behavior):
     //   0  = success (clean)
     //   1  = permanent failure (fatal)
     //   2  = partial (soft-fail): pipeline ran, some wallets/fetches failed;
     //        cache is durable, re-run to retry failed items.
-    //   75 = temporary failure (tempfail): a bounded retryable operation
-    //        exhausted its in-process retries; the production loop supervisor
-    //        retries the cycle. Emitted by `events`, `resolutions`, and
-    //        `cache-populate-activity-v2` (transient or rate-limited reads).
+    //   75 = temporary failure (tempfail). The supervisor retries the cycle
+    //        after exhausted transient reads, incomplete resolution audits
+    //        or retryable market-scope inconsistencies.
     //   77 = discovery spool refused before any writable cache open.
 
-    // ── Subcommands that take [--strict] [<toml-path>] ──────────────────────
+    // ── Named subcommands ──────────────────────────────────────────────────
     let known_sub = matches!(
         first_arg,
         Some(
@@ -555,7 +553,7 @@ async fn main() {
                     async {
                         // A venue `Retry-After: 1` answer to a page burst is waited
                         // out in-line rather than ending a collection of hundreds of
-                        // thousands of wallets with exit 75 (#588).
+                        // thousands of wallets with exit 75.
                         let fetcher = pe_source_polymarket_public::ReqwestFetcher::new(
                             reqwest::Client::new(),
                         )
@@ -564,12 +562,11 @@ async fn main() {
                         )
                         .with_max_retries(ACTIVITY_COLLECTION_TRANSIENT_RETRIES)
                         .with_timeout(ACTIVITY_COLLECTION_REQUEST_TIMEOUT_SECS);
-                        // `0` disables the per-wallet acquisition budget (#681).
+                        // `0` disables the per-wallet acquisition budget.
                         let wallet_budget = (bootstrap_config.polymarket_wallet_timeout_secs != 0)
                             .then(|| Duration::from_secs(bootstrap_config.polymarket_wallet_timeout_secs));
-                        // Fresh mode (#588): no frozen reference; a newly started
-                        // generation is bounded by the same settled read end the
-                        // legacy poller uses, and a recorded generation keeps its end.
+                        // Fresh mode needs no frozen reference. A new generation uses
+                        // the settled read end, and a recorded generation keeps its end.
                         // Mode selection reads the raw flags, so a bare or
                         // malformed flag can never fall through to the other
                         // collector.
@@ -841,7 +838,7 @@ async fn main() {
             }
         }
 
-        // `market-scope` (#784) reads only Gamma and writes one file: no cache
+        // `market-scope` reads only Gamma and writes one file: no cache
         // lock or open.
         if sub == "market-scope" {
             let recurrences: Vec<String> = recurrences_arg.split(',').map(str::to_owned).collect();
@@ -895,7 +892,7 @@ async fn main() {
         }
 
         // Reclamation evidence is read-only but deliberately excludes all
-        // cache writers while it captures the activation gate (#544).
+        // cache writers while it captures the activation gate.
         if sub == "reclamation-evidence" {
             let _cache_mutation_lock =
                 acquire_cache_lock_or_exit(&bootstrap_config.cache_path, sub);
@@ -923,7 +920,7 @@ async fn main() {
             std::process::exit(exit);
         }
 
-        // `coverage` (issue #208) is a read-only probe: open the cache
+        // `coverage` is a read-only probe: open the cache
         // READ_ONLY, never CREATE/migrate it, and never take the
         // CacheMutationLock. Handle it before the shared read-write open below
         // so it stays off the mutating path entirely.
@@ -1058,7 +1055,7 @@ async fn main() {
         }
 
         // Every named command below opens WalletCache read-write, so the
-        // central guard must precede that open (#544).
+        // central guard must precede that open.
         // Genuine readers return above through `open_read_only`.
         let _cache_mutation_lock = acquire_cache_lock_or_exit(&bootstrap_config.cache_path, sub);
 
@@ -1125,9 +1122,7 @@ async fn main() {
                 }
                 let all_ids = cache.all_market_ids();
                 let ids: Vec<String> = match stage {
-                    // When --stage is given, filter to a specific resolution source.
-                    // For now all stages run through fetch_resolutions_and_schedules;
-                    // per-stage filtering is a follow-up (see issue #195 follow-ups).
+                    // --stage is logged for compatibility. Both branches run the full pipeline.
                     Some(s) => {
                         tracing::info!(stage = s, "resolutions: running stage (full pipeline)");
                         all_ids
@@ -1136,15 +1131,13 @@ async fn main() {
                 };
                 let result =
                     fetch_resolutions_and_schedules(&bootstrap_config, &mut cache, &ids).await;
-                // Coverage of the CLOB token→condition map (issue #429) — a DB-state
+                // Coverage of the CLOB token→condition map is a DB-state
                 // metric, logged after the run regardless of the stage outcome.
                 log_token_coverage(&cache, bootstrap_config.clob_token_coverage_warn_pct);
                 match result {
                     Ok(report) if report.has_failures() => {
-                        // Issue #201: optional stages soft-failed; or #429: CLOB
-                        // token-order divergences quarantined markets (both folded
-                        // into has_failures). Surface as partial (exit 2) so the
-                        // anomaly is visible to operators.
+                        // Optional-stage failures and quarantined CLOB mapping conflicts
+                        // both require operator attention and surface as partial (exit 2).
                         tracing::warn!(
                             stages_failed = ?report.stages_failed,
                             clob_order_mismatches = report.clob_order_mismatches,
@@ -1159,9 +1152,8 @@ async fn main() {
                     Err(e) => {
                         let exit_code = resolutions_error_exit_code(&e);
                         if exit_code == BootstrapError::TEMPFAIL_EXIT_CODE {
-                            // Neutral label: this lane now carries BOTH audit
-                            // incompleteness and exhausted-transient CLOB walk
-                            // failures (#534); the `error` field distinguishes them.
+                            // The `error` field distinguishes incomplete audits from
+                            // exhausted transient CLOB walk failures.
                             tracing::warn!(
                                 error = %e,
                                 exit_code,
@@ -1213,7 +1205,7 @@ async fn main() {
             }
 
             "classify-infra" => {
-                // Issue #197: retroactive sweep that mirrors the cold-start
+                // Retroactive sweep that mirrors the cold-start
                 // probe semantics over cached trades. `--dry-run` previews
                 // the would-flag set without writing.
                 let threshold = std::env::var("PE_BOOTSTRAP_INFRA_SPAN_SECS")
@@ -1301,8 +1293,8 @@ async fn main() {
                             points_written = r.points_written,
                             "prices-history: complete"
                         );
-                        // Price-series coverage of the resolved-with-winner universe (issue #429
-                        // PR3) — a DB-state metric, logged after the backfill regardless of soft-fails.
+                        // Price-series coverage of the resolved-with-winner universe is a DB-state
+                        // metric logged after the backfill regardless of soft failures.
                         log_price_series_coverage(
                             &cache,
                             bootstrap_config.prices_history_coverage_warn_pct,
@@ -1494,7 +1486,7 @@ fn acquire_cache_lock_or_exit(
 }
 
 /// Log the CLOB token→condition coverage of resolved-with-winner markets and
-/// warn when it falls below `warn_pct` (issue #429). Coverage is a DB-state
+/// warn when it falls below `warn_pct`. Coverage is a DB-state
 /// metric, so it is queried after the resolutions run. Integer percentage —
 /// the workspace lints `float_arithmetic`, so no `f64` is used.
 fn log_token_coverage(cache: &WalletCache, warn_pct: u8) {
@@ -1522,11 +1514,10 @@ fn log_token_coverage(cache: &WalletCache, warn_pct: u8) {
     }
 }
 
-/// Log the CLOB price-series coverage (issue #429 PR3) after a `prices-history` run: warn when the
-/// usable-series share of resolved-with-winner markets falls below `warn_pct`, else info. Integer
-/// math only (the workspace lints `float_arithmetic`). A partial backfill or a starved token map
-/// trips the warn; a complete CLOB-only backfill clears it near the ~63.6% usable-series ceiling PR2
-/// measured.
+/// Log CLOB price-series coverage after `prices-history` when the resolved-with-winner
+/// population is nonempty. Warn only when `warn_pct` is positive and the usable-series
+/// percentage falls below it. Partial backfills and sparse token maps can lower coverage.
+/// Use integer percentages to satisfy `float_arithmetic`.
 fn log_price_series_coverage(cache: &WalletCache, warn_pct: u8) {
     let cov = cache.price_series_coverage_report();
     if cov.total == 0 {
@@ -1576,11 +1567,11 @@ fn wallets_from_cache(
 
 fn resolutions_error_exit_code(error: &BootstrapError) -> i32 {
     match error {
-        // The audit gate's typed incompleteness is a temporary condition (#523/#524).
+        // The audit gate's typed incompleteness is a temporary condition.
         BootstrapError::ResolutionAuditIncomplete { .. } => BootstrapError::TEMPFAIL_EXIT_CODE,
         // Everything else delegates to the generic mapping, which sends the typed
-        // temporary `TransientSource` (e.g. an exhausted-transient CLOB page walk,
-        // #534) to tempfail 75 and every permanent error to 1.
+        // temporary `TransientSource` (e.g. an exhausted-transient CLOB page walk)
+        // to tempfail 75 and every permanent error to 1.
         _ => error.exit_code(),
     }
 }

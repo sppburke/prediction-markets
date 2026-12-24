@@ -2,17 +2,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! Scenario: the CLOB closed-markets walk rides through transient fetch errors
-//! instead of aborting the whole pagination (issue #429 follow-up).
+//! instead of aborting the whole pagination.
 //!
-//! `ReqwestFetcher` retries fast transient blips internally (except in the
-//! payout walk, #788); this guards the *walk-level* retry that survives
-//! sustained flakiness — a single transient `error decoding response body` on
-//! one page previously killed the entire ~1,457-page re-walk and propagated a
-//! fatal exit.
+//! `ReqwestFetcher` retries short transient failures internally except during
+//! the payout walk. Walk-level retries prevent a transient response-body
+//! decoding failure on one page from aborting an entire long pagination.
 //!
 //! Most tests use a custom in-process `PageFetcher` (no network), with the
 //! retry backoff virtual via `#[tokio::test(start_paused = true)]`, so they
-//! assert real retry behaviour without wall-clock delay. The #788 tests drive
+//! assert real retry behaviour without wall-clock delay. The loopback tests drive
 //! the production fetchers against an in-process HTTP/1.1 server on loopback
 //! instead, in real time (about 6-11 s each), because the policy under test is
 //! how those fetchers are built.
@@ -43,7 +41,7 @@ const WINNER: &str =
 enum FailKind {
     /// Network/decode blip — retryable with backoff.
     Transient,
-    /// 4xx — non-retryable, aborts immediately.
+    /// HTTP 404 is fatal and aborts immediately.
     Fatal,
     /// HTTP 429 — retryable, waits `retry_after`.
     RateLimited,
@@ -184,11 +182,9 @@ fn start_slow_server(delay: Duration, body: Vec<u8>) -> String {
     format!("http://{address}")
 }
 
-/// An in-process HTTP/1.1 server that counts complete requests and fails each
-/// one: first one of every kind `ReqwestFetcher` may retry itself (a body cut
-/// short of its `Content-Length`, a hang-up before any reply, a 503), then 429
-/// `Retry-After: 1`, which no fetcher retries itself, so a page's retry budget
-/// runs out within seconds.
+/// Count complete requests and return a truncated body, a hang-up and a 503,
+/// followed by 429 responses with `Retry-After: 1`. The CLOB fetchers under
+/// test leave 429 retries to the walk, keeping the test's retry budget short.
 fn start_failing_server(requests: Arc<AtomicU32>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -249,8 +245,7 @@ async fn clob_walk_rides_through_transient_errors() {
     println!("PASS: CLOB walk rode through 2 transient fetch errors and mapped the page");
 }
 
-// PASS: a page that returns HTTP 429 twice (within the budget) then succeeds ⇒
-//       the walk waits `retry_after` and completes.
+// PASS: after two HTTP 429 responses, the walk completes on the third fetch.
 // FAIL: a RateLimited response aborts the walk.
 #[tokio::test(start_paused = true)]
 async fn clob_walk_rides_through_rate_limited() {
@@ -283,8 +278,8 @@ async fn clob_walk_rides_through_rate_limited() {
 //       attempts (1 initial + CLOB_PAGE_MAX_RETRIES), the "(after N page
 //       retries)" suffix, and an unchanged seeded page cursor.
 // FAIL: any other variant/exit code, a different attempt count, or a mutated
-//       cursor (#534: transience must survive exhaustion so the loop
-//       supervisor retries instead of stopping).
+//       cursor. Transience must survive exhaustion so the loop
+//       supervisor retries instead of stopping.
 #[tokio::test(start_paused = true)]
 async fn clob_walk_exhausted_transient_is_tempfail_and_preserves_cursor() {
     let (_dir, mut cache) = open_cache();
@@ -339,7 +334,7 @@ async fn clob_walk_exhausted_transient_is_tempfail_and_preserves_cursor() {
     );
 }
 
-// PASS: a `Fatal` (4xx) error aborts immediately with exactly one fetch
+// PASS: a `Fatal` HTTP 404 error aborts immediately with exactly one fetch
 //       attempt, as the permanent `Clob` variant (exit 1).
 // FAIL: a Fatal error is retried, or maps to the temporary lane.
 #[tokio::test(start_paused = true)]
@@ -377,7 +372,7 @@ async fn clob_walk_aborts_immediately_on_fatal() {
 //       cursor, page ordinal); a fresh walk resumes at that cursor and installs
 //       the coverage manifest for the same generation.
 // FAIL: the exhausted walk loses or advances its checkpoint, or the resume
-//       restarts at page one (#788).
+//       restarts at page one.
 #[tokio::test(start_paused = true)]
 async fn schema_two_payout_walk_keeps_its_checkpoint_through_retry_exhaustion() {
     let (_dir, mut cache) = open_v2_cache();
@@ -449,7 +444,7 @@ async fn schema_two_payout_walk_keeps_its_checkpoint_through_retry_exhaustion() 
 }
 
 // PASS: the payout walk completes a page whose body arrives after the shared
-//       10 s request timeout, because it waits up to its own 120 s (#788).
+//       10 s request timeout, because it waits up to its own 120 s.
 // FAIL: the walk abandons the slow reply (exhausting its retries), or does not
 //       finish within the 110 s test deadline.
 #[tokio::test]
@@ -476,7 +471,7 @@ async fn payout_walk_waits_out_a_reply_slower_than_the_shared_timeout() {
 //       the walk returns TransientSource (exit 75): the fetcher never retries
 //       a cut-off body, a hang-up or a 503 itself.
 // FAIL: any of those is retried inside the fetcher (7 or more requests), or
-//       the exhausted walk maps to another error or exit code (#788).
+//       the exhausted walk maps to another error or exit code.
 #[tokio::test]
 async fn payout_walk_sends_one_request_per_page_attempt() {
     let (dir, mut cache) = open_v2_cache();
@@ -515,7 +510,7 @@ async fn payout_walk_sends_one_request_per_page_attempt() {
 // PASS: the legacy `resolutions` walk keeps the shared fetcher's own retries:
 //       the same replies cost 9 requests (the cut-off body, hang-up and 503
 //       are retried inside the fetcher until a 429 ends that attempt, then 5
-//       page retries) before exit 75; #788 leaves this path unchanged.
+//       page retries) before exit 75.
 // FAIL: fewer requests (the payout overrides reached the shared fetcher), or
 //       another error or exit code.
 #[tokio::test]

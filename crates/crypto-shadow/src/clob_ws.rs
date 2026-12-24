@@ -1,13 +1,14 @@
-//! CLOB market WS task: subscribes to the YES token ids and forwards raw book
-//! frames to the join loop.
+//! The CLOB market WS task subscribes to both YES and NO token ids and
+//! forwards book updates and trade prints to the join loop.
 //!
 //! [`parse_clob_frame`] is pure and gate-tested. It decodes the two real CLOB
-//! shapes by **structure**, with no `event_type` tag (issue #300 fix 4): an
+//! shapes by **structure**, without requiring an `event_type` tag. These are an
 //! array of per-asset book elements carrying `bids`/`asks` (the initial
 //! snapshot), and a `price_change` object carrying a `price_changes` array with
-//! per-asset `best_bid`/`best_ask` (the dominant live source). Every other CLOB
-//! message type is skipped, and `raw_ticks` preserves every frame for offline
-//! recompute. The shapes were captured from a live run (AC3(b)).
+//! per-asset `best_bid`/`best_ask` (the dominant live source). The book decoder
+//! skips other shapes. [`parse_clob_trade`] handles trade prints separately.
+//! Delivered data frames are retained in `raw_ticks` for offline recompute.
+//! Both book shapes were captured from live traffic.
 
 use std::collections::HashSet;
 use std::str::FromStr as _;
@@ -30,7 +31,7 @@ use crate::ws::MAX_BACKOFF_SECS;
 
 /// Bounded capacity for the subscribe-command channel from `drive` to the CLOB
 /// task. One slot per [`SubCmd`]. An undelivered `Add`/`Prune` self-retries on
-/// the next refresh tick via delivery gating in the runner (issue #311); a
+/// the next refresh tick via delivery gating in the runner. A
 /// reconnect re-subscribes the current (pruned) set, never a cumulative one.
 /// See `docs/_GLOSSARY.md`: `crypto_shadow_clob_subscribe_channel_capacity`.
 pub const CLOB_SUBSCRIBE_CHANNEL_CAPACITY: usize = 16;
@@ -53,8 +54,9 @@ struct BookSnapshotElem {
     timestamp: Option<String>,
 }
 
-/// A `price_change` envelope: per-asset best-bid/ask deltas. Carries no
-/// timestamp, so each resulting [`BookUpdate`] has `observed_at_ms = None`.
+/// A `price_change` envelope carrying per-asset best-bid/ask deltas.
+/// This decoder ignores any envelope timestamp, so each resulting
+/// [`BookUpdate`] has `observed_at_ms = None`.
 #[derive(Debug, Deserialize)]
 struct PriceChangeEnvelope {
     #[serde(default)]
@@ -164,7 +166,7 @@ pub fn parse_clob_frame(raw: &str) -> Result<Vec<BookUpdate>, DecodeError> {
                     token_id: pc.asset_id,
                     best_bid: parse_price_opt(pc.best_bid.as_deref()),
                     best_ask: parse_price_opt(pc.best_ask.as_deref()),
-                    observed_at_ms: None, // price_change frames carry no timestamp
+                    observed_at_ms: None, // The envelope timestamp is not decoded.
                 });
             }
             Ok(out)
@@ -247,7 +249,7 @@ pub fn subscribe_message(token_ids: &[String]) -> String {
 }
 
 /// A subscription-set command from `drive`'s refresh arm to the CLOB task
-/// (issue #311). The task owns the **current** token set (no longer grow-only):
+/// that maintains the **current** token set.
 /// `Add` extends it, `Prune` shrinks it, and every (re)connect subscribes
 /// exactly that set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,8 +259,7 @@ pub enum SubCmd {
     Add(Vec<String>),
     /// Remove these tokens from the set. The venue documents an
     /// `{"operation":"unsubscribe"}` op (wss-overview, fetched 2026-06-10), but
-    /// the harness intentionally does not use it (issue #317 — adopting it is a
-    /// filed follow-up simplification): a live `Prune` mutates the stored set
+    /// the harness intentionally does not use it. A live `Prune` mutates the stored set
     /// only, and book frames keep flowing until the next (re)connect applies the
     /// smaller set.
     Prune(Vec<String>),
@@ -340,11 +341,10 @@ impl ClobSubscribeHandle {
         (Self { tx }, rx)
     }
 
-    /// Push an `Add` batch. Non-blocking (`try_send`). Returns `true` only when
-    /// the command was accepted; on `false` the runner must NOT register the
-    /// market, so `knows_token` stays false and the add self-retries on the
-    /// next refresh tick (issue #311 — a dropped Add was previously a permanent
-    /// unsubscribe).
+    /// Push an `Add` batch without blocking. Empty batches succeed without sending.
+    /// A nonempty batch succeeds only when accepted. On `false` the runner must
+    /// leave the market unregistered so `knows_token` stays false and the next
+    /// refresh retries the subscription.
     pub fn add_tokens(&self, tokens: Vec<String>) -> bool {
         if tokens.is_empty() {
             return true;
@@ -359,10 +359,9 @@ impl ClobSubscribeHandle {
         }
     }
 
-    /// Push a `Prune` batch. Non-blocking (`try_send`). Returns `true` only
-    /// when the command was accepted; on `false` the runner must NOT remove the
-    /// market from its state, so the prune self-retries on the next refresh
-    /// tick (issue #311 delivery gating).
+    /// Push a `Prune` batch without blocking. Empty batches succeed without sending.
+    /// A nonempty batch succeeds only when accepted. On `false` the runner must
+    /// retain the market so the next refresh retries the prune.
     pub fn prune_tokens(&self, tokens: Vec<String>) -> bool {
         if tokens.is_empty() {
             return true;
@@ -425,11 +424,10 @@ enum ClobStreamOutcome {
 }
 
 /// CLOB-specific reconnect loop. Owns the current `(all_tokens, seen)` set so
-/// every reconnect subscribes exactly it. `ws::ws_reconnect_loop` is left
-/// unchanged: it backs the static Chainlink subscription **and** all three
-/// exchange feeds (`exchange_ws.rs:31,142`; `chainlink_ws.rs:29,90`). The
-/// app-level heartbeat (issue #317) is added here on the CLOB socket only — the
-/// observed reconnect churn was CLOB-specific; the lower-volume `ws.rs` feeds
+/// every reconnect subscribes exactly it. The shared `ws::ws_reconnect_loop`
+/// backs the static Chainlink subscription and all three exchange feeds.
+/// Only the CLOB socket uses an application-level heartbeat because the
+/// observed reconnect churn was CLOB-specific. The lower-volume `ws.rs` feeds
 /// rely on tungstenite's protocol-level auto-pong, which is sufficient for them.
 #[allow(clippy::too_many_arguments)] // one reconnect loop; each arg is distinct task state.
 async fn clob_task(
@@ -524,7 +522,7 @@ async fn clob_connect_and_stream(
     }
     *last_reconnect_at = tokio::time::Instant::now();
 
-    // CLOB keepalive (issue #317). Two independent mechanisms on this socket:
+    // CLOB keepalive uses two independent mechanisms on this socket.
     // - `heartbeat`: the venue's documented application-level heartbeat — send
     //   the text `PING` every `clob_ping_interval` (default 10s); the server
     //   replies the text `PONG`. Missing heartbeats are the documented cause of
@@ -534,8 +532,9 @@ async fn clob_connect_and_stream(
     //   Any inbound frame (including the server's `PONG`) resets `last_msg_at`,
     //   so a healthy connection — inbound traffic at least every ~10s under the
     //   heartbeat — never trips it; a silent peer trips it in
-    //   `clob_read_idle_limit` (default 120s) → reconnect, bounding
-    //   `max_clob_gap_secs` under the 300s tape-validity gate.
+    //   `clob_read_idle_limit` (default 120s), triggering a reconnect.
+    //   Heartbeats can continue without data, and reconnects can fail, so
+    //   `max_clob_gap_secs` must still be checked against the 300s gate.
     let mut heartbeat = tokio::time::interval(clob_ping_interval);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await; // discard the immediate first tick
@@ -558,7 +557,7 @@ async fn clob_connect_and_stream(
                             // reply to our `PING`, never a real book/trade frame
                             // (those are JSON). Forwarding it would cost one
                             // `decode_errors_clob` + one junk `raw_ticks` row per
-                            // heartbeat (~1,440 per 4h tape) that the #310 replay
+                            // heartbeat (~1,440 per 4h tape) that the offline replay
                             // would re-count.
                             if !t.as_str().eq_ignore_ascii_case("pong") {
                                 let frame = FeedFrame {
@@ -648,7 +647,7 @@ mod tests {
     use rust_decimal_macros::dec;
 
     // Captured initial book-snapshot shape: an array of per-asset ladders with
-    // no `event_type` (issue #300 fix 4), seeded from a live `raw_ticks` frame.
+    // no `event_type`, seeded from a live `raw_ticks` frame.
     const BOOK: &str = r#"[{"market":"0xmkt","asset_id":"0xyes","hash":"h",
         "bids":[{"price":"0.47","size":"10"},{"price":"0.48","size":"5"}],
         "asks":[{"price":"0.53","size":"10"},{"price":"0.52","size":"5"}],
@@ -692,7 +691,7 @@ mod tests {
         assert_eq!(u.token_id, "0xyes");
         assert_eq!(u.best_bid, Some(Price(dec!(0.5))));
         assert_eq!(u.best_ask, Some(Price(dec!(0.51))));
-        assert_eq!(u.observed_at_ms, None); // price_change carries no timestamp
+        assert_eq!(u.observed_at_ms, None); // This decoder ignores envelope timestamps.
     }
 
     #[test]
@@ -859,8 +858,8 @@ mod tests {
     #[test]
     fn no_token_sell_trade_is_side_agnostic() {
         // NO token + SELL: the decoder stores the raw token_id + taker_is_buy
-        // and the frame's own `market` as condition_id; the YES/NO side
-        // resolution happens in the join, not here.
+        // and the frame's own `market` as condition_id. The join supplies
+        // the series label. Scorers select the outcome token by move direction.
         let raw = r#"{"market":"0xcondX","asset_id":"tok-no","price":"0.49","size":"10","side":"SELL","timestamp":"1781032143544","event_type":"last_trade_price","transaction_hash":"0xabc","fee_rate_bps":"0"}"#;
         let t = parse_clob_trade(raw).unwrap().unwrap();
         assert_eq!(t.token_id, "tok-no");

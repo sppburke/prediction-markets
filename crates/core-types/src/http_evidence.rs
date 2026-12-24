@@ -83,7 +83,7 @@ pub enum RawHttpAttempt {
     TransportFailure(RawTransportFailure),
 }
 
-/// The one-use order POST result. Expiry has no HTTP attempt to record.
+/// Time of the failed send-deadline check. Expiry produces no HTTP attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpiredAt {
     pub checked_at: OffsetDateTime,

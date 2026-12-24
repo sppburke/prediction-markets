@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Grant the deploy user passwordless control of the pe-service and pe-site systemd units.
+# Grant the deploy user passwordless control of pe-service, pe-service-live-canary and pe-site.
 #
 # Run ON the VPS as root (one time; idempotent):   sudo bash scripts/vps_grant_pe_service_sudo.sh [user]
 # From the dev box (one line):

@@ -1,19 +1,18 @@
-//! Scenario tests for the liquidity-aware sizing clamp (issue #128).
+//! Scenario tests for the liquidity-aware sizing clamp.
 //!
-//! Exercises the 4-counter partition introduced in `simulation.rs` and the
-//! pure `clamp_contracts_to_liquidity` function in `risk-engine`. Each BUY trade
-//! reaching the clamp site increments at most one counter; "data-ok passthrough"
-//! is the silent no-counter case, derivable as `total_copies - fired -
-//! below_floor - unknown`.
+//! Exercises `clamp_contracts_to_liquidity` and its simulation diagnostics.
+//! A BUY can record one outcome and a separate count of contracts removed.
+//! Silent passthroughs cannot generally be derived from `total_copies`,
+//! which counts closed copies after subsequent sizing and risk gates.
 //!
 //! Scenarios (cause-precedence ordering: gate disabled → unknown → fired →
 //! below floor → data-ok):
 //!
-//! 1. `clamp_fires_when_depth_binding` — `liquidity_usd=5000`, `take_fraction=0.01`,
-//!    `fill_price=0.50` → max contracts = `floor(5000 * 0.01 / 0.50) = 100`.
+//! 1. `clamp_fires_when_depth_binding` — `liquidity_usd=1000`, `take_fraction=0.01`,
+//!    `fill_price=0.505` → max contracts = `floor(1000 * 0.01 / 0.505) = 19`.
 //!    Assert `liquidity_clamps_fired ≥ 1` and `liquidity_clamp_contracts_reduced > 0`.
 //! 2. `below_floor_bypass_when_data_noisy` — depth 50 < floor 200 → passthrough;
-//!    `liquidity_below_floor_bypasses ≥ 1`, other liquidity counters zero.
+//!    `liquidity_below_floor_bypasses ≥ 1` and `liquidity_clamps_fired == 0`.
 //! 3. `unknown_market_bypass_when_no_data` — market not in `LiquidityIndex` →
 //!    passthrough; `liquidity_unknown_markets ≥ 1`, other liquidity counters zero.
 //! 4. `gate_disabled_passes_through_even_with_low_liquidity` — regression for
@@ -21,8 +20,8 @@
 //!    counters MUST be zero (gate-disabled wins over below-floor).
 //! 5. `gate_disabled_with_high_liquidity` — `take_fraction=0`, depth 5000 → all 4
 //!    counters zero (data-ok passthrough via the disabled gate).
-//! 6. `partition_closure_holds` — sum of 3 incrementing counters + derived
-//!    data-ok passthrough = `total_copies`. The partition is exhaustive.
+//! 6. `partition_closure_holds` checks that the three outcome counts sum to
+//!    at most `total_copies` for this fixture.
 //!
 //! Pure-function unit tests for `clamp_contracts_to_liquidity` live in
 //! `crates/risk-engine/src/lib.rs::tests_liquidity_clamp`.
@@ -94,7 +93,7 @@ fn winner_book(w: WalletAddress) -> Vec<RawTrade> {
     t
 }
 
-/// Ranker tuned to qualify the leader after the 65-trade winner book.
+/// The relaxed ranker admits the leader during the 65-round-trip winner book.
 fn relaxed_ranker() -> RankerConfig {
     RankerConfig {
         active_min_closed_trades: 15,
@@ -160,7 +159,7 @@ fn run_with_liquidity(
     let leader = wallet(LEADER_HEX);
 
     let mut trades = winner_book(leader);
-    // Day 70+ : 5 additional signal trades on market 9999 (clamp under test).
+    // Five BUY/SELL pairs on market 9999 exercise the clamp from day 70 onward.
     for i in 0u32..5 {
         let day = 70 + i;
         trades.push(make_trade(leader, 9999, day, Side::Buy, dec!(0.50)));
@@ -193,7 +192,7 @@ fn run_with_liquidity(
 // ── Scenario 1 ────────────────────────────────────────────────────────────────
 
 /// PASS: clamp reduces `contracts_count` for the under-test market (9999) when
-///       depth ($1k) × take_fraction (1%) / fill_price ($0.50) = 20 contracts —
+///       floor($1k × 1% / $0.505) = 19 contracts after slippage —
 ///       well below the bankroll-driven Kelly count.
 /// FAIL: clamp never fires (`liquidity_clamps_fired == 0`).
 #[tokio::test]
@@ -214,16 +213,15 @@ async fn clamp_fires_when_depth_binding() {
         report.liquidity_clamp_contracts_reduced
     );
     // Gate enabled with adequate depth → no other-bucket bypasses for market 9999.
-    // (Below-floor / unknown counters may be 0 across all trades since this fixture
-    // only has market 9999 with adequate depth; other watchlist trades on the
-    // qualifying markets pass through as data-ok via the cache miss path.)
+    // Qualifying markets missing from the index increment the unknown-market
+    // counter when their BUYs reach the enabled clamp.
 }
 
 // ── Scenario 2 ────────────────────────────────────────────────────────────────
 
 /// PASS: depth $50 < floor $200 → clamp bypassed; `liquidity_below_floor_bypasses ≥ 1`.
 ///       Trade is still copied (passthrough — clamp does not zero it out).
-/// FAIL: clamp fires (counter 0) or `liquidity_below_floor_bypasses == 0`.
+/// FAIL: `liquidity_clamps_fired > 0` or `liquidity_below_floor_bypasses == 0`.
 #[tokio::test]
 async fn below_floor_bypass_when_data_noisy() {
     let mut liq = LiquidityIndex::new();
@@ -280,7 +278,6 @@ async fn unknown_market_bypass_when_no_data() {
 /// PASS: gate disabled (`take_fraction=0`) takes precedence over below-floor —
 ///       all 4 liquidity counters must be zero even when depth is below floor.
 /// FAIL: `liquidity_below_floor_bypasses > 0` despite gate being disabled.
-///       (This was the partition-cleanliness bug identified in plan review 4.)
 #[tokio::test]
 async fn gate_disabled_passes_through_even_with_low_liquidity() {
     let mut liq = LiquidityIndex::new();
@@ -330,11 +327,9 @@ async fn gate_disabled_with_high_liquidity_records_nothing() {
 
 // ── Scenario 6 ────────────────────────────────────────────────────────────────
 
-/// PASS: across any configuration, the counter partition is exhaustive — every
-///       BUY trade either incremented one of the three counters or passed through
-///       silently as data-ok. The sum equals `total_copies`.
-/// FAIL: `total_copies < (fired + below_floor + unknown)` — would mean a trade
-///       was counted in multiple buckets (partition violation).
+/// PASS: in this fixture, `fired + below_floor + unknown <= total_copies`.
+/// FAIL: the recorded outcome count exceeds the number of closed copies.
+/// Clamp counts precede risk checks, so this comparison is fixture-specific.
 #[tokio::test]
 async fn partition_closure_holds() {
     let mut liq = LiquidityIndex::new();
@@ -351,8 +346,8 @@ async fn partition_closure_holds() {
         "partition violation: counted ({counted}) > total_copies ({})",
         report.total_copies
     );
-    // Derived `passthrough_data_ok = total_copies - counted` must be non-negative
-    // — already implied by the assertion above; calling it out for clarity.
+    // The assertion makes this fixture's residual non-negative. It is not an
+    // independent measurement of passthroughs.
     let passthrough_data_ok = report.total_copies - counted;
     eprintln!(
         "partition snapshot: fired={} below_floor={} unknown={} data_ok={} total_copies={}",

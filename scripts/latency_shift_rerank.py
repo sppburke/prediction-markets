@@ -47,7 +47,7 @@ PRE_CUTOVER_FEE_RATE = 0.07
 FEE_RATES = {"crypto_btc_5m_15m_fees": Decimal("0.05"), "crypto_fees_v2": Decimal("0.01")}
 MAKER_SHARE_CAP = 0.5
 # Survival needs repriced entries on this many distinct UTC days, the clusters of its t
-# (docs/_GLOSSARY ranker_min_active_days; owner decision 2026-10-21).
+# (docs/_GLOSSARY.md, ranker_min_active_days).
 MIN_ACTIVE_DAYS = 10
 
 
@@ -105,7 +105,7 @@ def parse_args():
 
 
 def load_candidates(ranked_csv: str, floor_tstat: float):
-    """Stream pass one's edge-floor candidates into the spilled wallet relation."""
+    """Yield pass-one edge-floor candidates for the schema-one availability check."""
     with open(ranked_csv, newline="") as f:
         for r in csv.DictReader(f):
             try:
@@ -134,7 +134,7 @@ def load_survivable_wallets(con, a: argparse.Namespace) -> None:
     """An in-horizon count bounds repricing; coverage can only shrink its denominator.
 
     Keep every position wallet, including those that cannot meet nf > 1/min_trl,
-    with its first CSV ordinal for the unchanged false-verdict tie order (#588).
+    with its first CSV ordinal to preserve tie order among false verdicts.
     """
     con.execute(
         "CREATE TABLE wallets AS SELECT wallet, MIN(ordinal) AS first_ordinal, "
@@ -269,8 +269,8 @@ def load_positions(con, a):
         "force_not_null=['wallet','market_id','outcome_id','entry_ts','ttr_secs','resolved_at','payoff'])",
         [a.positions_csv],
     )
-    # Every pass-one row must be in the 15-minute scope pass one used (#784), checked before any
-    # count, maker share or failed row is formed.
+    # Verify every pass-one row against the same market scope before computing
+    # counts, maker share or failed rows.
     scope, a.market_scope_summary, schedules, a.market_scope_sha256 = (
         load_market_scope_with_fees(a.market_scope)
     )
@@ -368,7 +368,7 @@ def fee_schedule_rate(schedules, condition):
 
 def reprice_positions(con, a):
     classify_positions(con, a)
-    # The null group counts historical positions without reading their fee evidence.
+    # The null group uses the historical rate without requiring valid per-market fee evidence.
     required = con.execute(
         "SELECT condition, MIN(row_second), SUM(repriced) FROM ("
         "SELECT CASE WHEN sample_t >= ? THEN market_id END AS condition, "
@@ -564,7 +564,7 @@ def rerank(con, a, schema_version):
                                 ranked_rows(con, by_wallet=True), a.target_n)
 
     # Versioned run manifest: canonical JSON whose sha256 the publisher stores in
-    # `ranking_batches.config_hash` (#536 replay binding). The publish request is
+    # `ranking_batches.config_hash` for replay. The publish request is
     # deliberately NOT part of the manifest (it would hash-cycle through config_hash).
     if not a.pipeline_versions_file:
         raise ValueError("--pipeline-versions-file is required when writing the run manifest")

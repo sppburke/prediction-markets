@@ -1,4 +1,4 @@
-// Admin-only account inventory and controls (#508 Phase C). Reads explicit display-safe columns;
+// Admin-only account inventory and controls. Reads explicit display-safe columns so
 // credential sealed_bundle is never selected. All writes leave this page through typed RPC routes.
 import Link from "next/link";
 import { notFound } from "next/navigation";

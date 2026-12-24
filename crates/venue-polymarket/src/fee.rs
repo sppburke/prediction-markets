@@ -1,4 +1,4 @@
-//! Exact compact-market fee economics (#545).
+//! Exact compact-market fee economics.
 
 use pe_core_types::{CollateralAmount, Price, ShareAmount};
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -7,7 +7,7 @@ use serde_json::value::RawValue;
 
 use std::collections::BTreeMap;
 
-/// Compact `/clob-markets/{condition}` fee shape accepted for economics (#545): zero-fee or
+/// Accepted compact `/clob-markets/{condition}` fee schedules are zero-fee or
 /// taker-only exponent-one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
@@ -155,7 +155,7 @@ pub fn taker_fee(
 
 /// Exact price encoded by a collateral-path BUY's signed maker and taker amounts.
 ///
-/// A market BUY's walked limit is the lowest acceptable execution bound. The signed order price
+/// A market BUY's walked limit is the worst accepted ask. The signed order price
 /// can be slightly higher because the venue floors the taker quantity while retaining the exact
 /// maker principal.
 pub fn signed_price(

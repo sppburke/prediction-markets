@@ -1,23 +1,24 @@
-//! `pe-bootstrap purge` — delete proven-loser & dead-weight backfilled wallets
-//! from the local SQLite cache after a rank-and-push run (issue #385).
+//! `pe-bootstrap purge` explicitly selects proven losers and dead weight
+//! from the local SQLite cache using a ranking decision CSV.
 //!
-//! Two deletion rules, both restricted to `is_active = 1`:
+//! Both ordinary deletion rules require active, non-infrastructure wallets
+//! without a partial-backfill marker:
 //!
 //! - **Rule A (proven loser)** — eligible per the ranker CSV but a money-loser
 //!   (`tstat_net <= purge_loser_tstat_max && mean_net < 0 && n_eff >=
 //!   purge_loser_neff_min`). Deleted **and tombstoned** ([`crate::cache::WalletCache::purge_wallets`]
 //!   writes a `purged_wallets` row) so a non-override discovery source cannot
-//!   silently re-ingest it. Re-discovery via the Polymarket leaderboard
-//!   lifts the tombstone (handled in `upsert_wallets_bulk`).
-//! - **Rule B (dead weight)** — `is_active = 1`, not eligible, refreshed this run
-//!   (`last_polymarket_fetch_at` within `BACKFILL_STALENESS_SECS`), newest trade
+//!   silently re-ingest it. Leaderboard or participant source bits can lift
+//!   a proven-loser tombstone through `upsert_wallets_bulk`.
+//! - **Rule B (dead weight)** — active, ineligible, with a fetch timestamp
+//!   within `BACKFILL_STALENESS_SECS` and a newest trade
 //!   older than `purge_inactivity_secs`. Deleted with **no tombstone** — discovery
 //!   may re-find it.
 //!
 //! [`run_infra_purge`] is the direct infrastructure path: it archives and
 //! removes every `is_infra = 1` wallet regardless of active state and writes a
 //! durable, non-liftable `infra` tombstone. Like the ordinary purge, it is
-//! report-only unless `purge_enabled` is true and `--dry-run` is absent (#544).
+//! report-only unless `purge_enabled` is true and `--dry-run` is absent.
 //!
 //! The guard keeps the rule-B set off every eligible (hence pushed-cohort) wallet:
 //! the pushed cohort ⊆ `latency_shift_rerank.py load_candidates` (`eligible &
@@ -25,13 +26,11 @@
 //! eligible from rule B fully covers it. Rule A is exempt — it intentionally
 //! deletes eligible losers, a set disjoint from the cohort (`mean_net<0` vs `>0`).
 //!
-//! **No refresh here.** `is_active`/`trade_count` are already current from the
-//! Step-0 `backfill` stage (which refreshes counts) earlier in the same pipeline
-//! run. The pre-ranking infra purge does not alter the ordinary purge's non-infra
-//! candidate state. An armed purge on a globally stale
-//! cache (no fresh backfill) is refused.
+//! **No refresh here.** Ordinary purge uses the cache's existing activation
+//! state and trade counts. An armed ordinary purge refuses a globally stale
+//! cache, including one without a newest trade timestamp.
 //!
-//! **Bulk-delete index dance (issue #401) + reclamation contract (#538).** An
+//! **Bulk-delete indexes and reclamation.** An
 //! armed BULK run (delete-set ≥ threshold) drops the two non-lookup `trades`
 //! secondary indexes around the chunked delete, reclaims free pages, and
 //! rebuilds the indexes once (`drop → delete → reclaim → recreate`), so per-row
@@ -40,12 +39,12 @@
 //! converted db, or the one-time conversion `VACUUM` on a legacy mode-0 db.
 //! The recreate runs even on a mid-run delete/reclaim error
 //! (recreate-then-propagate). A `reclamation_pending` marker commits BEFORE the
-//! index drop and clears only after reclaim AND recreate succeed. Recovery is
-//! serviced only by a direct ordinary purge: a subthreshold/empty run recovers
-//! via reclaim + idempotent index creation with NO index drop
-//! (schema-on-open already healed any absence), while an above-threshold run
-//! subsumes recovery in its normal bulk maintenance. Direct `purge-infra` never
-//! services recovery. The lookup index
+//! index drop and clears only after reclamation and recreation succeed.
+//! Both armed purge commands service pending recovery. A subthreshold or
+//! empty run reclaims and ensures indexes without dropping them. A bulk run
+//! absorbs the backlog into its normal maintenance. The explicit
+//! `recover-reclamation` command can also recover without selecting wallets.
+//! The lookup index
 //! `idx_trades_wallet_ts` and the PK are kept. Dry runs touch neither indexes
 //! nor the marker.
 
@@ -71,9 +70,9 @@ struct Decisions {
     rule_a: Vec<String>,
 }
 
-/// Run the purge stage (issue #385). `dry_run` (the CLI `--dry-run`) forces a
+/// Run the ordinary purge. `dry_run` (the CLI `--dry-run`) forces a
 /// report-only pass; an armed delete additionally requires `purge_enabled`.
-/// The bulk index-drop + free-page reclamation (issue #401/#538) run only when
+/// The bulk index drop and free-page reclamation run only when
 /// the delete-set is at least `purge_bulk_min_wallets`; a smaller armed purge
 /// deletes with the indexes live and no reclamation — unless a prior
 /// `reclamation_pending` marker forces the drop-free recovery path. Returns the
@@ -86,8 +85,7 @@ pub fn run_purge(
     let now_unix = OffsetDateTime::now_utc().unix_timestamp();
     let armed = config.purge_enabled && !dry_run;
 
-    // (a) No refresh — rely on the Step-0 backfill. Refuse an armed purge on a
-    // globally stale cache (mirrors push_ranking_to_supabase.py's CacheStaleError).
+    // Refuse an armed purge on a globally stale cache. A preview remains advisory.
     let newest = cache.newest_trade_unix()?;
     let stale = newest.is_none_or(|ts| now_unix - ts > pile::BACKFILL_STALENESS_SECS);
     if stale {
@@ -105,7 +103,6 @@ pub fn run_purge(
         );
     }
 
-    // (b) Resolve + parse the decision CSV.
     let csv_path = resolve_decision_csv(config)?;
     let decisions = parse_decision_csv(
         &csv_path,
@@ -114,7 +111,7 @@ pub fn run_purge(
     )?;
 
     let partial = cache.partial_backfill_wallet_hexes()?;
-    // Restrict rule A to is_active = 1 (strict v1 boundary).
+    // Rule A requires an active, non-infrastructure wallet with complete history.
     let active: HashSet<String> = cache.active_tradeable_wallet_hexes()?.into_iter().collect();
     let rule_a: Vec<String> = decisions
         .rule_a
@@ -122,7 +119,7 @@ pub fn run_purge(
         .filter(|w| active.contains(w) && !partial.contains(w))
         .collect();
 
-    // Rule B: active + refreshed-this-run + dormant, minus eligible (the guard).
+    // Rule B excludes every eligible wallet, even if its recent fetch shows dormancy.
     let rule_a_set: HashSet<&String> = rule_a.iter().collect();
     let rule_b: Vec<String> = cache
         .select_dead_weight_candidates(
@@ -172,7 +169,7 @@ pub fn run_purge(
 }
 
 /// Report or delete every live infrastructure wallet and its wallet-keyed cache
-/// data. The existing `purge_enabled` switch disarms both purge commands (#544).
+/// data. The `purge_enabled` switch disarms both purge commands.
 pub fn run_infra_purge(
     config: &BootstrapConfig,
     cache: &mut WalletCache,
@@ -231,21 +228,18 @@ fn execute_purge_rows(
         );
     }
 
-    // #538 fail-closed marker read: an error here aborts — a pending recovery
-    // must never be silently skipped because the marker could not be read.
-    // Recovery is serviced ONLY by the direct ordinary purge ("purge"):
-    // purge-infra must not silently turn an infrastructure-only command into
-    // unrelated multi-hour maintenance. An
-    // above-threshold run needs no recovery arm — its normal bulk maintenance
-    // drains the entire freelist (backlog included) and clears the marker.
+    // Both armed purge commands recover pending reclamation below the bulk
+    // threshold. Marker-read errors propagate so recovery cannot be silently
+    // skipped. Bulk maintenance drains the entire freelist, including any
+    // backlog, before clearing the marker.
     let bulk =
         armed && u64::try_from(rows.len()).unwrap_or(u64::MAX) >= config.purge_bulk_min_wallets;
     let report = if bulk {
         // Marker commits BEFORE the index drop so an interrupted run is retried
-        // by the next purge invocation (#538).
+        // by the next armed purge invocation.
         cache.set_reclamation_pending()?;
         cache.drop_trades_bulk_delete_indexes()?;
-        // Ordering contract (#538): capture all three results; recreation is
+        // Capture all three results so recreation is
         // attempted unconditionally after RETURNED delete/reclaim errors (never
         // an early `?`); propagate delete → reclaim → recreate. Schema-on-open
         // remains the process-death backstop.
@@ -295,7 +289,7 @@ fn execute_purge_rows(
     Ok((report, bulk))
 }
 
-/// Complete only a previously marked reclamation recovery (#544).
+/// Complete only a previously marked reclamation recovery.
 ///
 /// This path cannot select, archive, tombstone, or delete wallets. It factors
 /// the ordinary purge's existing drop-free recovery sequence so activation can
@@ -434,7 +428,6 @@ fn parse_decision_csv(
         }
         eligible.insert(wallet.to_owned());
 
-        // Rule A: eligible AND tstat_net <= max AND mean_net < 0 AND n_eff >= min.
         let tstat = f[i_tstat].trim().parse::<f64>();
         let mean = f[i_mean].trim().parse::<f64>();
         let neff = f[i_neff].trim().parse::<f64>();
@@ -474,7 +467,7 @@ mod tests {
 
     #[test]
     fn bulk_reclaim_failure_recreates_and_retains_marker() {
-        // #538 ordering precedence, reclaim half: the connection's own interrupt
+        // To test reclamation error precedence, the connection's own interrupt
         // handle fires from the SQL trace the moment `incremental_vacuum` starts
         // — a deterministic OperationInterrupted with no new fault machinery.
         // The bulk run must propagate the RECLAIM error, still attempt index
@@ -544,7 +537,7 @@ mod tests {
 
     #[test]
     fn reclamation_pending_recovers_without_index_drop() {
-        // #538 recovery contract: with the marker set and an empty delete set,
+        // With the marker set and an empty delete set,
         // the armed subthreshold path reclaims, ensures indexes idempotently,
         // and clears the marker — WITHOUT ever issuing `DROP INDEX` (schema-on-
         // open already healed any absence; a second drop/rebuild would repeat

@@ -1,4 +1,4 @@
-//! Scenario tests for the `max_signal_price` BUY cap (issue #142).
+//! Scenario tests for the `max_signal_price` BUY cap.
 //!
 //! `BacktestConfig::max_signal_price = Some(cap)` skips any BUY whose
 //! slippage-adjusted `fill_price` is `>= cap`. The gate is placed in the BUY
@@ -6,7 +6,7 @@
 //! and *before* the flat-USD short-circuit and Kelly path, so every sizing
 //! branch honors it. Gating on `fill_price` (not the leader's signal price)
 //! is the load-bearing design choice — a signal at 0.849 + 1% slippage =
-//! 0.857 cannot squeak past a signal-price cap.
+//! 0.85749 cannot pass a fill-price cap of 0.85.
 //!
 //! Scenarios:
 //!
@@ -172,7 +172,7 @@ fn base_config(
         kelly_p_extra_per_missing_snapshot: 0,
         liquidity_take_fraction: dec!(0),
         liquidity_min_required_usd: dec!(200),
-        // Flat-USD short-circuit gives deterministic 1-contract fills.
+        // Flat-USD sizing isolates the price gate from Kelly sizing.
         flat_usd: Some(dec!(1)),
         no_buy_within_horizon_days: None,
         require_known_expiry: false,
@@ -337,7 +337,7 @@ async fn cap_allows_just_below_threshold() {
 ///       signal-price cap (comparing `trade.price.0 >= cap`) would have let
 ///       this through; the fill-price cap correctly captures slippage cost.
 /// FAIL: 1 BUY → the gate is comparing against signal price not `fill_price`,
-///       leaving the slippage-crossing hole the plan was designed to close.
+///       allowing slippage to carry the actual fill above the cap.
 #[tokio::test]
 async fn cap_blocks_via_slippage_crossing() {
     let trades = trained_then_buy(503, dec!(0.84), "Abuy");
@@ -564,8 +564,7 @@ async fn cap_does_not_affect_sells() {
 
 /// PASS: `flat_usd: Some(dec!(1))` + default cap + signal 0.84 + 0% slippage
 ///       = 0.84 < 0.85 → BUY fills via the flat-USD path. Regression guard
-///       that the cap gate doesn't accidentally block traffic in either
-///       sizing path when the price is below the threshold.
+///       that the cap permits a sub-threshold BUY through flat-USD sizing.
 /// FAIL: 0 BUYs → gate is rejecting valid prices, breaking the flat-USD
 ///       integration.
 #[tokio::test]

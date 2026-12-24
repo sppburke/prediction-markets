@@ -1,4 +1,4 @@
-//! AC1: run immediately after finalize, before preparing a publication.
+//! Run immediately after finalize, before preparing a publication.
 
 use pe_bootstrap::cache_migration::measure_classifier_v6_sample;
 use pe_bootstrap::error::BootstrapError;

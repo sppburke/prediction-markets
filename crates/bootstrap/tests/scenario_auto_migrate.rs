@@ -3,11 +3,9 @@
 
 //! Scenario tests for the one-shot legacy migration `migrate::auto_migrate_legacy`.
 //!
-//! Covers the behaviours that survive #335 (which removed the Dune-CSV ingest
-//! stage and the on-chain re-enumeration reader): `wallet_set.json` ingest
-//! (bare-array and checkpoint formats) + deletion, the no-legacy-files no-op,
-//! the post-ingest-sequence skip (regression for the unconditional-UPDATE bug),
-//! and idempotency across reruns.
+//! Covers `wallet_set.json` ingestion and deletion for bare-array and checkpoint
+//! formats. With no legacy file, migration must skip post-ingest updates and
+//! leave existing state unchanged across reruns.
 
 use std::path::PathBuf;
 
@@ -33,7 +31,7 @@ fn config_for(dir: &TempDir, cache_path: PathBuf, wallet_set_path: PathBuf) -> B
     }
 }
 
-/// Post-#179 checkpoint `wallet_set.json` with 3 wallets.
+/// Checkpoint-format `wallet_set.json` with three wallets.
 fn legacy_wallet_set_checkpoint(dir: &TempDir, both_topics: bool) -> PathBuf {
     let path = dir.path().join("wallet_set.json");
     let topics_str = if both_topics {

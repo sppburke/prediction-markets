@@ -1,11 +1,11 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Offline, deterministic end-to-end smoke for `pe-crypto-shadow` (issue #300
-//! Phase 2 — median-trigger model).
+//! Offline, deterministic end-to-end smoke test for the `pe-crypto-shadow`
+//! median-trigger model.
 //!
-//! PASS: enumerate via the **event-slug** window (injected `PageFetcher`, Fix 2),
-//! decode a CLOB book, decode the corrected Chainlink settlement frame (Fix 3),
+//! PASS: enumerate via the **event-slug** window with an injected `PageFetcher`,
+//! decode a CLOB book and a nested Chainlink settlement frame,
 //! then drive the exchange-consensus median across an outsized move so the
 //! detector fires ONE observation with the right direction / fee / lag, and a
 //! real write/report round-trip — all with NO live socket.
@@ -32,7 +32,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
 // Live-shaped event: window comes from the slug (5-min), ISO dates span ≈1 day.
-// 1765192500 = 2025-12-08T12:35:00Z.
+// 1765192500 = 2025-12-08T11:15:00Z.
 const EVENTS_5M: &str = r#"[{"slug":"btc-updown-5m-1765192500",
   "startDate":"2025-12-08T00:00:00Z","endDate":"2025-12-09T00:00:00Z",
   "markets":[
@@ -70,9 +70,8 @@ async fn scenario_offline_pipeline() {
         "5-min window from slug"
     );
 
-    // 2. DECODE the corrected Chainlink settlement frame (Fix 3) — proves the
-    //    nested-payload decoder works offline (the value is captured, not yet
-    //    used to drive observations).
+    // 2. Decode a nested Chainlink settlement frame offline. The captured
+    //    value does not trigger observations.
     let cl_raw = r#"{"topic":"crypto_prices","type":"update",
       "payload":{"symbol":"btc/usd","timestamp":1765192600000,"full_accuracy_value":"60024.00000000"}}"#;
     let cl_tick = parse_chainlink_frame(cl_raw).unwrap();
@@ -88,7 +87,7 @@ async fn scenario_offline_pipeline() {
 
     let mut state = JoinState::new(markets, ShadowConfig::default().consensus_params());
     for u in updates {
-        state.on_book_update(u, rs + 1400); // book received at rs+1400
+        state.on_book_update(u, rs + 1400);
     }
 
     // 4. DRIVE the consensus median across a +4 bps move within the 300ms window.
@@ -180,8 +179,8 @@ async fn scenario_offline_pipeline() {
 /// `parse_clob_trade` (the `last_trade_price` print) — and persists each trade
 /// with its resolved condition/series for the offline maker-vs-taker comparison.
 ///
-/// PASS: a `last_trade_price` frame on a known token decodes, resolves to its
-/// market via `lookup_token`, and inserts exactly one `clob_trades` row;
+/// PASS: a known-token `last_trade_price` frame supplies its own market id,
+/// gets its series from `lookup_token`, and inserts exactly one `clob_trades` row;
 /// re-delivering the same transaction hash is idempotent; and a `price_change`
 /// frame is not a trade, leaving the count unchanged.
 /// FAIL: the trade is dropped, double-counted, attributed to no market, or a
@@ -276,7 +275,7 @@ async fn scenario_trade_capture() {
     );
 }
 
-/// Issue #311: expired-market prune + re-admission guard + late-print survival.
+/// Expired-market pruning, re-admission prevention and late-print retention.
 ///
 /// PASS: at a fixture "now" past `range_end + grace`, the expired market (and
 /// only it) is listed by `expired_condition_ids`; after `remove_market` its
@@ -294,7 +293,7 @@ async fn scenario_trade_capture() {
 #[tokio::test]
 async fn scenario_prune_clob_and_join() {
     // Two 5m markets: E (expires first) and A (window opens an hour later).
-    // 1765192500 = 2025-12-08T12:35:00Z; each window = 5 min from the slug.
+    // 1765192500 = 2025-12-08T11:15:00Z. Each slug defines a 5-minute window.
     const EVENTS_BOTH: &str = r#"[
       {"slug":"btc-updown-5m-1765192500",
        "startDate":"2025-12-08T00:00:00Z","endDate":"2025-12-09T00:00:00Z",
@@ -347,7 +346,7 @@ async fn scenario_prune_clob_and_join() {
     assert_eq!(state.market_count(), 1, "active market untouched");
     assert!(state.knows_token("0xyesA") && state.knows_token("0xnoA"));
 
-    // 3. Re-admission guard (B2): the fixture STILL lists E, but the shared
+    // 3. The re-admission fixture still lists E, but the shared
     //    expiry predicate keeps it out of the admission set, so a refresh tick
     //    neither re-registers nor re-subscribes it.
     let refetched = gamma.fetch_markets(&[BtcSeriesKind::Five]).await.unwrap();
@@ -436,10 +435,9 @@ fn obs(cid: &str, dir: MoveDirection, yes_ask: Decimal, no_ask: Decimal) -> Edge
     }
 }
 
-/// Key-free realized-edge join (issue #300 AC2.3 closed without the Chainlink
-/// settlement key): the exact sequence `runner::resolve` runs, but with an
-/// injected `PageFetcher` so it is offline + deterministic — now **direction
-/// aware**: up-moves score the YES buy, down-moves score the real NO buy.
+/// The key-free realized-edge join follows `runner::resolve` with an injected
+/// `PageFetcher` for deterministic offline execution. Up-moves score the YES
+/// buy and down-moves score the real NO buy without a Chainlink settlement key.
 ///
 /// PASS: four observed markets (Up-won, Down-won, still-open, and a down-move
 /// that settles Down) resolve through the real SQLite LEFT JOIN into an `up`
@@ -476,7 +474,7 @@ async fn scenario_realized_edge_join() {
         "resolve targets every observed market"
     );
 
-    // Injected Gamma resolutions, batched into ONE `&closed=true` request (issue #382 Phase 4):
+    // The injected Gamma resolutions share one `&closed=true` request.
     // condA Up-won, condB & condD Down-won; condC is omitted from the response (still open ⇒
     // skipped, mirroring an in-progress 5m market). The URL is built from `cids` exactly as the
     // shared GammaMarketsClient does (repeat-key, input order preserved, then `&closed=true&limit=500`).
@@ -500,7 +498,7 @@ async fn scenario_realized_edge_join() {
         BtcResolutionFetcher::new("https://gamma.test".to_string(), FixtureFetcher::new(fx));
     let resolutions = resolver.fetch_resolutions(&cids).await.unwrap();
     assert_eq!(resolutions.len(), 3, "the open market yields no resolution");
-    // Persist with a fixture clock (no wall clock), as `runner::resolve` does.
+    // Use a fixture timestamp in place of the wall clock read by `runner::resolve`.
     for r in &resolutions {
         db.upsert_resolution(&r.condition_id, r.yes_won, 1_765_000_000_000)
             .unwrap();

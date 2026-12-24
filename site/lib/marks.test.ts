@@ -9,7 +9,7 @@ describe("parseMarkKeys", () => {
   });
 
   it("accepts a key list far longer than a URL can carry", () => {
-    // 183 open keys made a 13 KB request line on 10/7, which nginx refused with 414.
+    // A query string with 183 open keys can produce a 13 KB request line and trigger nginx HTTP 414.
     const keys = Array.from({ length: 1000 }, (_, i) => `${KEY.slice(0, -1)}${i}`);
     expect(parseMarkKeys({ keys })).toHaveLength(1000);
   });

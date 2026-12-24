@@ -80,7 +80,6 @@ fn scenario_position_evolution() {
     let a = wallet_a();
     let b = wallet_b();
 
-    // t=1000: wallet A opens long
     ledger.ingest(&make_trade(a, Side::Buy, 10, 1_000)).unwrap();
     assert_eq!(
         state(&ledger, &a),
@@ -93,7 +92,6 @@ fn scenario_position_evolution() {
         "t=1000 wallet B unaffected"
     );
 
-    // t=1001: wallet A trims
     ledger.ingest(&make_trade(a, Side::Sell, 3, 1_001)).unwrap();
     assert_eq!(
         state(&ledger, &a),
@@ -127,7 +125,6 @@ fn scenario_position_evolution() {
         "t=1004 after buy 5 (cover+open)"
     );
 
-    // wallet B independent trade
     ledger.ingest(&make_trade(b, Side::Buy, 5, 1_000)).unwrap();
     assert_eq!(
         state(&ledger, &b),

@@ -4,8 +4,9 @@
 //! Pure and deterministic: every clock value arrives as data (`observed_at_ms`),
 //! so there is no `SystemTime::now()` here and the gate exercises the full
 //! detection logic offline. The design follows the feed bake-off (`docs/27`):
-//! detect on the **median across venues** (not a single trigger feed) so no one
-//! venue's jitter or brief outage can fire or miss a move alone.
+//! detect on the **median across venues** to reduce sensitivity to individual
+//! feeds. With two venues the median is their average, so one feed can still
+//! move it across the threshold.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -74,7 +75,7 @@ impl MedianTracker {
 }
 
 /// Detects an outsized move on a stream of consensus medians. Stateful but pure:
-/// callers feed `(observed_at_ms, median)` in source-clock order and receive a
+/// callers supply `(observed_at_ms, median)` in arrival or tape order and receive a
 /// [`MoveEvent`] when the median has shifted by ≥ `threshold_bps` versus the
 /// median ≈`window_ms` ago, subject to a `cooldown_ms` debounce.
 #[derive(Debug, Clone)]
@@ -102,14 +103,14 @@ impl MoveDetector {
     /// Feed a consensus `median` observed at `t` (source clock, epoch ms).
     /// Returns a [`MoveEvent`] when an outsized move is detected and the cooldown
     /// has elapsed; otherwise `None`. Samples are retained regardless of the
-    /// cooldown, so a sustained move re-fires once the cooldown lapses.
+    /// cooldown. A later tick can fire only if its in-window change still meets the threshold.
     ///
     /// # Precondition
     /// `t` is expected non-decreasing across calls (source-clock order). The
-    /// reference is the oldest sample still inside `[t − window_ms, t]`, so out-
-    /// of-order ticks only widen the reference window, never panic.
+    /// reference is the oldest retained sample in `[t − window_ms, t]` under
+    /// that precondition. Out-of-order ticks can leave a later timestamp at
+    /// the front of the queue and invalidate the intended reference window.
     pub fn observe(&mut self, t: i64, median: Decimal) -> Option<MoveEvent> {
-        // Drop samples older than the look-back window.
         while let Some(&(ts, _)) = self.samples.front() {
             if t - ts > self.window_ms {
                 self.samples.pop_front();
@@ -239,7 +240,7 @@ mod tests {
 
     #[test]
     fn slow_drift_beyond_window_does_not_fire() {
-        // A 4 bps drift spread over > window_ms is not an outsized *fast* move:
+        // A roughly 3 bps drift spread over several windows is too slow to trigger:
         // the reference rolls forward, so the in-window delta stays small.
         let mut d = MoveDetector::new(params());
         let mut price = dec!(60000);
@@ -260,7 +261,7 @@ mod tests {
         assert_eq!(d.observe(0, dec!(60000)), None);
         assert!(d.observe(200, dec!(60030)).is_some()); // +5 bps, fires; last_fire=200
         assert_eq!(d.observe(300, dec!(60060)), None); // within cooldown
-        // Establish a fresh in-window reference after the cooldown (the earlier
+        // Establish a fresh in-window reference during the cooldown (the earlier
         // samples have aged out of the 300ms window), then move again.
         assert_eq!(d.observe(1100, dec!(60060)), None); // no in-window reference yet
         let ev = d.observe(1300, dec!(60120)); // +~10 bps vs the 1100 reference

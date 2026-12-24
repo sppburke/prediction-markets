@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Scenario (#421 PR3): the `pe-backtest` injected-set path follows an explicit
+//! The `pe-backtest` injected-set path follows an explicit
 //! wallet list (bypassing the ranker) and emits a per-period, per-wallet copy
 //! P&L table (`pnl_by_period.ndjson`), bounded to the injected wallets.
 //!

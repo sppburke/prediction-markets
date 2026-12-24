@@ -13,9 +13,9 @@ use crate::ledger::ClosedTrade;
 
 /// Pre-computed stats for a candidate within the eligibility window.
 pub(crate) struct CandidateStats {
-    /// LCB at the 5th percentile of the daily-return distribution (basis points).
+    /// One-sided lower confidence bound on mean daily return, in basis points.
     pub lcb_5pct_bps: BasisPoints,
-    /// Composite ranking score: LCB_5pct + bonus/penalty terms (basis points).
+    /// Walk-forward ranking score, equal to `lcb_5pct_bps`.
     pub leader_score_bps: BasisPoints,
     /// Empirical win rate: wins / closed_trades, expressed in basis points (0–10 000).
     pub win_rate_bps: BasisPoints,
@@ -33,7 +33,6 @@ pub(crate) fn compute_stats(
     window_start_unix: i64,
     now_unix: i64,
 ) -> Option<CandidateStats> {
-    // Filter to window.
     let in_window: Vec<&ClosedTrade> = trades
         .iter()
         .filter(|t| t.closed_at_unix >= window_start_unix && t.closed_at_unix <= now_unix)
@@ -45,7 +44,6 @@ pub(crate) fn compute_stats(
 
     let closed_trades_in_window = in_window.len() as u32;
 
-    // Empirical win rate: count trades where realized_pnl_usd > 0.
     let wins = in_window
         .iter()
         .filter(|t| t.realized_pnl_usd > Decimal::ZERO)
@@ -76,8 +74,7 @@ pub(crate) fn compute_stats(
     let n = daily_returns.len() as u32;
     let lcb_5pct_bps = lcb_5pct(&daily_returns.values().copied().collect::<Vec<_>>(), n);
 
-    // leader_score = lcb_5pct + 0  (bonus/penalty terms reserved for future walk-forward tuning).
-    // TODO: add diversity bonus, concentration penalty, freshness bonus per 03-PHASE-MODEL-ENGINE.md.
+    // The walk-forward score uses the confidence bound without bonus or penalty adjustments.
     let leader_score_bps = lcb_5pct_bps;
 
     Some(CandidateStats {
@@ -112,13 +109,13 @@ pub fn lcb_5pct_decimal(samples: &[Decimal]) -> Option<Decimal> {
     // stderr = sqrt(variance / n); sqrt requires the `maths` feature.
     let stderr = (variance / n_dec).sqrt().unwrap_or(Decimal::ZERO);
 
-    // z_{0.05} ≈ 1.645 (one-tailed 5th percentile of standard normal).
+    // Subtract the positive 95th-percentile normal quantile (≈1.645) for a one-sided 5% lower bound.
     Some(mean - dec!(1.645) * stderr)
 }
 
 /// Basis-point adapter retained by the ranking path.
 ///
-/// Undefined scores keep the existing `i32::MIN` ineligibility sentinel.
+/// Undefined scores use `i32::MIN`, excluding active-tier eligibility while allowing incubator evaluation.
 fn lcb_5pct(returns: &[Decimal], _n: u32) -> BasisPoints {
     let Some(lcb) = lcb_5pct_decimal(returns) else {
         return BasisPoints(i32::MIN);
@@ -136,7 +133,7 @@ mod tests {
     #[test]
     fn win_rate_two_thirds_is_6667_bps() {
         // 2 wins out of 3 → 0.6667 → 6667 bps (MidpointNearestEven rounding).
-        // Before the fix this produced 66_666_667 (×10_000 applied twice).
+        // Scaling by 10,000 twice would inflate the result to 66_666_667.
         let ratio = dec!(2) / dec!(3);
         let bps = BasisPoints::from_decimal(ratio);
         assert_eq!(bps.0, 6_667, "2/3 win rate must be 6667 bps, got {}", bps.0);

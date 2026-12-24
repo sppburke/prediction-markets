@@ -561,8 +561,8 @@ enum ClassifiedChunk {
 type ClassifierOutput = Result<ClassifiedChunk, BootstrapError>;
 
 /// A four-core host runs this many classifiers beside the activity scan's
-/// reader and its three decode workers (on Forge on 11/3 the one classifier was
-/// the verified pass's busiest thread in every sample, 64-98% busy).
+/// reader and its three decode workers. On Forge a single classifier was the
+/// verified pass's busiest thread in every sample, 64-98% busy.
 const MAX_PROJECTION_CLASSIFIERS: usize = 2;
 
 fn projection_classifiers() -> usize {
@@ -596,8 +596,6 @@ struct Classifiers {
     pending: VecDeque<usize>,
 }
 
-/// A classifier thread's body: it takes chunks from the first channel and returns their outputs
-/// on the second.
 type ClassifierBody =
     fn(&Receiver<ClassificationChunk>, &SyncSender<ClassifierOutput>, &BoundPayouts);
 

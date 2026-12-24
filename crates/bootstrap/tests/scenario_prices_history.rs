@@ -1,9 +1,9 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Scenario: the prices-history cache substrate (issue #421 PR4) — hermetic, no network.
+//! Hermetic prices-history cache scenarios with no network calls.
 //!
-//! Covers the new DB-I/O surface the `prices-history` subcommand relies on: the backfill-targets
-//! join (`token_conditions ⋈ market_resolutions ⋈ market_schedules`, close-ref COALESCE + the
+//! Covers the `prices-history` backfill-target query, which joins token mappings
+//! to resolutions and left-joins optional schedules (close-ref COALESCE + the
 //! resume skip + LIMIT) and the `start_date_unix` UPDATE/missing-query (the createdAt sink). The
 //! network fetch paths are covered by the `FixtureFetcher` unit tests on the client + GammaFetcher.
 
@@ -18,7 +18,7 @@ fn open() -> (TempDir, WalletCache) {
     (dir, cache)
 }
 
-// PASS: targets() returns exactly the mapped-token resolved markets; close_ref = end_date when
+// PASS: targets() selects mapped tokens of non-Polygon markets with winners. close_ref = end_date when
 //       present else resolved_at; a backfilled token is skipped (resume); LIMIT bounds the count.
 // FAIL: an unresolved/unmapped market appears, a close_ref is wrong, resume fails, or LIMIT ignored.
 #[test]
@@ -85,7 +85,6 @@ fn backfill_targets_join_close_ref_and_resume() {
     );
     assert_eq!(after.len(), 2);
 
-    // LIMIT bounds one run's target count.
     assert_eq!(cache.price_history_backfill_targets(1).unwrap().len(), 1);
 
     println!("PASS: backfill_targets_join_close_ref_and_resume");
@@ -114,7 +113,6 @@ fn start_date_update_and_null_guard() {
         !cache.update_schedule_start_date("0xm1", 9999).unwrap(),
         "the NULL-guard must block an overwrite"
     );
-    // An absent market matches no row.
     assert!(!cache.update_schedule_start_date("0xabsent", 1).unwrap());
 
     println!("PASS: start_date_update_and_null_guard");
@@ -149,8 +147,8 @@ fn resolved_with_winner_excludes_voided() {
 //       resolved-with-winner universe — `usable` needs ≥3 CLOB points on a token — a voided market is
 //       excluded, a same-PK re-insert (different source) is a no-op (write-once), a genuinely new 3rd
 //       point flips a thin market to usable, and a trades-sourced series is excluded (CLOB-only).
-// FAIL: a voided/trades market is counted, the usable bar is wrong, a same-PK re-insert moves the
-//       ledger, or the ledger is stale after a new point.
+// FAIL: a voided market enters the denominator, trades-only points increase CLOB coverage,
+//       the usable threshold is wrong, or duplicate and new points affect counts incorrectly.
 #[test]
 fn price_series_coverage_ledger_and_write_once() {
     let (_dir, mut cache) = open();

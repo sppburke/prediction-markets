@@ -2,15 +2,15 @@
 """
 PnL decomposition: where does the backtest's money actually come from?
 
-Tests #1 and #2 showed entry-selection edge is net-negative after costs, yet the
-backtest shows large positive PnL. This script splits the backtest's realized PnL
-into three EXACT, ADDITIVE components so we can see which one carries the result.
+The decomposition is exact for the reconstructed sample. Fills are pooled by
+leader, market and outcome. Cache-resolved unsold positions can contribute even
+when the simulation left them open. The report comparison exposes the residual.
 
-Per closed position i:
-  e_i = VWAP entry (buy fill_price)
-  c_i = contracts (actual backtest size)
-  r_i = resolution outcome in {0,1}  (from cache market_resolutions - authoritative)
-  x_i = exit price: sell fill_price if sold early, else r_i (held to resolution)
+Per reconstructed position i:
+  e_i = VWAP of all buy fills for the key
+  c_i = sold contracts if any sales exist, otherwise bought contracts
+  r_i = binary payoff from the cached winner
+  x_i = VWAP of sales if present, otherwise r_i
 
   Total PnL = Σ c_i (x_i - e_i)
             = Σ c_i (r_i - e_i)                          [hold-to-resolution @ actual size]
@@ -104,7 +104,7 @@ def main():
             c = c_sell                                           # size that was actually round-tripped
             exit_kind = "sold"
         else:
-            # held to resolution
+            # With no sale, impute the cached payoff even if the simulation ended earlier.
             c = c_buy
             x = r
             exit_kind = "held"
@@ -135,7 +135,6 @@ def main():
     print(f"  {'-'*48} {'-'*15}")
     print(f"  {'TOTAL realized PnL (from fills)':<48} {total:>+15,.0f}")
 
-    # reconcile vs report.json
     rep = json.load(open(REPORT))
     rep_pnl = float(rep["total_pnl_usd"])
     print(f"\n  report.json total_pnl_usd: {rep_pnl:>+15,.0f}")
@@ -151,7 +150,7 @@ def main():
     print(f"  mean per-contract gross edge (r - e): {statistics.fmean(edges):+.4f}")
     print(f"  positions with positive edge: {sum(1 for x in edges if x>0)}/{N} "
           f"({100*sum(1 for x in edges if x>0)/N:.0f}%)")
-    # net of the 5% fee+slippage drag (what test #1/#2 measured)
+    # Research sensitivity assumes a combined 5% fee and slippage drag.
     net_edges = [p["r"] - p["e"]*1.05 for p in positions]
     print(f"  mean per-contract NET edge (r - 1.05e): {statistics.fmean(net_edges):+.4f}")
     sel_net = cbar * sum(net_edges)

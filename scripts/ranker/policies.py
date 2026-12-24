@@ -1,22 +1,21 @@
-"""Set-transition policies — the FIRST-CLASS bake-off axis (issue #421).
+"""Set-transition policies for the ranker bake-off.
 
 The selectors pick a set at one cutoff T; a ``SetTransitionPolicy`` decides how the followed set
-EVOLVES period-to-period and owns churn accounting. It conforms to the Protocol
+evolves between periods. The driver accounts for churn. Each policy conforms to the Protocol
 (``ranker/__init__.py``): ``step(prev, fresh, live_pnl, *, as_of) -> FollowSet``. ``prev`` is the
 previous followed set, ``fresh`` the new ``WalletScores``, ``live_pnl`` the accumulated
 ``pe-backtest`` injected-set per-period copy P&L. The bake-off scores each policy as a full
-walk-forward TRAJECTORY by cumulative forward copy P&L net of churn (issue #421 "Set-transition
-policy axis").
+walk-forward trajectory by cumulative forward copy P&L net of churn.
 
-All four required policies (issue #421 v1 build scope) live here:
+The four policies differ in how they handle incumbents.
   * ``policy_full_rerank`` (A, baseline) — memoryless wholesale replace.
-  * ``policy_knockout_backfill`` (B, current live) — keep + evict-proven-losers + backfill.
+  * ``policy_knockout_backfill`` (B) — retain incumbents, evict proven losers and backfill.
   * ``policy_hybrid_displacement`` (B + ossification cure) — B + fresh-displaces-unproven.
   * ``policy_online_weighting`` — the online selector IS the policy (soft, state-carrying).
 
 # Note: ``KnockoutBackfill`` / ``HybridDisplacement`` take an injected ``Demoter``;
 # ``OnlineWeighting`` takes an injected online ``Selector`` and carries its state on the instance,
-# so the driver constructs ONE policy instance per trajectory.
+# so state persists across active steps until a no-signal period rebuilds the policy.
 """
 import numpy as np
 import pandas as pd
@@ -44,7 +43,7 @@ class FullRerank:
 
 
 class KnockoutBackfill:
-    """B (current live): keep the set, evict only PROVEN losers (the injected ``Demoter``), then
+    """Keep the set, evict only proven losers identified by the injected ``Demoter``, then
     backfill freed slots from the freshest top-ranked bench. Per-batch hysteresis = a wallet stays
     until proven a loser. On a cold start (empty ``prev``) it degenerates to the fresh top-k."""
 
@@ -71,8 +70,7 @@ class HybridDisplacement:
     wallet may DISPLACE a not-yet-proven incumbent. An incumbent is "not-yet-proven" when it has
     fewer than the demoter's ``min_periods`` of live evidence (so it is neither demotable nor
     established). A challenger displaces the worst-ranked unproven incumbent when its fresh rank
-    beats that incumbent's by more than ``displacement_margin`` (issue #421: the threshold is a
-    grid knob)."""
+    beats that incumbent's by more than ``displacement_margin``, fixed for the run."""
 
     name = "policy_hybrid_displacement"
 
@@ -89,11 +87,9 @@ class HybridDisplacement:
         rank = fresh["rank"].to_dict()
         worst_rank = (int(fresh["rank"].max()) if len(fresh) else 0) + 1
 
-        # B2 (#436): mirror the demoter's as-of filter (demotion.py). live_pnl accumulates each step's
-        # forward horizon window, so by this step it holds rows with period_end > as_of from PRIOR
-        # steps; counting them would let FUTURE periods mark an incumbent "proven" and shield it from
-        # displacement. Only periods CLOSED by as_of count. Precomputed in ONE value_counts (was an
-        # object-dtype `wallet ==` rescan of live_pnl per (challenger, incumbent) — O(n²) at scale).
+        # Match the demoter's as-of cutoff (demotion.py): only periods closed by
+        # as_of count, so future rows never shield an incumbent from displacement.
+        # Precomputed in one value_counts call instead of rescanning per pair.
         _closed_w = live_pnl.loc[live_pnl["period_end"] <= as_of, "wallet"] if len(live_pnl) else None
         n_periods_map = _closed_w.value_counts().to_dict() if _closed_w is not None else {}
 
@@ -118,9 +114,8 @@ class HybridDisplacement:
 
 
 class OnlineWeighting:
-    """The online selector IS the policy (issue #421 ``policy_online_weighting``): state-carrying
-    continuous weights, a soft set rather than a hard top-k. Holds the selector's state on the
-    instance across steps — the driver builds one instance per trajectory."""
+    """Use the online selector's continuous weights and retain its state across active
+    steps. A no-signal cutoff resets the policy and its selector state."""
 
     name = "policy_online_weighting"
 
@@ -135,7 +130,6 @@ class OnlineWeighting:
         return follow_set
 
 
-# Registered by `.name` (issue #421 "Architecture" — each module registered by .name).
 POLICY_REGISTRY: "dict[str, type]" = {
     cls.name: cls
     for cls in (FullRerank, KnockoutBackfill, HybridDisplacement, OnlineWeighting)

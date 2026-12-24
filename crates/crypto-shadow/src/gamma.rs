@@ -5,11 +5,11 @@
 //! Production wires a `ReqwestFetcher`; tests inject a `FixtureFetcher` for
 //! deterministic, no-live-network coverage.
 //!
-//! **Issue #300 fix 2 (AC2.1):** the 5m/15m settlement window is derived from
+//! The 5m/15m settlement window is derived from
 //! the **event slug** unix timestamp (`btc-updown-5m-<unix_start>`), *not* from
 //! the market's `startDate`/`endDate` — live Gamma reports those as a ≈1-day
-//! span for these markets, so the old ISO-date derivation produced day-long
-//! windows. The slug's trailing unix-seconds value is the window open.
+//! span for these markets. Using those dates would produce day-long windows.
+//! The slug's trailing unix-seconds value is the window open.
 
 use pe_source_polymarket_public::PageFetcher;
 use rust_decimal::Decimal;
@@ -17,15 +17,16 @@ use serde::Deserialize;
 
 use crate::types::{BtcMarketMeta, BtcSeriesKind};
 
-/// Default order price tick when Gamma omits it (per issue: `tick = 0.01`).
+/// Default order price tick of `0.01` when Gamma omits it.
 fn default_tick() -> Decimal {
     Decimal::new(1, 2) // 0.01
 }
 
 /// Parse a tick size that Gamma encodes as either a JSON number (`0.01`, the
-/// live `/events` shape) or a string (`"0.01"`). Both go through the value's
-/// *string* form into `Decimal` — never `f64` (prices are exact decimals per
-/// `CLAUDE.md`). Any other JSON shape yields `None`, so `parse_market` falls
+/// live `/events` shape) or a string (`"0.01"`). Strings are parsed directly.
+/// Numeric values use the decimal rendering of `serde_json::Number`, which
+/// can already reflect floating-point rounding. Other shapes yield `None`, so
+/// `parse_market` falls
 /// back to [`default_tick`].
 fn decimal_from_json_number_or_string(v: &serde_json::Value) -> Option<Decimal> {
     match v {
@@ -54,7 +55,6 @@ fn window_from_event_slug(slug: &str, series: BtcSeriesKind) -> Option<(i64, i64
     Some((unix_start * 1000, (unix_start + span_secs) * 1000))
 }
 
-/// Error enumerating markets.
 #[derive(Debug, thiserror::Error)]
 pub enum GammaError {
     #[error("fetch: {0}")]
@@ -81,7 +81,7 @@ struct GammaMarketJson {
     clob_token_ids: Option<String>,
     /// `orderPriceMinTickSize` arrives as a JSON number (`0.01`) on live
     /// `/events` and as a string (`"0.01"`) elsewhere; hold the raw value and
-    /// convert in `parse_market` (issue #300 fix 1).
+    /// convert in `parse_market`.
     #[serde(rename = "orderPriceMinTickSize")]
     tick: Option<serde_json::Value>,
 }
@@ -192,8 +192,8 @@ mod tests {
     use std::collections::HashMap;
 
     // Live-shaped event: the slug carries the 5-min window-open (unix seconds),
-    // while `startDate`/`endDate` span ≈1 day (Gamma's actual shape) and are now
-    // ignored. 1765192500 = 2025-12-08T12:35:00Z.
+    // while `startDate`/`endDate` span ≈1 day and are ignored.
+    // 1765192500 = 2025-12-08T11:15:00Z.
     const EVENTS_5M: &str = r#"[
       {"slug":"btc-updown-5m-1765192500",
        "startDate":"2025-12-08T00:00:00Z","endDate":"2025-12-09T00:00:00Z",
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn window_comes_from_slug_not_iso_dates() {
-        // AC2.1: the window is the 5-min slug span, NOT the ≈1-day ISO span.
+        // The window follows the 5-minute slug span despite the ≈1-day ISO span.
         let markets = parse_events(EVENTS_5M.as_bytes(), BtcSeriesKind::Five).unwrap();
         assert_eq!(markets.len(), 1);
         let m = &markets[0];
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn parses_numeric_tick_size() {
         // Live Gamma sends `orderPriceMinTickSize` as a JSON number, not a
-        // string (issue #300 fix 1 / AC1.1).
+        // string.
         let body = r#"[{"slug":"btc-updown-5m-1765192500","markets":[
           {"conditionId":"0xcondN","clobTokenIds":"[\"0xyesN\",\"0xnoN\"]","orderPriceMinTickSize":0.01}
         ]}]"#;

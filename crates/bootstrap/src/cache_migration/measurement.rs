@@ -1,4 +1,4 @@
-//! Read-only AC1 sample, adapted from the classifier-five wallet harness.
+//! Read-only wallet sample comparing classifier-five and selected projection results.
 
 use super::projection_v3::{
     BoundPayouts, ScopeDrop, classify_loaded_wallet, historical_seconds, recorded_inputs,
@@ -311,8 +311,8 @@ struct RuleTrace {
     selected_ids: BTreeSet<String>,
 }
 
-// The diagnostic replay delegates both verdicts to their existing owners. The
-// unchanged classifier-five harness above remains the selected-ID authority.
+// Validate diagnostic replay against the classifier-five baseline and the
+// selected IDs from the recorded projection classifier.
 #[allow(clippy::too_many_arguments)]
 fn trace_rules(
     wallet_hex: &str,

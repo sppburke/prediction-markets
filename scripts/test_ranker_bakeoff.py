@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Drift guard for the bake-off driver (issue #421, PR5, step 8).
+"""Drift guard for the bake-off driver.
 
 Covers the staged sweep end-to-end with NO cache / NO network (a fake ``BacktestRunner`` and
 synthetic frames): grid pre-registration + ``N_GRID``; the static criteria slice and per-``as_of``
 eligibility gates; the per-wallet Deflated-Sharpe gate; the ``pe-backtest`` NDJSON parse and the
-Supabase ``paper_fills`` row parse; estimator screening (8a); a policy trajectory (8c) incl. the
+Supabase ``paper_fills`` row parse, estimator screening, a policy trajectory including the
 churn deduction; the §Acceptance winner / NO-GO decision; the AKM/MRSW/FCR winner uncertainty; and
 the wallet-persistence CPR premise. Determinism is asserted (fixed seeds; the bootstrap Validators
 seed at 0).
@@ -61,11 +61,10 @@ def _population(seed: int, *, good=6, bad=14, n_pos=60, span=9_000_000):
 
 
 def _adversarial_short_track(seed: int):
-    """F2 (#436): strong-edge skilled long-track wallets + null long-track + a swarm of short-track
-    noisy wallets + a lucky short-track fluke (n=4, 3 wins) + a deterministic all-win streak (n=3,
-    3 wins → zero dispersion). Returns (frame, skilled, short_track). The two short-track defenses
-    are the C1 EB shrinkage (drops the zero-dispersion streak, rewards precision) and the D1 MinTRL
-    eligibility gate (excludes every short-track wallet outright)."""
+    """Long-track skilled and null wallets plus noisy short-track wallets, a lucky fluke
+    (n=4, 3 wins) and a deterministic all-win streak (n=3, zero dispersion).
+    Returns (frame, skilled, short_track). EB shrinkage rewards precision and drops the
+    zero-dispersion streak. The MinTRL gate can exclude every short-track wallet."""
     rng = np.random.default_rng(seed)
     cols = ["wallet", "market_id", "outcome_id", "entry_ts", "ttr_secs",
             "price", "contracts", "payoff", "resolved_at", "close_proxy"]
@@ -85,7 +84,7 @@ def _adversarial_short_track(seed: int):
     for w in skilled:
         emit(w, 80, 0.80)                                # long-track, STRONG real edge (precise)
     for w in (f"null{i}" for i in range(4)):
-        emit(w, 50, 0.50)                                # long-track, zero edge (realistic prior)
+        emit(w, 50, 0.50)                                # Long track with a 50% win probability before slippage.
     swarm = [f"noise{i}" for i in range(6)]
     for w in swarm:
         emit(w, 3, 0.50)                                 # short-track noise (n=3, random)
@@ -106,7 +105,7 @@ class _FakeRunner:
 
     def run(self, wallets, *, flat_usd, window=None, **_filter):
         # Realized-only fake (no forward MTM): is_horizon_mtm=False so the objective is realized-only
-        # and live_pnl keeps every row, exactly as pre-E. `window` and the #466 forward-criteria
+        # and live_pnl keeps every row. `window` and the forward-criteria
         # filter kwargs (max_hours_to_expiry/min_signal_price/max_signal_price) are accepted + ignored.
         rows = [{"wallet": w, "period_end": t + self.horizon // 2,
                  "realized_pnl": self.value.get(w, 0.0) * flat_usd, "unrealized_pnl": 0.0,
@@ -118,7 +117,7 @@ class _FakeRunner:
 
 
 class _MtmRunner(_FakeRunner):
-    """``_FakeRunner`` plus ONE forward-MTM horizon row per wallet (issue #436 Phase E): the SAME
+    """``_FakeRunner`` with one forward-MTM horizon row per wallet. It emits the same
     realized day rows, plus an ``is_horizon_mtm=True`` row at the window horizon carrying the
     unrealized flow + coverage counts. So a plain vs MTM run feed the demoter/live_pnl IDENTICAL
     realized rows (the MTM rows are filtered out), but the MTM run's objective gains the flow."""
@@ -129,7 +128,7 @@ class _MtmRunner(_FakeRunner):
         self.unrealized = unrealized
         self.open_n = open_n
         self.marked_n = marked_n
-        # F3a: positions_in_window denominator (defaults to open_n) + per-wallet resolution lags.
+        # The positions_in_window denominator defaults to open_n. Resolution lags are per wallet.
         self.positions_n = positions_n if positions_n is not None else open_n
         self.lags = lags or {}
 
@@ -153,7 +152,7 @@ class GridTest(unittest.TestCase):
                      policies=("p1", "p2"), churn=(0.0, 1.0))
         grid = axes.enumerate_grid()
         self.assertEqual(len(grid), 3 * 2 * 2 * 1 * 2)             # est x defl x pol x crit x churn
-        self.assertEqual(len({g.key for g in grid}), len(grid))   # keys unique
+        self.assertEqual(len({g.key for g in grid}), len(grid))
 
     def test_pre_register_manifest(self) -> None:
         manifest = bo.pre_register_grid(_axes(), created_at=42)
@@ -224,7 +223,7 @@ class ParseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "pnl_by_period.ndjson"
             # A realized day row (is_horizon_mtm=false) + a forward-MTM horizon row
-            # (is_horizon_mtm=true, the flow in unrealized_pnl + coverage counts) — issue #436 E.
+            # (is_horizon_mtm=true, with the flow in unrealized_pnl and coverage counts).
             p.write_text('{"wallet":"0xa","period_end":100,"realized_pnl":1.5,'
                          '"unrealized_pnl":0.0,"n_fills":3,"notional":30.0,'
                          '"is_horizon_mtm":false,"open_at_horizon":0,"marked_at_horizon":0}\n'
@@ -273,7 +272,7 @@ class ScreenTest(unittest.TestCase):
         kw = dict(as_of_points=points, train_secs=3_000_000, horizon_secs=1_000_000, k=5, keep=2)
         serial = bo.screen_estimators(ss, ests, **kw)
         proc = bo.screen_estimators(ss, ests, max_workers=4, executor="process", **kw)
-        self.assertEqual(serial, proc)                            # identical survivor ranking
+        self.assertEqual(serial, proc)
 
 
 class TrajectoryTest(unittest.TestCase):
@@ -295,7 +294,7 @@ class TrajectoryTest(unittest.TestCase):
         b = bo.run_trajectory(self._gp("policy_full_rerank", 0.0), self.ss, runner, **kwargs)
         self.assertEqual(list(a.returns.index), self.points)
         self.assertTrue(a.returns.equals(b.returns))             # bit-deterministic
-        # A1 (#436): the final-step followed set + scores are captured for the deliverable.
+        # The deliverable captures the final-step followed set and scores.
         self.assertGreater(len(a.final_follow), 0)
         self.assertEqual(list(a.final_scores.columns), ["score", "rank"])
         self.assertTrue(set(a.final_follow["wallet"]).issubset(set(a.final_scores.index)))
@@ -331,7 +330,7 @@ class TrajectoryTest(unittest.TestCase):
             self.assertTrue(ca.final_scores.equals(base_a.final_scores))
 
     def test_deflation_cache_is_bit_identical(self) -> None:
-        # The DSR-gate memo (key = (estimator, criteria, as_of, deflator)) dedups the gate across the
+        # The DSR-gate memo uses (estimator, criteria, as_of, deflator, len(scores)) across the
         # policy/churn configs sharing it. Two deflated configs run through a SHARED cache must be
         # BIT-IDENTICAL to the no-cache baseline — `_deflation_cached`'s `.copy()` blocks the second
         # config from aliasing the first's cached gated frame.
@@ -351,7 +350,7 @@ class TrajectoryTest(unittest.TestCase):
 
 
 class MtmObjectiveTest(unittest.TestCase):
-    """E2b/E3 (#436): the CLOB forward-MTM flow enters the objective, the demoter/live_pnl stay
+    """The CLOB forward-MTM flow enters the objective, the demoter/live_pnl stay
     realized-only, and per-period coverage is surfaced."""
 
     def setUp(self) -> None:
@@ -391,7 +390,7 @@ class MtmObjectiveTest(unittest.TestCase):
         diff = b.returns.fillna(0.0) - a.returns.fillna(0.0)
         self.assertTrue((diff >= -1e-9).all())
         self.assertGreater(diff.sum(), 0.0)
-        # E3: per-period coverage surfaced for the MTM run; the plain run emits no MTM rows.
+        # The MTM run reports per-period coverage. The plain run emits no MTM rows.
         self.assertIn("open_at_horizon", b.coverage.columns)
         self.assertGreater(int(b.coverage["open_at_horizon"].sum()), 0)
         self.assertGreater(int(b.coverage["marked_at_horizon"].sum()), 0)
@@ -399,7 +398,7 @@ class MtmObjectiveTest(unittest.TestCase):
 
 
 class ResolutionLagTest(unittest.TestCase):
-    """F3a (#436): the open-at-horizon resolution-lag distribution + open fraction are aggregated
+    """The open-at-horizon resolution-lag distribution and open fraction are aggregated
     from the MTM rows and surfaced in mtm_coverage — advisory diagnostics, never verdict inputs."""
 
     def setUp(self) -> None:
@@ -480,9 +479,9 @@ class ResolutionLagTest(unittest.TestCase):
 
 
 class MinTrlEbNoiseTest(unittest.TestCase):
-    """F2 (#436): short-track-wallet noise is neutralized by TWO complementary defenses — the C1 EB
-    shrinkage keeps genuinely-skilled long-track wallets at the top despite a swarm of short-track
-    noise, and the D1 MinTRL sweep excludes short-track wallets outright when min_trl > 0."""
+    """EB shrinkage keeps skilled long-track wallets above noisy short-track wallets.
+    The MinTRL sweep excludes the short-track fixtures at min_trl=20 and admits
+    them at min_trl=0."""
 
     def setUp(self) -> None:
         self.ss, self.skilled, self.short_track = _adversarial_short_track(7)
@@ -490,7 +489,7 @@ class MinTrlEbNoiseTest(unittest.TestCase):
     def test_eb_shrinks_short_track_below_skilled(self) -> None:
         scores = bo.ESTIMATOR_REGISTRY["eb_shrinkage_skill"]().score(
             self.ss, as_of=9_000_000, weights=bo.uniqueness_weights(self.ss))
-        # C1: every genuinely-skilled long-track wallet outranks every short-track wallet — EB
+        # Every genuinely-skilled long-track wallet outranks every short-track wallet — EB
         # shrinks the low-precision short-track scores (incl. the lucky n=4 fluke) below the precise
         # high-edge long-track ones, so the short-track noise neither collapses nor tops the ranking.
         present_short = [w for w in self.short_track if w in scores.index]
@@ -502,13 +501,13 @@ class MinTrlEbNoiseTest(unittest.TestCase):
     def test_eb_drops_zero_dispersion_streak(self) -> None:
         scores = bo.ESTIMATOR_REGISTRY["eb_shrinkage_skill"]().score(
             self.ss, as_of=9_000_000, weights=bo.uniqueness_weights(self.ss))
-        # A10/C1: a short-track all-win streak (constant net edge → zero dispersion) is DROPPED, not
-        # ranked #1 with an undefined-but-huge t — the small-sample curse this harness exists to kill.
+        # A short all-win streak has constant net edge and zero dispersion. Dropping it prevents
+        # an undefined statistic from giving a tiny sample the top rank.
         self.assertNotIn("streak", scores.index)
 
     def test_mintrl_sweep_excludes_short_track(self) -> None:
         wide = Criteria(0, 72.0, 0.0, 1.0, 0.0, 0)        # min_trl = 0 (no gate)
-        gated = Criteria(0, 72.0, 0.0, 1.0, 0.0, 20)      # min_trl = 20 (the D1 sweep's other level)
+        gated = Criteria(0, 72.0, 0.0, 1.0, 0.0, 20)      # min_trl = 20, the gated sweep level
         elig0 = bo.eligible_wallets(self.ss, wide, as_of=9_000_000)
         elig20 = bo.eligible_wallets(self.ss, gated, as_of=9_000_000)
         # Every short-track wallet (n < 20) is present at min_trl=0 and gone at min_trl=20, while the
@@ -583,7 +582,7 @@ class EndToEndTest(unittest.TestCase):
         runner = _FakeRunner(value, points, 1_000_000)
         params = bo.BakeoffParams(as_of_points=points, train_secs=3_000_000, horizon_secs=1_000_000,
                                   k=5, screen_keep=2, demoter_kwargs={"min_periods": 3},
-                                  min_periods=2)  # short synthetic trajectory: opt below the B4 floor
+                                  min_periods=2)  # Short synthetic trajectory below the default period floor.
         axes = _axes(estimators=("t_stat_baseline", "eb_shrinkage_skill"),
                      deflators=(bo.NO_DEFLATION,), policies=_POLICIES)
         a = bo.run_bakeoff(ss, runner, axes, params, created_at=1)
@@ -595,7 +594,7 @@ class EndToEndTest(unittest.TestCase):
 
 
 class GridCollisionTest(unittest.TestCase):
-    """A8 (#436): a duplicate axis level (here, the same Criteria twice) yields colliding config
+    """A duplicate axis level (here, the same Criteria twice) yields colliding config
     keys that would silently merge two matrix columns — pre-registration must fail loudly."""
 
     def test_duplicate_criteria_level_raises(self) -> None:
@@ -606,7 +605,7 @@ class GridCollisionTest(unittest.TestCase):
 
 
 class WeightedGateTest(unittest.TestCase):
-    """A4 (#436): the deflation gate's Sharpe is uniqueness-weighted (agrees with the ranker)."""
+    """The deflation gate uses the same uniqueness-weighted Sharpe as the ranker."""
 
     def _scores(self):
         return pd.DataFrame({"score": [0.9], "rank": [1]}, index=["w"])
@@ -624,7 +623,7 @@ class WeightedGateTest(unittest.TestCase):
         self.assertIn("w", kept.index)          # down-weighting the losers raises weighted Sharpe
 
     def test_zero_dispersion_positive_not_vetoed(self) -> None:
-        # A10 (#436): constant positive net edge (sd=0) has an UNDEFINED (not low) Sharpe; the gate
+        # Constant positive net edge (sd=0) has an undefined Sharpe, so the gate
         # must not silently veto an estimator's pick for one.
         in_sample = pd.DataFrame({"wallet": ["w"] * 3, "payoff": [1.0, 1.0, 1.0], "_eff": [0.5] * 3})
         out = bo.apply_deflation_gate(self._scores(), in_sample, DeflatedSharpe.name, n_trials=5,
@@ -633,7 +632,7 @@ class WeightedGateTest(unittest.TestCase):
 
 
 class PreScreenNTest(unittest.TestCase):
-    """A2 (#436): the scalar Deflated-Sharpe bar takes the FULL pre-screen trial count; PBO/RW/SPA
+    """The scalar Deflated-Sharpe bar takes the full pre-screen trial count. PBO/RW/SPA
     take the run-set columns. A larger pre-screen N is a strictly higher (lower-DSR) bar."""
 
     def _matrix(self):
@@ -658,18 +657,18 @@ class PreScreenNTest(unittest.TestCase):
         runner = _FakeRunner(value, points, 1_000_000)
         params = bo.BakeoffParams(as_of_points=points, train_secs=3_000_000, horizon_secs=1_000_000,
                                   k=5, screen_keep=1, demoter_kwargs={"min_periods": 3},
-                                  min_periods=2)  # short synthetic trajectory: opt below the B4 floor
+                                  min_periods=2)  # Short synthetic trajectory below the default period floor.
         axes = _axes(estimators=("t_stat_baseline", "eb_shrinkage_skill", "gu_koenker_npmle"),
                      deflators=(bo.NO_DEFLATION,), policies=("policy_full_rerank",))
         res = bo.run_bakeoff(ss, runner, axes, params, created_at=1)
-        # #445 defect 4: estimator pruning is DISABLED — the run grid EQUALS the full pre-screen grid
-        # even with screen_keep=1 (the 8a screen is advisory-only and no longer shrinks the run-set).
+        # Estimator screening is advisory. Even with screen_keep=1, the run grid must equal
+        # the full pre-screen grid.
         self.assertEqual(res["decision"]["n_grid_full_pre_screen"], res["manifest"]["n_grid"])
         self.assertEqual(res["decision"]["n_grid_full_pre_screen"], len(axes.enumerate_grid()))
 
 
 class CleanMatrixTest(unittest.TestCase):
-    """A9 (#436): no-signal configs/periods are EXCLUDED, not scored a low-variance 0."""
+    """Matrix cleaning excludes missing NaN observations. A no-signal trajectory records zero."""
 
     def _matrix(self):
         rng = np.random.default_rng(0)
@@ -679,7 +678,7 @@ class CleanMatrixTest(unittest.TestCase):
 
     def test_dead_config_dropped_not_scored_zero(self) -> None:
         m = self._matrix()
-        m["dead"] = np.nan                       # a config that never produced a signal
+        m["dead"] = np.nan                       # A configuration missing every observation.
         d = bo.select_winner_or_nogo(m, baseline_key="baseline", n_grid=20, cpr={"go": True})
         self.assertIn("dead", d["dropped_configs"])
         self.assertNotIn("dead", d["leaderboard"].index)        # excluded, not a 0-variance arm
@@ -694,15 +693,14 @@ class CleanMatrixTest(unittest.TestCase):
 
     def test_nan_period_is_excluded_rectangular(self) -> None:
         m = self._matrix()
-        m.loc[0, "n0"] = np.nan                   # n0 had no signal in period 0
+        m.loc[0, "n0"] = np.nan                   # n0 has a missing return in period 0.
         d = bo.select_winner_or_nogo(m, baseline_key="baseline", n_grid=20, cpr={"go": True})
         self.assertEqual(d["dropped_periods"], 1)               # that period dropped for all configs
         self.assertEqual(d["winner"], "challenger")
 
     def test_run_trajectory_emits_zero_for_no_signal_period(self) -> None:
-        # A2 (2026-07-01 decision record): an as_of before any in-sample data exists -> no
-        # eligible set -> 0.0 — a no-signal period IS an economic $0 (the config held nothing),
-        # not missing data, so the rectangular cleaning no longer drops the period grid-wide.
+        # A cutoff before any in-sample data leaves the configuration holding nothing.
+        # Its economic return is $0. Recording NaN would drop the period for the whole grid.
         raw = pd.DataFrame(
             [("w1", "m1", 1, 5_000_000, 3600, 0.5, 10, 1.0, 5_005_000, 0.55),
              ("w1", "m2", 1, 5_100_000, 3600, 0.5, 10, 0.0, 5_105_000, 0.45),
@@ -722,7 +720,7 @@ class CleanMatrixTest(unittest.TestCase):
 
 
 class A1DeliverableTest(unittest.TestCase):
-    """A1 (#436): the deliverable is the WINNING trajectory's frozen final-step followed set, not a
+    """The deliverable uses the winning trajectory's frozen final-step followed set, avoiding a
     cold re-application (which degenerates stateful policies)."""
 
     def test_deliverable_matches_decision_winner(self) -> None:
@@ -732,7 +730,7 @@ class A1DeliverableTest(unittest.TestCase):
         runner = _FakeRunner(value, points, 1_000_000)
         params = bo.BakeoffParams(as_of_points=points, train_secs=3_000_000, horizon_secs=1_000_000,
                                   k=5, screen_keep=2, demoter_kwargs={"min_periods": 3},
-                                  min_periods=2)  # short synthetic trajectory: opt below the B4 floor
+                                  min_periods=2)  # Short synthetic trajectory below the default period floor.
         axes = _axes(estimators=("t_stat_baseline", "eb_shrinkage_skill"), policies=_POLICIES)
         res = bo.run_bakeoff(ss, runner, axes, params, created_at=1)
         deliverable = res["deliverable"]
@@ -755,16 +753,16 @@ class A1DeliverableTest(unittest.TestCase):
         res = bo.run_trajectory(gp, ss, runner, as_of_points=points, train_secs=2_000_000,
                                 horizon_secs=900_000, k=5, displacement_margin=5)
         # A cold re-apply of the online selector (empty state) reseeds the EWMA at the final scores;
-        # the captured set is the EWMA-EVOLVED one — they must differ (proves A1 captures the run).
+        # the captured set retains the evolved EWMA state, so the two sets must differ.
         cold, _ = OnlineExpWeights().select(res.final_scores, k=5, state=None)
         self.assertFalse(res.final_follow.reset_index(drop=True).equals(cold.reset_index(drop=True)))
 
 
 class ChallengerIterationTest(unittest.TestCase):
-    """A5 (#436): award the highest-cum-return RW-superior config, not the cum-argmax (which may be
-    an uncertified high-variance config). The RW-superior set is controlled directly here (as the
-    CLI tests control ``get_engine``) so the test exercises A5's ITERATION, not arch's bootstrap —
-    whose shared FWER null is too sensitive to a lucky-noise config to construct deterministically."""
+    """Award the highest cumulative return among RW-certified configurations.
+    The overall maximum can be an uncertified high-variance configuration. Controlling the
+    RW-superior set directly isolates candidate iteration from arch's bootstrap, whose shared
+    FWER null is too sensitive to a lucky-noise configuration for a deterministic fixture."""
 
     def test_uncertified_cum_argmax_is_skipped_for_certified_config(self) -> None:
         rng = np.random.default_rng(0)
@@ -793,7 +791,7 @@ class ChallengerIterationTest(unittest.TestCase):
 
 
 class BaselineEstimatorWinTest(unittest.TestCase):
-    """A11 (#436): a winning config whose ESTIMATOR is the baseline can only have won on its
+    """A winning config whose estimator is the baseline can only have won on its
     policy/criteria/churn — label it so 'beats baseline' is not read as an estimator lift."""
 
     def test_baseline_estimator_win_is_labeled(self) -> None:
@@ -811,7 +809,7 @@ class BaselineEstimatorWinTest(unittest.TestCase):
 
 
 class DegeneratePBOTest(unittest.TestCase):
-    """A7 (#436): a flat leaderboard (near-zero cross-config dispersion) cannot be certified — the
+    """A flat leaderboard (near-zero cross-config dispersion) cannot be certified — the
     winner gate fails SAFE rather than reading an undefined PBO as a pass."""
 
     def test_flat_leaderboard_is_nogo(self) -> None:
@@ -821,13 +819,13 @@ class DegeneratePBOTest(unittest.TestCase):
 
 
 class ThresholdsWiredTest(unittest.TestCase):
-    """A6 (#436): the glossary thresholds are wired (were hardcoded); grid-DSR is advisory."""
+    """The thresholds match the glossary, and grid-DSR is advisory."""
 
     def test_constants_match_glossary(self) -> None:
         self.assertEqual(bo.RANKER_PBO_MAX, 0.5)
         self.assertEqual(bo.RANKER_DSR_MIN, 0.5)
         self.assertEqual(bo.RANKER_GRID_DSR_MIN, 0.95)
-        self.assertEqual(bo.RANKER_MIN_PERIODS, 24)             # B4 (#436)
+        self.assertEqual(bo.RANKER_MIN_PERIODS, 24)
 
     def test_winner_surfaces_advisory_grid_dsr(self) -> None:
         rng = np.random.default_rng(0)
@@ -841,10 +839,9 @@ class ThresholdsWiredTest(unittest.TestCase):
 
 
 class CliEngineTest(unittest.TestCase):
-    """Regression guard (issue #421): ``main`` must pass the engine MODE to
-    ``ranker_duck.get_engine`` (default ``duck``), never the ``--cache`` path — the original code
-    fed ``--cache`` into the ``force`` argument, which fell back to SQLite and crashed
-    ``materialize(None)``."""
+    """``main`` must pass the engine mode (default ``duck``) to ``ranker_duck.get_engine``.
+    Supplying the ``--cache`` path as ``force`` can select the SQLite fallback and leave
+    ``materialize`` without a DuckDB connection."""
 
     def test_parser_defaults(self) -> None:
         ns = bo._build_arg_parser().parse_args(
@@ -853,7 +850,7 @@ class CliEngineTest(unittest.TestCase):
         self.assertEqual(ns.engine, "duck")          # bake-off requires the Parquet engine
         self.assertIsNone(ns.parquet_dir)            # -> ranker_duck default (data/parquet)
         self.assertEqual(ns.cache, "data/wallet_cache.db")
-        self.assertEqual(ns.steps, 24)               # B4 (#436): default >= ranker_min_periods
+        self.assertEqual(ns.steps, 24)               # default >= ranker_min_periods
 
     def test_open_engine_passes_mode_not_cache_path(self) -> None:
         import ranker_duck
@@ -889,8 +886,8 @@ class CliEngineTest(unittest.TestCase):
 
 
 class NonOverlapWindowsTest(unittest.TestCase):
-    """B3 (#436): BakeoffParams rejects overlapping forward windows (cutoffs spaced < horizon_secs),
-    which would double-count trajectory P&L and over-count B2 proven periods."""
+    """BakeoffParams rejects forward windows whose cutoffs are less than horizon_secs apart.
+    Overlap would double-count trajectory P&L and inflate the number of proven periods."""
 
     def test_overlapping_cutoffs_raise(self) -> None:
         with self.assertRaises(ValueError):
@@ -909,7 +906,7 @@ class NonOverlapWindowsTest(unittest.TestCase):
 
 
 class MinPeriodsFloorTest(unittest.TestCase):
-    """B4 (#436): a verdict needs >= ranker_min_periods walk-forward cutoffs, else an EXPLICIT
+    """A verdict needs at least ranker_min_periods usable walk-forward cutoffs, else an explicit
     insufficient-periods NO-GO (not a silently-degenerate always-NO-GO from the bootstrap gates)."""
 
     def _matrix(self, n_periods: int):
@@ -945,17 +942,17 @@ class MinPeriodsFloorTest(unittest.TestCase):
 
 
 class PhaseDConstantsTest(unittest.TestCase):
-    """D1/D2/D3 (#436): the calibrated knobs match the glossary, and the swept criteria grid pins the
-    operator-default level FIRST so criteria[0] stays the canonical 8a-screen / baseline level."""
+    """The calibrated settings match the glossary. The criteria grid puts the operator default
+    first so criteria[0] remains the canonical screening and baseline level."""
 
     def test_constants_match_glossary(self) -> None:
-        self.assertEqual(bo.RANKER_CHURN_COST_USD, 0.75)        # ranker_churn_cost_usd (D3)
-        self.assertEqual(bo.RANKER_BAKEOFF_MAX_BACKTESTS, 30_000)  # ranker_bakeoff_max_backtests (D2)
+        self.assertEqual(bo.RANKER_CHURN_COST_USD, 0.75)        # ranker_churn_cost_usd
+        self.assertEqual(bo.RANKER_BAKEOFF_MAX_BACKTESTS, 30_000)  # ranker_bakeoff_max_backtests
 
     def test_default_grid_is_12_levels_canonical_first(self) -> None:
         grid = bo.build_criteria_grid()
         self.assertEqual(len(grid), 12)                         # 3 TTR × 2 bands × 2 min_trl
-        self.assertEqual(len(set(grid)), 12)                    # all distinct -> no A8 key collision
+        self.assertEqual(len(set(grid)), 12)                    # Distinct levels prevent grid-key collisions.
         self.assertEqual(grid[0], bo.OPERATOR_DEFAULT_CRITERIA)
         self.assertEqual((grid[0].ttr_hours, grid[0].price_min, grid[0].price_max, grid[0].min_trl),
                          (72.0, 0.15, 0.85, 0))                 # 72h / wide band / no gate = canonical
@@ -975,7 +972,7 @@ class PhaseDConstantsTest(unittest.TestCase):
 
 
 class CriteriaSweepCliTest(unittest.TestCase):
-    """D1 (#436): the criteria-sweep CLI flags parse into the swept grid; bands are lo:hi pairs."""
+    """The criteria-sweep CLI flags define the grid. Bands are lo:hi pairs."""
 
     def _ns(self, *extra):
         return bo._build_arg_parser().parse_args(
@@ -1003,9 +1000,8 @@ class CriteriaSweepCliTest(unittest.TestCase):
 
 
 class PluralCriteriaEndToEndTest(unittest.TestCase):
-    """D1 (#436): the bake-off runs end-to-end over a PLURAL criteria axis (the singleton was the
-    Phase-A shape), keys stay distinct (A8), and the full pre-screen N_GRID counts every criteria
-    level for the DSR bar (A2)."""
+    """The bake-off runs end-to-end over multiple criteria levels with distinct keys.
+    The full pre-screen N_GRID counts every criteria level for the DSR bar."""
 
     def test_plural_criteria_sweep_runs_and_counts_full_n(self) -> None:
         ss, skill = _population(8, good=6, bad=6, n_pos=60)
@@ -1020,7 +1016,7 @@ class PluralCriteriaEndToEndTest(unittest.TestCase):
         axes = _axes(estimators=("t_stat_baseline", "eb_shrinkage_skill"),
                      deflators=(bo.NO_DEFLATION,), policies=("policy_full_rerank",),
                      criteria=criteria, churn=(0.0, 1.0))
-        manifest = bo.pre_register_grid(axes)                  # A8 holds across the plural criteria axis
+        manifest = bo.pre_register_grid(axes)                  # Keys must stay unique across criteria levels.
         self.assertEqual(len(manifest["grid_keys"]), len(set(manifest["grid_keys"])))
         res = bo.run_bakeoff(ss, runner, axes, params, created_at=1)
         self.assertEqual(res["decision"]["n_grid_full_pre_screen"], 2 * 1 * 1 * 2 * 2)  # counts all crit
@@ -1028,8 +1024,8 @@ class PluralCriteriaEndToEndTest(unittest.TestCase):
 
 
 class MemoRunnerTest(unittest.TestCase):
-    """D2 (#436): the in-run memo dedups identical followed sets (order-independent, per flat_usd),
-    so the churn axis and repeated sets cost one backtest each within a run."""
+    """The in-run memo shares backtests for identical unordered wallet sets, flat_usd,
+    windows and forward filters. Churn-cost variants can reuse the same result."""
 
     def _inner(self):
         return _FakeRunner({"w1": 1.0, "w2": -1.0, "w3": 0.5}, [1000], 1000)
@@ -1038,8 +1034,8 @@ class MemoRunnerTest(unittest.TestCase):
         memo = bo.MemoizingBacktestRunner(self._inner())
         a = memo.run(["w1", "w2"], flat_usd=25.0)
         b = memo.run(["w1", "w2"], flat_usd=25.0)
-        self.assertEqual((memo.lookups, memo.calls), (2, 1))    # inner ran ONCE
-        self.assertIs(a, b)                                     # same cached frame object
+        self.assertEqual((memo.lookups, memo.calls), (2, 1))
+        self.assertIs(a, b)
 
     def test_key_is_order_independent(self) -> None:
         memo = bo.MemoizingBacktestRunner(self._inner())
@@ -1050,12 +1046,12 @@ class MemoRunnerTest(unittest.TestCase):
     def test_distinct_sets_and_flat_usd_are_separate_keys(self) -> None:
         memo = bo.MemoizingBacktestRunner(self._inner())
         memo.run(["w1"], flat_usd=25.0)
-        memo.run(["w1", "w2"], flat_usd=25.0)                  # different set
-        memo.run(["w1"], flat_usd=50.0)                        # different flat_usd
+        memo.run(["w1", "w2"], flat_usd=25.0)
+        memo.run(["w1"], flat_usd=50.0)
         self.assertEqual(memo.calls, 3)
 
     def test_window_is_part_of_the_key(self) -> None:
-        # E (#436): the emitted unrealized_pnl flow depends on the MTM window (as_of, horizon), so
+        # The emitted unrealized_pnl flow depends on the MTM window (as_of, horizon), so
         # the same set at different windows must NOT share a cached frame; the churn-axis 2× win
         # (same set, same window) still holds.
         memo = bo.MemoizingBacktestRunner(self._inner())
@@ -1088,7 +1084,7 @@ class MemoRunnerTest(unittest.TestCase):
 
 
 class ComputeCeilingTest(unittest.TestCase):
-    """D2 (#436): n_grid_full × steps may not exceed ranker_bakeoff_max_backtests — the search
+    """n_grid_full × steps may not exceed ranker_bakeoff_max_backtests — the search
     surface is a committed number, enforced before any expensive work."""
 
     def test_oversize_grid_raises(self) -> None:
@@ -1112,12 +1108,12 @@ class ComputeCeilingTest(unittest.TestCase):
 
 
 class SdFloorMomentsTest(unittest.TestCase):
-    """D2 (#436): _config_moments treats sub-_SD_FLOOR dispersion as UNDEFINED (se=inf, sr=0), not a
-    spurious huge Sharpe — folds the post-#439 float-fragility cleanup onto the deflation surface."""
+    """_config_moments treats dispersion at or below _SD_FLOOR as undefined (se=inf, sr=0)
+    to prevent floating-point noise from producing a huge Sharpe in deflation."""
 
     def test_near_constant_config_no_spurious_sharpe(self) -> None:
-        # sd ≈ 5e-13 (a sub-1e-9 float-noise perturbation): the old `sd > 0` emitted a ~6e11 SR and a
-        # tiny FINITE SE into the deflators / AKM CI; the floor drops it.
+        # With sd ≈ 5e-13, a bare `sd > 0` would feed a ~6e11 Sharpe and a tiny finite SE
+        # into the deflators and AKM interval. The dispersion floor prevents that.
         mom = bo._config_moments(pd.DataFrame({"c": [0.3, 0.3, 0.3 + 1e-12, 0.3]}))
         self.assertEqual(mom.loc["c", "sr"], 0.0)
         self.assertFalse(np.isfinite(mom.loc["c", "se"]))
@@ -1129,9 +1125,9 @@ class SdFloorMomentsTest(unittest.TestCase):
 
 
 class L1ChurnTest(unittest.TestCase):
-    """D3 (#436): churn = positive-part L1 weight movement. It reduces to the admission count for the
-    hard-set policies (weight 1.0) and additionally charges an OnlineWeighting weight ramp-up that the
-    old admission count ignored."""
+    """Churn is positive-part L1 weight movement. For hard-set policies with unit weights,
+    it equals the admission count. For OnlineWeighting, it also charges weight increases
+    on existing members."""
 
     @staticmethod
     def _fs(weights: dict) -> pd.DataFrame:
@@ -1151,14 +1147,13 @@ class L1ChurnTest(unittest.TestCase):
 
     def test_online_weight_rampup_is_charged(self) -> None:
         # same membership, weights shift: w1 0.3->0.8 (+0.5), w2 0.7->0.2 (decrease, clamped to 0).
-        # the old admission count was 0 here; the L1 positive part charges the +0.5 ramp.
+        # There are zero admissions, but positive-part L1 charges the +0.5 ramp.
         self.assertAlmostEqual(
             bo._churn(self._fs({"w1": 0.3, "w2": 0.7}), self._fs({"w1": 0.8, "w2": 0.2})), 0.5)
 
 
-# ───────────────────────── issue #445: bake-off correctness remediation ─────────────────────────
 class NoSignalStateResetTest(unittest.TestCase):
-    """#445 defect 1: a no-signal period means the config HELD NOTHING. ``run_trajectory`` must reset
+    """A no-signal period means the configuration held nothing. ``run_trajectory`` must reset
     ``prev`` to an empty set and rebuild the policy (clearing online/incumbency carry) so a later
     re-entry pays FULL churn; and if the FINAL cutoff is no-signal the deliverable
     (``final_follow``/``final_scores``) is empty — NOT a fall-back to the most recent non-empty set."""
@@ -1209,7 +1204,7 @@ class NoSignalStateResetTest(unittest.TestCase):
 
 
 class MinPeriodsAfterCleanTest(unittest.TestCase):
-    """#445 defect 2: the ``ranker_min_periods`` floor applies to the CLEANED dense matrix, not the
+    """The ``ranker_min_periods`` floor applies to the cleaned dense matrix rather than the
     raw row count. 24 raw rows that clean to 2 must be an insufficient-periods NO-GO reporting
     raw/clean/dropped counts — not reach leaderboard evaluation on 2 rows."""
 
@@ -1241,7 +1236,7 @@ class MinPeriodsAfterCleanTest(unittest.TestCase):
 
 
 class EstimatorPruningDisabledTest(unittest.TestCase):
-    """#445 defect 4: the 8a forward-payoff screen no longer PRUNES the estimator axis (its proxy
+    """The forward-payoff screen is advisory and cannot prune the estimator axis (its proxy
     target mismatches the realized+MTM horizon objective). ALL registered estimators are carried
     into the pre-registered grid; ``n_grid`` equals the full pre-screen grid."""
 
@@ -1261,7 +1256,7 @@ class EstimatorPruningDisabledTest(unittest.TestCase):
 
 
 class CrosscheckIdentityTest(unittest.TestCase):
-    """#445 defect 5: the live cross-check follows ``final_follow`` (the held set), left-joining
+    """The live cross-check follows ``final_follow`` (the held set), left-joining
     score metadata. A stateful incumbent absent from fresh scores stays in the check; a successful
     live fetch with zero overlap of a non-empty follow hard-fails (not a clean zero-row result)."""
 
@@ -1299,7 +1294,7 @@ class CrosscheckIdentityTest(unittest.TestCase):
 
 
 class SubprocessRunnerHermeticTest(unittest.TestCase):
-    """#445 defect 9: ``SubprocessBacktestRunner`` is exercised against a hermetic fake executable —
+    """``SubprocessBacktestRunner`` is exercised against a hermetic fake executable —
     env wiring, the lowercased wallet file, MTM window bounds, and stale/missing-output handling."""
 
     def _write_fake(self, path, *, emit_rows: bool):
@@ -1353,7 +1348,7 @@ class SubprocessRunnerHermeticTest(unittest.TestCase):
     def test_isolated_dir_ignores_leftover_output_and_missing_is_empty(self):
         # Per-call temp dirs isolate each run: a leftover `pnl_by_period.ndjson` in the SHARED
         # output_dir (a prior run, or a concurrent run's file) is never read, and a binary that emits
-        # nothing yields an empty frame — subsumes the #445 defect-9 stale-unlink, now structural.
+        # nothing yields an empty frame. Isolation prevents reuse of stale output.
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "bt"
@@ -1373,7 +1368,7 @@ class SubprocessRunnerHermeticTest(unittest.TestCase):
 
 
 class TrueClvPreflightTest(unittest.TestCase):
-    """#445 defect 10: ``true_clv`` is excluded from the estimator grid (visibly, not a silent
+    """``true_clv`` is excluded from the estimator grid (visibly, not a silent
     all-NaN arm) when the CLOB views are absent or position-level ``true_clv_close`` coverage is
     below ``true_clv_coverage_warn_pct``; aborts if that leaves no estimator candidate."""
 
@@ -1413,9 +1408,9 @@ class TrueClvPreflightTest(unittest.TestCase):
         self.assertFalse(rpt["true_clv_excluded"])
 
 
-# ───────────────────────── issue #451: operator knobs (universe / policies / uniqueness memo) ─────
+# ───────────────────────── Operator settings (universe / policies / uniqueness memo) ─────
 class UniquenessCacheTest(unittest.TestCase):
-    """#451: the per-run (criteria, as_of) uniqueness memo is BIT-IDENTICAL to recomputing, and
+    """The per-run (criteria, as_of) uniqueness memo is bit-identical to recomputing and
     collapses the redundant recomputations across configs/estimators sharing a criteria."""
 
     def _setup(self):
@@ -1430,8 +1425,8 @@ class UniquenessCacheTest(unittest.TestCase):
                           Criteria(0, 72.0, 0.0, 1.0, 0.0, 0), 0.0)
         kw = dict(as_of_points=points, train_secs=3_000_000, horizon_secs=1_000_000, k=5,
                   displacement_margin=5)
-        a = bo.run_trajectory(gp, ss, runner, **kw)                          # no cache
-        b = bo.run_trajectory(gp, ss, runner, uniqueness_cache={}, **kw)     # with the memo
+        a = bo.run_trajectory(gp, ss, runner, **kw)
+        b = bo.run_trajectory(gp, ss, runner, uniqueness_cache={}, **kw)
         pd.testing.assert_series_equal(a.returns, b.returns)
         self.assertEqual(set(a.final_follow["wallet"]), set(b.final_follow["wallet"]))
 
@@ -1462,7 +1457,7 @@ class UniquenessCacheTest(unittest.TestCase):
 
 
 class BoundedUniverseTest(unittest.TestCase):
-    """#451: bounded_universe restricts the materialize input to a copyable position band (dropping
+    """bounded_universe restricts the materialize input to a copyable position band (dropping
     hyperactive bots + the noise tail), optionally the top-N by activity, or None for the full set."""
 
     def _con(self):
@@ -1488,7 +1483,7 @@ class BoundedUniverseTest(unittest.TestCase):
 
 
 class OperatorKnobsCliTest(unittest.TestCase):
-    """#451: the universe-bounding + policy-sweep CLI flags parse; defaults preserve committed
+    """The universe-bounding and policy-sweep CLI flags parse. Defaults preserve the
     full-universe / all-4-policy behaviour."""
 
     def test_universe_and_policy_flags_parse(self):
@@ -1520,7 +1515,7 @@ class DirectInvocationTest(unittest.TestCase):
     """The operator entry must work as a bare script, not only as `python -m ranker.bakeoff`.
     Run directly, `scripts/ranker/` is `sys.path[0]` and its `selectors.py` shadows the stdlib
     `selectors` that `subprocess` imports, crashing at import; the top-of-file re-exec shim must
-    make `python scripts/ranker/bakeoff.py` behave like the module form (#451 operator entry)."""
+    make `python scripts/ranker/bakeoff.py` behave like the module form."""
 
     def test_direct_script_help_runs(self) -> None:
         import subprocess
@@ -1572,7 +1567,6 @@ class ParallelDeterminismTest(unittest.TestCase):
                          list(parallel["return_matrix"].columns))
         # single-flight memo ran each distinct backtest exactly once in BOTH paths
         self.assertEqual(serial["backtest_calls"], parallel["backtest_calls"])
-        # verdict + deliverable identical
         self.assertEqual(serial["decision"]["status"], parallel["decision"]["status"])
         self.assertEqual(serial["decision"]["winner"], parallel["decision"]["winner"])
         self.assertEqual(serial["deliverable"]["winner_key"],
@@ -1610,10 +1604,10 @@ class SingleFlightCacheTest(unittest.TestCase):
             t.start()
         for t in threads:
             t.join()
-        self.assertEqual(results, [k * 10 for k in keys])        # every caller got the right value
-        self.assertEqual(max(invocations.values()), 1)           # each key computed EXACTLY once
-        self.assertEqual(cache.calls, 5)                         # 5 distinct factory invocations
-        self.assertEqual(cache.lookups, 40)                      # 40 total requests
+        self.assertEqual(results, [k * 10 for k in keys])
+        self.assertEqual(max(invocations.values()), 1)
+        self.assertEqual(cache.calls, 5)
+        self.assertEqual(cache.lookups, 40)
 
     def test_owner_exception_propagates_real_error_to_waiters(self) -> None:
         # A failing factory (a real pe-backtest CalledProcessError under the parallel seam) is
@@ -1655,7 +1649,7 @@ class SingleFlightCacheTest(unittest.TestCase):
 
 class WorkersArgTest(unittest.TestCase):
     """`--workers` fails fast (at argparse) on a non-positive value rather than silently running
-    serial after the expensive materialize — the fail-fast pattern PR #452 required for `--policies`."""
+    serial after the expensive materialize. `--policies` follows the same fail-fast rule."""
 
     def test_rejects_non_positive(self) -> None:
         import argparse
@@ -1754,7 +1748,7 @@ class OutOfCoreProcessTest(unittest.TestCase):
 
 
 class ForwardCriteriaFilterTest(unittest.TestCase):
-    """#466 follow-up: `forward_criteria_filter` threads each config's criteria TTR + price band into
+    """`forward_criteria_filter` threads each config's criteria TTR and price band into
     the FORWARD backtest (so selection and deployment use the same filter), and the memo key includes
     those params so two configs with distinct bands never falsely share a cached backtest."""
 
@@ -1812,11 +1806,10 @@ class ForwardCriteriaFilterTest(unittest.TestCase):
         self.assertTrue(bo._build_arg_parser().parse_args(argv + ["--forward-criteria-filter"])
                         .forward_criteria_filter)
         self.assertFalse(bo._build_arg_parser().parse_args(argv).forward_criteria_filter)
-        # --duckdb-memory-limit (Phase-A bound): parses to the raw string, default None.
+        # --duckdb-memory-limit preserves the raw string and defaults to None.
         self.assertEqual(bo._build_arg_parser().parse_args(argv + ["--duckdb-memory-limit", "16GB"])
                          .duckdb_memory_limit, "16GB")
         self.assertIsNone(bo._build_arg_parser().parse_args(argv).duckdb_memory_limit)
-        # --out-of-core: store_true, default False.
         self.assertTrue(bo._build_arg_parser().parse_args(argv + ["--out-of-core"]).out_of_core)
         self.assertFalse(bo._build_arg_parser().parse_args(argv).out_of_core)
 
@@ -1826,10 +1819,9 @@ if __name__ == "__main__":
 
 
 class NeverLiveCrownBarTest(unittest.TestCase):
-    """A2 follow-through (2026-07-01, #417): post-A2 a never-live config is an all-ZERO column.
-    Against a money-LOSING baseline its constant positive paired diff can clear the RW/SPA
-    machinery — but "never trade" is not a crownable ranking method: the crown must skip it
-    (NO-GO when it is the only candidate), restoring #436 A9's protection at the selection layer."""
+    """A never-live configuration produces an all-zero column. Against a losing baseline,
+    its paired differences can be consistently positive and clear the RW/SPA gates.
+    Winner selection must skip it and return NO-GO if no eligible candidate remains."""
 
     def test_all_zero_config_is_never_crowned(self) -> None:
         rng = np.random.default_rng(7)

@@ -76,7 +76,7 @@ pub struct BacktestConfig {
     #[serde(default = "default_modeled_polymarket_fee_rate")]
     pub modeled_polymarket_fee_rate: Decimal,
 
-    /// Walk-forward step in days. `PE_BACKTEST_STEP_DAYS` overrides.
+    /// Walk-forward step in distinct trade dates. `PE_BACKTEST_STEP_DAYS` overrides.
     #[serde(default = "default_step_days")]
     pub step_days: u32,
 
@@ -85,7 +85,7 @@ pub struct BacktestConfig {
     #[serde(default)]
     pub max_hours_to_expiry: Option<u32>,
 
-    /// Trade lookback window for ledger reconstruction. `PE_BACKTEST_AUDIT_WINDOW_DAYS` overrides.
+    /// Audit-window metadata recorded on reconstructed ledgers. `PE_BACKTEST_AUDIT_WINDOW_DAYS` overrides.
     #[serde(default = "default_audit_window_days")]
     pub audit_window_days: u32,
 
@@ -129,7 +129,8 @@ pub struct BacktestConfig {
     )]
     pub kelly_sweep_fractions: Option<Vec<KellyFraction>>,
 
-    /// α of the Beta prior on leader win-rate (default: 10). Set both to 0 for raw rate.
+    /// α of the Beta prior on leader win-rate (default: 10). The raw rate requires
+    /// zero α, β and snapshot pseudo-observations.
     /// `PE_BACKTEST_KELLY_P_PRIOR_ALPHA` overrides.
     #[serde(default = "default_kelly_p_prior_alpha")]
     pub kelly_p_prior_alpha: u32,
@@ -144,7 +145,7 @@ pub struct BacktestConfig {
     #[serde(default = "default_kelly_p_k_per_market")]
     pub kelly_p_k_per_market: u32,
 
-    /// Threshold for the snapshot-aware Beta prior (issue #129). Leaders that
+    /// Threshold for the snapshot-aware Beta prior. Leaders that
     /// appear in fewer than `kelly_p_min_snapshots` historical leaderboards
     /// receive extra symmetric pseudo-observations: `extra = (min_snapshots -
     /// n_snapshots) × extra_per_missing_snapshot`, applied to numerator and
@@ -179,10 +180,10 @@ pub struct BacktestConfig {
     #[serde(default = "default_liquidity_min_required_usd")]
     pub liquidity_min_required_usd: Decimal,
 
-    /// Backtest-only flat USD stake per BUY (issue #134). `Some(flat)` short-
-    /// circuits the entire sizing pipeline (Kelly, per-trade cap, mode clamp,
-    /// `risk-engine`, liquidity clamp) and opens at `floor(flat / fill_price)`
-    /// contracts (minimum 1). `None` keeps the standard Kelly path.
+    /// Backtest-only all-in USD budget per BUY. `Some(flat)` bypasses Kelly,
+    /// per-trade and mode caps, `risk-engine`, and the liquidity clamp.
+    /// Fee-aware sizing rounds down to whole contracts and skips the BUY if
+    /// none fit the budget or bankroll. `None` keeps the standard Kelly path.
     ///
     /// Research lever only — `BacktestConfig` is never imported by the live
     /// service, so this field cannot leak into production. When set,
@@ -200,23 +201,19 @@ pub struct BacktestConfig {
     #[serde(default)]
     pub no_buy_within_horizon_days: Option<u32>,
 
-    /// Strict-mode flag for the `max_hours_to_expiry` filter (issue #137, sub-PR 1).
+    /// Strict-mode flag for the `max_hours_to_expiry` filter.
     ///
     /// When `max_hours_to_expiry` is set, the filter consults the schedule index
     /// first, then falls through to the resolution index. If BOTH are absent or
-    /// carry no usable timestamp, the trade is allowed when this flag is `false`
-    /// (default, preserves anti-survivorship semantics) and suppressed when
-    /// `true` (fail-closed on unknown expiry).
-    ///
-    /// Default is `false` so this sub-PR ships zero behavioural change — sub-PR
-    /// 3 of issue #137 flips it to `true` once the CLOB-sourced schedule
-    /// coverage report confirms ≥95% non-NULL rows.
+    /// carry no usable timestamp, the default `true` suppresses the BUY.
+    /// Setting this flag to `false` allows unknown expiries when incomplete
+    /// historical coverage would otherwise introduce survivorship bias.
     /// `PE_BACKTEST_REQUIRE_KNOWN_EXPIRY` overrides.
     /// Canonical: `docs/_GLOSSARY.md` `backtest_require_known_expiry_default`.
     #[serde(default = "default_require_known_expiry")]
     pub require_known_expiry: bool,
 
-    /// Cap on concurrent open positions per `market_id` (issue #138).
+    /// Cap on concurrent open positions per `market_id`.
     ///
     /// `None` disables the cap entirely (no per-market gating). `Some(n)` blocks
     /// new BUY signals on any market that already has ≥ `n` open positions
@@ -235,19 +232,19 @@ pub struct BacktestConfig {
     #[serde(default = "default_max_positions_per_market")]
     pub max_positions_per_market: Option<NonZeroU32>,
 
-    /// Upper-bound cap on slippage-adjusted `fill_price` for BUY copies (issue #142).
+    /// Upper-bound cap on slippage-adjusted `fill_price` for BUY copies.
     ///
     /// `None` disables the cap entirely. `Some(cap)` skips any BUY where
     /// `fill_price >= cap` (note: `>=` not `>` — a fill at exactly `cap` is
     /// suppressed; strictly conservative). The cap is compared against the
     /// slippage-adjusted `fill_price`, not the leader's signal price, so a
-    /// signal at `0.849` plus 1% slippage = `0.857` cannot squeak past a
+    /// signal at `0.849` plus 1% slippage gives `0.85749` and cannot squeak past a
     /// signal-price cap.
     ///
     /// High-price contracts have catastrophic payoff geometry — 100 bps
     /// slippage on a $0.99 contract burns nearly all upside, and the binary
-    /// $0/$1 payoff means any miss is total loss. A3 analysis showed +$20.60
-    /// oracle lift in-sample from skipping BUYs at signal price ≥ $0.85.
+    /// $0/$1 payoff means any miss is total loss. In-sample oracle analysis
+    /// showed +$20.60 from skipping BUYs at signal price ≥ $0.85.
     ///
     /// The gate fires before the flat-USD short-circuit and the Kelly path,
     /// so every sizing branch honors it. Per-quarter suppression telemetry
@@ -261,10 +258,8 @@ pub struct BacktestConfig {
     /// Minimum slippage-adjusted fill price for a copied BUY — the symmetric LOWER
     /// entry band to `max_signal_price`. `None` = no floor (default; legacy
     /// behaviour). When set, BUYs whose `fill_price` is `< min_signal_price` are
-    /// suppressed, so the #421 bake-off forward copy can be confined to the
-    /// config's criteria price band `[price_min, price_max]` — aligning the forward
-    /// evaluation with the wallet-selection band (issue #466 follow-up; without it
-    /// the forward copy ignored the band the wallets were selected under).
+    /// suppressed. The bake-off uses the wallet-selection thresholds to constrain
+    /// forward copies to `[price_min, price_max)`, with an exclusive upper cap.
     /// Gated on `fill_price` (the price actually paid), like `max_signal_price`.
     /// `PE_BACKTEST_MIN_SIGNAL_PRICE` overrides.
     /// Canonical: `docs/_GLOSSARY.md` `backtest_min_signal_price_default`.
@@ -283,8 +278,7 @@ pub struct BacktestConfig {
 
     /// Path to a newline-delimited file of lowercase-hex wallet addresses
     /// (`0x…`, one per line; blank lines and `#` comments ignored) to follow
-    /// directly, bypassing the ranker (`build_watchlist`). Drives the #421
-    /// bake-off harness.
+    /// directly, bypassing the ranker (`build_watchlist`) in the bake-off harness.
     ///
     /// When set, `pe-backtest` (a) **bounded-loads ONLY these wallets' trades**
     /// (never the full cache), (b) treats exactly this set as the followed
@@ -298,8 +292,8 @@ pub struct BacktestConfig {
     #[serde(default)]
     pub injected_wallets_path: Option<PathBuf>,
 
-    /// Forward mark-to-market window START (`as_of`, unix seconds) for the #421
-    /// bake-off injected-set path (issue #436 Phase E). Together with
+    /// Forward mark-to-market window START (`as_of`, unix seconds) for the
+    /// bake-off injected-set path. Together with
     /// `mtm_window_end_unix` this enables CLOB forward MTM: still-open positions
     /// are valued at the horizon and the per-window flow `Σ(mark_H − cost) −
     /// Σ(mark_as_of − cost)` is emitted in `unrealized_pnl` (a flow, so summing
@@ -389,23 +383,22 @@ fn default_liquidity_take_fraction() -> Decimal {
 }
 
 const fn default_require_known_expiry() -> bool {
-    // Sub-PR 3 of #137. Flipped from `false` after PR #154 stage 6f populated
-    // trade-set schedules to 99.64% coverage (4,324 → 263,490 of 264,453 markets).
-    // Both-absent BUY signals (schedule + resolution missing) now fail closed.
+    // High schedule coverage supports failing closed on BUYs when neither
+    // the schedule nor the resolution supplies an expiry.
     // Canonical: docs/_GLOSSARY.md `backtest_require_known_expiry_default`.
     // Rollback: set `PE_BACKTEST_REQUIRE_KNOWN_EXPIRY=false`.
     true
 }
 
 const fn default_max_positions_per_market() -> Option<NonZeroU32> {
-    // Issue #138. `NonZeroU32::MIN` is `const`-evaluable at 1 with no `Option`
+    // `NonZeroU32::MIN` is `const`-evaluable at 1 with no `Option`
     // intermediate — cleaner than `NonZeroU32::new(1)`. Canonical:
     // docs/_GLOSSARY.md `backtest_max_positions_per_market_default`.
     Some(NonZeroU32::MIN)
 }
 
 fn default_max_signal_price() -> Option<Decimal> {
-    // Issue #142. 0.85 = `Decimal::new(85, 2)`. A3 oracle-analysis threshold.
+    // The 0.85 threshold comes from the in-sample oracle analysis.
     // Canonical: docs/_GLOSSARY.md `backtest_max_signal_price_default`.
     Some(Decimal::new(85, 2))
 }
@@ -514,7 +507,6 @@ where
 
         fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
             let v = v.trim();
-            // Empty env var → default fractions (matches old parse_kelly_sweep).
             let src = if v.is_empty() { SWEEP_DEFAULTS } else { v };
             parse_csv_fractions(src)
                 .map(Some)

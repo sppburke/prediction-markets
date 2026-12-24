@@ -32,8 +32,7 @@ function Row({
 }
 
 /**
- * Side-by-side historical (ranker) vs watched (paper) comparison — the PR3 headline
- * the legacy portfolio-only SSR dashboard never showed. Edge units differ across
+ * Side-by-side historical (ranker) and watched (paper) comparison. Edge units differ across
  * regimes (historical ls_edge is dimensionless; paper edge is ¢/settled-trade), so
  * they are labelled, not naively diffed.
  */

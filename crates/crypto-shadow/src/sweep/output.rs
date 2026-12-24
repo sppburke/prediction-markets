@@ -1,5 +1,5 @@
 //! Sweep output assembly: the tape-validity block, per-cell results, JSON, and
-//! the ASCII table (issue #310).
+//! the ASCII table.
 
 use std::collections::BTreeMap;
 
@@ -13,11 +13,11 @@ use super::events::DecodeStats;
 use super::scorers::{MmGroup, ReplayFire, ScalpGroup};
 
 /// Stamped into the output because the tape does not record the capture run's
-/// trigger params (`meta` carries only schema/fee/vantage/lag-clock/drop keys).
+/// trigger parameters. The reference cell therefore assumes the sweep config.
 pub const CAPTURE_CONFIG_PROVENANCE: &str =
     "capture config assumed = sweep config (tape does not record trigger params)";
 
-/// Buy-hold fee assumption, stamped per the issue #310 fee-model boundary.
+/// The buy-hold fee assumption records the entry-only taker charge.
 pub const BUY_HOLD_FEE_PROVENANCE: &str = "buy-hold: net = (won?1:0) - entry_ask - \
      taker_fee(entry_ask); entry/taker-buy leg only (crypto_fees_v2)";
 
@@ -49,19 +49,18 @@ pub struct ReferenceParams {
 }
 
 /// Reference-cell divergence vs the live `observations` table, reported with
-/// missing and extra rows **separately**: on a clean single-process tape the
-/// divergence is one-directional by construction (live registration precedes a
-/// market's first CLOB frame, so replay activation is strictly later) —
-/// missing rows are registration-timing residue or a config mismatch, while
-/// **extra rows indicate a replay bug**.
+/// missing and extra rows **separately**. Live registration can precede
+/// replay activation, changing the opening reference or suppressing rows.
+/// Different trigger parameters can also change the result. The comparison
+/// counts unmatched rows and cannot establish the cause of a divergence.
 #[derive(Debug, Serialize)]
 pub struct FidelitySummary {
     pub live_rows: usize,
     pub replay_rows: usize,
     pub matched: usize,
-    /// Live rows the replay did not reproduce.
+    /// Live rows skipped or left unmatched by the ordered comparison.
     pub missing_rows: usize,
-    /// Replay rows live never emitted (a replay bug on a clean tape).
+    /// Replay rows remaining after the ordered comparison exhausts live rows.
     pub extra_rows: usize,
     pub first_divergence: Option<String>,
 }
@@ -72,8 +71,8 @@ pub struct FidelitySummary {
 pub struct TapeValidity {
     /// `true` only when every `frames_dropped_*` key is present and zero.
     pub valid: bool,
-    /// `clean`, `invalid: ...` (non-zero drops, run-invalidating per the #311
-    /// runner contract), or `unknown: ...` (**missing keys — a crashed capture
+    /// `clean`, `invalid: ...` (non-zero drops invalidate the run), or
+    /// `unknown: ...` (**missing keys — a crashed capture
     /// never reaches the run-end stamp — treated as not-clean, never as 0**).
     pub frames_dropped_status: String,
     /// Per-key value; `None` = key absent from `meta`.
@@ -85,7 +84,7 @@ pub struct TapeValidity {
     pub fee_provenance: Vec<String>,
 }
 
-/// One grid cell's replay result (buy-hold column; scalp/MM land in PR2/PR3).
+/// One grid cell's replay results for buy-hold, scalp and maker strategies.
 #[derive(Debug, Serialize)]
 pub struct CellResult {
     pub threshold_bps: Decimal,
@@ -98,9 +97,9 @@ pub struct CellResult {
     pub near_degenerate_window: bool,
     /// Per (series × direction) buy-hold realized stats.
     pub buy_hold: Vec<RealizedGroup>,
-    /// Per (series × direction × horizon) scalp stats (PR2).
+    /// Per (series × direction × horizon) scalp stats.
     pub scalp: Vec<ScalpGroup>,
-    /// Per (series × direction) maker stats (PR3) — read as a ceiling.
+    /// Per (series × direction) maker stats — read as a ceiling.
     pub mm: Vec<MmGroup>,
 }
 
@@ -117,8 +116,8 @@ impl SweepOutput {
         serde_json::to_string_pretty(self)
     }
 
-    /// Human-readable ASCII table: validity banner, fidelity line, then one row
-    /// per cell with per (series × direction) buy-hold stats.
+    /// The ASCII table shows validity and fidelity, then a buy-hold row per
+    /// cell with scalp and maker sub-lines grouped by series and direction.
     pub fn to_table(&self) -> String {
         let v = &self.tape_validity;
         let mut out = String::new();
@@ -215,8 +214,9 @@ impl SweepOutput {
 }
 
 /// Validity + status from the `frames_dropped_*` meta values. Missing keys
-/// (`None`) stamp `unknown` — **never defaulted to 0**: the runner writes them
-/// only after `drive` returns, so a crashed/killed capture has no keys at all.
+/// (`None`) stamp `unknown` and are **never defaulted to 0**. The runner
+/// writes keys individually after `drive` returns, so interruption can leave
+/// missing or partial stamps. A reused database can retain earlier values.
 pub(super) fn frames_dropped_validity(values: &BTreeMap<String, Option<u64>>) -> (bool, String) {
     let missing: Vec<&str> = values
         .iter()
@@ -256,9 +256,9 @@ pub(super) fn frames_dropped_validity(values: &BTreeMap<String, Option<u64>>) ->
 /// Both sides are first sorted by `(observed_at_ms, condition_id)`: live
 /// within-fire emission order is HashMap-arbitrary (`join.rs` iterates the
 /// markets map), so raw insertion order would false-diverge on row order within
-/// a single fire. After canonicalization, a two-pointer pass counts matched /
-/// missing (live-only) / extra (replay-only) rows; full-row equality via
-/// `EdgeObservation: PartialEq`.
+/// a single fire. The ordered pass advances both cursors on full-row equality
+/// via `EdgeObservation: PartialEq`. A mismatch advances only the live cursor
+/// and counts a missing row. The remaining replay suffix counts as extra.
 pub(super) fn fidelity_summary(live: &[EdgeObservation], replay: &[ReplayFire]) -> FidelitySummary {
     let sort_key = |o: &EdgeObservation| (o.observed_at_ms, o.condition_id.clone());
     let mut live_sorted: Vec<&EdgeObservation> = live.iter().collect();
@@ -404,7 +404,7 @@ mod tests {
         assert_eq!((f.matched, f.missing_rows, f.extra_rows), (1, 1, 0));
         assert!(f.first_divergence.unwrap().contains("0xa"));
 
-        // ...and a replay-only row is EXTRA (a replay bug on a clean tape).
+        // ...and an unmatched replay suffix counts as extra.
         let live2 = vec![obs("0xa", 1_450, None)];
         let rep2 = vec![
             replay(obs("0xa", 1_450, None), 5),

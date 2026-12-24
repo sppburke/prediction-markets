@@ -1,4 +1,4 @@
-//! Named-owner failure and bounded-shutdown scenarios (#544).
+//! Named-owner failure and bounded-shutdown scenarios.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used)]

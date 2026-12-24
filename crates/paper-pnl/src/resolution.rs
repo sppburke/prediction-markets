@@ -26,7 +26,7 @@ struct Entry {
 pub struct SettlementInfo {
     /// Resolution price per `outcome_id` index (YES-wins ≈ `[1, 0]`).
     pub outcome_prices: Vec<Decimal>,
-    /// Net bankroll credit applied at settlement (clamped ≥ 0).
+    /// Net bankroll credit recorded for the settlement.
     pub credit_applied: Decimal,
     pub settled_at_unix: i64,
 }
@@ -58,7 +58,6 @@ impl ResolutionStore {
     /// map is hydrated from it on load and `is_settled` reads the map. Creates an empty
     /// store if no SQLite row exists yet.
     pub fn load(db: Arc<PaperStateDb>) -> Result<Self, ResolutionStoreError> {
-        // Hydrate the in-memory guard from SQLite (authoritative).
         let mut settled = HashMap::new();
         let mut total_credits = Decimal::ZERO;
         for row in db.list_settled_markets()? {
@@ -92,16 +91,14 @@ impl ResolutionStore {
         self.settled.contains_key(market_id)
     }
 
-    /// The credit recorded for a settled market, or `None` when not settled (#511:
-    /// the resolution tick logs the authority-computed credit after `apply_resolution_v2`).
+    /// The credit recorded for a settled market, or `None` when unsettled.
     pub fn settled_credit(&self, market_id: &MarketId) -> Option<Decimal> {
         self.settled.get(market_id).map(|e| e.credit_applied)
     }
 
-    /// Record a settlement in the in-memory map ONLY (#511 legacy path): the durable row
-    /// and credit were already written atomically by
-    /// `PaperStateDb::settle_and_credit_from_positions`; this keeps the store's view (and
-    /// `total_credits`) in sync without a second DB write. Idempotent.
+    /// Idempotently update the in-memory settled set and `total_credits` after the durable
+    /// row and credit have been committed atomically, for example by
+    /// `PaperStateDb::settle_and_credit_from_positions`. This avoids a second DB write.
     pub fn note_settled(
         &mut self,
         market_id: MarketId,
@@ -130,9 +127,9 @@ impl ResolutionStore {
     /// Record a settlement: write the authoritative SQLite row and the in-memory map.
     /// Idempotent — a market already in the in-memory set returns early without rewriting.
     ///
-    /// The SQLite write lands before this returns, so a caller that credits the bankroll
-    /// *after* `mark_settled` (the resolution tick does) under-credits — not double-credits —
-    /// if it crashes in between: the market is already marked settled.
+    /// This method persists the settlement without changing the bankroll. A crash before
+    /// a separate credit can leave the bankroll under-credited because the durable row
+    /// suppresses a second settlement.
     pub fn mark_settled(
         &mut self,
         market_id: MarketId,
@@ -169,14 +166,9 @@ impl ResolutionStore {
         Ok(())
     }
 
-    /// Atomically settle `market_id` **and** credit the bankroll in one SQLite transaction,
-    /// the local mirror of the authoritative Supabase `apply_resolution` RPC (issue #397).
-    /// Idempotent — a market already settled (in-memory or on disk) credits **zero** and
-    /// returns the current bankroll. Returns the resulting bankroll.
-    ///
-    /// Used only on the authoritative path, where the resolution tick calls the RPC first
-    /// and then this to mirror Supabase into SQLite. The non-authoritative path keeps the
-    /// two-step [`mark_settled`](Self::mark_settled) + `credit_bankroll`.
+    /// Atomically record `market_id` and credit the bankroll in one SQLite transaction.
+    /// An existing in-memory or durable settlement adds no credit. Returns the resulting
+    /// bankroll. Unlike [`mark_settled`](Self::mark_settled), this operation includes the credit.
     pub fn settle_and_credit(
         &mut self,
         market_id: MarketId,
@@ -194,8 +186,8 @@ impl ResolutionStore {
                 .map(|d| d.to_string())
                 .collect::<Vec<_>>(),
         )?;
-        // The DB transaction gates the credit on the settled-row insert, so even if the
-        // in-memory guard above is stale (a fresh `load`), the credit applies at most once.
+        // The transaction credits only a newly inserted settlement, even if another
+        // writer settled this market after the in-memory guard was loaded.
         let new_bankroll =
             self.db
                 .settle_and_credit(&market_id, &prices_json, credit_applied, settled_at_unix)?;
@@ -282,7 +274,6 @@ mod tests {
         assert!(store.is_settled(&mid("0xcond1")));
         assert_eq!(store.total_credits(), dec!(5.50));
 
-        // Reload (same DB) and verify persistence via SQLite hydration.
         let store2 = ResolutionStore::load(db).unwrap();
         assert!(store2.is_settled(&mid("0xcond1")));
         assert_eq!(store2.total_credits(), dec!(5.50));
@@ -305,7 +296,6 @@ mod tests {
         assert_eq!(info.outcome_prices, vec![dec!(1), dec!(0)]);
         assert_eq!(info.credit_applied, dec!(7.25));
         assert_eq!(info.settled_at_unix, 1_700_000_000);
-        // Unsettled market still returns None.
         assert!(store.settlement_info(&mid("0xother")).is_none());
     }
 
@@ -334,7 +324,7 @@ mod tests {
 
     #[test]
     fn settle_and_credit_applies_once_and_returns_bankroll() {
-        // Authoritative mirror (issue #397): atomic settle + credit, idempotent.
+        // Retrying the local atomic settlement must leave the bankroll unchanged.
         let (_dir, db) = db_and_dir();
         db.init_bankroll(dec!(100)).unwrap();
         let mut store = ResolutionStore::load(db.clone()).unwrap();
@@ -365,8 +355,8 @@ mod tests {
 
     #[test]
     fn settle_and_credit_is_idempotent_across_fresh_load() {
-        // A second store loaded from the same DB (in-memory guard reset) must still not
-        // double-credit — the DB transaction's insert-gate is the real guard.
+        // Reloading the durable settlement must repopulate the in-memory guard and
+        // prevent a second credit after restart.
         let (_dir, db) = db_and_dir();
         db.init_bankroll(dec!(50)).unwrap();
         {
@@ -386,7 +376,7 @@ mod tests {
     #[test]
     fn restart_hydrates_settled_set_from_sqlite() {
         // After settling, a fresh store reopened on the same DB still sees the market as
-        // settled — SQLite is the sole durable guard; no JSON sidecar exists post-PR4.
+        // settled because SQLite is the store's sole durable guard.
         let (_dir, db) = db_and_dir();
         {
             let mut store = ResolutionStore::load(db.clone()).unwrap();

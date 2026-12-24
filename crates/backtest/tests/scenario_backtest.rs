@@ -2,13 +2,13 @@
 //!
 //! Scenarios:
 //! 1. `winner_wallet_produces_positive_pnl` — a 100%-win-rate wallet is copied and
-//!    generates positive realized PnL after evaluate() routes the signal.
+//!    generates positive realized PnL after the strategy gate accepts the signal.
 //! 2. `open_at_sim_end_excluded_from_realized_pnl` — positions still open at the end
 //!    of the simulation are counted in `open_at_sim_end` and NOT written off as losses.
-//! 3. `per_trader_win_rate_used_as_probability` — the simulation uses the per-leader
-//!    empirical win rate (from TraderLedger) as `p` instead of a flat leader_alpha stub.
-//! 4. `fee_model_reduces_edge` — the Polymarket fee formula increases `c`, reducing
-//!    the Kelly edge. At p≈c+fee, evaluate() returns NoEdge.
+//! 3. `per_trader_win_rate_used_as_probability` checks aggregate copies and positive
+//!    PnL with profitable and losing leaders using empirical win-rate inputs.
+//! 4. `fee_model_reduces_edge_at_high_prices` checks that the final bankroll
+//!    remains positive with high-price signals and modeled fees.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -180,7 +180,7 @@ async fn open_at_sim_end_excluded_from_realized_pnl() {
     let winner = wallet(WINNER_HEX);
 
     let mut all_trades = generate_winner_trades(winner);
-    // Extra BUY on the last day with no corresponding SELL.
+    // The extra BUY on day 65 has no matching SELL and remains open at the end.
     all_trades.push(make_trade(winner, 99, 65, Side::Buy, dec!(0.35)));
     all_trades.sort_by_key(|t| t.timestamp.0);
 
@@ -220,9 +220,9 @@ async fn open_at_sim_end_excluded_from_realized_pnl() {
 
 // ── Scenario 3 ────────────────────────────────────────────────────────────────
 
-/// PASS: a wallet with a 100% win rate produces larger Kelly-sized allocations than
-///       a wallet with a 50% win rate — confirming that `p` from the ledger drives sizing.
-/// FAIL: sizing is identical regardless of win rate (indicating leader_alpha or a fixed p stub).
+/// PASS: the 100%-winner and 0%-winner fixture produces at least one closed
+///       copy and positive aggregate realized PnL.
+/// FAIL: no copies close or aggregate PnL is non-positive.
 #[tokio::test]
 async fn per_trader_win_rate_used_as_probability() {
     let high_winner = wallet(WINNER_HEX);
@@ -274,8 +274,8 @@ async fn per_trader_win_rate_used_as_probability() {
 
 // ── Scenario 4 ────────────────────────────────────────────────────────────────
 
-/// PASS: the Polymarket fee model is applied to `c` so that Kelly is reduced.
-/// FAIL: fee is not applied (c = price only), which would give a falsely inflated edge.
+/// PASS: the bankroll remains positive after the high-price trades.
+/// FAIL: the simulation exhausts the bankroll.
 #[tokio::test]
 async fn fee_model_reduces_edge_at_high_prices() {
     let winner = wallet(WINNER_HEX);

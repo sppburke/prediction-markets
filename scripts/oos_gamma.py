@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-True post-selection OOS test for the 72hr buy-and-hold band survivors.
+Evaluate 72hr buy-and-hold band survivors on buys after a fixed UTC cutoff.
 
 Dune/CLOB resolution sources are unavailable on this setup (Dune subscription tier 400;
 CLOB cursor at terminator) and Polygon RPC stalls on the free-tier 10-block cap. But Gamma
-exposes the winner for closed markets (umaResolutionStatus=resolved, outcomePrices index ==1),
-validated 64/64 vs cache. So: fetch winners for markets the universe entered AFTER the
-2026-05-28 universe-selection date that aren't resolved here yet, insert them (source='gamma',
-resolved_at≈end_date), then measure the SELECTED cohort's copy-and-hold edge on those
-genuinely out-of-sample entries.
+exposes outcome prices for resolved markets. The first price >=0.99 identifies the winner.
+The fetch covers unresolved scheduled markets bought after ENTER_AFTER. Inserted Gamma
+rows use the scheduled end as an approximate resolution time. Scoring uses the separate
+SELECT_CUT and WIN_END bounds and the first returned buy per wallet and market.
 """
 from __future__ import annotations
 import sqlite3, urllib.request, json, time, math
@@ -59,7 +58,6 @@ for w in wallets:
 target=[m for m in recent if m in sched and m not in resolved]
 log(f"recent distinct markets={len(recent):,} | OOS fetch target (end_date known, unresolved)={len(target):,}")
 
-# fetch winners from Gamma, insert as resolutions
 now=int(time.time()); ins=[]; t0=time.time()
 for j in range(0,len(target),50):
     batch=target[j:j+50]
@@ -77,7 +75,7 @@ conn.commit()
 res={m:(w,r) for m,w,r in conn.execute("SELECT market_id,winning_outcome_id,resolved_at_unix FROM market_resolutions WHERE winning_outcome_id IS NOT NULL")}
 log(f"resolutions now total {len(res):,}")
 
-# measure copy-and-hold edge on entries STRICTLY AFTER the selection date
+# SELECT_CUT is UTC midnight. Later buys on the selection date are included.
 rows=[]
 for w in wallets:
     bymkt={}

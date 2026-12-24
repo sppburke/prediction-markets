@@ -37,10 +37,10 @@ async fn main() -> Result<(), BacktestError> {
     let config_path = first_arg.map(PathBuf::from);
     let config = load(config_path.as_deref())?;
 
-    // Load wallet trade cache (read-only).
+    // WalletCache::open can create the database and migrate its schema.
     let cache = WalletCache::open(&config.bootstrap_cache_path)?;
 
-    // Pre-flight size guard (issue #241): refuse early rather than OOM-kill deep in
+    // The pre-flight size guard prevents an out-of-memory failure deep in
     // the simulation. Runs a COUNT(*) before loading the full Vec<RawTrade>.
     if config.max_trade_count > 0 {
         let actual = cache.trade_count();
@@ -55,7 +55,7 @@ async fn main() -> Result<(), BacktestError> {
         }
     }
 
-    // Injected-set bake-off path (#421): follow an explicit wallet list, bypass
+    // On the injected-set bake-off path, follow an explicit wallet list, bypass
     // the ranker, and bounded-load ONLY those wallets' trades. See
     // `BacktestConfig::injected_wallets_path`.
     let injected_wallets: Option<Vec<WalletAddress>> = match &config.injected_wallets_path {
@@ -93,15 +93,15 @@ async fn main() -> Result<(), BacktestError> {
 
     // The markets the injected wallets actually traded. Built once on the injected
     // path and reused for the bounded resolution/schedule loads (below) and the
-    // forward-MTM CLOB-mark load (issue #453); `None` on the full-cache ranker path.
+    // forward-MTM CLOB-mark load. The full-cache ranker path uses `None`.
     let injected_markets: Option<HashSet<MarketId>> = injected_wallets
         .as_ref()
         .map(|_| all_trades.iter().map(|t| t.market_id.clone()).collect());
 
     // Resolutions come from the bootstrap pipeline's Polygon CTF + CLOB/Gamma
-    // stages (the Dune fallback was removed in #335). The backtest reads whatever
+    // stages. The backtest reads whatever
     // the cache already holds. On the injected path the load is bounded to the
-    // traded markets via per-market PK lookups (#453) — bit-identical to the full
+    // traded markets via per-market PK lookups — bit-identical to the full
     // scan because every resolution/schedule reader is keyed on a traded market —
     // while the full-cache ranker path keeps the full-table scan. Liquidity stays
     // full either way (`market_liquidity` is small; bounding it is no measurable win).
@@ -139,19 +139,16 @@ async fn main() -> Result<(), BacktestError> {
     // documents this as a precondition (see simulation.rs) and guards it with a
     // `debug_assert`. Single sort here covers both the parallel Kelly-fraction
     // sweep (which shares the slice across rayon workers via SweepContext) and
-    // the single-config branch — avoids the previous per-thread `Vec` clone in
-    // `run_one_kelly_fraction` that drove the post-#137 memory regression
-    // (issue #156). Stable `sort_by_key` preserves byte-for-byte ordering for
-    // trades with identical `timestamp.0` (millisecond ties are real in
-    // batch/MEV-bundle fills) and matches the original in-place sort that lived
-    // inside `run_simulation`.
+    // the single-config branch, avoiding a full `Vec` clone per worker.
+    // Stable `sort_by_key` preserves input order for identical `timestamp.0`
+    // values, which occur in batch and MEV-bundle fills.
     all_trades.sort_by_key(|t| t.timestamp.0);
     info!(
         count = all_trades.len(),
         "backtest: trades pre-sorted for Kelly sweep"
     );
 
-    // Phase 1: walk-forward simulation.
+    // Walk-forward simulation.
     std::fs::create_dir_all(&config.output_dir)?;
 
     let ranker_config = RankerConfig {
@@ -171,14 +168,13 @@ async fn main() -> Result<(), BacktestError> {
         "ranker config (backtest-adjusted)"
     );
 
-    // Derive output filename prefix from config file stem (when provided).
     let file_stem = config_path
         .as_ref()
         .and_then(|p| p.file_stem())
         .and_then(|s| s.to_str())
         .map(str::to_owned);
 
-    // Flat-USD sizing (issue #134) bypasses Kelly entirely, so sweeping
+    // Flat-USD sizing bypasses Kelly entirely, so sweeping
     // Kelly fractions while the flag is set would produce N identical
     // reports. Suppress the sweep with one warning when both are set.
     let sweep = config.kelly_sweep_fractions.as_ref().filter(|_| {
@@ -232,7 +228,7 @@ async fn main() -> Result<(), BacktestError> {
         };
         sweep_report.resolved_config = Some(config.clone());
 
-        // Write {stem-}kelly-sweep-{ISO8601}.json.
+        // Replace timestamp colons with hyphens for the sweep filename.
         let ts = sweep_report
             .executed_at
             .format(&time::format_description::well_known::Rfc3339)
@@ -247,7 +243,6 @@ async fn main() -> Result<(), BacktestError> {
         std::fs::write(&sweep_path, &json)?;
         info!(path = ?sweep_path, "backtest: Kelly sweep report written");
 
-        // Print markdown table to stdout.
         print!("{}", sweep_report.to_markdown_table());
     } else {
         // ── Single-run mode (default) ────────────────────────────────────────
@@ -256,7 +251,7 @@ async fn main() -> Result<(), BacktestError> {
             .as_ref()
             .map(|v| v.iter().copied().collect());
 
-        // Forward mark-to-market index (issue #436 Phase E): only when the
+        // Load the forward mark-to-market index only when the
         // injected path is run with a window end. Bounded to the markets the
         // injected wallets actually traded (mirrors the bounded trade load), and
         // pruned to `t <= mtm_window_end_unix`. `None` keeps the legacy
@@ -311,7 +306,7 @@ async fn main() -> Result<(), BacktestError> {
 }
 
 /// Parse a newline-delimited file of lowercase-hex wallet addresses (`0x…`),
-/// skipping blank lines and `#` comments. Drives the #421 injected-set path.
+/// skipping blank lines and `#` comments. Drives the injected-set path.
 /// Errors loudly on a malformed address or an effectively-empty file rather
 /// than silently following nothing.
 fn load_wallet_list(path: &Path) -> Result<Vec<WalletAddress>, BacktestError> {

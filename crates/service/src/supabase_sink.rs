@@ -1,12 +1,10 @@
-//! Best-effort Supabase analytics sink (issue #343 PR2).
+//! Best-effort Supabase analytics sink.
 //!
-//! Dual-writes paper fills and market settlements to Supabase for the historical-vs-live
-//! analytics site. The local SQLite paper-state ([`PaperStateDb`]) stays authoritative;
-//! Supabase is a display/analytics mirror. Writes are **best-effort**: a Supabase outage
-//! never blocks or errors the trade path. The trade path enqueues events through a
-//! non-blocking [`SinkHandle::send_fill`] / [`SinkHandle::send_resolution`] (dropped on a
-//! full channel, with a counter), and dropped or failed writes self-heal on the next
-//! reconcile.
+//! When Supabase financial authority is disabled, the sink mirrors paper fills and
+//! settlements from [`PaperStateDb`] at startup and during periodic reconciliation.
+//! Analytics failures stay off the trade path. [`SinkHandle::send_fill`] and
+//! [`SinkHandle::send_resolution`] also support nonblocking notifications, counting
+//! drops on a full channel. Reconciliation retries missing writes.
 //!
 //! Reconcile model:
 //! - **Fills** use a contiguous-prefix high-water-mark (`event_seq`) over the ordered
@@ -37,7 +35,7 @@ use tracing::{info, warn};
 use crate::paper_api::ParsedKey;
 use crate::supabase_reader::auth_token;
 
-/// Events the trade path enqueues for the sink. Best-effort; dropped on a full channel.
+/// Optional best-effort sink notifications, dropped on a full channel.
 #[derive(Debug)]
 pub enum SinkEvent {
     /// A paper fill just committed. Carries the row so the sink upserts it immediately for
@@ -48,7 +46,7 @@ pub enum SinkEvent {
     Resolution,
 }
 
-/// Cheap, clonable handle the trade path uses to enqueue events without ever blocking.
+/// Cheap, clonable handle for nonblocking sink notifications.
 #[derive(Clone)]
 pub struct SinkHandle {
     tx: mpsc::Sender<SinkEvent>,
@@ -151,7 +149,7 @@ pub trait SinkWriter: Send + Sync + 'static {
         &self,
         row: &SettledMarketRow,
     ) -> impl Future<Output = Result<(), SinkError>> + Send;
-    /// Upsert a fill's liquidity-at-fill snapshot (issue #350 WS2 PR-H). Best-effort: the
+    /// Upsert a fill's liquidity-at-fill snapshot. Best-effort: the
     /// canonical row already lives in SQLite, so a failure here is logged, never fatal.
     fn upsert_snapshot(
         &self,
@@ -289,7 +287,7 @@ impl SinkWriter for SupabaseWriter {
             return Err(SinkError::Status(status.as_u16()));
         }
         let rows: Vec<HwmRow> = resp.json().await.map_err(SinkError::Decode)?;
-        // Absent row = "nothing sunk" = -1, matching the schema seed (#510): the `> hwm`
+        // Absent row = "nothing sunk" = -1, matching the schema seed: the `> hwm`
         // filter then includes fill seq 0.
         Ok(rows.first().map(|r| r.last_event_seq).unwrap_or(-1))
     }
@@ -306,7 +304,7 @@ impl SinkWriter for SupabaseWriter {
 /// advances along the prefix on every confirmed write (or an intentional non-`wf` skip) and
 /// **halts at the first failed write**, so a transient Supabase error leaves the tail for
 /// the next reconcile rather than silently skipping it. `complete` is `false` when the
-/// sweep halted early (#510): the best-effort runtime sink ignores it (the next reconcile
+/// sweep halted early: the best-effort runtime sink ignores it (the next reconcile
 /// retries), but the one-time `--backfill-supabase` must NOT seed cursors on a partial
 /// sweep — that would permanently hide the omitted fills.
 pub async fn reconcile_fills<W: SinkWriter>(

@@ -531,7 +531,7 @@ fn leaf_depth(setup: &Setup, root: u32, stop: &AtomicBool) -> WorkResult<usize> 
 }
 
 // Pre-order over one b-tree, emitting every page in the order SQLite reads it: right to left in
-// its walk, left to right in its row scan. Only interior pages are read here.
+// its walk, left to right in its row scan. The depth probe also reads the rightmost leaf.
 fn preorder(
     setup: &Setup,
     root: u32,

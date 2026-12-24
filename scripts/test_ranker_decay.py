@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Math-correctness + drift guard for `scripts/ranker_decay.py` (issue #366).
+"""Math-correctness and drift guard for `scripts/ranker_decay.py`.
 
 Imports ONLY `ranker_decay` (numpy) — never the pandas-laden ranking passes — so it stays a
 fast, deterministic CI drift guard. Covers: decay-weight shape, weighted-statistics correctness
@@ -138,7 +138,7 @@ class WeightedStatsNaNGuardTest(unittest.TestCase):
         self.assertTrue(math.isnan(tstat))
 
     def test_constant_return_float_noise_is_nan_uniform_and_weighted(self) -> None:
-        # #588: twenty identical repriced wins previously produced weighted t ~3.69e16.
+        # Floating-point dispersion across twenty identical repriced wins can inflate weighted t to ~3.69e16.
         net = (1 - (.20 + .01)) / (.20 + .01)
         for n in (6, 20):
             entries = [1_000_000 + 10_000 * i for i in range(n)]
@@ -154,7 +154,7 @@ class WeightedStatsNaNGuardTest(unittest.TestCase):
                     self.assertTrue(math.isnan(tstat))
 
     def test_dispersion_floor_preserves_reported_moments(self) -> None:
-        # Frozen pre-#588 moments: only tstat changes, including for nonunit equal weights.
+        # The dispersion floor affects only tstat. Frozen moments must match even for nonunit equal weights.
         net = (1 - (.20 + .01)) / (.20 + .01)
         for n, flat_moments, weighted_moments in (
             (6, (3.7619047619047623, 4.864753555590494e-16, 6.0),
@@ -173,14 +173,14 @@ class WeightedStatsNaNGuardTest(unittest.TestCase):
                     self.assertEqual((mean, sd, n_eff), expected)
 
     def test_negative_weight_is_nan(self) -> None:
-        # F3 (#436 Phase F): a negative reliability weight is invalid by contract — fail safe to NaN,
+        # A negative reliability weight is invalid by contract — fail safe to NaN,
         # not a silently corrupted weighted statistic.
         wmean, wstd, n_eff, tstat = rd.weighted_stats([0.3, 0.5, 0.1], [1.0, -0.5, 1.0])
         self.assertTrue(math.isnan(wmean) and math.isnan(wstd) and math.isnan(tstat))
         self.assertEqual(n_eff, 0.0)
 
     def test_all_zero_weights_is_nan(self) -> None:
-        # #445: all-zero weights -> sum-of-weights W = 0 -> NOT a valid sample. The W <= 0 guard must
+        # All-zero weights give W = 0 and invalidate the sample. The W <= 0 guard must
         # precede the uniform-weight shortcut; otherwise "all weights equal (to 0)" wrongly delegates
         # to np.mean/np.std(ddof=1) and returns a finite UNWEIGHTED statistic masquerading as a real
         # weighted sample.

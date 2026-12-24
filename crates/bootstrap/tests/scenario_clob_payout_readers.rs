@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Complete-walk, legacy-sealing, and cross-reader payout proof (#544).
+//! Complete-walk, legacy-sealing, and cross-reader payout proof.
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -141,7 +141,7 @@ async fn legacy_resolution_and_cursor_cannot_seed_v2_payouts() {
 
 /// PASS: a walk whose pages repeat a market commits one evidence row per distinct
 /// market, and coverage records that committed count rather than the manifest's
-/// per-page sum (#672). FAIL: the repeat is counted twice, dropped, or unrecorded.
+/// per-page sum. FAIL: the repeat is counted twice, dropped, or unrecorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_market_repeated_across_pages_commits_once_and_is_counted_once() {
     let dir = TempDir::new().unwrap();
@@ -199,7 +199,7 @@ async fn a_market_repeated_across_pages_commits_once_and_is_counted_once() {
 
 /// PASS: an entry the venue returns without a market id is counted by the page
 /// proof, staged by nobody, and excluded from the committed count, so coverage
-/// still verifies (#672). FAIL: the blank entry inflates the committed count or
+/// still verifies. FAIL: the blank entry inflates the committed count or
 /// fails the walk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_without_a_market_id_is_counted_but_not_committed() {
@@ -249,7 +249,7 @@ async fn an_entry_without_a_market_id_is_counted_but_not_committed() {
 }
 
 /// PASS: a page whose evidence slice is shorter than the markets it counts is
-/// refused, so a truncated page cannot quietly shrink coverage (#672).
+/// refused, so a truncated page cannot quietly shrink coverage.
 /// FAIL: the short page stages and the shortfall surfaces only much later.
 #[test]
 fn a_page_carrying_fewer_markets_than_it_counts_is_refused() {
@@ -283,7 +283,7 @@ fn a_page_carrying_fewer_markets_than_it_counts_is_refused() {
 }
 
 /// PASS: a staged market lost before the completion copy fails the walk, which
-/// the manifest's per-page sum could no longer prove on its own (#672).
+/// the manifest's per-page sum cannot prove on its own.
 /// FAIL: the loss is committed and certified.
 #[test]
 fn a_staged_market_lost_before_completion_fails_the_walk() {

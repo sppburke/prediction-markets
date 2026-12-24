@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent verification of every ranker bake-off component (issue #436 follow-up).
+"""Independent verification of ranker bake-off components.
 
 This is the executable form of the bake-off runbook's **Phase 0 gate**. Each statistic is
 cross-checked against a SECOND, authoritative method — scipy / statsmodels / a published
@@ -11,7 +11,7 @@ Run:
     .venv-analysis/bin/python3 scripts/verify_bakeoff_components.py
 
 Exit 0 = every component verified GREEN; non-zero = at least one component failed independent
-verification (do NOT trust a bake-off winner — or freeze it via #417 — until this is green).
+verification. A failed gate invalidates confidence in the affected bake-off results.
 
 Determinism: every check is seeded; Monte-Carlo checks use fixed seeds + tolerant bands so they
 are reproducible. The end-to-end byte-determinism check (run the real bake-off twice) needs the
@@ -55,7 +55,7 @@ try:
     from statsmodels.stats.meta_analysis import combine_effects
 
     _HAVE_SM = True
-except Exception:  # pragma: no cover - absence is enforced LOUDLY by _c_external_refs_present (#445),
+except Exception:  # pragma: no cover - absence is enforced loudly by _c_external_refs_present,
     _HAVE_SM = False  # not silently degraded; this flag only lets the module import for that check.
 
 _EULER = 0.5772156649015329
@@ -79,17 +79,11 @@ def _skill_ss(rows) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["wallet", "payoff", "_eff"]).reset_index(drop=True)
 
 
-# --------------------------------------------------------------------------------------------------
 # Required external references (fail loud — no silent degrade in CI)
-# --------------------------------------------------------------------------------------------------
 @check("required external-reference packages present (fail loud, no silent degrade)")
 def _c_external_refs_present():
-    # #445: `statsmodels` is pinned in scripts/requirements.txt and backs the EB DerSimonian-Laird
-    # tau2 cross-check (`_c_eb`). A missing install must FAIL this gate, not silently degrade to a
-    # closed-form-only run that still reports GREEN — a CI image that dropped the dependency would
-    # otherwise pass with a weaker check set. (scipy / numpy / pandas / arch are hard imports at the
-    # top of this module, so their absence already fails at load; statsmodels is the one optional
-    # guarded reference, so it is the one this check enforces.)
+    # `statsmodels` supplies the independent DerSimonian-Laird tau2 check in `_c_eb`.
+    # Fail closed if it is missing rather than silently degrading to a weaker check set.
     assert _HAVE_SM, (
         "statsmodels is unavailable but is a pinned dependency (scripts/requirements.txt) that backs "
         "the EB DerSimonian-Laird tau2 external cross-check — install it; the verifier must not "
@@ -98,9 +92,7 @@ def _c_external_refs_present():
     return "statsmodels available — the EB tau2 cross-check runs against statsmodels.combine_effects"
 
 
-# --------------------------------------------------------------------------------------------------
 # Shared statistic
-# --------------------------------------------------------------------------------------------------
 @check("weighted_stats == scipy.ttest_1samp (uniform) + hand-derived Kish (weighted)")
 def _c_weighted_stats():
     rng = np.random.default_rng(1)
@@ -124,7 +116,7 @@ def _c_weighted_stats():
 
 @check("weighted_stats rejects constant-return float noise in uniform and weighted paths")
 def _c_weighted_stats_dispersion_floor():
-    # #588: mathematically constant returns have no dispersion; rounding cannot supply evidence.
+    # Mathematically constant returns have no dispersion. Rounding cannot supply evidence.
     net = (1 - (.20 + .01)) / (.20 + .01)
     for n in (6, 20):
         entries = [1_000_000 + 10_000 * i for i in range(n)]
@@ -136,9 +128,7 @@ def _c_weighted_stats_dispersion_floor():
     return "six/twenty constant returns: t=NaN with unit, nonunit equal and unequal decay weights"
 
 
-# --------------------------------------------------------------------------------------------------
 # Estimators
-# --------------------------------------------------------------------------------------------------
 @check("TStatBaseline score == scipy.ttest_1samp on net edge, per wallet")
 def _c_tstat():
     rng = np.random.default_rng(2)
@@ -161,13 +151,13 @@ def _c_eb():
     specs = ([(f"s{i}", 0.76, 50) for i in range(4)]
              + [(f"n{i}", 0.50, 50) for i in range(4)]
              + [(f"m{i}", 0.62, 40) for i in range(4)]
-             + [("zero", 1.0, 50)])  # all-win -> zero dispersion -> MUST be masked out (C1 / A10)
+             + [("zero", 1.0, 50)])  # an all-win constant series must be masked for zero dispersion
     rows = []
     for w, wr, n in specs:
         rows += [(w, 1.0 if rng.random() < wr else 0.0, 0.5) for _ in range(n)]
     ss = _skill_ss(rows)
     sc = EST["eb_shrinkage_skill"]().score(ss, as_of=0, weights=np.ones(len(ss)))
-    # The zero-dispersion wallet must DROP (NaN posterior) — this is the C1/A10 behaviour under test.
+    # Zero dispersion leaves the posterior undefined, so this wallet cannot be ranked.
     assert "zero" not in sc.index, "zero-dispersion wallet must be masked out, not scored"
     # Independent per-wallet mean / sd over ALL wallets (uniform weights -> numpy mean/std).
     means, sds, ns = {}, {}, {}
@@ -176,7 +166,7 @@ def _c_eb():
         means[w], sds[w], ns[w] = float(net.mean()), float(net.std(ddof=1)), len(net)
     allw = list(means)
     mu0 = float(np.mean([means[w] for w in allw]))            # harness: prior mean over ALL candidates
-    valid = [w for w in allw if sds[w] > _SD_FLOOR]           # C1: tau^2 over the finite-se^2 subset
+    valid = [w for w in allw if sds[w] > _SD_FLOOR]           # estimate tau^2 over the finite-se^2 subset
     assert set(valid) == set(sc.index), f"valid subset {set(valid)} != scored {set(sc.index)}"
     se2 = {w: sds[w] ** 2 / ns[w] for w in valid}
     xv = np.array([means[w] for w in valid])
@@ -232,7 +222,7 @@ def _c_npmle():
 
 @check("GuKoenkerNPMLE EM == constrained-optimizer NPMLE on a tiny grid (marginal loglik + posterior)")
 def _c_npmle_exact():
-    # #445: an INDEPENDENT NPMLE reference on a tiny fixed grid. The production fit is EM in log space
+    # Use an independent NPMLE reference on a tiny fixed grid. The production fit is EM in log space
     # (`_npmle_em`); here the Kiefer-Wolfowitz mixing weights are found by a constrained optimizer
     # (SLSQP over the probability simplex) maximising the SAME concave marginal log-likelihood
     # `Σ_i log Σ_k π_k N(x_i; g_k, se_i²)`. Both must reach the same marginal log-likelihood (its
@@ -294,9 +284,7 @@ def _c_clv():
     return "proxy + true CLV t-stat == scipy.ttest_1samp to 1e-9"
 
 
-# --------------------------------------------------------------------------------------------------
 # Deflation
-# --------------------------------------------------------------------------------------------------
 @check("DeflatedSharpe == Bailey-Lopez de Prado closed form + Monte-Carlo null calibration")
 def _c_dsr():
     def emax_ref(n_trials, sr_var):
@@ -328,9 +316,7 @@ def _c_dsr():
     return f"SR0+DSR == closed form to 1e-9; MC null max-Sharpe {emp:.3f} brackets SR0 {sr0:.3f}"
 
 
-# --------------------------------------------------------------------------------------------------
 # Honesty layer
-# --------------------------------------------------------------------------------------------------
 @check("PBO/CSCV known-answer: persistent skill -> low PBO; anti-persistent rank-reversal -> elevated")
 def _c_pbo():
     # CSCV splits T into contiguous groups (PBO.assess uses np.array_split). Two theory-clean cases:
@@ -345,8 +331,8 @@ def _c_pbo():
     assert pbo_dom < 0.2, f"persistently-dominant config PBO {pbo_dom} not < 0.2"
     half = t // 2
     # Asymmetric reversal: +j first half, -0.9j second half. The half-ranks still reverse (OOS-worst =
-    # IS-best on unbalanced splits) but the full-sample column means are 0.05j -> distinct, so the A7
-    # near-zero-dispersion degeneracy guard does not (correctly) NaN it out.
+    # IS-best on unbalanced splits), but distinct full-sample column means of 0.05j
+    # keep it above the near-zero-dispersion guard so it is not NaN'd out.
     rev = pd.DataFrame({f"c{j}": [float(j)] * half + [float(-0.9 * j)] * half for j in range(n)})
     pbo_rev = float(PBO(s_groups=8).assess(rev, n_configs=n)["pbo"].iloc[0])
     assert pbo_rev > 0.3 and pbo_rev > pbo_dom + 0.25, \
@@ -356,12 +342,12 @@ def _c_pbo():
 
 @check("PBO/CSCV EXACT enumeration: production PBO == independent brute-force CSCV on a tiny matrix")
 def _c_pbo_exact():
-    # #445: an INDEPENDENT, fully-enumerable CSCV cross-check (Bailey-Borwein-Lopez de Prado-Zhu). A
+    # Independent, fully enumerable CSCV cross-check (Bailey-Borwein-Lopez de Prado-Zhu). A
     # tiny fixed matrix — T=4 periods, n=3 configs, s_groups=4 (one period per group) — gives exactly
     # C(4,2)=6 IS/OOS splits. Re-derive PBO straight from the CSCV definition, using scipy.rankdata
     # for the OOS midrank (independent of PBO.assess's hand-coded `worse + (equal+1)/2`), and assert
-    # the production value matches to the float. Distinct column means keep it non-degenerate (the A7
-    # near-zero-dispersion guard does not NaN it).
+    # the production value matches to the float. Distinct column means keep the fixture
+    # non-degenerate so the dispersion guard does not NaN it out.
     m = pd.DataFrame({
         "c0": [4.0, 0.0, 4.0, 0.0],   # mean 2.0
         "c1": [0.0, 3.0, 0.0, 3.0],   # mean 1.5
@@ -471,7 +457,7 @@ def _c_cpr():
     p2 = pd.Series(skill + rng.normal(0, 0.3, n), index=idx)
     res = brown_goetzmann_cpr(p1, p2)
     m1, m2 = p1.median(), p2.median()
-    keep = (p1 != m1) & (p2 != m2)  # C3: drop wallets at either median
+    keep = (p1 != m1) & (p2 != m2)  # exclude ambiguous median ties in either period
     ww = int(((p1 > m1) & (p2 > m2) & keep).sum())
     wl = int(((p1 > m1) & (p2 < m2) & keep).sum())
     lw = int(((p1 < m1) & (p2 > m2) & keep).sum())
@@ -480,7 +466,7 @@ def _c_cpr():
         f"contingency {ww,wl,lw,ll} != harness {(res['ww'],res['wl'],res['lw'],res['ll'])}"
     odds, _ = fisher_exact([[ww, wl], [lw, ll]])
     assert abs(res["cpr"] - float(odds)) < 1e-9, f"CPR {res['cpr']} != fisher odds ratio {odds}"
-    # Perfect-persistence branch (C3-hardened): identical periods -> WL=LW=0 -> go=True only on genuine
+    # Identical periods give WL=LW=0. Perfect persistence requires genuine
     # ww>0 & ll>0. fisher_exact's odds ratio is inf here; the harness reports it as a deterministic GO.
     s = pd.Series(np.arange(n, dtype=float), index=idx)
     perf = brown_goetzmann_cpr(s, s)
@@ -490,9 +476,7 @@ def _c_cpr():
             f"perfect-persistence go branch exercised")
 
 
-# --------------------------------------------------------------------------------------------------
 # Demotion
-# --------------------------------------------------------------------------------------------------
 @check("EmpiricalBernsteinDemoter == Maurer-Pontil closed form + one-sided coverage >= 1-delta")
 def _c_bernstein():
     d = EmpiricalBernsteinDemoter(delta=0.05, min_periods=5)
@@ -519,9 +503,7 @@ def _c_bernstein():
     return f"should_demote == closed-form gate; EB upper-bound coverage {cov:.3f} >= 0.95"
 
 
-# --------------------------------------------------------------------------------------------------
 # Policy turnover
-# --------------------------------------------------------------------------------------------------
 @check("_churn == positive-part L1 weight movement (hard-set admission + soft-set ramp)")
 def _c_churn():
     prev = pd.DataFrame({"wallet": ["a", "b"], "weight": [1.0, 1.0]})

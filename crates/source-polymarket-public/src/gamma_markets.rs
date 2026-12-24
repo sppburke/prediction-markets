@@ -1,16 +1,14 @@
-//! Shared batched Polymarket Gamma `/markets` client (issue #382).
+//! Shared batched Polymarket Gamma `/markets` client.
 //!
 //! Fetches many markets per request via **repeat-key batching**:
-//! `GET {base}/markets?condition_ids=A&condition_ids=B&…&limit=500[&closed=true]`,
+//! `GET {base}/markets?condition_ids=A&condition_ids=B&…[&closed=true]&limit=500`,
 //! fanning out [`GAMMA_CONCURRENCY`] requests at once and demuxing each response array by
 //! `conditionId` into a `HashMap`.
 //!
-//! A Tier-1 live probe (issue #382 Phase 0, `scripts/probe_gamma_ua.py`, 2026-06-20) established:
+//! The live probe in `scripts/probe_gamma_ua.py` established the following behavior.
 //! - Repeat-key batching works for **both** the plain (open) and `&closed=true` variants — up to
 //!   ≥ 100 ids per request, demuxed cleanly with no cross-market leak. Comma-separated joining
-//!   (`condition_ids=A,B`) fails (returns 0), so repeat-key is mandatory. This supersedes the old
-//!   per-ID-only assumption (the pre-#382 bootstrap client wrongly claimed all batching "fails
-//!   silently").
+//!   (`condition_ids=A,B`) returns no rows, so repeat-key batching is mandatory.
 //! - The `&closed=true` 403 is triggered by the literal `Python-urllib/*` default User-Agent (an
 //!   anti-bot blocklist), **not** by a missing browser UA: a bare `reqwest::Client` (no UA header)
 //!   returns 200. [`GAMMA_BROWSER_UA`] is therefore a defensive, self-identifying UA, not a
@@ -37,7 +35,8 @@ use crate::fetcher::PageFetcher;
 pub const GAMMA_BATCH_SIZE: usize = 50;
 /// `&limit=` value appended to batched requests. Canonical `gamma_batch_limit_param` in `_GLOSSARY.md`.
 pub const GAMMA_BATCH_LIMIT_PARAM: u32 = 500;
-/// In-flight batched requests per fetch (the global 20 req/s gate still applies via `ReqwestFetcher`).
+/// In-flight batched requests per fetch. `ReqwestFetcher` separately spaces
+/// requests according to its configured per-instance rate gate.
 pub const GAMMA_CONCURRENCY: usize = 10;
 /// Defensive self-identifying User-Agent. Canonical `gamma_browser_ua` in `_GLOSSARY.md`. NOT a
 /// correctness requirement — the probe showed a UA-less request returns 200; only `Python-urllib/*`
@@ -73,7 +72,7 @@ impl MarketFilter {
 /// A demuxed Gamma `/markets` row.
 ///
 /// Carries the fields used by bootstrap schedule/liquidity enrichment, service asset identity and
-/// mid-price caching, and the WS2 liquidity snapshot (`volume` / `clob_token_ids`). It is not a
+/// mid-price caching, and the liquidity snapshot (`volume` / `clob_token_ids`). It is not a
 /// payout-evidence row; the shared CLOB `/markets/{condition_id}` parser owns that contract.
 #[derive(Clone, Debug)]
 pub struct GammaMarket {
@@ -82,8 +81,8 @@ pub struct GammaMarket {
     /// Scheduled close time as unix seconds, parsed from `endDate`. `None` when Gamma omits or
     /// returns an unparseable `endDate` (the caller writes a NULL schedule row in that case).
     pub end_date_unix: Option<i64>,
-    /// Market creation time as unix seconds, parsed from `createdAt` (issue #421 PR4 — the
-    /// `entry_timing_vs_creation` CLV-bake-off feature). `None` when Gamma omits or returns an
+    /// Market creation time in Unix seconds, parsed from `createdAt` for the
+    /// `entry_timing_vs_creation` CLV feature. `None` when Gamma omits or returns an
     /// unparseable `createdAt` (nullable upstream), so a missing creation time degrades to "unknown"
     /// rather than failing the row.
     pub created_at_unix: Option<i64>,
@@ -105,23 +104,21 @@ pub struct GammaMarket {
     /// entries make the whole vector unavailable instead of becoming zero.
     pub strict_outcome_prices: Option<Vec<Price>>,
     /// Cumulative traded volume (USD). `None` when Gamma omits or sends an unparseable value.
-    /// Consumed by the service mid-price cache's WS2 liquidity snapshot (issue #382 Phase 3b).
+    /// Consumed by the service mid-price cache's liquidity snapshot.
     pub volume: Option<Decimal>,
     /// Gamma `clobTokenIds`, ordered by `outcome_id` so `clob_token_ids[outcome_id]` is that
     /// outcome's CLOB token. Empty when Gamma omits the field or it is malformed. **Positions are
-    /// preserved** (no compaction) so the index stays aligned with the outcome (issue #382 Phase 3b).
+    /// preserved** (no compaction) so the index stays aligned with the outcome.
     pub clob_token_ids: Vec<String>,
 }
 
 /// The result of a [`GammaMarketsClient::fetch_markets`] call.
 pub struct GammaMarkets {
-    /// `conditionId → GammaMarket` for every market Gamma returned across the successful batches.
+    /// `conditionId → GammaMarket` for accepted results. Condition batches discard unsolicited rows.
     pub markets: HashMap<String, GammaMarket>,
-    /// Ids whose batch hit a `4xx` ([`SourceError::Fatal`]) and were skipped — *not fetched*, so the
-    /// caller should leave them untouched and retry next run (the pre-#382 per-ID `Fatal → skip`
-    /// behaviour). This is deliberately distinct from an id merely absent from `markets` because
-    /// Gamma returned `200` without it: that is a definitive unknown market (Gamma's `200 []`), which
-    /// the caller treats as the empty-response case (e.g. a NULL schedule row).
+    /// IDs skipped after [`SourceError::Fatal`]. Leave them untouched for retry.
+    /// An ID omitted from a successful response is absent under the requested
+    /// filter. A caller can query another filter or handle the empty response.
     pub unfetched: Vec<String>,
 }
 
@@ -198,20 +195,18 @@ pub enum MetadataIdentityError {
 
 /// Errors from [`GammaMarketsClient::fetch_markets`].
 ///
-/// A per-chunk HTTP `4xx` (`SourceError::Fatal`) is **not** an error: those ids are reported in
-/// [`GammaMarkets::unfetched`] so the caller can retry them (mirroring the pre-#382 per-ID
-/// `Fatal → skip`). Only non-fatal fetch failures (transient/5xx after retries, or rate-limited) and
-/// gross response corruption abort.
+/// A chunk returning `SourceError::Fatal` contributes its IDs to
+/// [`GammaMarkets::unfetched`] for a later retry. Other fetch failures
+/// and response deserialization errors abort the condition fetch.
 #[derive(Debug, thiserror::Error)]
 pub enum GammaMarketsError {
     /// A non-fatal fetch failure (transient/5xx after retries, or rate-limited). Callers decide how to
-    /// react: `pe-bootstrap`'s cold passes abort (the pre-#382 per-ID loops also returned `Err` on a
-    /// non-`Fatal` source error), while `pe-paper-pnl`'s resolution poller logs and skips the tick.
+    /// react. Bootstrap cold passes can abort the collection on a fetch failure.
     #[error("gamma batch fetch: {0}")]
     Fetch(String),
-    /// A batch response was not a valid `/markets` JSON array — surfaced rather than silently
-    /// dropped. Per-market missing/optional fields stay lenient (`None`), so this fires only on
-    /// gross corruption of the whole array.
+    /// The response could not deserialize as a `/markets` array. A single row
+    /// with missing required fields or incompatible field types can fail the batch.
+    /// Selected optional scalars use lenient decoders.
     #[error("gamma batch parse: {0}")]
     Parse(String),
     /// A token id contains a comma and would change the repeat-key request semantics.
@@ -250,19 +245,18 @@ impl<F: PageFetcher + Send + Sync> GammaMarketsClient<F> {
         self
     }
 
-    /// Fetch every id in `ids` under `filter`. Returns [`GammaMarkets`]: a `conditionId → GammaMarket`
-    /// map for the markets Gamma returned, plus the [`GammaMarkets::unfetched`] ids whose batch hit a
-    /// `4xx` (skipped, retry-able). An id that is *known-absent* (Gamma returned `200` without it) is
-    /// simply missing from the map and is **not** in `unfetched` — the caller treats that as the
-    /// empty-response case (e.g. a NULL schedule row).
+    /// Fetch `ids` under `filter`. [`GammaMarkets`] maps requested conditions
+    /// returned by their own batches. [`GammaMarkets::unfetched`] contains IDs
+    /// skipped after fatal fetch errors. IDs omitted from successful responses
+    /// are absent under this filter and may be queried under another filter.
     ///
     /// Input order is preserved through dedup and chunking so the batch URLs are deterministic
     /// (important for `FixtureFetcher` exact-URL keying).
     ///
     /// # Errors
     /// Returns [`GammaMarketsError::Fetch`] on a non-fatal source error (transient/rate-limited) and
-    /// [`GammaMarketsError::Parse`] on a malformed batch array. A per-chunk `4xx` is not an error — it
-    /// is reported via `unfetched`.
+    /// [`GammaMarketsError::Parse`] on a malformed batch array. A per-chunk
+    /// [`SourceError::Fatal`] is reported via `unfetched`.
     pub async fn fetch_markets(
         &self,
         ids: &[String],
@@ -275,7 +269,7 @@ impl<F: PageFetcher + Send + Sync> GammaMarketsClient<F> {
     }
 
     /// Condition-targeted batch fetch retaining each successful raw page occurrence for a
-    /// service-owned append before financial classification (#545).
+    /// service-owned append before financial classification.
     pub async fn fetch_markets_with_pages(
         &self,
         ids: &[String],
@@ -325,9 +319,8 @@ impl<F: PageFetcher + Send + Sync> GammaMarketsClient<F> {
             let bytes = match result {
                 Ok(b) => b,
                 Err(SourceError::Fatal { message }) => {
-                    // 4xx on the whole chunk — report its ids as unfetched (retry-able), as the per-ID
-                    // path skipped a Fatal id without writing a row. Distinct from a 200 that omits an
-                    // id (an unknown market), which the caller treats as the empty-response case.
+                    // Retain the whole failed chunk for retry. An ID omitted from a
+                    // successful filtered response may still match another filter.
                     tracing::warn!(chunk_len = chunk.len(), error = %message, "gamma_markets: batch fatal, marking chunk unfetched");
                     failed_requests.push((url, message));
                     unfetched.extend(chunk);
@@ -749,8 +742,8 @@ pub fn verify_token_identities(
 }
 
 /// Parse a Gamma RFC 3339 timestamp (e.g. `"2024-11-04T00:00:00Z"`) to unix seconds. `None` on any
-/// parse failure. Shared by `endDate` (scheduled close) and `createdAt` (market creation, issue #421
-/// PR4); the caller treats an unparseable value the same as a missing one.
+/// parse failure. Shared by `endDate` (scheduled close) and `createdAt` (market creation).
+/// The caller treats an unparseable value the same as a missing one.
 fn parse_rfc3339_unix(s: &str) -> Option<i64> {
     time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
         .map(|dt| dt.unix_timestamp())
@@ -784,31 +777,31 @@ fn parse_closed_time_unix(s: &str) -> Option<i64> {
 #[serde(rename_all = "camelCase")]
 struct GammaMarketRaw {
     condition_id: String,
-    /// Scheduled close date, RFC 3339. Present on open and closed markets; `None` only when omitted.
+    /// Raw RFC 3339 scheduled close date. Missing and null values deserialize as `None`.
     end_date: Option<String>,
-    /// Market creation date, RFC 3339. Nullable upstream (issue #421 PR4); `None` when omitted or
-    /// unparseable. Parsed in the demux via [`parse_rfc3339_unix`].
+    /// Raw market creation date. Missing or null values deserialize as `None`.
+    /// The demux uses [`parse_rfc3339_unix`] to handle invalid date strings.
     created_at: Option<String>,
     /// Order-book depth indicator (USD). Gamma may send a JSON number or a decimal string;
     /// [`deserialize_decimal_lenient`] accepts both and yields `None` on anything unparseable, so a
-    /// bad scalar never fails the row (issue #382 Phase 3b — the mid-price cache requires this
-    /// leniency, and a malformed value no longer aborts the bootstrap batch the way the stricter
-    /// [`deserialize_decimal_flexible`] did).
+    /// bad scalar never fails the row. This preserves the market's mids and keeps
+    /// one malformed depth value from aborting a bootstrap batch.
     #[serde(default, deserialize_with = "deserialize_decimal_lenient")]
     liquidity: Option<Decimal>,
-    /// Whether the market is resolved. Defaults `false` when omitted (open markets / lean fixtures).
+    /// Whether Gamma reports the market as closed. Defaults to `false` when omitted.
+    /// Closure alone does not establish a payout.
     #[serde(default)]
     closed: bool,
     closed_time: Option<String>,
     /// Resolved/mid prices as a JSON-encoded decimal-string array, e.g. `"[\"1\",\"0\"]"`. Parsed in
     /// the demux via [`parse_outcome_prices`].
     outcome_prices: Option<String>,
-    /// Cumulative traded volume (USD). Same encoding and leniency as `liquidity` (issue #382 Phase 3b).
+    /// Cumulative traded volume (USD). Same encoding and leniency as `liquidity`.
     #[serde(default, deserialize_with = "deserialize_decimal_lenient")]
     volume: Option<Decimal>,
     /// `clobTokenIds`, outcome-ordered. Gamma sends a stringified JSON array (`"[\"a\",\"b\"]"`); a
     /// native array is also accepted. Decoded via [`deserialize_clob_token_ids`]; any other shape
-    /// yields an empty vec (issue #382 Phase 3b).
+    /// yields an empty vec.
     #[serde(default, deserialize_with = "deserialize_clob_token_ids")]
     clob_token_ids: Vec<String>,
 }
@@ -844,8 +837,8 @@ fn gamma_market(market: GammaMarketRaw) -> GammaMarket {
 /// Deserialize a JSON value (number or string) into `Option<Decimal>`.
 ///
 /// Gamma returns numeric fields as JSON numbers, but fixtures and some surfaces serialize `Decimal`
-/// as a string. Accepting both keeps DTOs robust to upstream format drift without losing precision.
-/// Shared across the workspace (e.g. `pe-bootstrap`'s events sweep) — see issue #382.
+/// as a string. String inputs parse directly into `Decimal`. Numeric inputs
+/// can pass through `f64` and lose precision.
 pub fn deserialize_decimal_flexible<'de, D>(d: D) -> Result<Option<Decimal>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -877,9 +870,8 @@ where
 /// live `/markets` form) or a JSON number. Any other shape — a null, bool, array, object, missing
 /// field, or unparseable string — yields `None`, so a malformed depth scalar can never fail the row
 /// and drop its mids. This is the lenient counterpart of [`deserialize_decimal_flexible`] (which
-/// *errors* on a malformed value); the service mid-price cache requires this leniency (issue #382
-/// Phase 3b), and adopting it for `liquidity`/`volume` also stops a malformed scalar from aborting a
-/// whole bootstrap batch.
+/// *errors* on a malformed value). This leniency preserves service mids and prevents
+/// malformed `liquidity` or `volume` scalars from aborting a bootstrap batch.
 fn deserialize_decimal_lenient<'de, D>(d: D) -> Result<Option<Decimal>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -900,7 +892,7 @@ where
 /// (`"[\"id0\",\"id1\"]"` — the live `/markets` form); a native JSON array is also accepted. Any other
 /// shape, malformed inner JSON, a null, or a missing field yields an empty vec — token mapping is
 /// best-effort and must never drop a market's mids. **Positions are preserved** (no compaction or
-/// blank-dropping) so `clob_token_ids[outcome_id]` stays aligned with the outcome (issue #382 Phase 3b).
+/// blank-dropping) so `clob_token_ids[outcome_id]` stays aligned with the outcome.
 fn deserialize_clob_token_ids<'de, D>(d: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -927,9 +919,9 @@ where
 /// indexed by `outcome_id`.
 ///
 /// Returns `None` on malformed JSON (logged), so callers skip the market rather than mis-valuing it.
-/// Individual non-decimal entries fall back to `Decimal::ZERO` — the lenient semantic shared by the
-/// resolution poller (`pe-paper-pnl`) and the service mid-price cache (issue #382 Q7), kept so the
-/// decimal decoding lives in one place. Relocated here from `pe-paper-pnl::gamma` in Phase 3a.
+/// Individual non-decimal strings fall back to `Decimal::ZERO` for lenient
+/// consumers such as the service mid-price cache. This projection must not
+/// supply financial payout evidence.
 pub fn parse_outcome_prices(prices_str: &str) -> Option<Vec<Decimal>> {
     let raw: Vec<String> = serde_json::from_str(prices_str)
         .map_err(|e| tracing::warn!(error = %e, "gamma: outcomePrices parse error"))
@@ -1236,7 +1228,7 @@ mod tests {
 
     #[test]
     fn gamma_market_raw_parses_created_at() {
-        // issue #421 PR4: `createdAt` feeds the entry_timing_vs_creation feature. Nullable upstream,
+        // `createdAt` feeds the entry_timing_vs_creation feature. Nullable upstream,
         // so an omitted field → None; a present RFC 3339 value parses to unix seconds in the demux.
         let json = r#"[{"conditionId":"0xA","createdAt":"2024-01-15T00:00:00Z"},
                        {"conditionId":"0xB"}]"#;
@@ -1292,7 +1284,8 @@ mod tests {
 
     #[test]
     fn parse_outcome_prices_non_decimal_entry_falls_back_to_zero() {
-        // The lenient paper-pnl semantic (issue #382 Q7): a bad entry → 0, the array still parses.
+        // The lenient projection substitutes zero for a malformed decimal string
+        // while retaining the other outcome prices.
         let parsed = parse_outcome_prices(r#"["x","0.5"]"#).unwrap();
         assert_eq!(parsed, vec![Decimal::ZERO, Decimal::new(5, 1)]);
     }
@@ -1460,7 +1453,7 @@ mod tests {
 
     #[test]
     fn gamma_market_raw_parses_volume_and_clob_token_ids() {
-        // Phase 3b mid-cache fields: volume (string or number) + clobTokenIds (stringified or native
+        // The mid-price cache accepts volume (string or number) and clobTokenIds (stringified or native
         // array), order preserved. Omitted fields default to None / empty.
         let json = r#"[{"conditionId":"0xA","volume":"99995.018095","clobTokenIds":"[\"111\",\"222\"]"},
                        {"conditionId":"0xB","volume":6434,"clobTokenIds":["333","444"]},
@@ -1482,10 +1475,8 @@ mod tests {
 
     #[test]
     fn lenient_liquidity_tolerates_malformed_without_aborting_batch() {
-        // Phase 3b: the liquidity decoder is now lenient, so a malformed value yields `None` and the
-        // *whole array still parses* — `fetch_markets` will not abort the batch on it (the pre-3b
-        // flexible decoder errored here, which would have failed the bootstrap pass). Well-formed
-        // siblings (string + number) are unaffected.
+        // Malformed liquidity must yield `None` without aborting the batch.
+        // Well-formed string and numeric siblings must retain their values.
         let json = r#"[{"conditionId":"0xA","liquidity":"not-a-number"},
                        {"conditionId":"0xB","liquidity":"7.5"},
                        {"conditionId":"0xC","liquidity":12345.6},

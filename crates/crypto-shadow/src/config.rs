@@ -26,8 +26,8 @@ fn default_clob_ws_url() -> String {
     "wss://ws-subscriptions-clob.polymarket.com/ws/market".to_string()
 }
 fn default_channel_capacity() -> usize {
-    // Raised 4096 -> 8192 (issue #311): with batched flushes the consumer drains
-    // far faster than it writes, and the deeper buffer absorbs a full flush
+    // Batched flushes let the consumer drain faster than it writes.
+    // The buffer absorbs a full flush
     // window of bursty book+trade activity around a BTC move without drops.
     // See `docs/_GLOSSARY.md`: `crypto_shadow_channel_capacity`.
     8192
@@ -81,7 +81,7 @@ fn default_min_venues() -> usize {
     2
 }
 fn default_write_channel_capacity() -> usize {
-    // Bounded `mpsc` capacity for the decoupled DB-writer channel (issue #317):
+    // Bounded `mpsc` capacity for the decoupled DB-writer channel.
     // `drive` enqueues already-batched `WriteCmd`s (~4 messages/s steady-state),
     // and the `spawn_blocking` writer drains far faster, so a shallow buffer
     // suffices. Backpressure is `send().await` (never drop inside the pipeline).
@@ -90,14 +90,14 @@ fn default_write_channel_capacity() -> usize {
 }
 fn default_clob_ping_interval_secs() -> u64 {
     // The Polymarket CLOB market channel's documented application-level heartbeat
-    // cadence (issue #317): the client sends the text `PING` every 10s and the
+    // cadence requires the client to send the text `PING` every 10s. The
     // server replies the text `PONG`; missing heartbeats are the documented cause
     // of connection drops. See `docs/15-SOURCES.md` (wss-overview, 2026-06-10).
     10
 }
 fn default_clob_read_idle_limit_secs() -> u64 {
-    // Reconnect the CLOB socket if no inbound frame arrives for this long (issue
-    // #317): the half-open-peer detector. 120s = 12× the heartbeat cadence, so a
+    // Reconnect after this much inbound silence to detect half-open peers.
+    // 120s = 12× the heartbeat cadence, so a
     // healthy connection (inbound traffic at least every ~10s) never trips it,
     // while a silently-vanished peer is converted to a reconnect well under the
     // 300s `crypto_shadow_tape_validity_max_gap_secs` gate.
@@ -117,20 +117,17 @@ pub struct ShadowConfig {
     pub clob_ws_url: String,
     #[serde(default = "default_channel_capacity")]
     pub channel_capacity: usize,
-    /// Frame-buffer flush cadence in `drive` (issue #311): buffered frames are
-    /// written in one batched transaction every this-many ms, OR as soon as
-    /// `flush_max_frames` are buffered, whichever comes first. Crash-loss is
-    /// bounded by `write_channel_capacity` in-flight batches + one flush window
-    /// (issue #317: the batch is enqueued to the decoupled writer, not committed
-    /// inline; steady-state the channel stays shallow as the writer outpaces the
-    /// ~4-batch/s producer rate, and a crashed capture is not-clean regardless).
+    /// Maximum flush interval in milliseconds. `drive` enqueues a batch at this
+    /// interval or once `flush_max_frames` accumulate, whichever comes first.
+    /// A crash can lose inbound frames, the current buffer, queued batches and
+    /// an uncommitted writer transaction. A crashed capture is not clean.
     #[serde(default = "default_flush_interval_ms")]
     pub flush_interval_ms: u64,
     #[serde(default = "default_flush_max_frames")]
     pub flush_max_frames: usize,
-    /// Bounded `mpsc` capacity for the decoupled DB-writer channel (issue #317):
-    /// `drive` sends batched `WriteCmd`s to a `spawn_blocking` writer so the
-    /// socket-drain task never blocks on SQLite. See `docs/_GLOSSARY.md`.
+    /// Bounded `mpsc` capacity for the decoupled DB-writer channel.
+    /// A `spawn_blocking` writer commits frame and observation batches.
+    /// Market refreshes still use SQLite directly. See `docs/_GLOSSARY.md`.
     #[serde(default = "default_write_channel_capacity")]
     pub write_channel_capacity: usize,
     /// Grace after a market's `range_end_ms` before it is pruned from the join
@@ -143,16 +140,15 @@ pub struct ShadowConfig {
     /// reconnects apply the pruned set for free in the common case.
     #[serde(default = "default_force_reconnect_after_ms")]
     pub force_reconnect_after_ms: u64,
-    /// CLOB market-channel application-level heartbeat cadence (issue #317): the
+    /// CLOB market-channel application-level heartbeat cadence. The
     /// client sends the text `PING` every this-many seconds; the server replies
     /// the text `PONG`. The venue-documented anti-reaping contract. See
     /// `docs/15-SOURCES.md` (wss-overview).
     #[serde(default = "default_clob_ping_interval_secs")]
     pub clob_ping_interval_secs: u64,
-    /// CLOB read-idle reconnect deadline (issue #317): if no inbound frame
-    /// arrives for this long, the socket is treated as half-open and the task
-    /// reconnects + resubscribes — the half-open-peer detector that bounds
-    /// `max_clob_gap_secs` under the tape-validity gate.
+    /// CLOB read-idle deadline in seconds. The task reconnects and resubscribes
+    /// after this much inbound silence. Heartbeats reset the deadline even
+    /// without market data, so the tape-validity gap requires a separate check.
     #[serde(default = "default_clob_read_idle_limit_secs")]
     pub clob_read_idle_limit_secs: u64,
     #[serde(default = "default_market_refresh_interval_secs")]
@@ -186,8 +182,8 @@ pub struct ShadowConfig {
     #[serde(default = "default_min_venues")]
     pub min_venues: usize,
     /// Sponsored Chainlink Data Streams API key for the `btc/usd` settlement
-    /// feed. **Deferred** (issue #300 AC2.3): off by default; without it the
-    /// Chainlink leg captures `raw_ticks` only and yields no live settlement.
+    /// feed. The runner does not pass this key to the socket task. Chainlink
+    /// frames are retained in `raw_ticks` only, even when this field is set.
     #[serde(default)]
     pub chainlink_api_key: Option<String>,
 }
@@ -249,7 +245,6 @@ impl ShadowConfig {
     }
 }
 
-/// Configuration load error.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("load config: {0}")]

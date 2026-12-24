@@ -2,12 +2,12 @@
 """Read-only Forge/VPS watchdog, run every minute by Hermes --no-agent.
 
 Stdout goes to Telegram verbatim, only for a problem, its resolution, an event or a requested test
-(owner, 2026-11-18: no routine status); otherwise no output. Python 3.11+, stdlib only.
+with no routine status messages. Python 3.11+, stdlib only.
 Config: ~/.config/pe-watchdog/watchdog.env (KEY=VALUE: PE_SUPABASE_URL,
 PE_SUPABASE_ANON_KEY, PE_HEALTH_URL). State: ~/.local/state/pe-watchdog/state.json.
 Create ~/.config/pe-watchdog/send-test-alert for a TEST line. Create
 ~/.config/pe-watchdog/reset-health-episode just before installing a new version (docs/35): the
-next run drops what an earlier version left in the state. --dry-run prints only what would be sent,
+next run resets selected episode and probe state while retaining cursors and counters. --dry-run prints only what would be sent,
 without writing state or removing either flag. Runs never overlap.
 """
 
@@ -91,8 +91,8 @@ RECOVERIES = {
         "supabase refresh failed; keeping current watchlist",
 }
 # pe-service rereads service_config (crates/service/src/config_poller.rs) and its live accounts
-# (crates/service/src/live_accounts.rs, main.rs) from Supabase every 30 s and retries a failed read on the next
-# tick, so only repeated failures are a problem (docs/_GLOSSARY.md watchdog_config_reads).
+# (crates/service/src/live_accounts.rs, main.rs) from Supabase on a polling interval. Transient account
+# failures can retry within a tick. Alert on repeated failures (docs/_GLOSSARY.md watchdog_config_reads).
 CONFIG_READ_FAILURES = frozenset({
     "service_config poll failed; keeping last-known-good config",
     "service_config poll timed out; keeping last-known-good config",
@@ -106,8 +106,8 @@ CONFIG_READ_PROBLEM = 3
 # meanwhile a best-effort task whose input channel closed first logs "best-effort owner degraded".
 SHUTDOWN_WINDOW = dt.timedelta(minutes=2)
 # pe-service answers /health/ready with 503 while fewer than two of its live trade-feed connections
-# deliver trades (crates/service/src/health.rs readiness_issues), and copying continues through its
-# polling backup meanwhile. Polymarket's announced trading-engine restarts silence that feed for
+# deliver trades (crates/service/src/health.rs readiness_issues). Healthy polling can sustain copying
+# during a feed outage. Polymarket's announced trading-engine restarts silence that feed for
 # minutes, so a 503 listing only these reasons is a problem once it lasts FEED_QUIET_WINDOW
 # (docs/_GLOSSARY.md watchdog_feed_quiet_window).
 FEED_ISSUES = frozenset({"activity_ws_unavailable", "activity_ws_redundancy_degraded"})

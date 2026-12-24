@@ -487,10 +487,9 @@ verify_seed_or_prepared() {
     # After a prepare-only run (no producers) the binary leaves each wallet it anchored in THIS run with a
     # delivery cursor at its last activity time (never beyond its bracket cutoff) and a non-null cutoff;
     # a wallet never anchored is deferred (null cutoff, no anchor); a wallet anchored by an EARLIER run but
-    # deferred in this one keeps its stale anchor and may hold an advanced cursor — the ordinary boot
-    # re-walks it (its anchor is past the reuse window) or leaves it raw-only, so it is counted, not
-    # refused. Measured on the real prepare (act-557-62ed205-1 resume): this-run anchors 69, stale 3,
-    # beyond_cutoff among this-run anchors 0, orphans 0, deferred 10.
+    # deferred in this one keeps its earlier anchor and may hold an advanced cursor. Count these
+    # wallets separately because the cursor cutoff check applies only to anchors installed during
+    # this preparation. Ordinary boot determines reuse from the wallet's coverage and anchor proof.
     read -r fills settled watermark sealed beyond orphan deferred stale < <(sqlite3 -separator ' ' -readonly \
       "file:$generation_dir/paper_state.db?immutable=1" \
       "select (select count(*) from fills), (select count(*) from settled_markets), (select count(*) from meta where key='last_supabase_applied_event_seq'), (select count(*) from poll_cursors_v1_sealed), (select count(*) from poll_cursors c where c.activity_cutoff_unix is not null and c.last_ts_unix > c.activity_cutoff_unix and (select max(anchored_at_unix) from position_anchors a where a.wallet_hex = c.wallet_hex) >= $prepare_started_unix), (select count(*) from poll_cursors c where c.activity_cutoff_unix is not null and not exists (select 1 from position_anchors a where a.wallet_hex = c.wallet_hex)) + (select count(*) from position_anchors a where not exists (select 1 from poll_cursors c where c.wallet_hex = a.wallet_hex and c.activity_cutoff_unix is not null)), (select count(*) from poll_cursors where activity_cutoff_unix is null), (select count(*) from (select wallet_hex, max(anchored_at_unix) newest from position_anchors group by wallet_hex) where newest < $prepare_started_unix);")
@@ -840,10 +839,9 @@ assert projection.get("applied") is not None and projection.get("last_error") is
     "$generation_dir/status.json" "$merge_commit" "$bankroll" "$1"
 }
 
-# The binary binds its listener and starts the status writer only AFTER the boot walk of the approved
-# due subset (rehearsal: census 01:04:24Z, listening 01:41:21Z; production: 82 wallets took 92 min at
-# concurrency 4). Readiness deadlines are therefore sized by the approved walk: 120 s per wallet, at
-# least 300 s. While waiting, the process proved at `started` must remain the running invocation.
+# Initial wallet validation can delay listener startup. Progressive boot may reuse eligible wallets
+# or stop walking once a wave establishes eligibility. Budget 120 s per approved due wallet, with
+# a 300 s minimum. The invocation proved at `started` must remain running throughout the wait.
 boot_readiness_deadline() {
   local approved deadline
   approved=$(manifest_get owner_approved_due_subset 2>/dev/null) || approved=0
@@ -961,11 +959,10 @@ if (( $(state_rank "$state") < $(state_rank verified) )); then
     post_start_refusal \
       "latest ranking batch $latest_batch differs from the frozen activation batch $frozen_batch" true
   fi
-  # Boot census, recorded for the audit rather than compared with the precheck's due count: anchors age
-  # out of the reuse window while the driver waits (the first real T0 prechecked 69 due wallets at
-  # 18:28Z and the boot at 19:24Z walked all 82), and every wallet walked inside the approved boot adds
-  # no downtime. The service is writing this database now: a plain read-only connection sees the WAL,
-  # whereas an immutable open sees only the checkpointed file (measured: 1 row vs 51).
+  # The audit groups wallets by their latest anchor timestamp relative to service startup. The
+  # precheck estimates due wallets using age, while boot also evaluates coverage and anchor proofs.
+  # The running service writes to the WAL, which a plain read-only connection sees. An immutable
+  # open would see only the checkpointed file.
   if ! boot_census=$(sqlite3 -separator ' ' -readonly "$generation_dir/paper_state.db" \
     "select (select count(*) from (select wallet_hex, max(anchored_at_unix) newest from position_anchors group by wallet_hex) where newest >= $active_enter_unix), (select count(*) from (select wallet_hex, max(anchored_at_unix) newest from position_anchors group by wallet_hex) where newest < $active_enter_unix);"); then
     post_start_refusal "could not read the generation boot census"

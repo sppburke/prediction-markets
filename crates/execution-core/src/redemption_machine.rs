@@ -19,7 +19,7 @@ use crate::live_journal::{
     http_attempt_hashes,
 };
 
-/// An account's redemption failure becomes prominent after this many submitted attempts.
+/// Surface an unresolved redemption prominently once its attempt count reaches this threshold.
 pub const LIVE_REDEMPTION_SURFACE_AFTER_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,8 +44,8 @@ pub enum RedemptionAttemptState {
         attempt_count: u32,
         redeemable_balance: CollateralAmount,
         request_hash: String,
-        /// Journaled request deadline; once it has passed the relayer can no longer execute the
-        /// unidentified request, so the family may be submitted again (in memory only).
+        /// Signed deadline for an unidentified request. After expiry a CTF balance observation
+        /// can authorize a new journaled reservation. ExchangeV3 reservations stay closed.
         deadline_unix: Option<u64>,
     },
     InFlight {
@@ -120,8 +120,8 @@ pub struct RedemptionAttempt {
 
 /// Rebuild the latest durable state of every account-scoped redemption family.
 ///
-/// A request without a later transaction identity remains `SubmissionReserved` until its signed
-/// deadline passes: until then the journal cannot prove whether the relayer accepted it.
+/// Replay retains `SubmissionReserved` without a later transaction identity because acceptance
+/// is uncertain. A subsequent balance observation evaluates deadline and route eligibility.
 #[must_use]
 pub fn reconstruct_redemption_attempts(
     events: &[LiveJournalEvent],
@@ -404,8 +404,8 @@ pub fn advance(
                     vec![RedemptionAction::WaitForBackoff { retry_not_before }],
                 )
             } else {
-                // Retried even at zero balance: the call is amounts-free and a zero-balance redeem
-                // is a no-op, so a started family always reaches custody.
+                // A CTF retry can proceed at zero balance because the call carries no amount
+                // and redeeming a zero balance is a no-op.
                 reserve_submission(attempt_count, redeemable_balance, request_hash)
             }
         }
@@ -715,8 +715,7 @@ pub const fn redemption_posture(state: &RedemptionAttemptState) -> RedemptionPos
     }
 }
 
-/// Execution-owned status seam missing from the current venue transport. Implementations query
-/// the already-issued transaction ID and never submit.
+/// Execution-owned status lookup for an already-issued transaction ID. Implementations must never submit.
 pub trait RedemptionStatusReader: Send + Sync {
     fn reconcile_transaction<'a>(
         &'a self,
@@ -1793,9 +1792,8 @@ mod tests {
         assert_eq!(actions, vec![RedemptionAction::AwaitTransactionIdentity]);
     }
 
-    /// PASS: a failed attempt past its backoff is submitted again even when the wallet no longer
-    /// lists the position, so a started family always reaches custody; a fresh family still needs
-    /// a positive balance.
+    /// A failed CTF attempt past backoff can request resubmission at zero balance.
+    /// A fresh family still requires a positive balance.
     #[test]
     fn failed_attempt_retries_at_zero_balance_but_fresh_family_does_not_start() {
         let observed = |request_hash: &str| RedemptionEvent::ResolvedWinnerBalanceObserved {

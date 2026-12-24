@@ -1,13 +1,11 @@
-//! Operator-level scenarios for the issue #179 wallet-set migration.
+//! Scenarios for legacy wallet-set checkpoint compatibility.
 //!
-//! These exercise the on-disk `wallet_set.json` shape and the
-//! `WalletSetState` semantics that the bootstrap orchestrator depends on:
-//! pre-#179 checkpoints load as "V1 done, V2 pending"; saving adds the new
-//! field; existing wallets are never lost.
+//! Checkpoints without `enumerated_topic_hashes` load with an empty list.
+//! Saving populated topic hashes preserves existing wallets. Test-local predicates
+//! model historical V1 completion and topic coverage.
 //!
 //! Determinism: pure in-process (no network, no clock).
-//! Ephemeral state: each test gets a fresh `tempfile::TempDir` under
-//! `target/`.
+//! Tests that write checkpoint files use a fresh `tempfile::TempDir`.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -26,7 +24,7 @@ fn contract_hex_set() -> Vec<String> {
 }
 
 // ── Scenario A ───────────────────────────────────────────────────────────────
-// PASS: a pre-#179 JSON file on disk (no `enumerated_topic_hashes` field)
+// PASS: a legacy JSON checkpoint without `enumerated_topic_hashes`
 //       loads via `load_state` with `enumerated_topic_hashes.is_empty()`.
 // FAIL: deserialization errors, OR the wallet list is lost.
 
@@ -35,7 +33,7 @@ async fn pre_179_checkpoint_loads_with_empty_topics() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("wallet_set.json");
 
-    // Exact shape the pre-#179 binary persisted: 4 contracts complete,
+    // Legacy checkpoint shape with 4 contracts complete,
     // 3 wallets, no `enumerated_topic_hashes` field.
     let legacy = format!(
         r#"{{
@@ -64,16 +62,13 @@ async fn pre_179_checkpoint_loads_with_empty_topics() {
 }
 
 // ── Scenario B ───────────────────────────────────────────────────────────────
-// PASS: a `WalletSetState` that has been marked V1-only-done satisfies the
-//       same "legacy_v1_done" detector that lives in bootstrap::lib::run.
-//       (Mirrors the exact condition used there, so a future refactor of
-//       either side surfaces as a test failure.)
-// FAIL: the detector would re-sweep V1 unnecessarily, OR would treat
-//       partial-legacy state as legacy-done.
+// PASS: the test-local legacy predicate accepts a checkpoint with every exchange
+//       contract complete and no enumerated topics.
+// FAIL: a partial or empty checkpoint is classified as complete.
 
 #[test]
 fn legacy_v1_done_detector_matches_pre_179_state() {
-    // "Pre-#179, all contracts done" — must match the detector.
+    // A legacy checkpoint with every contract complete must match the detector.
     let pre_179 = WalletSetState {
         completed_contracts: contract_hex_set(),
         wallets: Vec::new(),
@@ -84,8 +79,7 @@ fn legacy_v1_done_detector_matches_pre_179_state() {
         "all-contracts done = legacy V1-done"
     );
 
-    // Partial-legacy (3 of 4 contracts) — MUST NOT match the detector
-    // (otherwise we'd skip the 4th-contract V1 sweep on resume).
+    // Three of four completed contracts must not satisfy the legacy completion predicate.
     let mut partial = pre_179.completed_contracts.clone();
     partial.pop();
     let partial_state = WalletSetState {
@@ -107,10 +101,8 @@ fn legacy_v1_done_detector_matches_pre_179_state() {
     );
 }
 
-// Mirror of bootstrap::lib's `legacy_v1_done` predicate — kept here so the
-// scenario test fails if either side drifts. Set-membership (not `len()`)
-// so adding a future V3 contract to `ALL_EXCHANGE_CONTRACTS` does not
-// silently match a legacy 4-entry list.
+// Test-local legacy predicate. Check membership so adding a contract to
+// `ALL_EXCHANGE_CONTRACTS` cannot silently match an older four-entry list.
 fn legacy_v1_done(state: &WalletSetState) -> bool {
     state.enumerated_topic_hashes.is_empty()
         && ALL_EXCHANGE_CONTRACTS
@@ -121,7 +113,7 @@ fn legacy_v1_done(state: &WalletSetState) -> bool {
 // ── Scenario C ───────────────────────────────────────────────────────────────
 // PASS: saving a state with `enumerated_topic_hashes` populated and re-loading
 //       it round-trips without losing the field — even after migration from
-//       a pre-#179 file on the same path.
+//       a legacy checkpoint without the topic field on the same path.
 // FAIL: the field is missing after save+load, OR wallets are lost.
 
 #[test]
@@ -129,7 +121,7 @@ fn migration_round_trip_preserves_wallets_and_appends_topic_hashes() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("wallet_set.json");
 
-    // 1. Write pre-#179 JSON to disk.
+    // The legacy checkpoint omits enumerated_topic_hashes.
     let legacy = format!(
         r#"{{"completed_contracts":["0x{c0:x}","0x{c1:x}","0x{c2:x}","0x{c3:x}"],"wallets":["0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}}"#,
         c0 = ALL_EXCHANGE_CONTRACTS[0],
@@ -139,17 +131,16 @@ fn migration_round_trip_preserves_wallets_and_appends_topic_hashes() {
     );
     std::fs::write(&path, legacy).unwrap();
 
-    // 2. Load it (simulates bootstrap startup).
     let mut state = wallet_set::load_state(&path).unwrap().unwrap();
     let pre_wallet_count = state.wallets.len();
     assert_eq!(pre_wallet_count, 2);
     assert!(state.enumerated_topic_hashes.is_empty());
 
-    // 3. Mark V1 done (legacy upgrade) — simulates the bootstrap orchestrator.
+    // Model a legacy checkpoint with the V1 topic recorded as complete.
     state
         .enumerated_topic_hashes
         .push(format!("{TOPIC_ORDER_FILLED_V1}"));
-    // 4. Sweep V2 — append one new wallet.
+    // Model V2 completion with one additional wallet.
     state
         .wallets
         .push("0xcccccccccccccccccccccccccccccccccccccccc".to_owned());
@@ -157,10 +148,8 @@ fn migration_round_trip_preserves_wallets_and_appends_topic_hashes() {
         .enumerated_topic_hashes
         .push(format!("{TOPIC_ORDER_FILLED_V2}"));
 
-    // 5. Persist.
     wallet_set::save_state(&path, &state).unwrap();
 
-    // 6. Reload — must see all 3 wallets and both topic hashes.
     let reloaded = wallet_set::load_state(&path).unwrap().unwrap();
     assert_eq!(reloaded.wallets.len(), 3, "no wallet loss on round-trip");
     assert_eq!(reloaded.enumerated_topic_hashes.len(), 2);
@@ -178,11 +167,9 @@ fn migration_round_trip_preserves_wallets_and_appends_topic_hashes() {
 }
 
 // ── Scenario D ───────────────────────────────────────────────────────────────
-// PASS: after a complete migration, the guard condition (mirror of
-//       bootstrap::lib's `all_topics_done && completed_contracts.len() >= total`)
-//       returns true — subsequent runs short-circuit instead of re-sweeping.
-// FAIL: the guard would re-enter the enumeration loop unnecessarily, OR
-//       fail to detect completion after a successful migration.
+// PASS: the test-local completion guard accepts all known topics and enough
+//       completed contracts, then rejects the state when a topic is removed.
+// FAIL: either completion check returns the wrong result.
 
 #[test]
 fn fully_migrated_checkpoint_triggers_skip_guard() {
@@ -208,7 +195,7 @@ fn fully_migrated_checkpoint_triggers_skip_guard() {
     );
 }
 
-// Mirror of bootstrap::lib's skip guard.
+// Test-local legacy completion guard for contract count and topic membership.
 fn skip_guard(state: &WalletSetState) -> bool {
     let all_topics_done = ALL_ORDER_FILLED_TOPICS
         .iter()

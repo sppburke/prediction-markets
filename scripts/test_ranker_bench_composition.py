@@ -1,4 +1,4 @@
-"""Tests for scripts/ranker/bench_composition.py (item 3.4, docs/32)."""
+"""Tests for scripts/ranker/bench_composition.py."""
 import sys
 import unittest
 from pathlib import Path
@@ -20,7 +20,7 @@ def _matrix() -> pd.DataFrame:
     n = 24
     base = rng.normal(-10.0, 2.0, n)
     hybrid = rng.normal(40.0, 5.0, n)
-    hybrid[3] = np.nan  # pre-#475 no-signal period -> zero-filled by the rule
+    hybrid[3] = np.nan  # A legacy missing period is zero-filled by the bench rule.
     ow = rng.normal(300.0, 400.0, n)
     clv = rng.normal(60.0, 1.0, n)  # tightest arm — highest t, but true_clv-ranked
     return pd.DataFrame({
@@ -54,7 +54,7 @@ class ComposeBenchTest(unittest.TestCase):
     def test_slots_fixed_by_family_and_clv_barred(self) -> None:
         out = bc.compose_bench(_matrix(), BASE)
         bench = out["bench"]
-        # The true_clv hybrid has the HIGHEST paired t but is INELIGIBLE (A3): the
+        # The true_clv hybrid has the highest paired t but is ineligible, so the
         # hybrid slot must go to the t_stat arm.
         table = out["table"]
         self.assertEqual(table.index[0],
@@ -65,8 +65,8 @@ class ComposeBenchTest(unittest.TestCase):
                          "eb_shrinkage_skill|none|policy_online_weighting|b|churn0.75")
 
     def test_never_live_all_zero_arm_is_barred(self) -> None:
-        # #475 crown-bar mirror: vs a LOSING baseline an all-zero (never-live) hybrid pairs
-        # positive every period, but "never trade" is not benchable — slot goes to the live arm.
+        # A never-live hybrid can beat a losing baseline every period. Its all-zero return
+        # column is ineligible for the bench, so the live arm gets the slot.
         m = _matrix()
         m["eb_shrinkage_skill|none|policy_hybrid_displacement|b|churn0.0"] = np.zeros(len(m))
         out = bc.compose_bench(m, BASE)

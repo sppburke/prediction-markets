@@ -68,7 +68,7 @@ fn clean_snapshot() -> RiskSnapshot {
         absolute_pnl_bps: BasisPoints(0),
         copy_latency_kill_switch_active: false,
         proposed_trade_bps: BasisPoints(0),
-        per_trade_cap_bps: 0, // overridden by evaluate()
+        per_trade_cap_bps: 0,
         drawdown_policy: pe_risk_engine::DrawdownPolicy::Stops,
         concentration_caps: Some(ConcentrationCaps::CANONICAL),
     }
@@ -77,9 +77,9 @@ fn clean_snapshot() -> RiskSnapshot {
 /// PASS: with Unlimited cap and p=0.44, each fill cost ≤ remaining bankroll,
 ///       and sum(fill_costs) ≤ initial bankroll = $10_000.
 ///
-/// p=0.44 yields ~98 bps per trade (Kelly stake ≈ $99 on $10k at 0.25× Kelly),
-/// staying under all concentration caps (market=200, operator/leader=300 bps) so
-/// the risk gate passes and the test focuses on bankroll accounting, not exposure limits.
+/// With p=0.44, price 0.40 and 0.25× Kelly, the first allocation is 416 contracts
+/// costing $166.40. Each call supplies a fresh zero-exposure risk snapshot so
+/// the test isolates sequential bankroll debits.
 #[test]
 fn unlimited_cap_sequential_fills_stay_within_bankroll() {
     let strategy = WinnerFollowStrategy::new(WinnerFollowConfig {

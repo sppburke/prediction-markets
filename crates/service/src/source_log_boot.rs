@@ -1,13 +1,11 @@
-//! One locked walk of the source event log at ordinary boot (#572).
+//! Shared locked source-log verification for an installed generation.
 //!
-//! An installed generation used to verify and decode the whole source log nine or more times per
-//! boot. This facade composes the owners that already exist: the scanner verifies every frame once
-//! under the writer's exclusive lock while feeding the receipt index and the activity and
-//! daily-boundary candidate reducers; the migration owner binds the recorded activation prefix
-//! during that same walk; the boot appends are walked once more, bounded by the synchronized writer
-//! tail; and the projections are handed to their owners only after the walk and every reducer
-//! succeeded. The two crate-private capability values (the installed-source proof and the
-//! index-backed membership source) never leave this module: the binary receives results only.
+//! Boot reconstructs the receipt index and activity and daily-boundary candidates
+//! under the writer lock. A loaded checkpoint can defer raw prefix verification to
+//! the runtime owner. The migration binding is checked during the locked walk,
+//! and boot appends are scanned through the synchronized writer tail.
+//! Projections are published only after the walk and reducers succeed. The
+//! installed-source proof and index-backed membership source stay crate-private.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -659,7 +657,7 @@ impl SourceLogBoot {
                         .and_then(|n| n.checked_add(1))
                         .context("checkpoint receipt count overflow")
                 })?;
-                // Publication never rewrites receipts below the retention boundary (#745).
+                // Publication never rewrites receipts below the retention boundary.
                 let start = source_checkpoint::capture_start(&activation, financial_era, count)
                     .max(usize::try_from(index.retired_count())?)
                     .min(count);

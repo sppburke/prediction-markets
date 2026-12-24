@@ -1,8 +1,9 @@
 //! SQLite persistence for the shadow harness, mirroring `pe-paper-state`:
 //! `Mutex<Connection>`, `PRAGMA user_version` schema versioning, Decimal-as-TEXT.
 //!
-//! Tables: `meta` (run provenance + vantage), `markets`, `raw_ticks` (every raw
-//! frame, for offline recompute/replay), `observations` (computed edges).
+//! The store keeps run provenance and vantage in `meta`, market definitions in
+//! `markets`, delivered frames in `raw_ticks`, trade prints in `clob_trades`,
+//! computed edges in `observations` and settled outcomes in `resolutions`.
 
 use std::path::Path;
 use std::str::FromStr as _;
@@ -18,34 +19,26 @@ use crate::types::{
 };
 
 /// On-disk schema version, stamped into `PRAGMA user_version` on create.
-/// Currently `4`. No migration is provided because no rows predate any of these
-/// changes (production `observations = 0`); an older DB is rejected by the
-/// version-mismatch guard in [`ShadowDb::open`] rather than silently mis-read.
+/// [`ShadowDb::open`] rejects incompatible nonzero versions without migration.
 ///
-/// History:
-/// - `2` — move-trigger re-architecture (issue #300 Phase 2): `observations`
-///   swaps `chainlink_value_str` → `signal_value_str` (the exchange-consensus
-///   median, not the Chainlink settling value) and adds `move_magnitude_bps_str`
-///   / `move_direction`.
-/// - `3` — NO-side capture: `markets` adds `no_token_id` and `observations` adds
-///   `no_best_ask_str` / `no_mid_str` (the real Down-buy entry price, so
-///   down-moves are scored on the NO book rather than `1 − yes_bid`).
-/// - `4` — trade-feed capture: adds `clob_trades` (`last_trade_price` prints,
-///   the maker-fill-simulation input). `condition_id` is `NOT NULL` — taken from
+/// In schema `4`, `signal_value_str` holds the exchange-consensus median,
+/// distinct from Chainlink settlement. `move_magnitude_bps_str` and
+/// `move_direction` describe the trigger. The NO token and its own ask and
+/// mid price down-moves directly, avoiding a synthetic `1 − yes_bid`.
+/// `clob_trades` retains `last_trade_price` prints for maker-fill simulation.
+/// Its `condition_id` is `NOT NULL` and comes from
 ///   the frame's authoritative `market` field so a trade is attributed even
 ///   before the join knows its token — and is indexed alongside `token_id` and
 ///   `traded_at_ms` for offline time-windowed strategy comparison.
 pub const SCHEMA_VERSION: i64 = 4;
 
 /// Provenance value stamped into `meta["lag_clock"]` so a recompute can tell
-/// which clock basis `feed_to_book_lag_ms` was computed under. The column is
-/// re-meaninged within `v1` (source-timestamp skew → receive-node-clock skew,
-/// issue #300 fix 5); no migration is needed because no observation rows
-/// predate the change.
+/// which clock basis `feed_to_book_lag_ms` was computed under. This label
+/// identifies node-receive clock skew, distinct from source-timestamp skew.
 pub const LAG_CLOCK: &str = "received_node_v2";
 
 /// `meta` keys carrying the per-source frames-dropped tallies the runner stamps
-/// at run end (issue #311). Shared by the runner's stamp and the #310 sweep's
+/// at run end. Shared by the runner's stamp and the offline sweep's
 /// tape-validity read so the two cannot drift. Order mirrors the runner's
 /// `DropCounters` fields.
 pub(crate) const FRAMES_DROPPED_META_KEYS: [&str; 5] = [
@@ -136,7 +129,6 @@ CREATE TABLE IF NOT EXISTS clob_trades (
 -- during capture, not a query-side convenience.
 ";
 
-/// Persistence error.
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("sqlite: {0}")]
@@ -171,7 +163,7 @@ pub struct RealizedRow {
     pub yes_won: Option<bool>,
 }
 
-/// One `raw_ticks` row streamed back in tape (`id`) order for the #310 offline
+/// One `raw_ticks` row streamed back in tape (`id`) order for the offline
 /// sweep. `id` is the canonical tape position (single-writer insertion order,
 /// pinned by `frame_batch_persists_both_tables_in_order`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,7 +174,7 @@ pub struct RawTickRow {
     pub payload_json: String,
 }
 
-/// One `clob_trades` print read back for the #310 MM fill simulation.
+/// One `clob_trades` print read back for the MM fill simulation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClobTradeRow {
     pub token_id: String,
@@ -202,7 +194,8 @@ pub struct ShadowDb {
 }
 
 impl ShadowDb {
-    /// Open (creating if absent) and migrate the database at `path`.
+    /// Open or create the database at `path`. Initialize version zero and
+    /// reject incompatible nonzero versions without migration.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open_with_flags(
             path,
@@ -230,7 +223,6 @@ impl ShadowDb {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Upsert a `meta` key/value.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), DbError> {
         let conn = self.lock();
         conn.execute(
@@ -241,7 +233,6 @@ impl ShadowDb {
         Ok(())
     }
 
-    /// Read a `meta` value.
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, DbError> {
         let conn = self.lock();
         let v = conn
@@ -252,7 +243,6 @@ impl ShadowDb {
         Ok(v)
     }
 
-    /// Upsert a market's static metadata.
     pub fn upsert_market(&self, m: &BtcMarketMeta) -> Result<(), DbError> {
         let conn = self.lock();
         conn.execute(
@@ -279,7 +269,6 @@ impl ShadowDb {
         Ok(())
     }
 
-    /// Persist one raw inbound frame.
     pub fn insert_raw_tick(
         &self,
         source: FeedSource,
@@ -299,7 +288,7 @@ impl ShadowDb {
     /// trade is attributed even before the join knows its token. `series`
     /// (5m/15m) comes from the join's token lookup and may be `None` for a trade
     /// that printed before its market was registered **or after it was pruned**
-    /// (issue #311) — both recoverable offline from `markets`/Gamma. `INSERT OR
+    /// — both recoverable offline from `markets`/Gamma. `INSERT OR
     /// IGNORE` on the unique `transaction_hash` dedups a re-delivered print
     /// without dropping any distinct trade (the hash is one-per-print on the
     /// live feed, verified 2026-06-09).
@@ -331,7 +320,6 @@ impl ShadowDb {
         Ok(())
     }
 
-    /// Count rows in `clob_trades`.
     pub fn clob_trade_count(&self) -> Result<i64, DbError> {
         let conn = self.lock();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM clob_trades", [], |r| r.get(0))?;
@@ -339,12 +327,12 @@ impl ShadowDb {
     }
 
     /// Build the three query-side `clob_trades` indexes (token_id, condition_id,
-    /// traded_at_ms) in one batch. Deferred from schema creation (issue #317) so
+    /// traded_at_ms) in one batch. Index creation is deferred so
     /// per-insert index maintenance does not contend with the capture hot path;
     /// `run()` is the single caller and invokes it once after a clean shutdown.
     /// `IF NOT EXISTS` makes it idempotent — a no-op on a tape that already has
-    /// them (e.g. one captured before #317). They serve ad-hoc forensic SQL only:
-    /// the #310 sweep reads `clob_trades` via `all_clob_trade_rows` (`ORDER BY
+    /// them. They serve ad-hoc forensic SQL only. The offline sweep reads
+    /// `clob_trades` via `all_clob_trade_rows` (`ORDER BY
     /// id` on the PK), so their absence on a SIGKILL'd tape is immaterial.
     pub fn build_clob_trade_indexes(&self) -> Result<(), DbError> {
         let conn = self.lock();
@@ -357,7 +345,7 @@ impl ShadowDb {
     }
 
     /// Persist one flush window of buffered frames in a **single transaction**
-    /// spanning `raw_ticks` and `clob_trades` (issue #311): per-frame
+    /// spanning `raw_ticks` and `clob_trades`. Per-frame
     /// auto-commits on the hot path could not keep up with CLOB book volume
     /// (~450–1800 ms/s of blocking at ~900 frames/s), saturating the bounded
     /// channel. One commit per flush window cuts that to ~10–20 ms/s.
@@ -452,14 +440,12 @@ impl ShadowDb {
         Ok(())
     }
 
-    /// Count rows in `observations`.
     pub fn observation_count(&self) -> Result<i64, DbError> {
         let conn = self.lock();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM observations", [], |r| r.get(0))?;
         Ok(n)
     }
 
-    /// Count rows in `raw_ticks`.
     pub fn raw_tick_count(&self) -> Result<i64, DbError> {
         let conn = self.lock();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM raw_ticks", [], |r| r.get(0))?;
@@ -485,7 +471,6 @@ impl ShadowDb {
         Ok(())
     }
 
-    /// Count rows in `resolutions`.
     pub fn resolution_count(&self) -> Result<i64, DbError> {
         let conn = self.lock();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM resolutions", [], |r| r.get(0))?;
@@ -537,7 +522,6 @@ impl ShadowDb {
         Ok(out)
     }
 
-    /// Read all observations needed for the report aggregation.
     pub fn all_observations_for_report(&self) -> Result<Vec<ObsRow>, DbError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -567,7 +551,7 @@ impl ShadowDb {
         Ok(out)
     }
 
-    /// Open an existing database **read-only** — the #310 sweep path (always a
+    /// Open an existing database **read-only** — the offline sweep path (always a
     /// copy of a run DB, never the live one). Keeps the `user_version` guard;
     /// unlike [`Self::open`], version `0` (fresh/empty) is also rejected because
     /// a read-only connection cannot create the schema.
@@ -586,7 +570,7 @@ impl ShadowDb {
         })
     }
 
-    /// Stream every `raw_ticks` row in `id` (tape) order through `f` — the #310
+    /// Stream every `raw_ticks` row in `id` (tape) order through `f` — the offline
     /// sweep's single decode pass. Streaming by design: one prepared statement,
     /// row-at-a-time; the full tape is never materialized.
     pub fn raw_ticks_ordered<F>(&self, mut f: F) -> Result<(), DbError>
@@ -613,7 +597,7 @@ impl ShadowDb {
     }
 
     /// All markets the capture run registered (boot + delivery-gated refresh
-    /// upserts) — the #310 sweep's market universe.
+    /// upserts) — the offline sweep's market universe.
     pub fn all_markets(&self) -> Result<Vec<BtcMarketMeta>, DbError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -643,7 +627,7 @@ impl ShadowDb {
         Ok(out)
     }
 
-    /// `condition_id -> yes_won` for every stored resolution — the #310 buy-hold
+    /// `condition_id -> yes_won` for every stored resolution — the buy-hold
     /// scorer's ground truth. Markets without a row are unresolved (unscored).
     pub fn all_resolutions_map(&self) -> Result<HashMap<String, bool>, DbError> {
         let conn = self.lock();
@@ -659,7 +643,7 @@ impl ShadowDb {
         Ok(out)
     }
 
-    /// Every `clob_trades` print needed by the #310 MM fill simulation, in
+    /// Every `clob_trades` print needed by the MM fill simulation, in
     /// insertion (`id`) order. `received_at_ms` is the node clock (the scorer
     /// time base); `traded_at_ms` is retained as data.
     pub fn all_clob_trade_rows(&self) -> Result<Vec<ClobTradeRow>, DbError> {
@@ -686,7 +670,7 @@ impl ShadowDb {
     }
 
     /// Every `observations` row, fully decoded, in insertion (`id`) order — the
-    /// live side of the #310 reference-cell fidelity compare. [`EdgeObservation`]
+    /// live side of the reference-cell fidelity comparison. [`EdgeObservation`]
     /// derives `PartialEq`, so replay rows compare directly.
     pub fn all_observations_full(&self) -> Result<Vec<EdgeObservation>, DbError> {
         let conn = self.lock();
@@ -752,7 +736,7 @@ fn parse_opt_decimal(s: Option<&str>) -> Result<Option<Decimal>, DbError> {
     }
 }
 
-/// Series-kind label round-trip helper used by the report layer.
+/// Parse a stored series label using [`BtcSeriesKind::from_str_label`].
 pub fn parse_series_label(s: &str) -> Option<BtcSeriesKind> {
     BtcSeriesKind::from_str_label(s)
 }
@@ -903,7 +887,7 @@ mod tests {
         assert_eq!(db.raw_tick_count().unwrap(), 3);
         assert_eq!(db.clob_trade_count().unwrap(), 1);
         // `raw_ticks.id` is insertion-ordered (single writer; slice order) —
-        // the #310 sweep depends on it.
+        // the offline sweep depends on it.
         let conn = db.lock();
         let mut stmt = conn
             .prepare("SELECT received_ms FROM raw_ticks ORDER BY id")
@@ -955,7 +939,7 @@ mod tests {
     fn build_clob_trade_indexes_creates_indexes() {
         let dir = tempdir().unwrap();
         let db = ShadowDb::open(&dir.path().join("s.db")).unwrap();
-        // Fresh tape (issue #317): the 3 query-side indexes are deferred, so they
+        // On a fresh tape the 3 query-side indexes are deferred, so they
         // are absent at create — only the implicit UNIQUE index on
         // transaction_hash exists.
         let before = clob_trade_index_names(&db);
@@ -1006,7 +990,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = ShadowDb::open(&dir.path().join("s.db")).unwrap();
         let mut sparse = sample_obs();
-        // A row with None book fields (the no-book live case) must round-trip too.
+        // A partially populated row must round-trip with its NULL fields intact.
         sparse.best_ask = None;
         sparse.mid = None;
         sparse.fee_cost = None;

@@ -1,4 +1,4 @@
-//! Phase 1: walk-forward simulation.
+//! Walk-forward simulation.
 //!
 //! Walk-forward invariant (enforced): at simulated date D, only trades with
 //! `timestamp.date() < D` are visible to the ranker. Trades with `timestamp.date() == D`
@@ -135,16 +135,16 @@ struct OpenPosition {
     /// Calendar date on which the copy was opened. Used by the resolution sweep to
     /// guard against anomalies where a market's resolved_at precedes the bought_on date.
     bought_on: Date,
-    /// Exact open timestamp (unix seconds), used by the forward MTM (issue #436
-    /// Phase E) to decide whether a position was open at a window boundary.
+    /// Exact open timestamp in Unix seconds. Forward MTM uses it to determine
+    /// whether a position was open at a window boundary.
     open_unix: i64,
 }
 
-/// Position key: (market, outcome, BUY side).
+/// Position key within a leader's holdings, comprising market and outcome.
 type PosKey = (MarketId, OutcomeId);
 
-/// A closed-or-still-open copy position recorded for the forward mark-to-market
-/// (issue #436 Phase E). Only accumulated on the injected-set path when an MTM
+/// A closed or still-open copy position recorded for forward mark-to-market.
+/// Only accumulated on the injected-set path when an MTM
 /// window is configured; lets the post-loop pass decide whether the position was
 /// open at the window's `as_of` start and/or `horizon` end (`open_unix <= T <
 /// close_unix`) and mark it at each boundary via the [`ClobMarkIndex`].
@@ -340,7 +340,7 @@ struct ExposureTracker {
     by_leader: HashMap<WalletAddress, i32>,
     /// Open exposure in bps of bankroll per market.
     by_market: HashMap<MarketId, i32>,
-    /// Count of concurrent open positions per market (issue #138). Used by the
+    /// Count of concurrent open positions per market. Used by the
     /// per-market position cap gate in the BUY arm. Incremented once per `add`
     /// regardless of bps, decremented once per `remove` (saturating at 0).
     by_market_count: HashMap<MarketId, u32>,
@@ -357,7 +357,7 @@ impl ExposureTracker {
         self.by_market.get(m).copied().unwrap_or(0)
     }
 
-    /// Concurrent open-position count for a market (issue #138).
+    /// Concurrent open-position count for a market.
     ///
     /// Returns 0 when the market has never been opened or all positions have closed.
     /// Used by the per-market position cap gate before any sizing branch.
@@ -405,9 +405,9 @@ impl ExposureTracker {
 /// no resolution data is available (sweep is a no-op; positions remain open at horizon).
 ///
 /// `schedules` provides scheduled `endDate` values for the `max_hours_to_expiry` buy
-/// filter. When a market is present in `schedules`, its `end_date_unix` is used (fixing
-/// the survivorship bias introduced by using `resolved_at_unix` as a proxy). When absent,
-/// the filter falls back to `resolved_at_unix`. Pass `&ScheduleIndex::new()` to use the
+/// filter. A usable `end_date_unix` takes precedence to avoid survivorship bias.
+/// A missing schedule or NULL end date falls back to `resolved_at_unix`.
+/// Pass `&ScheduleIndex::new()` to use the
 /// legacy resolution-only path.
 ///
 /// Writes `report.json` and `trades.ndjson` to `config.output_dir` when `write_output` is true.
@@ -425,7 +425,7 @@ impl ExposureTracker {
 /// Violating the precondition fires `debug_assert!` in debug builds; release
 /// builds will produce incorrect results without panicking.
 ///
-/// # Injected-set mode (#421 bake-off)
+/// # Injected-set mode for the bake-off
 ///
 /// When `injected` is `Some(set)`, the ranker (`build_watchlist`) and the
 /// leaderboard-snapshot machinery are bypassed: the followed watchlist IS
@@ -488,7 +488,6 @@ pub fn run_simulation_with(
         );
     }
 
-    // Collect unique simulation dates.
     let all_dates: Vec<Date> = {
         let mut dates: Vec<Date> = all_trades
             .iter()
@@ -524,7 +523,6 @@ pub fn run_simulation_with(
     let mut bankroll = config.bankroll_usd;
     let bankroll_initial = bankroll;
 
-    // Open positions per (wallet, market, outcome) → position entry.
     let mut open_positions: HashMap<(WalletAddress, PosKey), OpenPosition> = HashMap::new();
 
     let mut exposure = ExposureTracker::default();
@@ -532,13 +530,13 @@ pub fn run_simulation_with(
     let mut daily_bankroll: Vec<Decimal> = Vec::new();
     let mut daily_pnl: Vec<Decimal> = Vec::new();
 
-    // Intraday and rolling 7-day PnL tracking (in bps of bankroll).
+    // Accumulate realized PnL in USD before conversion to bankroll basis points.
     let mut intraday_realized_pnl = Decimal::ZERO;
     let mut last_intraday_reset: Option<Date> = None;
 
     let mut fills_writer = maybe_open_trades_ndjson(&config.output_dir, write_output)?;
 
-    // Per-period (UTC calendar day), per-wallet copy P&L for the #421
+    // Per-period (UTC calendar day), per-wallet copy P&L for the
     // injected-set handoff (emitted as `pnl_by_period.ndjson`). Only accumulated
     // on the injected path; the full-cache ranker run leaves it empty to avoid
     // O(wallets × days) memory on the 25M-trade cache. Realized P&L is keyed to
@@ -547,7 +545,7 @@ pub fn run_simulation_with(
     let emit_period_pnl = injected.is_some() && write_output;
     let mut period_pnl: HashMap<(WalletAddress, Date), PeriodAccum> = HashMap::new();
 
-    // Forward mark-to-market (issue #436 Phase E): when the injected path is run
+    // For forward mark-to-market, when the injected path is run
     // with both window bounds AND a CLOB mark index, value still-open positions at
     // the `(as_of, horizon]` boundaries. `mtm` is `Some((as_of, horizon, marks))`
     // only then; otherwise `unrealized_pnl` stays the documented `0.0` sentinel.
@@ -565,19 +563,15 @@ pub fn run_simulation_with(
     };
     let mut mtm_lifetimes: Vec<PositionLifetime> = Vec::new();
 
-    // Tracks leaderboard snapshot transitions for the log gate (replaces the
-    // misleading `day_idx % 30` gate that fired every 30 array indices, not days).
+    // Gate logs on snapshot transitions because trade-date indices can skip calendar days.
     let mut last_logged_snapshot_unix: Option<i64> = None;
 
-    // Tracks BUY-signal suppression from the max_hours_to_expiry filter.
     let mut suppression_tracker = SuppressionTracker::new("expiry filter");
-    // Tracks BUY-signal suppression from the `max_signal_price` cap (issue #142).
     let mut high_price_tracker = SuppressionTracker::new("high-price cap");
 
-    // Liquidity-clamp partition counters (see report.rs `liquidity_*` fields).
-    // Every BUY trade reaching the clamp site increments at most one counter;
-    // "data-ok passthrough" is the silent no-counter case, derivable as
-    // `total_copies - fired - below_floor - unknown`.
+    // Liquidity outcomes are counted before policy and risk checks. A binding
+    // clamp increments both the firing count and the number of contracts removed.
+    // `total_copies` counts closes, so it cannot determine silent passthroughs.
     let mut liquidity_clamps_fired: u64 = 0;
     let mut liquidity_clamp_contracts_reduced: u64 = 0;
     let mut liquidity_below_floor_bypasses: u64 = 0;
@@ -586,8 +580,8 @@ pub fn run_simulation_with(
     // Snapshot-aware prior counters (see report.rs `snapshot_prior_*` and
     // `total_signals_evaluated` fields). Denominator and numerator for the
     // activation rate `snapshot_prior_signals / total_signals_evaluated`. The
-    // counter fires once per call to `leader_win_rate_p_shrunk`; in the
-    // current flow that's once per `strategy.evaluate()` call. See issue #129.
+    // counter fires once per call to `leader_win_rate_p_shrunk`, including
+    // signals that fail subsequent sizing or risk checks.
     let mut total_signals_evaluated: u64 = 0;
     let mut snapshot_prior_signals: u64 = 0;
     let mut snapshot_prior_extra_sum: u64 = 0;
@@ -607,7 +601,6 @@ pub fn run_simulation_with(
     let mut incr_cursor = 0usize;
 
     for (day_idx, &sim_date) in all_dates.iter().enumerate() {
-        // Reset intraday PnL at day boundary.
         if last_intraday_reset != Some(sim_date) {
             let day_pnl = intraday_realized_pnl;
             daily_pnl.push(day_pnl);
@@ -698,14 +691,13 @@ pub fn run_simulation_with(
             }
         }
 
-        // Skip days that fall outside the step window.
         if day_idx % step != 0 {
             continue;
         }
 
         // Resolve the followed set + supporting maps for this step. Two paths:
-        //  - Injected (#421 bake-off): follow exactly `injected`, bypassing the
-        //    ranker, leaderboard snapshots, and ledger build. The flat-USD copy
+        //  - The injected bake-off follows exactly `injected`, bypassing the
+        //    ranker, leaderboard snapshots, and ledger materialization. The flat-USD copy
         //    path below reads only set membership, so the ledger / quality /
         //    snapshot maps are intentionally empty here (and never consulted).
         //  - Ranker (default): build the watchlist from the leaderboard pool.
@@ -749,7 +741,7 @@ pub fn run_simulation_with(
 
             let watchlist = build_watchlist(&filtered_ledgers, snapshot_at.clone(), ranker_config);
 
-            // Log on leaderboard snapshot transitions (replaces misleading day_idx % 30 gate).
+            // Log once per leaderboard snapshot transition.
             let snapshot_unix = snapshots.snapshot_at_for_date(sim_date_unix);
             if snapshot_unix != last_logged_snapshot_unix {
                 info!(
@@ -763,7 +755,6 @@ pub fn run_simulation_with(
                 last_logged_snapshot_unix = snapshot_unix;
             }
 
-            // Reconstruction quality map from watchlist entries.
             quality_by_wallet = watchlist
                 .entries
                 .iter()
@@ -779,10 +770,9 @@ pub fn run_simulation_with(
         let ledger_by_wallet: HashMap<WalletAddress, &TraderLedger> =
             filtered_ledgers.iter().map(|l| (l.wallet, l)).collect();
 
-        // Build wallet → snapshot-appearance count for the snapshot-aware prior
-        // (issue #129). Pre-built per snapshot transition so the O(S) scan in
-        // `snapshot_appearances_up_to` amortises across all signals in this
-        // window. When snapshots are empty (test fixtures or pre-snapshots
+        // Compute snapshot appearances once per processed step so signals in
+        // that step share the O(S) scan per wallet. When snapshots are empty
+        // (test fixtures or pre-snapshots
         // caches) we have no visibility data, so the prior is disabled via the
         // `snapshots_have_data` gate at the call site — otherwise `unwrap_or(0)`
         // would feed `n_snaps = 0` to `saturating_sub`, producing the maximum
@@ -806,12 +796,11 @@ pub fn run_simulation_with(
             continue;
         };
 
-        // Rolling 7-day PnL: sum of realized PnL for the last 7 days in bps.
+        // Sum realized USD PnL from the retained trade-date samples before converting to bps.
         let rolling_7d_realized: Decimal = {
             let cutoff = day_idx.saturating_sub(7);
             daily_pnl.iter().skip(cutoff).sum()
         };
-        // Intraday and rolling 7-day PnL in bps.
         let intraday_bps = decimal_to_bps(intraday_realized_pnl, bankroll);
         let rolling_7d_bps = decimal_to_bps(rolling_7d_realized, bankroll);
 
@@ -827,12 +816,11 @@ pub fn run_simulation_with(
 
             match trade.side {
                 Side::Buy => {
-                    // Open a new copy position if we don't already have one for this key.
                     if open_positions.contains_key(&wallet_pos_key) {
-                        continue; // Already tracking this leader's position.
+                        continue;
                     }
 
-                    // Per-market position cap (issue #138). Default is `Some(1)` — once
+                    // The per-market position cap defaults to `Some(1)` — once
                     // any leader holds an open position on `market_id`, all subsequent
                     // BUY signals on that `market_id` (any outcome, any leader) are
                     // suppressed until the existing position closes via SELL or
@@ -844,8 +832,6 @@ pub fn run_simulation_with(
                         continue;
                     }
 
-                    // Horizon cooldown — suppress new opens when within
-                    // `no_buy_within_horizon_days` of `simulation_end`.
                     if no_buy_cutoff_unix.is_some_and(|c| sim_date_unix >= c) {
                         continue;
                     }
@@ -853,14 +839,13 @@ pub fn run_simulation_with(
                     // Time-to-expiry filter: skip trades where the market's scheduled
                     // close is more than max_hours_to_expiry hours after the trade date.
                     //
-                    // Fallback chain (issue #137, sub-PR 1):
+                    // Expiry lookup order
                     // 1. `schedules` row with `Some(end_date_unix)` → use that timestamp
                     //    (the date the live trader would have seen).
                     // 2. `schedules` row with `None` end_date OR market absent from
                     //    schedules → fall through to `resolutions.resolved_at_unix`.
-                    //    Pre-fix, the `None` case allowed every trade through; that was
-                    //    an inconsistency vs. the missing-row case and the source of the
-                    //    97.89% NULL coverage gap.
+                    //    Treat NULL and missing rows alike so incomplete schedules
+                    //    cannot bypass a known resolution timestamp.
                     // 3. Both absent → fail-closed iff `require_known_expiry`; otherwise
                     //    allow through (preserves anti-survivorship semantics for tests
                     //    and pre-CLOB data caches).
@@ -886,18 +871,18 @@ pub fn run_simulation_with(
 
                     let fill_price = {
                         let raw = trade.price.0 * (Decimal::ONE + slippage_rate);
-                        // Clamp to (0, 1).
+                        // Reject fills at or above the maximum binary payout.
                         if raw >= Decimal::ONE {
                             continue;
                         }
                         raw
                     };
 
-                    // High-price cap (issue #142): skip BUYs whose
+                    // The high-price cap skips BUYs whose
                     // slippage-adjusted `fill_price` is ≥ `max_signal_price`.
                     // Gating on `fill_price` (not the leader's signal price)
                     // captures the cost we'd actually pay and prevents a
-                    // signal at 0.849 + 1% slippage = 0.857 from squeaking
+                    // signal at 0.849 + 1% slippage = 0.85749 from squeaking
                     // past a signal-price cap. Fires before flat-USD and
                     // Kelly so every sizing branch honors it.
                     if let Some(cap) = config.max_signal_price {
@@ -908,10 +893,9 @@ pub fn run_simulation_with(
                         high_price_tracker.record(sim_date, false);
                     }
 
-                    // Low-price floor (issue #466 follow-up): the symmetric LOWER band to
-                    // `max_signal_price`, so the #421 bake-off forward copy can be confined to the
-                    // config's criteria price band `[price_min, price_max]` — aligning the forward
-                    // evaluation with the band the wallets were selected under. `None` = no floor
+                    // The bake-off uses the wallet-selection thresholds to constrain
+                    // forward copies to `[price_min, price_max)`. The floor is inclusive
+                    // and the cap is exclusive. `None` = no floor
                     // (legacy). Gated on `fill_price` (the price actually paid), like the cap, and
                     // placed before the flat-USD / Kelly sizing branches so every path honors it.
                     if let Some(floor) = config.min_signal_price
@@ -920,7 +904,7 @@ pub fn run_simulation_with(
                         continue;
                     }
 
-                    // Flat-USD short-circuit (issue #134): backtest-only research
+                    // Flat-USD sizing is a backtest-only research
                     // lever that bypasses Kelly, per-trade cap, mode clamp,
                     // `risk-engine`, and the liquidity clamp. The shared fee budget owner derives
                     // a conservative principal before flooring contracts; a zero result is a
@@ -1004,7 +988,7 @@ pub fn run_simulation_with(
                         continue;
                     }
 
-                    // Snapshot-aware prior (issue #129): leaders newly entering
+                    // Under the snapshot-aware prior, leaders newly entering
                     // the candidate pool get symmetric extra pseudo-observations
                     // added to the Beta prior, weakening their thin empirical
                     // win-rate evidence. `unwrap_or(0)` is the defensive
@@ -1036,7 +1020,6 @@ pub fn run_simulation_with(
                         snapshot_prior_extra_sum =
                             snapshot_prior_extra_sum.saturating_add(u64::from(extra));
                     }
-                    // Win-rate probability from the leader's ledger (Blocker 2).
                     let Some(p) = leader_win_rate_p_shrunk(
                         ledger_by_wallet.get(&leader).copied(),
                         config.kelly_p_prior_alpha,
@@ -1151,7 +1134,6 @@ pub fn run_simulation_with(
                         continue;
                     }
 
-                    // Record fill.
                     let economics = modeled_buy_economics(
                         config.modeled_polymarket_fee_rate,
                         contracts_count,
@@ -1238,7 +1220,6 @@ pub fn run_simulation_with(
                 }
 
                 Side::Sell => {
-                    // Close existing copy position for this leader on this (market, outcome).
                     let Some(open) = open_positions.remove(&wallet_pos_key) else {
                         continue;
                     };
@@ -1305,22 +1286,21 @@ pub fn run_simulation_with(
 
     // Positions still open at the simulation END are excluded from realized PnL —
     // their final value is unknown. Capital remains tied up in the bankroll (cost
-    // was deducted at BUY). Named `open_at_sim_end` (Phase F / F3b) to disambiguate
-    // from the per-window `PeriodPnlRow.open_at_horizon` (Phase E forward MTM).
+    // was deducted at BUY). `open_at_sim_end` measures terminal exposure,
+    // independently of the per-window `PeriodPnlRow.open_at_horizon`.
     let open_at_sim_end = u64::try_from(open_positions.len()).unwrap_or(u64::MAX);
     // Do NOT modify bankroll or record PnL for open positions.
 
-    // Forward mark-to-market rows for the configured bake-off window (issue #436
-    // Phase E). Record the still-open positions (open at sim end) as open-ended
+    // For the forward MTM window, incorporate positions still open at simulation
+    // end, assigning known in-window resolution times to their
     // lifetimes, then build the per-wallet flow + coverage rows. Empty when MTM is
     // not enabled, so `pnl_by_period.ndjson` keeps its `unrealized_pnl = 0.0` shape.
     let mtm_rows: Vec<PeriodPnlRow> = if let Some((win_start, win_end, marks)) = mtm {
         for ((wallet, pos_key), open) in &open_positions {
-            // #445 defect 3: a still-open position whose market resolves INSIDE the forward window
-            // `(bought, horizon]` is REALIZED at its 0/1 outcome on the resolution day — NOT marked
-            // at a stale CLOB mid — even though the per-day resolution sweep never reached it (no
-            // later copied-wallet trade advanced the date axis past the resolution). It stays "open
-            // at sim end" for the simulation REPORT (its resolution is past the last trade, so
+            // Realize settlements from midnight UTC on the purchase date through the
+            // horizon at their 0/1 outcome. The daily sweep can miss them when no
+            // later trade advances the date axis. A stale CLOB mid would misvalue
+            // these positions. They remain open in the simulation report, so
             // bankroll/Sharpe are deliberately untouched here, matching the open-at-sim-end policy
             // above), but the bake-off forward-MTM output realizes it in-window: a `period_pnl` row
             // stamped on the resolution day, and `close_unix = resolved_at` so `build_mtm_rows`
@@ -1439,9 +1419,8 @@ pub fn run_simulation_with(
 
 /// Backward-compatible 9-argument entry point: run the walk-forward simulation
 /// in ranker mode (no injected set). Delegates to [`run_simulation_with`] with
-/// `injected = None`. Existing callers (the scenario tests and the Kelly sweep)
-/// use this; only the #421 injected-set path in `main` calls
-/// [`run_simulation_with`] directly.
+/// `injected = None`. The Kelly sweep uses this wrapper. Single runs and
+/// injected-set scenarios can call [`run_simulation_with`] directly.
 #[allow(clippy::too_many_arguments)]
 pub fn run_simulation(
     config: &BacktestConfig,
@@ -1554,7 +1533,7 @@ pub fn run_one_kelly_fraction(
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-/// Build a `LeaderSignal` from a raw simulation trade for routing through evaluate().
+/// Build a `LeaderSignal` for `evaluate_at_price` with caller-supplied all-in economics.
 ///
 /// All backtest signals use the `Add` action (BUY entry).
 fn raw_trade_to_leader_signal(
@@ -1594,17 +1573,17 @@ fn raw_trade_to_leader_signal(
 /// ```
 ///
 /// `(α, β, k)` are the baseline Beta(α, β) shrinkage knobs:
-///   - `(α=0, β=0, k=0)` reduces to the raw empirical rate.
+///   - `(α=0, β=0, k=0)` gives the raw empirical rate when `extra = 0` and trades exist.
 ///   - `(α=10, β=10, k=6)` is the default: shrinks small-sample extremes toward 0.5 and
 ///     down-weights specialists with narrow market breadth.
 ///
-/// `extra` is the snapshot-aware additive prior (issue #129): the caller computes
+/// For the snapshot-aware additive prior `extra`, the caller computes
 /// `extra = min_snapshots.saturating_sub(n_snapshots) × extra_per_missing` so a leader
 /// that has been on fewer than `min_snapshots` leaderboards gets symmetric pseudo-
 /// observations added to both numerator and denominator. As `extra` grows, the
 /// effective prior point migrates from `α/(α+β)` toward 0.5 (least-informative).
 ///
-/// Returns `None` only when `total == 0` and the combined prior carries no weight
+/// Returns `None` for an absent ledger or an empty ledger with no prior weight
 /// (`α + β + extra == 0`).
 ///
 /// Formula canonical reference: `docs/_GLOSSARY.md`
@@ -1612,9 +1591,9 @@ fn raw_trade_to_leader_signal(
 /// `kelly_p_k_per_market_default`, `kelly_p_min_snapshots_default`,
 /// `kelly_p_extra_per_missing_snapshot_default`).
 ///
-/// # Precondition
-/// Caller should ensure the ledger has passed the bootstrap filter (>15 closed trades,
-/// >95% win rate). This function does not re-apply those thresholds.
+/// # Eligibility
+/// The caller selects watchlisted leaders using the configured ranker tiers.
+/// This estimator applies no eligibility thresholds.
 fn leader_win_rate_p_shrunk(
     ledger: Option<&TraderLedger>,
     alpha: u32,
@@ -1698,7 +1677,7 @@ fn build_risk_snapshot(ctx: &RiskContext<'_>) -> RiskSnapshot {
         proposed_trade_bps: BasisPoints(ctx.proposed_bps),
         per_trade_cap_bps: ctx.per_trade_cap_bps,
         drawdown_policy: pe_risk_engine::DrawdownPolicy::Stops,
-        // Backtest keeps concentration enforcement at the docs/19 canonical ladder (#508).
+        // Backtests enforce the canonical concentration ladder from docs/19.
         concentration_caps: Some(ConcentrationCaps::CANONICAL),
     }
 }
@@ -1724,7 +1703,7 @@ fn write_fill(writer: Option<&mut std::fs::File>, fill: &TradeFill) -> Result<()
     Ok(())
 }
 
-/// Per-(wallet, UTC day) copy-P&L accumulator for the #421 injected-set handoff.
+/// Per-(wallet, UTC day) copy-P&L accumulator for the injected-set handoff.
 /// Realized P&L lands on the day a position closes; `n_fills`/`notional` on the
 /// day a copy opens (so a buy and its eventual settlement can fall in different
 /// rows — the harness sums across periods).
@@ -1735,21 +1714,21 @@ struct PeriodAccum {
     notional: Decimal,
 }
 
-/// One emitted row of `pnl_by_period.ndjson` (the #421 `pe-backtest` → Python
+/// One emitted row of `pnl_by_period.ndjson` (the `pe-backtest` → Python
 /// policy handoff). `period_end` is the unix second at the END of the UTC
 /// calendar day the activity fell in (next midnight) for realized day rows.
 ///
-/// Two row kinds (issue #436 Phase E):
+/// Two row kinds are emitted.
 /// - **Realized day row** (`is_horizon_mtm = false`): per (wallet, UTC day),
 ///   carrying `realized_pnl` / `n_fills` / `notional`. `unrealized_pnl = 0`.
 /// - **Horizon MTM row** (`is_horizon_mtm = true`): per wallet, stamped at
 ///   `period_end = mtm_window_end_unix`, carrying the forward mark-to-market
 ///   *flow* in `unrealized_pnl` (`Σ(mark_H − cost) − Σ(mark_as_of − cost)`), the
-///   `(open_at_horizon, marked_at_horizon)` coverage counts, and the F3a
+///   `(open_at_horizon, marked_at_horizon)` coverage counts, and the
 ///   resolution-lag diagnostics (`positions_in_window`, `resolution_lags_secs`).
 ///   `realized_pnl = 0`. The Python harness sums `realized_pnl + unrealized_pnl`
 ///   over the window for the objective, and filters `~is_horizon_mtm` for the
-///   realized-only demoter/`live_pnl` accumulation. The F3a fields are advisory
+///   realized-only demoter/`live_pnl` accumulation. Resolution-lag diagnostics are advisory
 ///   reporting only — they never enter the objective or the verdict.
 ///
 /// When no MTM window is configured, only realized day rows are emitted and
@@ -1766,7 +1745,7 @@ struct PeriodPnlRow {
     n_fills: u64,
     #[serde(serialize_with = "serialize_decimal_as_f64")]
     notional: Decimal,
-    /// `true` only for the forward MTM horizon row (issue #436 Phase E); the
+    /// `true` only for the forward MTM horizon row. The
     /// realized-only demoter/`live_pnl` path filters these out.
     is_horizon_mtm: bool,
     /// Count of this wallet's positions still open at the horizon (MTM rows only).
@@ -1777,14 +1756,14 @@ struct PeriodPnlRow {
     /// Positions this wallet held that were *active in the window* — open at the
     /// horizon (`open_at_horizon`) plus those it closed within `(as_of, horizon]`
     /// (resolved or sold). Denominator for the open-at-horizon fraction
-    /// `open_at_horizon / positions_in_window` (issue #436 Phase F / F3a). `0` on
+    /// `open_at_horizon / positions_in_window`. `0` on
     /// realized day rows. Carried only on a SURVIVING MTM row — one with open-at-
     /// horizon exposure OR a non-zero boundary flow; a wallet whose entire window
     /// footprint is positions opened AND closed strictly inside the window (no mark at
     /// either boundary) emits no row, so those count toward neither side.
     positions_in_window: u64,
     /// Per open-at-horizon position, the resolution lag `resolved_at − as_of` in
-    /// seconds (issue #436 Phase F / F3a) — how long after the window opened the
+    /// seconds — how long after the window opened the
     /// still-unresolved position eventually settled. `-1` marks a *censored*
     /// position whose market never resolved in the cache. ADVISORY ONLY: built from
     /// post-horizon resolution times, it never feeds the bake-off verdict (which is
@@ -1792,20 +1771,20 @@ struct PeriodPnlRow {
     resolution_lags_secs: Vec<i64>,
 }
 
-/// Build the forward mark-to-market rows for one bake-off window (issue #436
-/// Phase E). Per wallet, `unrealized_pnl` is the window *flow*
+/// Build the forward mark-to-market rows for one bake-off window.
+/// Per wallet, `unrealized_pnl` is the window *flow*
 /// `Σ_{open at horizon}(mark_H − cost) − Σ_{open at as_of}(mark_as_of − cost)` —
 /// a flow (not a stock `mark − cost`), so summing realized + unrealized across
 /// the trajectory's adjacent windows telescopes to each position's true lifecycle
 /// P&L with no double-count, and the realized day rows stay untouched. A position
-/// open at a boundary with no CLOB mark there contributes `0` (coverage-bounded,
-/// E3). One row per wallet that carried a boundary position (all-zero rows are
+/// open at a boundary with no CLOB mark there contributes `0` under bounded
+/// coverage. One row per wallet that carried a boundary position (all-zero rows are
 /// dropped), stamped at `period_end = win_end` so the Python window slice
 /// `(as_of, horizon]` includes it.
 ///
 /// **Why the telescoping holds even under partial coverage.** Consecutive bake-off
-/// windows are *adjacent* — `as_of` of window k+1 equals `win_end` of window k (B3
-/// enforces `step_days ≥ horizon_days`; the operator default is `==`), so the shared
+/// windows are *adjacent* when `step_days == horizon_days`, the operator default.
+/// The harness requires `step_days ≥ horizon_days`. For adjacent windows the shared
 /// boundary is marked at the SAME timestamp in both windows. `mark_at_or_before` is a
 /// pure function of that timestamp, so window k's `win_end` leg and window k+1's
 /// `as_of` leg are byte-identical and cancel — covered or not. A position uncovered
@@ -1844,7 +1823,7 @@ fn build_mtm_rows(
             let entry = by_wallet.entry(lt.wallet).or_default();
             entry.open_at_horizon += 1;
             entry.positions_in_window += 1;
-            // Resolution lag (advisory diagnostic, issue #436 Phase F / F3a): how long
+            // The advisory resolution lag measures how long
             // after `as_of` (= `win_start`) this still-open position eventually settled.
             // `-1` = the market never resolved in the cache (censored). The resolution
             // time is post-horizon, so this is REPORTING ONLY and never feeds the verdict.
@@ -1857,7 +1836,8 @@ fn build_mtm_rows(
                 entry.marked_at_horizon += 1;
             }
         } else if lt.close_unix.is_some_and(|c| c > win_start && c <= win_end) {
-            // Closed within the window (resolved or sold): no flow or lag, but it
+            // A close within the window has no horizon mark or lag, but any start
+            // mark still enters the flow with a negative sign. The position
             // belongs in the open-fraction denominator. Carried only if the wallet's
             // row survives the drop filter below (open-at-horizon exposure OR a
             // non-zero boundary flow — e.g. a position covered at `as_of`).
@@ -1909,7 +1889,7 @@ where
     serializer.serialize_f64(v)
 }
 
-/// Bounded trade load for the #421 injected-set path: returns ONLY the trades
+/// The bounded load for the injected-set path returns ONLY the trades
 /// belonging to `wallets` (deduped), never scanning the full cache. This is what
 /// makes running with `max_trade_count = 0` safe — the bake-off harness sets that
 /// to disable the global `cache.trade_count()` backstop, so the load itself must
@@ -1930,8 +1910,8 @@ pub fn load_injected_trades(cache: &WalletCache, wallets: &[WalletAddress]) -> V
     trades
 }
 
-/// Write `pnl_by_period.ndjson` to `output_dir` — one NDJSON line per
-/// (wallet, period), sorted by (wallet bytes, day) for byte-stable output. See
+/// Write `pnl_by_period.ndjson` to `output_dir`, sorted by wallet, period end
+/// and row kind. Realized and MTM rows can share a period end. See
 /// [`PeriodPnlRow`] for the schema and the `unrealized_pnl` sentinel.
 fn write_period_pnl(
     output_dir: &Path,
@@ -1943,7 +1923,7 @@ fn write_period_pnl(
     let mut file = std::fs::File::create(path)?;
 
     // Assemble realized day rows (is_horizon_mtm = false) + the forward MTM
-    // horizon rows (issue #436 Phase E) into one set.
+    // horizon rows into one set.
     let mut rows: Vec<PeriodPnlRow> = period_pnl
         .iter()
         .map(|((wallet, day), acc)| PeriodPnlRow {
@@ -2025,7 +2005,7 @@ mod tests {
         assert_eq!(realized_pnl(dec!(3), debit).unwrap(), dec!(1.973341));
     }
 
-    /// Compile-time regression guard for issue #156: `SweepContext::all_trades`
+    /// Compile-time guard ensuring `SweepContext::all_trades`
     /// must remain a borrow, not an owned `Vec<RawTrade>`. The function below
     /// only compiles if the field is `&[T]` or `&Vec<T>` (which deref-coerces
     /// to `&[T]`); a regression to owned `Vec<RawTrade>` would fail to compile
@@ -2046,7 +2026,7 @@ mod tests {
         WalletAddress::from_hex(&format!("0x{:040x}", b)).unwrap()
     }
 
-    // ── injected-set bounded load (#421 PR3) ───────────────────────────────────
+    // ── injected-set bounded load ───────────────────────────────────────────────
 
     fn raw_buy(w: WalletAddress, mkt: &str, id: &str, ts: i64) -> RawTrade {
         use pe_core_types::{ContractQty, Price, SourceTradeId};
@@ -2064,7 +2044,7 @@ mod tests {
 
     // The injected-set path runs with `max_trade_count = 0` (guard disabled), so
     // the loader MUST be self-bounding: it may pull ONLY the injected wallets'
-    // trades, never the full cache. (Issue #421 PR3 bounded-load AC.)
+    // trades, never the full cache.
     #[test]
     fn load_injected_trades_loads_only_requested_wallets() {
         use tempfile::TempDir;
@@ -2132,7 +2112,7 @@ mod tests {
         assert_eq!(tracker.total, 80);
     }
 
-    // ── ExposureTracker: market_position_count (issue #138) ────────────────────
+    // ── ExposureTracker: market_position_count ─────────────────────────────────
 
     #[test]
     fn market_position_count_starts_at_zero() {
@@ -2236,7 +2216,7 @@ mod tests {
         }
     }
 
-    // (0,0) prior → raw rate, identical to old leader_win_rate_p behaviour.
+    // A (0,0) prior with no snapshot weight preserves the raw rate.
     #[test]
     fn shrinkage_with_zero_priors_matches_raw() {
         let ledger = make_ledger(11, 1);
@@ -2272,7 +2252,7 @@ mod tests {
     }
 
     // Large sample: prior is negligible.  1100/1200 with (10,10) → within 0.01 of raw.
-    // (1110/1220 - 1100/1200) ≈ 0.0068, well under 1% — prior strength of 20 is
+    // |1110/1220 - 1100/1200| ≈ 0.0068, well under 1% — prior strength of 20 is
     // negligible against 1200 observations.
     #[test]
     fn shrinkage_negligible_at_high_n() {
@@ -2304,7 +2284,7 @@ mod tests {
         assert!(p_low.0 < dec!(0.10));
     }
 
-    // All wins with symmetric prior → result is above raw/(prior pulls down).
+    // A symmetric prior pulls an all-wins estimate below the raw rate of 1.
     #[test]
     fn all_wins_prior_pulls_toward_half() {
         let ledger = make_ledger(12, 0); // raw p = 1.0
@@ -2380,7 +2360,7 @@ mod tests {
         assert_eq!(p.0, expected.clamp(Decimal::ZERO, Decimal::ONE));
     }
 
-    // k=0 bypasses N_eff entirely — same result as pre-#107 formula.
+    // k=0 bypasses N_eff entirely and retains the full sample weight.
     #[test]
     fn k_zero_bypasses_n_eff() {
         let ledger = make_ledger_multi_market(57, 3, 1);
@@ -2410,10 +2390,9 @@ mod tests {
         assert_eq!(p_decimal.0, p_decimal_calc.0);
     }
 
-    // ── snapshot-aware prior (issue #129) ──────────────────────────────────
+    // ── snapshot-aware prior ───────────────────────────────────────────────
 
-    // `extra = 0` is the no-op case — must produce the identical result as
-    // the pre-#129 formula. Locks in the backwards-compat guarantee.
+    // `extra = 0` must reproduce the baseline Beta-prior estimate exactly.
     #[test]
     fn snapshot_aware_prior_disabled_when_extra_zero() {
         let ledger = make_ledger_multi_market(11, 1, 5);
@@ -2424,7 +2403,7 @@ mod tests {
         assert_eq!(p_no_extra.0, expected.clamp(Decimal::ZERO, Decimal::ONE));
     }
 
-    // Worked example from issue #129: extra=20 pulls 21/32 down to 41/72 ≈ 0.569.
+    // With extra=20, the estimate falls from 21/32 to 41/72 ≈ 0.569.
     #[test]
     fn snapshot_aware_prior_pulls_toward_half_for_new_entrant() {
         let ledger = make_ledger_multi_market(11, 1, 5);
@@ -2435,7 +2414,7 @@ mod tests {
     }
 
     // With asymmetric prior (α=20, β=5 → prior point 0.8), extra=20 pulls the
-    // effective prior point toward 0.5. Documented behavior in issue #129.
+    // effective prior point toward 0.5.
     #[test]
     fn snapshot_aware_prior_shifts_effective_prior_point_with_asymmetric_alpha_beta() {
         // Empty ledger so the result is the pure prior point.
@@ -2452,8 +2431,8 @@ mod tests {
         assert!(p_with_extra.0 > dec!(0.5));
     }
 
-    // No-ledger + non-zero extra → still returns the pure-prior probability.
-    // Guards against a regression where extra was ignored when ledger is None.
+    // An empty ledger with positive snapshot weight yields the pure-prior
+    // probability even when the baseline prior has zero weight.
     #[test]
     fn snapshot_aware_prior_with_extra_only_returns_pure_prior() {
         let ledger = make_ledger_multi_market(0, 0, 0);

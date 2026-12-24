@@ -1,8 +1,9 @@
-//! V2 collateral-adapter redemption and authenticated Polymarket Relayer transport.
+//! Collateral-adapter and position-router redemption with authenticated Polymarket Relayer transport.
 //!
-//! Calldata construction is signing-free. The execution layer supplies a wallet-signed envelope;
-//! this module binds it to the selected redemption call, authenticates the HTTP request with either
-//! Relayer API credentials or Builder credentials, submits exactly once, and polls to confirmation.
+//! Calldata construction is signing-free. This module can sign Deposit Wallet batches and
+//! binds signed requests to their redemption calls. Relayer API or Builder credentials
+//! authenticate requests. Adapter submission can poll for confirmation, while router
+//! submission and status lookup are separate operations.
 
 use std::future::Future;
 use std::pin::Pin;

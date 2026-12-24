@@ -5,7 +5,7 @@
 //! Each event embeds a `markets[]` array, every element carrying a `conditionId`
 //! (= `trades.market_id`). An event groups multiple markets (avg ~2.1; neg-risk
 //! bundles can hold a dozen), and the event is the unit the sign-randomization
-//! skill test (issue #206 / SSRN 6617059) randomizes over — market-level
+//! skill test (SSRN 6617059) randomizes over — market-level
 //! randomization is invalid because within-event bets are correlated.
 //!
 //! Unlike the per-condition `/markets` fetch in [`crate::gamma`], `/events` is
@@ -16,13 +16,13 @@
 //! Resumability: the next page offset is checkpointed in `source_cursor` under
 //! [`EVENTS_CURSOR_KEY`] after every committed page, and reset to `0` on
 //! completion (events are not append-only — a re-sweep must start from the top
-//! because market lists grow). After the sweep, an orphan pass self-maps any
-//! traded market with no Gamma event (`event_id = condition_id`), then a
-//! coverage gate (issue #206 AC1) warns/fails on the orphan rate.
+//! because market lists grow). The orphan pass self-maps unmapped traded markets
+//! (`event_id = condition_id`). A high newly self-mapped share warns. Seeing
+//! events but mapping zero conditions fails the sweep.
 //!
 //! The same `markets[]` elements also carry `clobTokenIds` (the two ERC-1155
 //! position-token ids), so the sweep doubles as the `token_id → condition_id`
-//! map builder (issue #207, Slice 0): on-chain `OrderFilled` legs are keyed by
+//! map builder. On-chain `OrderFilled` legs are keyed by
 //! token id, and this map resolves them to a market. Captured in the same pass
 //! to avoid a second ~99k-event sweep.
 
@@ -59,23 +59,23 @@ const EVENTS_RATE_LIMIT_MIN_WAIT_SECS: u64 = 1;
 /// Orphan-rate warn threshold (integer percent). Gamma's /events covers only a
 /// curated subset of all traded condition IDs: a 90–99% orphan rate is expected
 /// on a full historical cache. Warn only at near-total orphan coverage (99%) to
-/// flag a genuine catastrophic format break; the hard-fail is replaced by the
-/// zero-conditions check below (events_seen > 0 but conditions_mapped == 0).
+/// flag a potential format break. The separate hard failure requires events_seen > 0
+/// and conditions_mapped == 0.
 /// Canonical: `docs/_GLOSSARY.md` "Bootstrap defaults" (`bootstrap_event_orphan_warn_pct`).
 const ORPHAN_WARN_PCT: usize = 99;
 
-/// Outcome of an `/events` sweep + orphan pass (issue #206).
+/// Outcome of an `/events` sweep and orphan pass.
 #[derive(Debug, Default, Clone)]
 pub struct EventsReport {
     /// Events seen across all pages.
     pub events_seen: usize,
     /// `(condition_id → event)` rows written from real Gamma events.
     pub conditions_mapped: usize,
-    /// `(token_id → condition_id)` rows written from `clobTokenIds` (issue #207).
+    /// Token mappings submitted from `clobTokenIds`, including unchanged upserts.
     pub tokens_mapped: usize,
     /// Distinct traded `market_id`s in the cache (the coverage denominator).
     pub total_traded_markets: usize,
-    /// Traded markets with no Gamma event, self-mapped as singleton events.
+    /// Previously unmapped traded markets self-mapped as singleton events during this sweep.
     pub orphan_self_mapped: usize,
 }
 
@@ -202,12 +202,11 @@ impl<F: PageFetcher + Send + Sync> GammaEventsFetcher<F> {
                 message: format!("events parse at offset {offset}: {e}"),
             })?;
             if page.is_empty() {
-                break; // exhausted
+                break;
             }
 
             // `(token_id, condition_id, outcome_index)` rows for this page's
-            // markets, flushed in one transaction below (issue #207; outcome_index
-            // added in #429). A market carries 0..n tokens.
+            // markets, flushed in one transaction below. A market carries 0..n tokens.
             let mut token_rows: Vec<(String, String, u16)> = Vec::new();
             for event in &page {
                 events_seen += 1;
@@ -237,7 +236,7 @@ impl<F: PageFetcher + Send + Sync> GammaEventsFetcher<F> {
                     {
                         // The Gamma `clobTokenIds` array position IS the
                         // outcome_index (0=YES,1=NO for binary) — the authoritative
-                        // outcome→token order the CLOB cross-check validates (#429).
+                        // outcome→token order the CLOB cross-check validates.
                         // Skip blank placeholders but keep `idx` so the indices of
                         // later outcomes stay aligned with that order.
                         if token_id.is_empty() {
@@ -267,7 +266,7 @@ impl<F: PageFetcher + Send + Sync> GammaEventsFetcher<F> {
         cache.set_source_cursor(EVENTS_CURSOR_KEY, "0")?;
 
         // Orphan pass: every traded market with no Gamma event becomes its own
-        // singleton event so AC2 holds (no unmapped traded market remains).
+        // singleton event so no unmapped traded market remains.
         let traded = cache.all_market_ids();
         let total_traded_markets = traded.len();
         let mapped = cache.mapped_condition_ids();
@@ -287,7 +286,7 @@ impl<F: PageFetcher + Send + Sync> GammaEventsFetcher<F> {
             orphan_self_mapped,
         };
 
-        // Coverage gate (AC1/AC3): observable counts + warn/fail on orphan rate.
+        // The orphan rate only warns. Events with zero mapped conditions fail the sweep.
         // Integer cross-multiply avoids any float: orphan/total > pct/100.
         info!(
             events_seen = report.events_seen,
@@ -297,11 +296,9 @@ impl<F: PageFetcher + Send + Sync> GammaEventsFetcher<F> {
             orphan_self_mapped = report.orphan_self_mapped,
             "events: sweep complete"
         );
-        // Format-break guard: if the sweep saw events but mapped zero conditions,
-        // Gamma's conditionId field has changed shape. This is the reliable signal
-        // for a join-key break; the old orphan-rate hard-fail was a false alarm on
-        // large historical caches (Gamma covers ~10k events vs. ~1M traded condition
-        // IDs, so a 96%+ orphan rate is correct and expected).
+        // Events without any mapped conditions indicate a possible conditionId schema break.
+        // A high orphan rate alone is expected on large historical caches because Gamma
+        // covers only a curated subset of traded conditions.
         if events_seen > 0 && conditions_mapped == 0 {
             return Err(BootstrapError::Gamma {
                 message: format!(
@@ -379,12 +376,12 @@ struct GammaEventMarketRaw {
 
 /// Parse Gamma's `clobTokenIds` (a stringified JSON array of decimal token ids)
 /// into the contained ids, **preserving array position** so the index can serve
-/// as the `outcome_index` (issue #429). A blank entry is kept as an empty-string
+/// as the `outcome_index`. A blank entry is kept as an empty-string
 /// placeholder and the consumer skips it while retaining the index, so a mid-array
 /// blank does not shift the outcomes after it (which would otherwise misalign
 /// `outcome_index` vs the CLOB sweep's positional map and spuriously quarantine
-/// the market). Returns empty on `None`, malformed JSON, or a non-array — token
-/// mapping is best-effort and must never abort the sweep.
+/// the market). `None`, malformed JSON and non-arrays yield no tokens.
+/// Index overflow and cache errors still abort the sweep.
 fn parse_clob_token_ids(raw: Option<&str>) -> Vec<String> {
     let Some(raw) = raw else {
         return Vec::new();
@@ -590,7 +587,6 @@ mod tests {
             parse_clob_token_ids(page[0].markets[0].clob_token_ids.as_deref()),
             vec!["111".to_string(), "222".to_string()]
         );
-        // Market without clobTokenIds yields no tokens.
         assert!(parse_clob_token_ids(page[0].markets[1].clob_token_ids.as_deref()).is_empty());
     }
 
@@ -606,9 +602,9 @@ mod tests {
             ]
         );
         assert!(parse_clob_token_ids(None).is_empty());
-        assert!(parse_clob_token_ids(Some("")).is_empty()); // malformed → empty
+        assert!(parse_clob_token_ids(Some("")).is_empty());
         assert!(parse_clob_token_ids(Some("not json")).is_empty());
-        // Blank ids are PRESERVED positionally (issue #429): the consumer skips
+        // Blank ids are PRESERVED positionally. The consumer skips
         // them while keeping the index so a mid-array blank does not shift the
         // outcome_index of later outcomes.
         assert_eq!(

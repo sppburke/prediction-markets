@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic first-entry taker-print, horizon and survival tests (#757)."""
+"""Deterministic first-entry taker-print, horizon and survival tests."""
 from __future__ import annotations
 
 import csv

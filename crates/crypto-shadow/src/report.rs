@@ -1,6 +1,6 @@
-//! Realized-edge report: aggregate `observations` per series (5m vs 15m) and per
-//! price-bucket into count / mean / p50 / p95 net-edge stats. Pure and
-//! deterministic given the input rows.
+//! Signal edges are grouped by series and price bucket. Realized edges are
+//! grouped by series and move direction using resolved outcomes and the
+//! corresponding entry ask. Both aggregations are pure and deterministic.
 
 use std::collections::BTreeMap;
 
@@ -17,7 +17,7 @@ use crate::stats::{frac_positive, mean_decimal, percentile_decimal, percentile_i
 pub struct Report {
     /// Verified `crypto_fees_v2` provenance the net edges were computed under.
     pub fee_provenance: String,
-    /// Where the data was collected (region/host tag). See issue: vantage point.
+    /// Where the data was collected (region/host tag).
     pub vantage_label: String,
     /// Startup RTT-to-endpoint summary, if probed (free-text JSON).
     pub vantage_rtt: Option<String>,
@@ -86,7 +86,6 @@ struct Accum {
     lag: Vec<i64>,
 }
 
-/// Build the report from observation rows, realized-join rows, and provenance.
 pub fn build_report(
     rows: &[ObsRow],
     realized_rows: &[RealizedRow],

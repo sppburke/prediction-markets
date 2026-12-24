@@ -1,14 +1,13 @@
-//! Operator-level scenarios for issue #184: ensure all tracing emissions
+//! Operator-level scenarios verify that tracing emissions
 //! produce parseable JSONL where the log message string AND structured fields
 //! are independently queryable.
 //!
-//! The critical load-bearing assertion: the `%message` field-name collision
-//! that existed in gamma.rs / clob.rs (where `%message` aliased tracing's
-//! implicit `fields.message`) is fixed by using `error = %message` instead.
+//! A shorthand `%message` field collides with tracing's implicit log message.
+//! Naming the error `error = %message` keeps both values independently queryable.
 //! These tests prove that pattern produces correct JSON.
 //!
 //! Determinism: pure in-process tracing capture via a custom MakeWriter and
-//! a `tracing::dispatcher::with_default` scoped subscriber. No file I/O, no
+//! a `tracing::subscriber::with_default` scoped subscriber. No file I/O, no
 //! network, no clock dependency.
 
 #![cfg(feature = "scenario")]
@@ -43,7 +42,7 @@ impl<'a> MakeWriter<'a> for CaptureWriter {
     }
 }
 
-/// Build a JSON-format subscriber matching the `pe-service` post-#184 stderr-layer
+/// Build a JSON-format subscriber matching the `pe-service` stderr-layer
 /// shape (`.json().flatten_event(true)`), but writing into the supplied capture buffer.
 fn json_subscriber(buf: Arc<Mutex<Vec<u8>>>) -> impl Subscriber {
     tracing_subscriber::fmt()
@@ -53,7 +52,7 @@ fn json_subscriber(buf: Arc<Mutex<Vec<u8>>>) -> impl Subscriber {
         .finish()
 }
 
-/// Drain the capture buffer, split on '\n', parse each non-empty line as JSON.
+/// Parse each nonempty JSONL record from a snapshot of the capture buffer.
 fn parse_jsonl(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
     let bytes = buf.lock().unwrap().clone();
     let text = String::from_utf8(bytes).unwrap();
@@ -67,9 +66,8 @@ fn parse_jsonl(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
 // PASS: `tracing::warn!(error = %msg, "static message")` produces JSON where
 //       BOTH `message` (log text) AND `error` (the displayed value) are
 //       independently present and not aliased.
-// FAIL: pre-#184 pattern `tracing::warn!(%msg, "...")` would produce a
-//       duplicate `message` JSON key — one parser take and the log text
-//       gets silently overwritten by the error value.
+// FAIL: shorthand `%message` duplicates the implicit `message` key, allowing
+//       a last-value-wins parser to overwrite the log text with the error.
 
 #[test]
 fn error_field_does_not_collide_with_message_field() {
@@ -99,8 +97,8 @@ fn error_field_does_not_collide_with_message_field() {
     );
 }
 
-// ── Scenario B (regression for pre-#184 bug) ─────────────────────────────────
-// Demonstrates the EXACT pre-#184 production bug: a local var literally named
+// ── Scenario B: duplicate message keys ─────────────────────────────────
+// A local variable literally named
 // `message` (matching the gamma.rs `Err(SourceError::Fatal { message })`
 // destructuring shape) passed as `%message` collides with tracing's implicit
 // `fields.message` (the log message string). serde_json's default parser
@@ -117,12 +115,10 @@ fn error_field_does_not_collide_with_message_field() {
 #[test]
 fn pre_184_pct_message_collision_overwrites_log_message() {
     let buf = Arc::new(Mutex::new(Vec::new()));
-    // Var literally named `message` — matches the gamma.rs pre-fix pattern
-    // `Err(SourceError::Fatal { message }) => { tracing::warn!(%message, "..."); }`.
+    // The variable must be named `message` for shorthand tracing to collide with the log text.
     let message = "this is the error text";
 
     with_default(json_subscriber(buf.clone()), || {
-        // The exact buggy shape — `%message` with a var named `message`.
         tracing::warn!(%message, "gamma: schedule fetch error, skipping");
     });
 
@@ -133,14 +129,12 @@ fn pre_184_pct_message_collision_overwrites_log_message() {
     // THE BUG: the `message` JSON field carries the ERROR value, NOT the log
     // message text. The static log-message string has been silently overwritten
     // because tracing-subscriber emitted both keys and serde_json took the
-    // last-wins value during parse. This is exactly what every production user
-    // of gamma.rs and clob.rs would have seen pre-#184.
+    // last-wins value during parse.
     assert_eq!(
         line.get("message").and_then(Value::as_str),
         Some(message),
         "pre-184 bug: %message overwrites the static log-message string in JSON output"
     );
-    // And the static log-message text is GONE — there is no other field carrying it.
     let static_text = "gamma: schedule fetch error, skipping";
     for (key, value) in line.as_object().expect("JSON object") {
         assert_ne!(
@@ -152,7 +146,7 @@ fn pre_184_pct_message_collision_overwrites_log_message() {
 }
 
 // ── Scenario C ───────────────────────────────────────────────────────────────
-// PASS: every level (info/warn/error/debug) emits a `level` field with the
+// PASS: each exercised level (info/warn/error) emits a `level` field with the
 //       expected string. Ensures the JSON formatter doesn't drop level metadata.
 // FAIL: level missing or mis-cased in any line.
 
@@ -177,7 +171,7 @@ fn levels_appear_as_uppercase_strings() {
 // ── Scenario D ───────────────────────────────────────────────────────────────
 // PASS: progress-style log with `progress = n, total = m` + static message
 //       produces parseable JSON where both numeric fields and the message
-//       string round-trip cleanly. Mirrors the lib.rs:419 fix shape.
+//       string round-trip cleanly.
 // FAIL: progress/total embedded in the message rather than as fields.
 
 #[test]
@@ -204,11 +198,9 @@ fn progress_log_has_queryable_numeric_fields() {
 }
 
 // ── Scenario E ───────────────────────────────────────────────────────────────
-// PASS: a multi-field warn (e.g. backtest suppression-threshold warn after
-//       #184 fix) produces all four fields (quarter, suppression_pct,
-//       threshold_pct, label) as separate top-level JSON keys.
-// FAIL: any field missing, OR `label` value duplicated in message text
-//       (which was the AP-1 anti-pattern at simulation.rs:114).
+// PASS: a suppression-threshold warning emits quarter, suppression_pct,
+//       threshold_pct and label as separate top-level JSON keys.
+// FAIL: any field is missing or the label value is duplicated in the message.
 
 #[test]
 fn multi_field_warn_emits_all_fields_separately() {
@@ -240,10 +232,8 @@ fn multi_field_warn_emits_all_fields_separately() {
 }
 
 // ── Scenario F ───────────────────────────────────────────────────────────────
-// PASS: the canonical `error = %e` convention (used at 18+ sites across the
-//       workspace) produces a queryable `error` field. Filters looking for
-//       `fields.error` find every error-bearing log.
-// FAIL: error landing in `fields.e` (bare `%e`) — invisible to standard filters.
+// PASS: `error = %e` produces a queryable top-level `error` field.
+// FAIL: bare `%e` produces an `e` field that standard error filters miss.
 
 #[test]
 fn error_eq_pct_e_produces_error_field_not_e_field() {

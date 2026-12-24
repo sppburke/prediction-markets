@@ -1,6 +1,6 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Scenario: replay == snapshot.
+//! Paper snapshot accounting and consistency after reloading the resolution store.
 //!
 //! Build a paper-state DB with known fills; apply resolution credits manually;
 //! verify the PnlLedger snapshot matches the expected values deterministically.
@@ -118,9 +118,8 @@ fn snapshot_matches_expected_after_resolution() {
     println!("PASS: snapshot matches expected after resolution");
 }
 
-/// Scenario: replay from scratch matches first-run snapshot.
-/// PASS: second PnlLedger::snapshot on the same DB + same resolutions gives same numbers.
-/// FAIL: any value differs between the two calls.
+/// Reloading resolutions from the same database preserves the snapshot's bankroll,
+/// total P&L, resolution credits and fill count.
 #[test]
 fn replay_equals_snapshot() {
     println!("Scenario: pnl_replay — idempotent snapshot");

@@ -2,17 +2,16 @@
 //! (Chainlink is a *source* within it) for `btc/usd` — the value the 5m/15m
 //! markets settle on — and forwards raw frames to the join loop.
 //!
-//! **Issue #300 fix 3 (AC2.2):** the previous subscribe (topic
-//! `crypto_prices_chainlink` with a bare `symbol`) was rejected
-//! (`Invalid request body`). The live RTDS protocol (captured during the #300
-//! Phase-2 discovery run) is: topic `crypto_prices`, `type:"update"` required,
+//! RTDS rejects `crypto_prices_chainlink` with a bare `symbol`
+//! (`Invalid request body`). A subscription requires the `crypto_prices`
+//! topic, `type:"update"`,
 //! and the symbol set under `filters` **as a stringified JSON object** (the
 //! server regex rejects a bare string). The tick fields live under `payload`,
 //! with the exact value in `payload.full_accuracy_value` (a decimal string) and
 //! the time in `payload.timestamp` (epoch ms).
 //!
 //! The decoder is pure and gate-tested. Live data needs a sponsored Chainlink
-//! key (AC2.3, deferred); until then this captures only `raw_ticks` and does not
+//! key. This task captures only `raw_ticks` and does not
 //! drive observations — the observation trigger is the exchange-consensus median
 //! ([`crate::exchange_ws`] / [`crate::consensus`]).
 
@@ -79,7 +78,7 @@ pub fn subscribe_message() -> String {
 /// Spawn the Chainlink WS task. Forwards each raw text frame as a [`FeedFrame`]
 /// to `tx`; on a full channel it drops the frame (declared backpressure:
 /// drop-newest; counted into `frames_dropped`, not logged per-frame — the
-/// runner surfaces the tally periodically + in `meta`, issue #311) and on a
+/// runner surfaces the tally periodically and in `meta`) and on a
 /// closed channel it stops.
 pub fn spawn(
     ws_url: String,

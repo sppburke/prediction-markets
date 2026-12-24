@@ -685,7 +685,7 @@ impl RestartFixture {
     }
 }
 
-/// PASS: the socket-free fixture stages through production, restarts with an open generation-five
+/// PASS: the socket-free fixture stages through production, restarts with an open version-seven
 /// decision and no Prepared, and records final paper expiry while websocket readers remain held.
 #[tokio::test(start_paused = true)]
 async fn staged_restart_fixture_expires_before_readers_start() {

@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Scenario: the settled-markets double-credit guard survives a restart with SQLite as
-//! the sole durable store (issue #343 — the JSON sidecar has been removed).
+//! the sole durable store for this settled set.
 //!
 //! Deterministic — fixed timestamps, no network, no `SystemTime::now()`. Proves the
 //! trade-path invariant the guard exists to protect: a still-closed market is credited to
@@ -57,9 +57,9 @@ fn enter(db: &Arc<PaperStateDb>, mkt: &MarketId, key: &str, contracts: u64, pric
     .unwrap();
 }
 
-/// Replicate the resolution-tick credit guard (`main.rs::tick_resolution`): a closed
-/// market is `mark_settled` + `credit_bankroll`-ed only if not already settled. Returns
-/// whether a credit fired this pass.
+/// Exercise the local two-step settlement guard. A new settlement records the market
+/// and applies a positive credit. Returns whether a new settlement was recorded,
+/// including a settlement with zero credit.
 fn resolve_once(
     db: &Arc<PaperStateDb>,
     store: &mut ResolutionStore,

@@ -218,7 +218,7 @@ impl RetentionAuthority {
     }
 
     /// Write and sync the authority's bytes to its temporary file; nothing becomes visible until
-    /// [`StagedRetention::publish`], and the directory sync follows that (#754).
+    /// [`StagedRetention::publish`], and the directory sync follows publication.
     pub fn stage(&self, log: &Path) -> Result<StagedRetention, RetentionWriteError> {
         let before = |source| RetentionWriteError {
             visible: false,

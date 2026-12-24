@@ -196,7 +196,7 @@ pub enum LiveControlMode {
     LiveTiny,
 }
 
-/// Serializable, replay-complete projection of the source-owned market evidence.
+/// Journal projection of market evidence. The service reconstructs the BUY route from retained Gamma evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveMarketEvidenceAudit {
@@ -368,7 +368,7 @@ pub struct LiveAccountStateAudit {
     pub schema_version: u16,
     pub parser_version: u16,
     pub evidence: Vec<RawHttpAttempt>,
-    /// Descriptor hashes in exact attempt order, including transport failures.
+    /// Descriptor hashes in the exact order of the successful account-read attempts.
     pub request_descriptor_hashes: Vec<String>,
     pub evidence_hashes: Vec<String>,
 }
@@ -962,8 +962,8 @@ pub struct CollateralCreditedAudit {
 #[serde(transparent)]
 pub struct LegacyV1Payload(serde_json::Value);
 
-/// Payload variants are sanitized by construction: there is no credential, secret, passphrase,
-/// private key, nonce, or signature field anywhere in the journal schema.
+/// Journal producers must exclude credential secrets, private keys, nonces and signatures
+/// from retained evidence and opaque legacy payloads as well as typed audit fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "payload")]
 pub enum LiveJournalPayload {
@@ -1101,7 +1101,7 @@ struct LiveJournalInner {
     pending_controls: HashMap<(AccountId, String), Vec<usize>>,
     /// Sequences of approved-recovery control pauses by account and dispatch.
     approved_pauses: HashMap<(AccountId, String), Vec<usize>>,
-    /// Set from a durable append until its frame decodes and validates like a replayed one.
+    /// Set before append and cleared only after successful replay validation and publication.
     unpublished: bool,
 }
 
@@ -1297,7 +1297,7 @@ impl LiveJournal {
         &self.path
     }
 
-    /// Native payload replay plus the shared physical scanner's exact tail binding (#544).
+    /// Native payload replay plus the shared physical scanner's exact tail binding.
     pub fn verified_tail(path: impl AsRef<Path>) -> Result<LogTailBinding, LiveJournalError> {
         let events = replay_all(path.as_ref())?;
         let binding = Reader::verified_tail(path.as_ref())?;
@@ -2201,9 +2201,9 @@ pub fn first_account_baseline_index(
 
 /// Recover the verified journal without a service-tier admission verifier.
 ///
-/// This remains a consuming inventory: it re-evaluates every admission's retained risk and account
-/// evidence before returning recovery work. Service consumers with preceding source and financial
-/// evidence must use [`recovery_inventory_with_admission_verifier`].
+/// This inventory re-evaluates retained risk and account evidence before returning recovery
+/// work. Service consumers must also reconstruct preceding source and financial evidence,
+/// either through [`recovery_inventory_with_admission_verifier`] or a verified incremental fold.
 pub fn recovery_inventory(
     path: impl AsRef<Path>,
     era_live_prefix: Option<&LogTailBinding>,
@@ -2213,8 +2213,8 @@ pub fn recovery_inventory(
 
 /// Classify recovery work from the verified journal without evaluating admission evidence.
 ///
-/// This inventory is an idle-work hint only. It must never drive recovery consumption; consuming
-/// paths must use [`recovery_inventory`] or [`recovery_inventory_with_admission_verifier`].
+/// This inventory is an idle-work hint only. Recovery consumption requires admission
+/// verification through a consuming inventory or a verified [`LiveRecoveryFold`].
 pub fn structural_recovery_inventory(
     path: impl AsRef<Path>,
     era_live_prefix: Option<&LogTailBinding>,
@@ -2222,10 +2222,9 @@ pub fn structural_recovery_inventory(
     build_recovery_inventory(path, era_live_prefix, false, |_, _| Ok(()))
 }
 
-/// Recover the verified journal after an outer owner has reconstructed every admission from its
-/// preceding financial and source evidence. Execution-core cannot own that service-tier evidence,
-/// so the callback is invoked for each admission with its exact preceding live-journal prefix
-/// before any admission can become recovery work.
+/// The service callback reconstructs each admission from preceding financial and source
+/// evidence before recovery can consume it. Its prefix contains earlier events in the
+/// selected era after filtering each account to its first Baseline and subsequent facts.
 pub fn recovery_inventory_with_admission_verifier<F>(
     path: impl AsRef<Path>,
     era_live_prefix: Option<&LogTailBinding>,
@@ -3585,8 +3584,7 @@ mod tests {
         ));
     }
 
-    /// PASS: recovery tolerates only a complete exact retry of Killed/Rejected and rejects every
-    /// changed reconciliation after that terminal fact.
+    /// Recovery accepts an exact Killed retry and rejects a subsequent conflicting Matched reconciliation.
     #[test]
     fn recovery_terminal_reconciliation_retries_are_complete_fact_exact() {
         let dir = tempdir().unwrap();
@@ -3895,8 +3893,8 @@ mod tests {
         ));
     }
 
-    /// PASS: recovery invokes the service-tier deterministic admission verifier with the exact
-    /// preceding journal prefix before returning an Approved admission as recovery work.
+    /// Recovery supplies the preceding Baseline to the admission callback and propagates
+    /// its rejection before returning recovery work.
     #[test]
     fn recovery_consumes_admission_only_after_outer_reconstruction() {
         let dir = tempdir().unwrap();
@@ -3957,7 +3955,7 @@ mod tests {
     }
 
     /// PASS: recovery ignores every order/admission fact before the account's first Baseline.
-    /// FAIL: any pre-Baseline fact yields recovery work, or a later Baseline is accepted.
+    /// FAIL: any pre-Baseline fact yields recovery work.
     #[test]
     fn recovery_slices_all_pre_baseline_account_facts() {
         let dir = tempdir().unwrap();

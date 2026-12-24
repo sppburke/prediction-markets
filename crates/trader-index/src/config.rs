@@ -1,17 +1,15 @@
 //! Configuration for ledger reconstruction and walk-forward ranking.
 //!
-//! All defaults sourced from `docs/_GLOSSARY.md`.
+//! The walk-forward ranker has local defaults distinct from the service's watchlist policy.
 
-/// Configuration for [`build_trader_ledgers`].
-///
-/// [`build_trader_ledgers`]: crate::reconstruction::build_trader_ledgers
+/// Ledger quality and wallet-freshness thresholds for consumers of reconstructed histories.
 #[derive(Debug, Clone)]
 pub struct LedgerConfig {
-    /// `reconstruction_quality` below this value marks the ledger research-only
-    /// (ineligible for the watchlist). Default: 60 (from `_GLOSSARY.md`).
+    /// Research-only quality threshold, default 60. Watchlist eligibility is controlled
+    /// separately by `RankerConfig::min_reconstruction_quality`.
     pub research_only_quality_threshold: u8,
     /// Maximum closed trades for a wallet to still be considered "fresh".
-    /// Default: 2 (from `_GLOSSARY.md` `fresh_wallet_max_closed_trades`).
+    /// The default inclusive maximum is two closed trades.
     pub fresh_wallet_max_closed_trades: u32,
 }
 
@@ -26,7 +24,7 @@ impl Default for LedgerConfig {
 
 /// Configuration for [`build_watchlist`].
 ///
-/// All defaults sourced from `docs/_GLOSSARY.md` (Watchlist sizes and Ranker eligibility tables).
+/// The eligibility windows and minimum counts follow `docs/_GLOSSARY.md`. Capacity is local to this ranker.
 ///
 /// [`build_watchlist`]: crate::ranker::build_watchlist
 #[derive(Debug, Clone)]
@@ -36,32 +34,32 @@ pub struct RankerConfig {
     pub active_window_days: u32,
     /// Minimum closed trades in window for active-tier eligibility.
     /// Default: 15 (`active_min_closed_trades` in `_GLOSSARY.md`).
-    /// Lowered from 60: N_eff shrinkage now handles the statistical-rigor job.
+    /// Active eligibility also requires a positive lower confidence bound.
     pub active_min_closed_trades: u32,
     /// Minimum distinct markets traded for active-tier eligibility.
     /// Default: 1 (`active_min_distinct_markets` in `_GLOSSARY.md`).
-    /// Lowered from 30: N_eff replaces the hard filter; specialists are priced correctly.
+    /// A single-market specialist can qualify if the trade-count and confidence gates pass.
     pub active_min_distinct_markets: u32,
     /// Number of calendar days in the incubator-tier look-back window.
     /// Default: 90 (`incubator_window_days` in `_GLOSSARY.md`).
     pub incubator_window_days: u32,
     /// Minimum closed trades in window for incubator-tier eligibility.
     /// Default: 5 (`incubator_min_closed_trades` in `_GLOSSARY.md`).
-    /// Lowered from 20: N_eff handles quality.
+    /// Reconstruction quality is checked separately before tier eligibility.
     pub incubator_min_closed_trades: u32,
     /// Minimum distinct markets traded for incubator-tier eligibility.
     /// Default: 1 (`incubator_min_distinct_markets` in `_GLOSSARY.md`).
-    /// Lowered from 10: N_eff replaces the hard filter.
+    /// A single market can satisfy this gate at the default threshold.
     pub incubator_min_distinct_markets: u32,
-    /// Maximum active leaders/operators in the watchlist.
-    /// Default: 100 (`active_watchlist_size` in `_GLOSSARY.md`).
+    /// Maximum active wallets in the walk-forward watchlist, default 100.
+    /// Zero truncates this tier to zero entries.
     pub active_watchlist_size: usize,
     /// Maximum incubator candidates in the watchlist.
     /// Default: 250 (`incubator_watchlist_size` in `_GLOSSARY.md`).
     pub incubator_watchlist_size: usize,
     /// Minimum `reconstruction_quality` (0–100) for any watchlist entry.
     /// Entries below this threshold are excluded even if they pass trade/market counts.
-    /// Default: 60 (`research_only_quality_threshold` in `_GLOSSARY.md`).
+    /// The walk-forward ranker's default minimum quality is 60.
     pub min_reconstruction_quality: u8,
 }
 

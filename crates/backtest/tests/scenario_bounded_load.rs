@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Scenario (#453): the injected-set `pe-backtest` loads resolutions/schedules for
+//! The injected-set `pe-backtest` loads resolutions/schedules for
 //! ONLY the markets the injected wallets traded (per-market PK lookups), instead of
 //! scanning the whole `market_resolutions` / `market_schedules` tables. This proves
 //! the optimization is **bit-identical**: a fixture seeded with extra unrelated
@@ -16,7 +16,7 @@
 //!     swept while the date axis is live (last trade D25).
 //!   - (b) `max_hours_to_expiry` TTR filter — set, so every copied trade reads the
 //!     schedule index (a hit for `mkt-a-resolved`) then the resolution fallback.
-//!   - (c) in-window realization (#445 defect 3) — `mkt-inwindow` (W2) resolves at
+//!   - (c) in-window realization — `mkt-inwindow` (W2) resolves at
 //!     D28, AFTER the last trade (D25), so the per-day sweep never reaches it; the
 //!     forward-MTM pass realizes it inside `(D10, D30]`.
 //!   - (d) open-at-horizon resolution-lag read — `mkt-late` (W1) resolves at D40
@@ -244,12 +244,8 @@ fn scenario_bounded_load_is_bit_identical_to_full() {
     let cache_path = dir.path().join("cache.db");
     let injected = seed_cache(&cache_path);
 
-    // Note: the byte comparison is valid because this fixture gives each wallet at
-    // most ONE open-at-horizon position, so every `resolution_lags_secs` array has
-    // length ≤ 1 and is order-invariant. `build_mtm_rows` collects those lags in
-    // `open_positions` HashMap-iteration order, which differs between processes/runs
-    // (a pre-existing nondeterminism unrelated to #453); a fixture with a multi-open
-    // wallet would need the lag arrays sorted before comparing.
+    // `build_mtm_rows` sorts resolution lags before serialization, so byte
+    // comparison remains valid even for wallets with multiple open positions.
     let full = run(&cache_path, &dir.path().join("out_full"), &injected, false);
     let bounded = run(
         &cache_path,

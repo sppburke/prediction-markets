@@ -1,9 +1,9 @@
 //! Incremental FIFO ledger for the walk-forward ranker.
 //!
 //! [`IncrementalLedger`] maintains per-wallet FIFO bucket state and accumulates
-//! [`ClosedTrade`]s as raw trades arrive in timestamp order. Advancing to day D
-//! costs O(T_on_day) instead of O(T_<D), making 90-day backtests significantly
-//! faster at large trade volumes.
+//! [`ClosedTrade`]s as raw trades arrive in timestamp order. Reusing prior FIFO
+//! state avoids replaying the complete history. New trades can still consume
+//! multiple earlier lots and shift remaining queue entries.
 
 use std::collections::{HashMap, HashSet};
 
@@ -117,8 +117,8 @@ impl WalletState {
 /// Maintains per-wallet FIFO ledger state and updates it incrementally as new
 /// trades arrive in timestamp order.
 ///
-/// Advancing to day D costs O(T_on_day) rather than O(T_<D), dramatically
-/// reducing per-day work in walk-forward backtests.
+/// Each advance processes new trades against retained FIFO state. Work also depends
+/// on the number of historical lots matched and shifted.
 ///
 /// # Precondition
 ///

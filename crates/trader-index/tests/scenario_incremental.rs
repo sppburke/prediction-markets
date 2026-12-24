@@ -1,8 +1,8 @@
-// Scenario: IncrementalLedger produces byte-identical output to build_trader_ledgers.
+// Compare incremental and batch reconstruction through per-wallet ledger aggregates.
 //
 // PASS: for every wallet, the closed-trade counts, open-position counts, contract
 //       quantities, realized PnL, and reconstruction quality match exactly.
-// FAIL: any field differs between the incremental and batch paths.
+// FAIL: wallet identity, counts, contract totals, total realized P&L or quality differ.
 #![cfg(feature = "scenario")]
 #![allow(
     clippy::unwrap_used,
@@ -59,7 +59,7 @@ fn raw_trade(
 
 /// Three wallets, mixed closed and open positions, trades arriving in timestamp order.
 ///
-/// PASS: IncrementalLedger output matches build_trader_ledgers on every field.
+/// PASS: wallet identities, counts, contract totals, total realized P&L and quality match.
 #[test]
 fn incremental_matches_batch_reconstruction() {
     let w1 = wallet(0x01);
@@ -148,9 +148,8 @@ fn incremental_matches_batch_reconstruction() {
     );
 }
 
-/// Incremental apply in two separate batches produces the same result as one batch.
-///
-/// PASS: split-batch output is identical to single-batch output.
+/// Splitting the input preserves ledger, closed-trade and open-position counts,
+/// reconstruction quality and total realized P&L.
 #[test]
 fn incremental_split_batch_matches_single() {
     let w = wallet(0x04);
@@ -163,12 +162,10 @@ fn incremental_split_batch_matches_single() {
         raw_trade(w, m.clone(), 0, Side::Sell, dec!(0.80), 7, 300, "s2"),
     ];
 
-    // Single batch.
     let mut incr_single = IncrementalLedger::new();
     incr_single.apply_batch(&trades);
     let single = incr_single.build_ledgers(None, 90);
 
-    // Two halves.
     let mut incr_split = IncrementalLedger::new();
     incr_split.apply_batch(&trades[..2]);
     incr_split.apply_batch(&trades[2..]);

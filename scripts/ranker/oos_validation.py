@@ -1,19 +1,19 @@
-"""The honesty layer for the ranker bake-off (issue #421).
+"""Out-of-sample validation and statistical inference for the ranker bake-off.
 
 Makes the bake-off's results trustworthy:
   * ``uniqueness_weights`` (Lopez de Prado, AFML Ch.4) — down-weight co-trading-overlapping
     labels so co-trading-aware estimators don't learn "crowded = good" (LOAD-BEARING prereq).
   * ``split_walkforward`` / ``assert_no_lookahead`` — the per-``as_of`` look-ahead guard
-    (LANDMINE-2): the in-sample track only sees labels ALREADY resolved by T.
+    ensures that the in-sample track sees only labels already resolved by T.
   * grid-level Validators ``PBO`` (CSCV) / ``RomanoWolf`` (StepM) / ``HansenSPA`` — the bake-off
-    over N configs is itself multiple-testing (LANDMINE-1); these deflate the leaderboard at the
+    over N configurations is itself multiple testing. These methods evaluate the leaderboard at the
     pre-registered ``N_GRID``. ``RomanoWolf`` / ``HansenSPA`` wrap ``arch.bootstrap``.
   * ``brown_goetzmann_cpr`` — a 1-number persistence go/no-go on the whole premise (scaffolding).
   * ``paper_fills_crosscheck`` — compare a harness leaderboard against the live deployed cohort.
 
 Numerics here are statistical-method parameters (significance level, bootstrap reps/seed, CSCV
-group count) or honest sentinels (``embargo_secs=0``), NOT strategy thresholds; the selection
-defaults (MinTRL, embargo) live in ``Criteria`` / the bake-off grid and are glossary'd in PR6.
+group count) or sentinel values. ``Criteria`` carries MinTRL. ``split_walkforward``
+defaults ``embargo_secs`` to zero.
 """
 import math
 from itertools import combinations
@@ -23,26 +23,21 @@ import pandas as pd
 from numba import njit
 from scipy.stats import norm
 
-# A5 (2026-07-01 decision record, #417): winner-vs-runner-up gaps below this many σ are treated
+# Winner-vs-runner-up gaps below this many σ are treated
 # as ties by `akm_inference_on_winners` — the conditional (truncated-normal) law is numerically
 # ill-posed there, so the honest UNCONDITIONAL CI is returned instead. Canonical default:
 # `docs/_GLOSSARY.md` `ranker_akm_near_tie_sigma`.
-# Widened 1e-3 -> 0.01 after run28 (docs/33 §2): run28's 0.003·SE winner gap sat ABOVE
-# the old guard yet produced the degenerate point CI. MEASURED (2026-07-03, this repo's
-# own akm at se=1): width-0 degeneracy at gaps 0.001-0.003·SE, jitter to ~0.005·SE,
-# well-posed by 0.01·SE — so 0.01 covers the observed zone with 2-3x margin. (docs/33's
-# earlier '~0.08·SE' estimate overstated the zone ~20x and would swallow legitimate
-# conditional corrections, e.g. the 0.05·SE verify_bakeoff_components fixture.)
-# docs/_GLOSSARY `ranker_akm_near_tie_sigma`.
+# At unit SE, measured gaps of 0.001–0.003·SE can produce zero-width intervals,
+# with jitter through roughly 0.005·SE. The guard covers that region while preserving
+# conditional inference for the 0.05·SE verification fixture.
 AKM_NEAR_TIE_SIGMA = 0.01
 
 from . import SuffStats
 
 
 # cache=False is REQUIRED, not an oversight: numba SEGFAULTS on a *self-recursive* njit compiled with
-# cache=True (the on-disk cache mishandles the self-reference). The recompile cost is a non-issue —
-# the bake-off's process pool forks AFTER the parent's first call (the 8a screen) has JIT-compiled
-# this, so workers inherit the compiled code copy-on-write; serial/thread runs compile once.
+# cache=True because the on-disk cache mishandles the self-reference. Serial and threaded
+# runs can share compiled code. Process screening may compile in workers.
 @njit(cache=False, fastmath=False)
 def _uw_pairwise(a, start, n):
     """numpy's pairwise (divide-and-conquer) float64 reduction, replicated EXACTLY (8-accumulator
@@ -126,8 +121,8 @@ def uniqueness_weights(ss: SuffStats) -> np.ndarray:
 
     ``w_i ~ avg(1/c_t)`` over label i's live span ``[entry_ts, ttr_ref]``, where ``c_t`` is the
     number of THIS wallet's labels live at t. Concurrency is piecewise-constant (changes only at
-    label boundaries), so integrate ``1/c_t`` over the boundary grid. Normalised to mean 1, so a
-    wallet whose labels heavily overlap (high concurrency) gets per-label weight < 1.
+    label boundaries), so integrate ``1/c_t`` over the boundary grid. Normalize across the
+    frame to mean 1. Overlap reduces raw uniqueness, while normalized weights are relative.
 
     Numba-accelerated: the per-wallet O(labels x segments) work runs in a JIT-compiled kernel
     (``_uw_all_groups``) over wallet-sorted flat arrays — ~10-17x over the reference Python loop on a
@@ -164,8 +159,8 @@ def uniqueness_weights(ss: SuffStats) -> np.ndarray:
 
 
 def _uniqueness_weights_pyloop(ss: SuffStats) -> np.ndarray:
-    """Reference pure-Python implementation of :func:`uniqueness_weights` (the pre-numba loop). Kept
-    private as the bit-identity ORACLE the test pins the JIT version against; not used in production.
+    """Private pure-Python reference for testing the bitwise identity of the JIT
+    implementation of :func:`uniqueness_weights`.
     Per-wallet cost is O(labels x segments)."""
     if len(ss) and not ss.index.equals(pd.RangeIndex(len(ss))):
         raise ValueError("uniqueness_weights requires a contiguous RangeIndex (0..n-1); call on "
@@ -191,7 +186,7 @@ def _uniqueness_weights_pyloop(ss: SuffStats) -> np.ndarray:
 
 
 def assert_no_lookahead(ss: SuffStats, *, as_of: int) -> None:
-    """Raise if any row resolves after ``as_of`` (LANDMINE-2). The ``Estimator`` Protocol relies
+    """Raise if any row resolves after ``as_of``. The ``Estimator`` Protocol relies
     on the harness having already filtered the in-sample track to ``resolved_at <= as_of``."""
     bad = int((ss["resolved_at"] > as_of).sum())
     if bad:
@@ -200,7 +195,7 @@ def assert_no_lookahead(ss: SuffStats, *, as_of: int) -> None:
 
 def split_walkforward(ss: SuffStats, *, as_of: int, train_secs: int, horizon_secs: int,
                       embargo_secs: int = 0) -> "tuple[SuffStats, SuffStats]":
-    """Rolling-origin walk-forward split at cutoff ``as_of`` with the LANDMINE-2 look-ahead guard.
+    """Rolling-origin walk-forward split at ``as_of`` with a resolution-time look-ahead guard.
 
     in_sample = labels entered in ``[as_of - train_secs, as_of)`` AND already resolved by
     ``as_of`` (no in-sample outcome is unknowable as of T; this is also the purge — a label
@@ -216,10 +211,8 @@ def split_walkforward(ss: SuffStats, *, as_of: int, train_secs: int, horizon_sec
     in_sample = ss[(entry >= as_of - train_secs) & (entry < as_of) & (ss["resolved_at"] <= as_of)]
     in_sample = in_sample.reset_index(drop=True)
     forward = ss[(entry >= as_of + embargo_secs) & (entry < as_of + horizon_secs)]
-    # B1 (#436): arm the LANDMINE-2 guard on the hot path, not just in tests. This is the single
-    # producer of the in-sample track for both ``screen_estimators`` and ``run_trajectory``; the
-    # filter above already enforces ``resolved_at <= as_of``, so this asserts the invariant and any
-    # future refactor that reintroduced a post-``as_of`` row fails loudly HERE, not as a silent leak.
+    # Screening and trajectories share this split. Assert the resolution cutoff here so a
+    # filter regression cannot silently expose future outcomes to either consumer.
     assert_no_lookahead(in_sample, as_of=as_of)
     return in_sample, forward.reset_index(drop=True)
 
@@ -250,11 +243,8 @@ class PBO:
             s -= 1
         if s < 2:
             raise ValueError("PBO needs >= 2 periods")
-        # A7 (#436): refuse PBO under near-zero cross-config dispersion. When every config performs
-        # ~identically the IS-best / OOS-rank machinery is meaningless, and the old `<=`-rank tie
-        # rule silently returned PBO=0 (reads as "not overfit"). Emit NaN + a `degenerate` flag so
-        # the winner gate fails SAFE (a flat/all-equal leaderboard cannot be certified) rather than
-        # treating an undefined PBO as a pass.
+        # With near-identical configuration means, the IS-best and OOS ranks lack meaningful
+        # separation. Return NaN and mark the panel degenerate so undefined PBO cannot certify it.
         degenerate = n_cols < 2 or bool(np.ptp(np.nanmean(matrix, axis=0)) < 1e-12)
         if degenerate:
             return pd.DataFrame({"pbo": [float("nan")], "n_combinations": [0],
@@ -268,11 +258,9 @@ class PBO:
             is_perf = matrix[is_rows].mean(axis=0)
             oos_perf = matrix[oos_rows].mean(axis=0)
             best = int(np.argmax(is_perf))
-            # A7 (#436): strict-better + fractional-tie MIDRANK (1 = worst .. n_cols = best). The old
-            # `(oos_perf <= oos_perf[best]).sum()` counted every config TIED with the IS-best as
-            # "beaten", inflating its OOS rank to n_cols and masking overfit on tie-heavy data. A
-            # tie block now shares the average rank (worse + (equal+1)/2); on tie-free data
-            # equal==1 so this reduces exactly to the old `worse + 1`.
+            # Midranks range from 1 (worst) to n_cols (best). Counting ties as victories
+            # inflates OOS rank and can mask overfit. A tie block shares the average rank
+            # worse + (equal + 1) / 2, which reduces to worse + 1 without ties.
             worse = int((oos_perf < oos_perf[best]).sum())
             equal = int((oos_perf == oos_perf[best]).sum())       # includes best itself (>= 1)
             oos_rank = worse + (equal + 1) / 2.0
@@ -357,7 +345,7 @@ def brown_goetzmann_cpr(period1: pd.Series, period2: pd.Series) -> dict:
     """Cross-Product Ratio performance-persistence test (Brown-Goetzmann, RFS 1995).
 
     Classify each wallet as Winner/Loser vs the cross-sectional median in two consecutive periods
-    (wallets at exactly either period's median are dropped first — see the C3 note below).
+    (wallets at exactly either period's median are dropped first).
     ``CPR = (WW*LL)/(WL*LW)``; CPR > 1 => persistence (winners stay winners). Significance via the
     log-CPR z-test (Christensen): ``sigma = sqrt(1/WW + 1/WL + 1/LW + 1/LL)``, ``z = ln(CPR)/sigma``.
     ``period1`` / ``period2`` are per-wallet performance Series sharing a wallet index. Returns a
@@ -365,13 +353,9 @@ def brown_goetzmann_cpr(period1: pd.Series, period2: pd.Series) -> dict:
     """
     df = pd.concat([period1.rename("p1"), period2.rename("p2")], axis=1).dropna()
     m1, m2 = df["p1"].median(), df["p2"].median()
-    # C3 (#436): drop wallets sitting at EXACTLY either period's median before tabulating. Net-edge
-    # performance has a zero mass-point (many wallets at exactly 0 = the median), and a bare
-    # `> median` lumps every median-tied wallet into the LOSER cell — inflating LL and manufacturing a
-    # spurious persistence GO (in the >50%-at-median case the WINNER cell empties and the table routes
-    # to the `cpr=inf` perfect-persistence path). Dropping the ambiguous tie block balances the W/L
-    # split; on tie-free continuous data it removes <= 1 wallet (the median wallet at odd n, none at
-    # even n) and leaves the verdict unchanged.
+    # Exclude wallets tied at either median. Counting a large zero mass as losses would
+    # inflate LL and could create spurious persistence. Even without within-period ties,
+    # odd-sized samples can lose two distinct median wallets and the verdict can change.
     df = df[(df["p1"] != m1) & (df["p2"] != m2)]
     w1 = df["p1"] > m1
     w2 = df["p2"] > m2
@@ -385,7 +369,7 @@ def brown_goetzmann_cpr(period1: pd.Series, period2: pd.Series) -> dict:
         # (go) ONLY for genuine perfect persistence — real winners AND losers with zero reversals
         # (ww>0, ll>0, wl=lw=0 -> cpr=inf). Any EMPTY winner/loser CLASS (ww==0 or ll==0 — e.g. a
         # zero-mass-point collapsing one side even after the tie-drop) is no-signal, not persistence,
-        # so go=False; the old `cpr>1` rule manufactured a spurious GO whenever wl==0 OR lw==0 (C3).
+        # so go=False. A single zero reversal count does not establish perfect persistence.
         perfect = ww > 0 and ll > 0 and wl == 0 and lw == 0
         cpr = float("inf") if perfect else ((ww * ll) / (wl * lw) if wl > 0 and lw > 0 else 0.0)
         result.update(cpr=cpr, z=float("nan"), p_value=float("nan"), go=bool(perfect))
@@ -404,8 +388,8 @@ def paper_fills_crosscheck(leaderboard: pd.DataFrame, realized_pnl: pd.DataFrame
 
     For each leaderboard wallet the live cohort actually traded, report its live realized P&L and
     flag a disagreement when it is negative (a candidate winner's-curse the harness should have
-    caught). Pure compare; the live ``realized_pnl`` fetch (Supabase ``paper_fills``) is wired in
-    PR5. Returns one row per overlapping wallet.
+    caught). The caller supplies realized P&L, fetched by default from Supabase
+    ``wallet_live_stats``. Returns one row per overlapping wallet.
     """
     lb = leaderboard.set_index(wallet_col) if wallet_col in leaderboard.columns else leaderboard
     live = realized_pnl.set_index(wallet_col)[pnl_col]
@@ -433,7 +417,7 @@ def _truncated_normal_cdf(y: float, theta: float, sigma: float, lower: float) ->
 def akm_inference_on_winners(estimates, ses, *, winner: "int | None" = None,
                              alpha: float = 0.05) -> dict:
     """Winner's-curse-corrected inference on the SELECTED winner (Andrews-Kitagawa-McCloskey,
-    QJE 2024) — issue #421 ``akm_inference_on_winners``.
+    QJE 2024).
 
     The naive estimate of the argmax is upward-biased (the winner's curse this harness exists to
     kill). Conditioning the winner's estimate on having been selected (``Y_w >= max_{k != w} Y_k``)
@@ -442,16 +426,16 @@ def akm_inference_on_winners(estimates, ses, *, winner: "int | None" = None,
     per-candidate estimates as approximately independent ``N(theta_k, se_k^2)`` (the conditional
     variant; the full hybrid is a pluggable menu extension).
 
-    ``winner`` selects which arm to condition on (default ``argmax``). Issue #436 A5: the bake-off
+    ``winner`` selects which arm to condition on (default ``argmax``). The bake-off
     awards the highest-cumulative-return RW-superior config, which need not be the mean-argmax; when
     the named winner is NOT STRICTLY the max — either below it, OR an EXACT top tie ``y == lower``
-    (#445 defect 7) — its selection event is not ``Y_w >= max others`` (a tie pins the truncated CDF
+    — conditioning on a strict win is ill-posed (a tie pins the truncated CDF
     at its bound), so the conditioning is ill-posed and this falls back to the honest UNCONDITIONAL
     normal CI (``conditional=False``) instead of a spurious shrinkage.
 
     Returns ``{winner, naive_estimate, median_unbiased, ci_lo, ci_hi, truncation, conditional}``.
     Falls back to the honest UNCONDITIONAL normal CI (``conditional=False``) when the named winner
-    is not the strict max, on EXACT top ties, on a zero-SE winner, and (A5, 2026-07-01) on
+    is not the strict max, on exact top ties, on a zero-SE winner, and on
     numerically-near ties — winner-vs-runner-up gap below ``AKM_NEAR_TIE_SIGMA``·SE.
     """
     estimates = np.asarray(estimates, dtype=float)
@@ -467,20 +451,14 @@ def akm_inference_on_winners(estimates, ses, *, winner: "int | None" = None,
                 "conditional": False}
     lower = float(np.max(np.delete(estimates, w)))             # runner-up = truncation bound
     near_tie = s > 0.0 and (y - lower) < AKM_NEAR_TIE_SIGMA * s
-    if y <= lower or near_tie:                                 # A5 + #445 defect 7: not STRICTLY the
-        # max (named winner below max, OR an EXACT top tie y == lower). The "selected == strict max"
-        # event does not hold, so the truncated-normal law is ill-posed at the boundary (y == lower
-        # pins its CDF at the truncation point); fall back to the honest UNCONDITIONAL normal CI
-        # rather than a spurious brentq solve. Exact ties stay unconditional unless a tie-aware
-        # selection event is implemented (out of #445 scope). A5 (2026-07-01 decision record):
-        # NUMERICALLY-near ties (gap < AKM_NEAR_TIE_SIGMA·s) also fall back — at a sub-threshold
-        # gap the truncated-normal CDF underflows and brentq returns a degenerate point CI
-        # (run24: winner gap 0.00049σ over a 614-config indistinguishable set produced
-        # ci_lo == ci_hi == median_unbiased = -161,735, an unquotable artifact).
+    if y <= lower or near_tie:
+        # A nonwinning arm or exact tie cannot support strict-winner conditioning.
+        # At the truncation boundary the CDF is pinned. Near ties can also underflow
+        # and yield a spurious zero-width interval, so use the unconditional normal CI.
         return {"winner": w, "naive_estimate": y, "median_unbiased": y,
                 "ci_lo": y - z * s, "ci_hi": y + z * s, "truncation": lower,
                 "conditional": False}
-    if s <= 0.0:                                               # F3 guard (#436 Phase F): a zero-SE
+    if s <= 0.0:                                               # A zero-SE
         return {"winner": w, "naive_estimate": y, "median_unbiased": y,   # winner makes the truncated-
                 "ci_lo": y, "ci_hi": y, "truncation": lower,              # normal law a step function
                 "conditional": False}                                     # (ill-posed for brentq)
@@ -499,13 +477,13 @@ def akm_inference_on_winners(estimates, ses, *, winner: "int | None" = None,
 
 
 def mrsw_rank_cs(estimates, ses, *, tau: int, alpha: float = 0.05) -> pd.DataFrame:
-    """Top-``tau`` rank confidence set (Mogstad-Romano-Shaikh-Wilhelm, ReStud 2024) — issue #421
-    ``mrsw_rank_cs``. A wallet ``j`` is in the top-``tau`` CS iff we cannot conclude that ``tau`` or
+    """Top-``tau`` rank confidence set (Mogstad-Romano-Shaikh-Wilhelm, ReStud 2024).
+    Candidate ``j`` is in the top-``tau`` CS iff we cannot conclude that ``tau`` or
     more others are strictly better: it stays in unless ``n_sig_better >= tau``, where a competitor
     ``k`` counts as significantly better when ``(est_k - est_j)/sqrt(se_k^2+se_j^2)`` exceeds a
     Bonferroni one-sided critical value over the ``m-1`` comparisons. Guards against hard-cutting a
-    candidate whose rank is statistically indistinct from the top (issue #421: "if the top-25 CS
-    holds 400 wallets -> widen/weight, don't hard-cut").
+    candidate whose rank is statistically indistinguishable from the top. A wide confidence
+    set cautions against a hard rank cutoff.
 
     Returns one row per candidate ``{index, point_rank, n_sig_better, in_top_tau_cs}``.
 
@@ -535,8 +513,8 @@ def mrsw_rank_cs(estimates, ses, *, tau: int, alpha: float = 0.05) -> pd.DataFra
 
 def fcr_selected_ci(estimates, ses, selected, *, q: float = 0.05,
                     m: "int | None" = None) -> pd.DataFrame:
-    """False-Coverage-Rate-adjusted CIs for a SELECTED set (Benjamini-Yekutieli, JASA 2005) —
-    issue #421 ``fcr_selected_ci``. Reporting a CI only for the ``R`` selected of ``m`` candidates
+    """False-Coverage-Rate-adjusted CIs for a selected set (Benjamini-Yekutieli, JASA 2005).
+    Reporting a CI only for the ``R`` selected of ``m`` candidates
     inflates non-coverage; the FCR fix sets each selected CI to level ``1 - R*q/m``, always at or
     above the nominal ``1 - q`` (so each is at least as WIDE as the unadjusted interval). The
     correction is harshest for the single cherry-picked pick (``R=1`` is widest) and relaxes toward
@@ -560,7 +538,6 @@ def fcr_selected_ci(estimates, ses, selected, *, q: float = 0.05,
                          "fcr_level": level})
 
 
-# Registered by `.name` (issue #421 "Architecture" — each module registered by .name).
 VALIDATOR_REGISTRY: "dict[str, type]" = {
     PBO.name: PBO, RomanoWolf.name: RomanoWolf, HansenSPA.name: HansenSPA,
 }

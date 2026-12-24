@@ -1,4 +1,4 @@
-//! Automated venue-settlement admission record (#508 Decision 11a).
+//! Automated venue-settlement admission record.
 //!
 //! Ordinary live copy-trading cannot populate a full [`crate::ResolverCard`] — its mandatory
 //! timing/rounding/tie/finality/revision fields are resolution *semantics* no automated source
@@ -6,8 +6,8 @@
 //! record is the automated half of the live venue admission artifact: venue settlement is the
 //! payoff authority, and this record carries exactly what an automated Gamma/CLOB read can
 //! prove — the venue's resolution status for a condition, with raw-evidence provenance and a
-//! freshness window. Missing, stale, ambiguous, or unresolved-when-required evidence fails
-//! closed at admission (the caller enforces via [`VenueSettlementRecord::validate_fresh`]).
+//! freshness window. Live entry requires fresh, supported evidence of an unresolved market.
+//! [`VenueSettlementRecord::validate_fresh_for_entry`] rejects stale, future, resolved or ambiguous records.
 
 use pe_core_types::PolymarketConditionId;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ pub enum VenueResolutionStatus {
     ResolvedAmbiguous,
 }
 
-/// The automated venue-settlement half of the live admission artifact (#508 Decision 11a).
+/// The automated venue-settlement half of the live admission artifact.
 ///
 /// The governing source is venue settlement by construction — there is no source field to
 /// mis-set. Composed with the source/venue-owned market evidence (condition/outcome/token

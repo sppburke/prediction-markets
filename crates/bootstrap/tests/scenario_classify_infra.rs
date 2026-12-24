@@ -40,8 +40,6 @@ async fn retroactive_flags_dense_wallet() {
         ])
         .unwrap();
 
-    // Insert 500 dense trades for dense_w via cache.insert_new (with synthetic
-    // RawTrade rows constructed via the trade-insert helper).
     use pe_core_types::{
         ContractQty, MarketId, OutcomeId, Price, Side, SourceTimestamp, SourceTradeId,
         VenueMarketId,
@@ -150,7 +148,7 @@ async fn retroactive_dry_run_does_not_update() {
     );
 }
 
-// ── Scenario 8: active_tradeable_wallets view excludes infra wallets ─────────
+// ── Scenario 8: both wallet selectors exclude infrastructure ─────────────────
 //
 // PASS: select_backfill_due / wallets_with_source_bit both exclude wallets
 //       with is_infra = 1 even when those wallets satisfy the other criteria.
@@ -165,7 +163,6 @@ async fn view_excludes_infra_wallets_from_all_selectors() {
     let normal = wallet(0xA1);
     let flagged = wallet(0xA2);
 
-    // Both wallets are active with the same source bit; flagged is also marked infra.
     cache
         .upsert_wallets_bulk(&[
             (
@@ -249,7 +246,7 @@ fn retroactive_infra_ignores_partial_middle_slice_in_preview_and_apply() {
             .flagged,
         0
     );
-    // Existing completed dense behavior remains unchanged.
+    // Once the sparse prefix is removed, the completed dense history must qualify.
     cache
         .raw_conn_for_test()
         .execute_batch("DELETE FROM trades WHERE source_trade_id LIKE 'old%'")

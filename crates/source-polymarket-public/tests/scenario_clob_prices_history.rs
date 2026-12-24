@@ -1,7 +1,7 @@
-//! Scenario: `ClobPricesHistoryClient` against an in-process axum mock server (issue #421 PR4).
+//! Scenario: `ClobPricesHistoryClient` against an in-process axum mock server.
 //!
 //! Proves the real reqwest GET path end-to-end — URL construction, the `{"history":[{t,p}]}` parse,
-//! and the 4xx→empty contract — which the in-crate `FixtureFetcher` unit tests cannot exercise.
+//! and the 404→empty contract — which the in-crate `FixtureFetcher` unit tests cannot exercise.
 //!
 //! Scenarios:
 //!   1. parses_real_http — 200 with a history body → ordered PricePoint series, decimals intact.

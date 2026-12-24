@@ -1,13 +1,13 @@
 //! Gamma market-resolution fetch for **realized-edge** scoring — the key-free
 //! ground truth that closes the BTC latency-arb thesis without the sponsored
-//! Chainlink settlement key (issue #300 / #297).
+//! Chainlink settlement key.
 //!
 //! The 5m/15m markets settle on Chainlink BTC/USD, but Gamma records the
 //! resolved `outcomePrices` once a market closes, so the winning side is
 //! readable for free: `GET /markets?condition_ids={ID}&closed=true` →
 //! `outcomePrices[0]` is the Up/YES token's settled value (`"1"` = Up won, `"0"`
 //! = Down won). Verified live 2026-06-09 against a resolved `btc-updown-5m`
-//! market. As of issue #382 Phase 4 this delegates to the shared batched
+//! market. Resolution requests use the shared batched
 //! [`GammaMarketsClient`](pe_source_polymarket_public::GammaMarketsClient)
 //! (`ClosedOnly`): many condition_ids per request, demuxed by `conditionId`.
 //! `closed=true` is required — the plain endpoint returns an empty list for resolved markets.
@@ -49,7 +49,8 @@ impl<F: PageFetcher + Send + Sync> BtcResolutionFetcher<F> {
     /// Fetch resolutions for `condition_ids` via one batched `&closed=true` pass.
     /// Returns only markets that are **closed** with parseable `outcomePrices`;
     /// open markets, unknown markets (Gamma `200` without the id), and ids in a
-    /// 4xx chunk are skipped, so an in-progress 5m market simply yields no row yet.
+    /// chunk reported as `SourceError::Fatal` are skipped. A rate-limit error
+    /// instead fails the batch, yielding an empty result for this run.
     ///
     /// This wrapper deliberately degrades a shared-client batch failure (a transient fetch error
     /// or a corrupt response) to an empty result for this run: `resolve` is a re-runnable
@@ -57,10 +58,10 @@ impl<F: PageFetcher + Send + Sync> BtcResolutionFetcher<F> {
     /// retained for the public error surface.
     ///
     /// The YES/Up side wins when the first settled price exceeds `0.5` (resolved
-    /// markets settle to exactly `1`/`0`). Limitation (unchanged, shadow-only): a
+    /// markets settle to exactly `1`/`0`). In this shadow model, a
     /// non-decisive settlement (`["0.5","0.5"]`) classifies as a YES loss; no such
-    /// settlement has been observed for these binary BTC up/down markets. Since
-    /// issue #382 Phase 4 the shared `outcomePrices` parser is lenient — a
+    /// settlement has been observed for these binary BTC up/down markets. The
+    /// shared `outcomePrices` parser is lenient — a
     /// non-decimal entry falls back to `0` rather than skipping the market — which
     /// is harmless here as live prices are exactly `1`/`0`, and shadow-only besides.
     pub async fn fetch_resolutions(

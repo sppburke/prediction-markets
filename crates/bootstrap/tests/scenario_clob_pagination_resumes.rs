@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Scenario: CLOB re-walks each cycle and resumes an interrupted walk (issue #519).
+//! Scenario: CLOB re-walks each cycle and resumes an interrupted walk.
 //!
 //! `ClobFetcher::fetch_closed_markets` writes
 //! `source_cursor.clob_closed` after every successful page so a crash
@@ -78,7 +78,6 @@ async fn clob_first_run_walks_both_pages_and_marks_sweep_complete() {
         report.tokens_mapped, 0,
         "these fixture tokens carry no token_id, so none map (issue #429)"
     );
-    // After the second page, the cursor is the completion marker.
     assert_eq!(cache.get_source_cursor("clob_closed").as_deref(), Some(""));
 }
 
@@ -115,7 +114,6 @@ async fn clob_resume_after_partial_run_skips_page1() {
     );
     assert_eq!(report.resolutions, 2, "only page 2's 2 resolutions");
 
-    // After the resume, the cursor is complete and all 4 markets are present.
     assert_eq!(cache.get_source_cursor("clob_closed").as_deref(), Some(""));
     let all_resolved = cache.resolved_market_ids();
     assert_eq!(all_resolved.len(), 4, "all 4 markets must be resolved now");

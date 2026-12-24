@@ -1,4 +1,4 @@
-//! Deterministic wallet epoch-second activity commits (#544).
+//! Deterministic wallet epoch-second activity commits.
 //!
 //! A complete reconciled second is classified from one immutable pre-state and
 //! reaches paper-state in one transaction. Lexical `g2:` order is used only to
@@ -53,7 +53,7 @@ use crate::runtime_config::{RuntimeConfig, decode_pre_545_runtime_config};
 pub const HISTORY_ONLY_BRACKET: &str = "history_only_bracket";
 
 /// Source id of the per-read commitment record appended after one complete fixed-end activity
-/// read and before any of its buckets commit (#565). Never parsed as an activity page.
+/// read and before any of its buckets commit. Never parsed as an activity page.
 pub const ACTIVITY_READ_COMMITMENT_SOURCE_ID: &str = "pe-service.activity-read-commitment";
 pub const ACTIVITY_READ_COMMITMENT_SCHEMA_VERSION: u32 = 2;
 pub const ACTIVITY_READ_COMMITMENT_V1_SCHEMA_VERSION: u32 = 1;
@@ -77,7 +77,7 @@ impl ActivityReadCommitmentReceipt {
     }
 }
 
-/// Boot-owned freshness inputs frozen for continuation generation five.
+/// Boot-owned freshness inputs required by continuation versions 5 through 7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaperFreshnessPolicy {
@@ -174,13 +174,13 @@ pub struct BucketDecisionContext {
     pub verified_read: Option<std::sync::Arc<VerifiedCommitment>>,
     pub applied_configuration: RuntimeConfig,
     pub decision_inputs_json: String,
-    /// Receipt-bearing page occurrences are frozen in continuation versions 3, 4, and 5. They stay
+    /// Complete-read continuations freeze page occurrences in versions 3 through 7. They stay
     /// out of `decision_inputs`, which owns the logical read proof rather than source-log
     /// identities.
     pub page_occurrences: Vec<PageOccurrence>,
-    /// Lowest websocket receipt per admitted group; frozen in continuation versions 3, 4, and 5.
+    /// Lowest websocket receipt per admitted group, frozen in complete-read versions 3 through 7.
     pub observed_source_receipts: HashMap<SourceTradeId, AppendReceipt>,
-    /// Receipt of the complete-read commitment record appended for this read (#565). `None` only
+    /// Receipt of the complete-read commitment record appended for this read. `None` only
     /// for non-copying bracket contexts, which never freeze a continuation.
     pub read_commitment: Option<ActivityReadCommitmentReceipt>,
     pub reconstruction_quality: ReconstructionQuality,
@@ -191,7 +191,7 @@ pub struct BucketDecisionContext {
     pub recorded_at_unix: i64,
     /// Transport retained from the first durable observation of each group.
     pub observation_provenance: HashMap<SourceTradeId, TradeProvenance>,
-    /// Typed early-gate dispositions supplied by reconciliation (#544).
+    /// Typed early-gate dispositions supplied by reconciliation.
     pub no_copy_dispositions: HashMap<SourceTradeId, NoCopyDisposition>,
     /// Venue-verified identities keyed by the immutable raw activity group.
     pub identity_overrides: HashMap<SourceTradeId, IdentityOverride>,
@@ -201,7 +201,7 @@ pub struct BucketDecisionContext {
     pub identity_unresolved: HashSet<SourceTradeId>,
     /// Unseen outcome restamps whose unattributed member rows reproduce a recorded group.
     pub restamp_twins: HashSet<SourceTradeId>,
-    /// Lane E supplies this only after a complete fixed-end history walk.
+    /// Reconciliation supplies this only after a complete fixed-end history walk.
     pub history_status: Option<WalletHistoryStatusRecord>,
 }
 
@@ -240,7 +240,7 @@ pub struct BucketCommitResult {
 }
 
 /// Mutable decision inputs the orchestrator freezes atomically with the bucket
-/// transaction (#544 review round 3): the leader's win-rate probability and the
+/// transaction include the leader's win-rate probability and the
 /// pre-sizing bankroll. A resumed continuation evaluates under these, never a
 /// refreshed live watchlist or bankroll, so the same durable checkpoint always
 /// reproduces the same decision.
@@ -250,7 +250,7 @@ pub struct FrozenDecisionBasis {
     pub bankroll: Decimal,
 }
 
-/// Receipt-free continuation facts frozen by the bucket transaction.
+/// Frozen decision facts. Activity-frame proofs include receipts in `decision_inputs`.
 /// Inputs read after this boundary are appended to paper/source logs and the
 /// terminal `decision_pending` transition; offline replay never executes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -287,7 +287,7 @@ struct DecisionContinuationV2Wire {
 }
 
 /// One occurrence of a fixed-end activity page and the receipt assigned by the source log.
-/// Repeated request URLs and payload hashes remain distinct entries (#545).
+/// Repeated request URLs and payload hashes remain distinct entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageOccurrence {
@@ -319,7 +319,7 @@ pub struct DecisionContinuationV3 {
     pub read_commitment: Option<AppendReceipt>,
 }
 
-/// Rewrite one synthetic continuation to the exact pre-#545 configuration shape (#584).
+/// Rewrite one synthetic continuation to the legacy configuration shape with top-level compatibility fields.
 #[cfg(test)]
 #[track_caller]
 #[allow(clippy::expect_used)]
@@ -347,7 +347,7 @@ pub(crate) fn pre_545_applied_configuration(value: &mut Value) {
     assert!(compatibility.is_empty());
 }
 
-/// Serialize synthetic historical facts as an exact pre-#545 version-two continuation (#584).
+/// Serialize synthetic historical facts as a version-two continuation with legacy configuration fields.
 #[cfg(test)]
 #[track_caller]
 #[allow(clippy::expect_used)]
@@ -361,7 +361,7 @@ pub(crate) fn pre_545_frozen_inputs(facts: &DecisionContinuationFacts) -> String
     serde_json::to_string(&value).expect("pre-#545 continuation must serialize")
 }
 
-/// Shared synthetic owner of the Legacy17 compatibility values used by #584 tests.
+/// Shared synthetic Legacy17 compatibility values for historical continuation tests.
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 pub(crate) fn synthetic_legacy17_runtime_config() -> RuntimeConfig {
@@ -414,7 +414,7 @@ pub struct CompleteActivityReadError(String);
 
 /// The aggregates an attributed TRADE or REDEEM group's member rows produce under each
 /// unattributed outcome form the parser emits (`Some(999)`, `None`); a restamp reproduces the
-/// group first published in one of them (#730 item 5). Any other group has none.
+/// group first published in one of them. Any other group has none.
 pub(crate) fn unattributed_forms(
     members: &[&NormalizedActivity],
 ) -> Result<Vec<ActivityAggregate>, ActivityAggregationError> {
@@ -943,9 +943,8 @@ impl DecisionContinuationV3 {
         Ok(receipts)
     }
 
-    /// Whether both continuations describe one complete read: equal wallet, logical read proof,
-    /// ordered page occurrences, and read commitment (#565). Consumed by the open-continuation
-    /// validator and qualification's read-scope agreement.
+    /// The open-continuation validator and qualification require agreement on wire version,
+    /// source authority, wallet, logical read proof, ordered page occurrences and commitment.
     #[must_use]
     pub(crate) fn same_complete_read(&self, other: &Self) -> bool {
         self.version == other.version
@@ -956,7 +955,8 @@ impl DecisionContinuationV3 {
             && self.read_commitment == other.read_commitment
     }
 
-    /// Greatest synchronized activity-page receipt in this complete read.
+    /// The observed frame receipt for activity-frame authority, otherwise the greatest
+    /// synchronized page receipt of the complete read, if present.
     #[must_use]
     pub fn complete_bound(&self) -> Option<AppendReceipt> {
         if self.is_activity_frame() {
@@ -2076,7 +2076,7 @@ impl ActivityReadVerification<'_> {
 impl DecisionContinuationV3 {
     /// Resolve every V3 receipt through the boot-owned verified source-receipt index and derive
     /// observation time from the selected receipt. No timestamp copied into continuation JSON is
-    /// trusted, and the growing source log is never replayed on this hot path (#545).
+    /// trusted, and the growing source log is never replayed on this hot path.
     pub fn observation_from_receipt_index(
         &self,
         source_receipts: &SourceReceiptIndex,
@@ -2192,7 +2192,7 @@ impl DecisionContinuationV3 {
                 _ => return Err(DecisionContinuationError::DurableMismatch),
             };
             // Legacy commitments carry no bindings (the shared verifier rejects them for
-            // generations below 5); generation 5 returned above through its bound read.
+            // generations below 5). Versions 5 through 7 have already returned above.
             result.map_err(|_| DecisionContinuationError::SourceReceiptMismatch {
                 sequence: selected.sequence.0,
             })?;
@@ -2217,7 +2217,7 @@ pub(crate) fn earliest_bound_source_time(
 
 impl DecisionContinuationV3 {
     /// Verify the frozen websocket receipt, when present, through exact indexed reads: source
-    /// contract, payload parse, and binding to this continuation's wallet and trade (#565).
+    /// contract, payload parse, and binding to this continuation's wallet and trade.
     pub(crate) fn verify_websocket_receipt(
         &self,
         source_receipts: &SourceReceiptIndex,
@@ -2296,7 +2296,7 @@ impl DecisionContinuationV3 {
 
 impl DecisionContinuationFacts {
     /// The applied effect recorded with this trade's durable activity group, which must carry the
-    /// frozen semantic revision and transaction hash (#565). The effect's recorded identity
+    /// frozen semantic revision and transaction hash. The effect's recorded identity
     /// correction, when present, is what the fact comparator honors.
     pub(crate) fn durable_group_effect(
         &self,
@@ -2316,12 +2316,12 @@ impl DecisionContinuationFacts {
     }
 }
 
-/// Which producer generation wrote one reconciliation page envelope (#565).
+/// Producer generation of a reconciliation page envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PageGeneration {
-    /// Written before the read commitment existed (`schema_version == ACTIVITY_SCHEMA_VERSION`).
+    /// Historical page without read-commitment authority, including historical anomaly and v2 pages.
     Historical,
-    /// Written by a commitment-aware producer (`schema_version == ACTIVITY_POLL_PAGE_SCHEMA_VERSION`).
+    /// Commitment-aware poll page, including strict, anomaly-aware and v2 schemas.
     Committed,
 }
 
@@ -7442,7 +7442,7 @@ pub(crate) mod continuation_v3_tests {
         with_legacy17(facts(decision_inputs))
     }
 
-    /// Replace only the configuration and its hash so the facts model a pre-#545 record.
+    /// Replace only the configuration and its hash to model a Legacy17 record.
     fn with_legacy17(mut facts: DecisionContinuationFacts) -> DecisionContinuationFacts {
         facts.applied_configuration = synthetic_legacy17_runtime_config();
         facts.applied_configuration_hash = facts.applied_configuration.canonical_hash();
@@ -8019,8 +8019,8 @@ pub(crate) mod continuation_v3_tests {
                 }
             }
         }
-        // A pre-#545 version-2 record carries no receipt, so both provenances decode without one
-        // and the decoded facts keep the provenance the writer froze (#584).
+        // Version-2 records carry no receipt. Both provenances decode without one
+        // and retain the provenance frozen by the writer.
         for provenance in [TradeProvenance::RestPoll, TradeProvenance::ActivityWs] {
             let (mut continuation, _) = committed_empty_read();
             continuation.facts.provenance = provenance;
@@ -9029,7 +9029,7 @@ pub(crate) mod continuation_v3_tests {
         );
     }
 
-    /// PASS: literal pre-#588 v1 bytes and digest remain exact and reconstruct successfully.
+    /// PASS: literal v1 bytes and digest remain exact and reconstruct successfully.
     #[test]
     fn parent_v1_commitment_bytes_and_digest_are_unchanged() {
         let (continuation, payload) = committed_empty_read();
@@ -9037,8 +9037,8 @@ pub(crate) mod continuation_v3_tests {
         let preimage =
             include_bytes!("../tests/fixtures/activity_read_commitment_v1_preimage.json");
         let digest = include_str!("../tests/fixtures/activity_read_commitment_v1.digest");
-        // Parent ab120d9997f216a27dfdb0199739df695a65c9ac hashes the v1 domain followed
-        // by sorted-key JSON of wallet/fixed_end/joined page pairs, without bindings.
+        // The v1 digest covers the domain followed by sorted-key JSON of
+        // wallet, fixed_end and joined page pairs, without bindings.
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"prediction-edge/activity-read-commitment/v1");
         hasher.update(preimage);

@@ -1,4 +1,4 @@
-//! Authoritative Supabase paper-state client (issue #397).
+//! Authoritative Supabase paper-state client.
 //!
 //! When `PE_SUPABASE_AUTHORITATIVE=1`, Supabase is the system of record for the paper money
 //! and book. Financial-era mutations flow through the Prepared-sequenced write-through paths
@@ -45,9 +45,9 @@ use crate::risk_inputs::SourceReceiptIndex;
 use crate::supabase_reader::auth_token;
 use crate::supabase_sink::{SupabaseFillRow, supabase_fill_from};
 
-/// Errors from the authoritative Supabase boundary. On the trade path an
-/// [`SupabaseStateError`] from the RPC is the fail-closed trigger (the caller skips the
-/// trade; #511: the frozen record retries via v2 and the boot frame-walk converges).
+/// Errors from the authoritative Supabase boundary. A failed Prepared mutation stops
+/// financial intake and leaves its frozen request for reconciliation. The legacy boot
+/// frame walk is restricted to pre-Start history.
 #[derive(Debug, thiserror::Error)]
 pub enum SupabaseStateError {
     #[error(
@@ -61,7 +61,7 @@ pub enum SupabaseStateError {
     Status(u16, String),
     #[error("supabase decode: {0}")]
     Decode(#[source] reqwest::Error),
-    /// The RPC returned SQL `NULL` (e.g. an uninitialised `paper_bankroll`).
+    /// An authoritative response omitted a required sequence such as `applied_prepared_seq`.
     #[error("supabase returned NULL for {0}")]
     Null(&'static str),
     /// An authoritative read found an absent singleton — the authority is not seeded.
@@ -98,7 +98,7 @@ const PAPER_POSITIONS_MAX_ROWS: usize = 500_000;
 /// ambiguous and is recovered from the synchronized Prepared record.
 const AUTHORITATIVE_MUTATION_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Verified source evidence used to recover and apply active financial frames (#572).
+/// Verified source evidence used to recover and apply active financial frames.
 #[derive(Clone, Copy)]
 pub enum SourceEvidence<'a> {
     Log(&'a std::path::Path),
@@ -112,7 +112,7 @@ const fn side_str(side: Side) -> &'static str {
     }
 }
 
-/// The canonical fill the authority holds for an idempotency key (#511): the
+/// The canonical fill the authority holds for an idempotency key: the
 /// `commit_fill_v2` `row` payload, parsed fail-closed. On `existing`, `event_seq` is the
 /// ORIGINAL frame's — the local mirror must record THESE fields, not the retry's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +122,7 @@ pub struct CanonicalFill {
     pub source_trade_id: String,
 }
 
-/// `commit_fill_v2` outcome (#511). Money values are authority-canonical.
+/// `commit_fill_v2` outcome. Money values are authority-canonical.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FillV2Outcome {
     /// Newly applied under this key.
@@ -140,9 +140,9 @@ pub enum FillV2Outcome {
     Settled { bankroll: Decimal },
 }
 
-/// `apply_resolution_v2` outcome (#511): credit is computed INSIDE the RPC from
-/// `paper_positions` under the bankroll lock; on `existing` these are the CANONICAL
-/// recorded values, so a crash-then-retry mirrors idempotently.
+/// Legacy resolution outcome shape. The authority computes credit from `paper_positions`
+/// under the bankroll lock. Prepared resolution calls use `CanonicalResolutionResult`
+/// and retain the frozen request's settlement time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolutionV2Outcome {
     pub applied: bool,
@@ -232,19 +232,19 @@ pub struct PreparedResolutionRequest {
 /// Idempotent authoritative writes. Abstracted as a trait so scenario tests drive the legacy
 /// frame-walk and Prepared-sequenced methods with an in-memory fake.
 pub trait SupabaseStateTrait: Send + Sync {
-    /// Commit a fill via the authoritative `commit_fill_v2` RPC (#511): typed outcome,
+    /// Commit a fill via the authoritative `commit_fill_v2` RPC: typed outcome,
     /// canonical row, lock-first settled refusal.
     fn commit_fill_v2(
         &self,
         row: &SupabaseFillRow,
     ) -> impl Future<Output = Result<FillV2Outcome, SupabaseStateError>> + Send;
-    /// #545 Start-bound, Prepared-sequenced exact fill mutation.
+    /// Start-bound, Prepared-sequenced exact fill mutation.
     fn commit_prepared_fill(
         &self,
         request: &PreparedFillRequest,
     ) -> impl Future<Output = Result<CanonicalFillResult, SupabaseStateError>> + Send;
 
-    /// #545 Start-bound, Prepared-sequenced exact resolution mutation.
+    /// Start-bound, Prepared-sequenced exact resolution mutation.
     fn apply_prepared_resolution(
         &self,
         request: &PreparedResolutionRequest,
@@ -270,9 +270,9 @@ pub struct SupabaseStateClient {
     client: reqwest::Client,
     base_url: String,
     token: String,
-    /// Cumulative count of authoritative RPC calls (`commit_fill_v2` + `apply_resolution_v2`),
-    /// surfaced in `status.json` so an agent can see the steady-state Supabase write rate.
-    /// `Arc` so every clone (one per fill, in the orchestrator) shares the same counter.
+    /// Cumulative authoritative RPC attempts, including `seed_financial_start`,
+    /// `commit_fill_v2`, and `apply_resolution_v2`. All client clones share the counter
+    /// surfaced in `status.json`.
     calls: Arc<AtomicU64>,
 }
 
@@ -343,8 +343,8 @@ impl SupabaseStateClient {
         func: &'static str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, SupabaseStateError> {
-        // Count every authoritative RPC (both RPCs route through here); fetch/upsert (boot pull
-        // + one-time backfill) deliberately do not, so the counter reflects the recurring rate.
+        // Count authoritative RPC attempts, including Start seeding. Boot reads and
+        // one-time backfill upserts bypass this counter.
         self.calls.fetch_add(1, Ordering::Relaxed);
         let url = format!("{}/rest/v1/rpc/{}", self.base_url, func);
         let resp = self
@@ -426,8 +426,8 @@ impl SupabaseStateClient {
 
     // ── Boot pull readers ──────────────────────────────────────────────────────
 
-    /// The authoritative bankroll, or `None` when the singleton row is absent (not yet
-    /// backfilled — the boot pull then leaves the local cache untouched).
+    /// The authoritative bankroll, or `None` when the singleton is absent.
+    /// Authoritative boot treats an absent singleton as `Uninitialised` and aborts.
     pub async fn fetch_bankroll(&self) -> Result<Option<Decimal>, SupabaseStateError> {
         let url = format!(
             "{}/rest/v1/paper_bankroll?select=bankroll_str&id=eq.0",
@@ -439,7 +439,7 @@ impl SupabaseStateClient {
             .transpose()
     }
 
-    /// The authoritative bankroll together with its financial-progress marker (#628).
+    /// The authoritative bankroll together with its financial-progress marker.
     ///
     /// Boot needs both in one observation: the Start-baseline equality may only be enforced while
     /// this store has applied no fill, and reading them separately would reintroduce the very
@@ -462,9 +462,8 @@ impl SupabaseStateClient {
 
     /// The authoritative net positions, for the boot pull into the local cache.
     ///
-    /// Pages through PostgREST (#516): the server caps ANY single response at its
-    /// configured `db-max-rows` (1000 on this project), so the previous bare GET
-    /// silently truncated the >1000-row cumulative table. The walk advances by the
+    /// PostgREST caps each response at its configured `db-max-rows` (1000 on this
+    /// project). A single GET can silently truncate a larger table. The walk advances by the
     /// ACTUAL returned length and terminates only on an EMPTY page — correct even if
     /// the server cap drops below the requested limit. Offset pagination assumes a
     /// stable ordered set, which every legitimate writer's own sequencing guarantees:
@@ -561,7 +560,7 @@ impl SupabaseBootTrait for SupabaseStateClient {
     }
 }
 
-/// Raw `commit_fill_v2` jsonb response (fail-closed parse — every field validated).
+/// Raw `commit_fill_v2` jsonb response. Outcome and financial fields are checked during conversion.
 #[derive(Debug, Deserialize)]
 struct FillV2Resp {
     outcome: String,
@@ -618,7 +617,7 @@ struct PreparedResolutionResp {
     bankroll: String,
 }
 
-/// Parse a decimal-string money field: fail closed on malformed or negative (#511).
+/// Parse a decimal-string money field: fail closed on malformed or negative values.
 fn money(raw: &str, what: &'static str) -> Result<Decimal, SupabaseStateError> {
     let d = Decimal::from_str_exact(raw)
         .map_err(|e| SupabaseStateError::Corrupt(format!("{what}: {raw:?}: {e}")))?;
@@ -631,7 +630,7 @@ fn money(raw: &str, what: &'static str) -> Result<Decimal, SupabaseStateError> {
 }
 
 /// The stored bankroll is Postgres `numeric` text whose scale grows with every fill
-/// (`3729.7323088775297327030000000060` on 2026-09-02), while `Decimal` holds at most
+/// (for example, `3729.7323088775297327030000000060`), while `Decimal` holds at most
 /// 28 fractional digits. Grammar is canonical and unsigned: `digits` or `digits.digits`
 /// with nothing else. A value the exact parser accepts is returned unchanged; only an
 /// exact-parse failure caused by excess fractional precision (`Underflow`) falls back
@@ -956,7 +955,7 @@ struct BankrollRow {
     bankroll_str: String,
 }
 
-/// The authoritative bankroll row plus its financial-progress marker (#628).
+/// The authoritative bankroll row plus its financial-progress marker.
 ///
 /// `last_prepared_seq` advances on RESOLUTIONS as well as fills, so a non-null marker is not a
 /// general proof that a fill happened. What holds — and all the boot gate needs — is the converse
@@ -1542,8 +1541,8 @@ fn source_receipt_received_at(
 
 // ── Boot: frame-walk then pull ──────────────────────────────────────────────────
 
-/// #511 unified boot frame-walk (replaces the #397/#510 fills-row catch-up): resolve every
-/// event-log FRAME above the successor-gated Supabase watermark through `commit_fill_v2`.
+/// Walk pre-Start frames above the successor-gated Supabase watermark in sequence.
+/// Eligible legacy fills use `commit_fill_v2`. Non-fill frames advance the watermark directly.
 /// The watermark freezes below the OLDEST unresolved frame even when later fills succeeded
 /// (non-successors never advance it), so the walk provably revisits every pending frame —
 /// the freeze IS the durable pending marker; no separate state exists.
@@ -1753,7 +1752,7 @@ pub async fn resolve_event_frames<S: SupabaseStateTrait + ?Sized>(
     Ok((new_wm, fully_resolved, resolved))
 }
 
-/// Issue #397 authoritative boot: catch up Supabase from the local event-log fills, persist
+/// Authoritative boot: catch up Supabase from the local event-log fills, persist
 /// the advanced watermark, then pull the authoritative bankroll + positions back into SQLite
 /// so values read after this reflect the Supabase source of truth.
 ///
@@ -1779,20 +1778,17 @@ where
     S: SupabaseBootTrait + ?Sized,
     F: FnOnce(&Decimal, &[PaperPositionRow]) -> Result<(), SupabaseStateError>,
 {
-    // 3. #511: resolve every event-log frame above the successor-gated watermark through
-    //    `commit_fill_v2` (frames the runtime confirmed are below the watermark already;
-    //    an ABSENT watermark — fresh DB or SQLite loss — walks from seq 0). This REPLACES
-    //    both the blind local frame replay and the fills-row catch-up in authoritative
-    //    mode: local application is decided by the authority, so a refused frame can
-    //    never resurrect locally.
+    // Walk from sequence zero when the watermark is absent. Otherwise resume above
+    // the confirmed prefix. Only eligible legacy fills reach `commit_fill_v2`, whose
+    // disposition prevents a refused fill from being resurrected locally.
     let wm = match paper_state.last_supabase_applied_event_seq()? {
         Some(seq) => i64::try_from(seq.0).unwrap_or(i64::MAX),
         None => -1,
     };
     let (new_wm, fully_caught_up, committed) =
         resolve_event_frames(client, paper_state, event_log_path).await?;
-    // #510 change 3: one summary line so a long replay is visible (the 2026-08-12 incident
-    // looked like a hang) and a no-op boot (`replayed=0`) is the instant-restart proof.
+    // Report replay progress even when the walk stops early. A zero count alone
+    // cannot establish successful catch-up. Check `fully_caught_up` before proceeding.
     info!(
         old_watermark = wm,
         head = new_wm,
@@ -1801,15 +1797,15 @@ where
     );
 
     // A partial walk leaves authority below the durable log head. Boot must fail so no producer
-    // can turn that uncertainty into seen/no-fill state (#544).
+    // can turn that uncertainty into seen/no-fill state.
     if !fully_caught_up {
         return Err(SupabaseStateError::IncompleteFrameWalk {
             last_watermark: new_wm,
         });
     }
 
-    // Fetch and validate the complete remote snapshot in memory before touching SQLite. The
-    // paper-state owner applies bankroll + delete-all + insert-all in one transaction.
+    // Fetch and validate the complete remote snapshot before replacing the local projection.
+    // The paper-state owner applies bankroll and position replacement in one transaction.
     let bankroll = client
         .fetch_boot_bankroll()
         .await?
@@ -2235,7 +2231,7 @@ mod tests {
 
     #[test]
     fn bankroll_text_is_exact_when_representable_and_truncates_only_excess_precision() {
-        // Live `paper_bankroll.bankroll_str` on 2026-09-02 (32 significant digits).
+        // A `paper_bankroll.bankroll_str` value with 32 significant digits.
         let live = "3729.7323088775297327030000000060";
         assert_eq!(
             super::bankroll_money(live, "bankroll").unwrap().to_string(),
@@ -2318,8 +2314,8 @@ mod tests {
 
     #[tokio::test]
     async fn positions_pull_is_cap_agnostic_below_the_requested_limit() {
-        // The server returns FEWER rows than requested while more remain (the live
-        // project's db-max-rows behavior, T2-demonstrated in #516): a `len < limit`
+        // PostgREST's db-max-rows cap can return fewer rows than requested while
+        // more remain. A `len < limit`
         // terminator would silently truncate here; the empty-page rule pulls everything.
         let fx = fixture(5, 1);
         let base = serve(fx.clone()).await;
@@ -2344,7 +2340,6 @@ mod tests {
     async fn positions_pull_row_bound_is_inclusive_and_fails_loudly() {
         let fx = fixture(10, usize::MAX);
         let base = serve(fx.clone()).await;
-        // Exactly at the bound is allowed…
         assert_eq!(
             client(&base)
                 .fetch_positions_paged(2, 10)
@@ -2353,7 +2348,6 @@ mod tests {
                 .len(),
             10
         );
-        // …one page past it fails closed.
         assert!(matches!(
             client(&base).fetch_positions_paged(2, 4).await,
             Err(SupabaseStateError::Corrupt(_))

@@ -1,14 +1,13 @@
-//! One-shot pile population (`pe-bootstrap migrate`, issue #166).
+//! One-shot wallet-pile population from legacy artifacts and cached trades.
 //!
 //! Populates the `wallets` table from every existing source:
 //!
 //! 1. `wallet_set.json` → UPSERT with `source_bits = SRC_WALLET_SET_JSON`.
 //! 2. `trades.wallet_hex` distinct set → UPSERT + refresh `trade_count`.
-//! 3. Seed `last_polymarket_fetch_at` from `MAX(trades.timestamp_unix)` so the
-//!    daily backfill doesn't redundantly re-fetch already-seeded wallets.
-//! 4. `apply_activation_rules` LAST — by this point every fetch-timestamp is
-//!    seeded, so a crash here never leaves `is_active=1` wallets with NULL
-//!    fetch timestamps.
+//! 3. Seed `last_polymarket_fetch_at` from each wallet's newest cached trade
+//!    so seeded histories do not look unfetched.
+//! 4. Apply activation last, after seeding every available timestamp. Curated
+//!    wallets without trades can still activate with a NULL fetch timestamp.
 //!
 //! All steps are idempotent. UPSERT semantics OR `source_bits` together so a
 //! wallet present in multiple sources accumulates all its bits.
@@ -34,7 +33,6 @@ pub struct MigrateReport {
     pub activated: usize,
 }
 
-/// Run the migrate flow against `cache`.
 pub fn run_migrate(
     cache: &mut WalletCache,
     wallet_set_path: &Path,
@@ -56,7 +54,6 @@ pub fn run_migrate(
         "migrate: trades-table wallets ingested + trade_count refreshed"
     );
 
-    // 3. Seed last_polymarket_fetch_at from trades.
     let last_polymarket_fetch_seeded = cache.seed_last_polymarket_fetch_from_trades()?;
     tracing::info!(
         seeded = last_polymarket_fetch_seeded,
@@ -84,34 +81,26 @@ pub fn run_migrate_from_config(
     run_migrate(cache, &config.wallet_set_path)
 }
 
-/// `source_cursor` key for the enumeration-progress migration (issue #181).
+/// `source_cursor` key for the enumeration-progress migration.
 /// JSON-encoded `Vec<String>` of lowercase-hex contract addresses.
 pub const CURSOR_WALLET_ENUM_COMPLETED_CONTRACTS: &str = "wallet_enum_completed_contracts";
 
-/// `source_cursor` key for the enumeration-progress migration (issue #181).
+/// `source_cursor` key for the enumeration-progress migration.
 /// JSON-encoded `Vec<String>` of B256-Display topic hashes (each prefixed `0x`).
 pub const CURSOR_WALLET_ENUM_TOPIC_HASHES: &str = "wallet_enum_topic_hashes";
 
-/// `source_cursor` key for the chunk-level enumeration-progress cursor
-/// (issue #188 Item 2). JSON-encoded `HashMap<String, u64>` keyed by
-/// `"{topic_hex}|{contract_hex}"` mapping to the last block successfully
-/// scanned for that `(topic, contract)` pair. Mid-topic crash recovery
-/// resumes from `last_completed_chunk_to + 1` instead of `wallet_from_block`,
-/// saving up to ~168 redundant `eth_getLogs` calls on a 21M-block sweep.
-///
-/// Missing key (fresh install or pre-#188 deployed cache) is treated as
-/// "no chunks done"; every `(topic, contract)` resumes from
-/// `wallet_from_block`. Backward-compat additive — older binaries that don't
-/// read this key continue to work.
+/// Legacy chunk-progress key in `source_cursor`. Its JSON-encoded
+/// `HashMap<String, u64>` maps `"{topic_hex}|{contract_hex}"` to the last
+/// successfully scanned block. The legacy resume boundary is the next block.
+/// A missing key decodes to an empty map. Current discovery does not resume
+/// on-chain enumeration from this cursor.
 pub const CURSOR_WALLET_ENUM_CHUNK_PROGRESS: &str = "wallet_enum_chunk_progress";
 
 /// Persist enumeration progress to the SQLite `source_cursor` table. Both
 /// vecs are JSON-encoded and written under the [`CURSOR_WALLET_ENUM_*`] keys.
 ///
-/// The on-chain re-enumeration reader was retired with the `enumerate`
-/// subcommand in #335, so these cursors are no longer read back; the write is
-/// retained as a no-cost migration-audit marker on the `wallet_set.json`
-/// one-shot in [`auto_migrate_legacy`].
+/// [`auto_migrate_legacy`] retains these cursors as audit markers for the
+/// one-shot `wallet_set.json` migration. Discovery does not read them back.
 pub fn save_enum_state(
     cache: &mut WalletCache,
     completed_contracts: &[String],
@@ -125,17 +114,16 @@ pub fn save_enum_state(
 }
 
 /// Build the chunk-progress key for a given `(topic_hex, contract_hex)` pair.
-/// Format: `"<topic_hex>|<contract_hex>"` where both hexes are produced via
-/// the same `format!("{topic}")` / `format!("0x{contract:x}")` calls that
-/// `lib.rs::run()` uses to populate `enumerated_topic_hashes` /
-/// `completed_contracts`. Sharing this helper avoids subtle key-shape drift.
+/// The legacy format is `"<topic_hex>|<contract_hex>"`. Use the topic's
+/// display representation and the contract's `0x`-prefixed lowercase hex
+/// representation to avoid key-shape drift.
 #[must_use]
 pub fn chunk_progress_key(topic_hex: &str, contract_hex: &str) -> String {
     format!("{topic_hex}|{contract_hex}")
 }
 
 /// Read the chunk-level progress cursor from `source_cursor`. Returns an empty
-/// map on missing key (fresh install, pre-#188 deployed cache). Each entry is
+/// map on a missing key, including in legacy caches. Each entry is
 /// `(topic_hex, contract_hex) → last_completed_chunk_to` per
 /// [`CURSOR_WALLET_ENUM_CHUNK_PROGRESS`]. Keys use [`chunk_progress_key`].
 pub fn load_chunk_progress(
@@ -149,9 +137,8 @@ pub fn load_chunk_progress(
     Ok(map)
 }
 
-/// Persist the chunk-level progress cursor. Written after every successful
-/// chunk upsert in `lib.rs::run()` so mid-topic crash recovery skips already-
-/// completed chunks (issue #188 Item 2).
+/// Persist the legacy chunk-level cursor. Each saved block marks the end
+/// of a completed chunk for its topic and contract.
 pub fn save_chunk_progress(
     cache: &mut WalletCache,
     progress: &std::collections::HashMap<String, u64>,
@@ -162,21 +149,19 @@ pub fn save_chunk_progress(
 }
 
 /// One-shot consolidation of legacy on-disk artifacts into the SQLite cache.
-/// Issue #181 — called at the top of `lib.rs::run()` on every invocation.
-/// Idempotent: detects legacy files on disk, ingests them, persists
-/// enumeration-progress markers to `source_cursor`, and removes/archives the
-/// originals so subsequent runs see no legacy state.
+/// When invoked with a legacy wallet-set file, ingest it, persist the
+/// enumeration-progress markers to `source_cursor`, and delete the file.
+/// Repeating the migration with no file present is a no-op.
 ///
-/// After successful return from a first deploy that had legacy artifacts:
-/// - `data/wallet_set.json` is deleted
+/// After successfully ingesting a legacy wallet set:
+/// - The file at `config.wallet_set_path` is deleted
 /// - `source_cursor` carries [`CURSOR_WALLET_ENUM_COMPLETED_CONTRACTS`] and
 ///   [`CURSOR_WALLET_ENUM_TOPIC_HASHES`] keys with JSON-encoded values
 /// - the `wallets` table contains every wallet hex from the legacy sources
 ///   with the correct `source_bits` accumulated
 ///
-/// On subsequent runs (no legacy files present) the function is a near-no-op:
-/// two `Path::exists()` syscalls and the post-ingest no-op-on-empty
-/// SQLite passes (`ingest_trades_wallets`, `refresh_trade_counts`, etc.).
+/// When the wallet-set file is absent, one existence check suffices and
+/// `did_ingest` prevents all post-ingest SQLite work.
 ///
 /// # Precondition
 /// `config.wallet_set_path` is set; `cache` is already opened. The function
@@ -187,21 +172,19 @@ pub fn auto_migrate_legacy(
 ) -> Result<(), BootstrapError> {
     let mut did_ingest = false;
 
-    // 1. wallet_set.json → SQLite + source_cursor + delete.
     if config.wallet_set_path.exists() {
         did_ingest = true;
         // Detect file shape BEFORE ingest so we know what enum-state to persist.
         let (contracts, topics) = match wallet_set::load_state(&config.wallet_set_path)? {
             Some(state) => {
-                // Checkpoint format (pre-#179 with empty `enumerated_topic_hashes`
-                // via `#[serde(default)]`, OR post-#179 with both topics populated).
+                // Legacy checkpoints may omit `enumerated_topic_hashes`.
+                // `#[serde(default)]` supplies an empty list in that case.
                 (state.completed_contracts, state.enumerated_topic_hashes)
             }
             None => {
-                // Bare-array legacy format (PR #68). V1-only by construction;
-                // synthesize the same V1-done state the prior `lib.rs:140-148`
-                // upgrade path encoded so downstream `legacy_v1_done` detection
-                // (now via the source_cursor read) stays identical.
+                // Bare-array wallet sets represent V1-only enumeration.
+                // Record all exchange contracts and the V1 topic as migration
+                // evidence because the array carries no checkpoint metadata.
                 let contracts = ALL_EXCHANGE_CONTRACTS
                     .iter()
                     .map(|c| format!("0x{c:x}"))
@@ -216,9 +199,7 @@ pub fn auto_migrate_legacy(
             path = %config.wallet_set_path.display(),
             "auto_migrate_legacy: wallet_set.json ingested"
         );
-        // The on-chain re-enumeration reader was retired with the `enumerate`
-        // subcommand (#335); this write is retained as a no-cost migration-audit
-        // marker (the cursors are no longer read back). See `save_enum_state`.
+        // Preserve the enumeration audit markers before deleting the source file.
         save_enum_state(cache, &contracts, &topics)?;
         std::fs::remove_file(&config.wallet_set_path)?;
         tracing::info!(
@@ -227,15 +208,9 @@ pub fn auto_migrate_legacy(
         );
     }
 
-    // 2. Post-ingest sequence — matches `run_migrate` exactly so the
-    //    consolidated path is functionally equivalent to invoking
-    //    `pe-bootstrap migrate` once. GATED on `did_ingest` because each
-    //    helper issues a full-table UPDATE against the ~2.7M-row `wallets`
-    //    table; running them on every steady-state `run()` (after the
-    //    one-shot migration has fired) would add multi-second per-run cost
-    //    for zero state change. The pre-existing retired bulk backfill
-    //    already calls `apply_activation_rules` on its own cadence so the
-    //    sticky 0→1 activation gate keeps firing for newly-active wallets.
+    // Match `run_migrate` ordering only after an actual ingest. Repeating
+    // the full-pile refreshes when the file is absent would incur substantial
+    // SQLite work and could change unrelated wallet state.
     if did_ingest {
         let trades_rows = ingest_trades_wallets(cache)?;
         let trade_count_refreshed = cache.refresh_trade_counts()?;

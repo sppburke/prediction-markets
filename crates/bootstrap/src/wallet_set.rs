@@ -1,7 +1,7 @@
 //! Wallet set cache — persists the enumerated wallet address list to disk.
 //!
-//! Atomic write: serialize to `<path>.tmp`, then `rename` to `<path>`.
-//! No TTL; delete the file to force re-enumeration.
+//! Both writers use `path.with_extension("json.tmp")` and rename the temporary file
+//! into place. The legacy migration consumes existing files without re-enumeration.
 //!
 //! Two on-disk formats are understood:
 //!
@@ -14,17 +14,15 @@
 //! }
 //! ```
 //!
-//! The `enumerated_topic_hashes` field (issue #179) carries `#[serde(default)]`
-//! so pre-#179 checkpoints (no field) load with an empty `Vec`; callers treat
-//! that exact state as "legacy V1-only complete; V2 enumeration pending" and
-//! kick off an additive sweep.
+//! `#[serde(default)]` makes checkpoints without `enumerated_topic_hashes`
+//! load with an empty `Vec`. Migration preserves the supplied metadata for audit.
 //!
-//! **Legacy format** — written by pre-checkpoint bootstrap runs (PR #68):
+//! **Legacy bare-array format**
 //! ```json
 //! ["0xabc...", "0xdef...", ...]
 //! ```
-//! `load_state` returns `None` for legacy files so the caller can call
-//! `load` (bare-array path) and upgrade to the current format.
+//! `load_state` returns `None` for bare arrays. Migration uses `load` and
+//! synthesizes V1 completion metadata before ingesting the wallets.
 
 use std::path::Path;
 
@@ -33,38 +31,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::BootstrapError;
 
-/// Per-contract checkpoint state persisted between bootstrap runs.
-///
-/// Enumeration proceeds (topic, contract) pair by pair (issue #179); after
-/// each pair the state is saved atomically. On startup, topics already in
-/// `enumerated_topic_hashes` are skipped entirely.
-///
-/// `completed_contracts` is preserved for backward-compat detection of
-/// legacy (pre-#179) checkpoints — see `lib.rs` for the
-/// "legacy V1-only done" upgrade path. New runs do NOT append to it.
+/// Legacy enumeration checkpoint containing wallet addresses, completed contracts
+/// and fully enumerated topics. Migration preserves the contract and topic lists
+/// as audit metadata, including checkpoints without a topic list.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WalletSetState {
-    /// Lowercase-hex contract addresses whose enumeration is complete (legacy
-    /// V1-only signal; superseded by `enumerated_topic_hashes` for new runs).
+    /// Lowercase-hex contract addresses recorded as complete in the legacy checkpoint.
     pub completed_contracts: Vec<String>,
     /// Accumulated wallet addresses (hex) — union across every completed
     /// (topic, contract) pair. Load-time dedup happens in the caller.
     pub wallets: Vec<String>,
     /// Lowercase-hex `OrderFilled` topic0 hashes (B256 Display format —
     /// includes the `0x` prefix) that have been fully enumerated across
-    /// `ALL_EXCHANGE_CONTRACTS`. Issue #179.
+    /// `ALL_EXCHANGE_CONTRACTS`.
     ///
-    /// `#[serde(default)]` makes pre-#179 JSON files load with an empty
-    /// `Vec`; the bootstrap orchestrator treats that exact state combined
-    /// with a full `completed_contracts` set as "V1 done, V2 pending".
+    /// `#[serde(default)]` makes legacy files without this field load with
+    /// an empty `Vec`. Migration preserves that empty list.
     #[serde(default)]
     pub enumerated_topic_hashes: Vec<String>,
 }
 
 /// Load the checkpoint state from `path`.
 ///
-/// Returns `None` if the file does not exist or is in the legacy bare-array
-/// format (the caller should fall back to [`load`] + upgrade in that case).
+/// Returns `None` for a missing file or any checkpoint decoding failure.
+/// Callers can try [`load`] for the legacy bare-array format.
 pub fn load_state(path: &Path) -> Result<Option<WalletSetState>, BootstrapError> {
     if !path.exists() {
         return Ok(None);
@@ -89,8 +79,7 @@ pub fn save_state(path: &Path, state: &WalletSetState) -> Result<(), BootstrapEr
 
 /// Load the wallet set from `path` (legacy bare-array format).
 ///
-/// Returns `None` if the file does not exist, triggering a fresh enumeration
-/// by the caller.
+/// Returns `None` if the file does not exist.
 pub fn load(path: &Path) -> Result<Option<Vec<WalletAddress>>, BootstrapError> {
     if !path.exists() {
         return Ok(None);
@@ -208,9 +197,8 @@ mod tests {
         assert!(s.enumerated_topic_hashes.is_empty());
     }
 
-    /// Pre-#179 JSON has no `enumerated_topic_hashes` field. Verify
-    /// `#[serde(default)]` makes it load with an empty `Vec` (the
-    /// "legacy V1-only done" sentinel) rather than failing.
+    /// `#[serde(default)]` must load a checkpoint missing `enumerated_topic_hashes`
+    /// with an empty `Vec`.
     #[test]
     fn state_loads_pre_179_json_with_empty_topics() {
         let dir = TempDir::new().unwrap();
@@ -229,7 +217,7 @@ mod tests {
 
     #[test]
     fn load_state_returns_none_for_legacy_bare_array() {
-        // A file written by pre-checkpoint bootstrap (PR #68) is a bare JSON array.
+        // The legacy wallet-set format is a bare JSON array.
         // load_state must return None so the caller can fall back to load().
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("wallets.json");
@@ -261,7 +249,6 @@ mod tests {
 
     #[test]
     fn save_state_is_atomic_tmp_rename() {
-        // Verify the tmp file does not linger after a successful save.
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("wallets.json");
         let state = WalletSetState::default();

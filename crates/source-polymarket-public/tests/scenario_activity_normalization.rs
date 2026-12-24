@@ -1,4 +1,4 @@
-//! Scenario: exact, source-owned Polymarket activity normalization (#544).
+//! Scenario: exact, source-owned Polymarket activity normalization.
 //!
 //! PASS: captured rows and documented synthetic variants retain exact atomics,
 //! stable group identity, multiset semantic revisions, and typed fail-closed
@@ -262,9 +262,8 @@ fn trade_and_redeem_reject_missing_required_effect_fields() {
         })
     ));
 
-    // A stamped outcome index with an empty label stays inconsistent; only
-    // the venue's unattributed sentinel (999 + no label) parses without an
-    // outcome (#544 fix 5).
+    // A stamped redemption outcome requires a label. With no label, either
+    // an absent index or the venue's 999 sentinel represents no outcome.
     let mut redeem = base_row("REDEEM");
     redeem["outcome"] = json!("");
     assert!(matches!(
@@ -563,7 +562,7 @@ fn mixed_member_timestamps_are_typed_causal_ambiguity() {
     let first = base_row("TRADE");
     let mut second = first.clone();
     second["timestamp"] = json!(1_788_000_001_i64);
-    // An exact later copy is the earliest listing (#747); any other later row is not.
+    // Only an exact later copy belongs to the earliest listing.
     second["size"] = json!("2.000000");
     assert!(matches!(
         aggregate_activity_rows(&parse_rows(&[first, second])),

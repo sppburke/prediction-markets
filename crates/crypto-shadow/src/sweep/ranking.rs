@@ -1,11 +1,11 @@
 //! Fixed venue ranking for the sweep's `top_n_venues` axis. No config surface
-//! in v1 (issue #310). Canonical: `docs/_GLOSSARY.md`
+//! in v1. See `docs/_GLOSSARY.md`
 //! `crypto_shadow_sweep_venue_priority`.
 
 use crate::types::ExchangeVenue;
 
 /// Priority order: coinbase (USD-quoted; bybit/okx carry a ~5 bps USDT basis)
-/// then okx then bybit (freshness per the `docs/27` bake-off).
+/// then okx then bybit (in descending head start over Polymarket per `docs/27`).
 pub(super) const VENUE_PRIORITY: [ExchangeVenue; 3] = [
     ExchangeVenue::Coinbase,
     ExchangeVenue::Okx,

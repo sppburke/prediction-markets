@@ -848,7 +848,7 @@ mod tests {
         assert_eq!(pin(erased, None).unwrap(), expected(1));
     }
 
-    /// #745. PASS: on a second advance the audit reads every record below the new boundary from
+    /// PASS: on a second advance the audit reads every record below the new boundary from
     /// the sidecar; a retired non-pin record with a broken checksum, the same record rewritten
     /// with a recomputed checksum, a differing window record and a truncated sidecar each block
     /// it, and the intact sidecar passes. FAIL: any damage accepted.
@@ -1301,7 +1301,7 @@ fn add_payload_pins(
 }
 
 /// Read every receipt below `boundary` from the sidecar and compare it with the verified index:
-/// retired receipts through their commitment, the rest one by one (#745).
+/// retired receipts through their commitment, the rest one by one.
 fn ensure_receipts(
     path: &Path,
     audit: &RetentionAudit,
@@ -1398,10 +1398,10 @@ pub(crate) fn commit(
     )?;
     request.authority.pins = pins.into_values().collect();
     // The authority is written and synced before the receipt-index lock is taken, and its
-    // directory is synced after the lock is released, so other index users never wait on them (#754).
+    // directory is synced after the lock is released, so other index users never wait on them.
     let staged = request.authority.stage(&path)?;
     // The sidecar handle that serves retired receipts is opened under this lock, before the
-    // authority can become visible; the prefix it reads is never rewritten afterwards (#745).
+    // authority can become visible; the prefix it reads is never rewritten afterwards.
     let reader = request.receipts.retired_reader()?;
     let installer = request
         .receipts

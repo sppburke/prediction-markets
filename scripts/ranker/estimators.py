@@ -1,10 +1,8 @@
-"""Per-wallet skill estimators for the ranker bake-off (issue #421).
+"""Per-wallet skill estimators for the ranker bake-off.
 
 Each estimator conforms to the ``Estimator`` Protocol (``ranker/__init__.py``): it reads the
 shared ``suff_stats`` substrate and returns a ``WalletScores`` frame (``score``: higher =
-better, ``rank``: 1 = best). PR1 ships the reference template ``eb_shrinkage_skill``; the
-remaining menu estimators are pluggable drop-ins behind the same Protocol (issue #421
-"v1 build scope").
+better, ``rank``: 1 = best). All registered estimators use the same protocol.
 """
 import numpy as np
 from numba import njit
@@ -12,16 +10,15 @@ import pandas as pd
 from scipy.special import logsumexp
 from scipy.stats import norm
 
-from ranker_decay import _SD_FLOOR, weighted_stats  # reuse #366 weighted statistics — no drift
+from ranker_decay import _SD_FLOOR, weighted_stats  # share the ranker's dispersion floor and weighted moments
 
-# Empirical-Bayes prior-variance floors for eb_shrinkage_skill (#436 C1).
+# Empirical-Bayes prior-variance floors for eb_shrinkage_skill.
 # `ranker_eb_prior_var_floor` is the ABSOLUTE degenerate fallback (a <2-valid-candidate input has an
 # undefined cross-section). `ranker_eb_tau2_floor_frac` floors the DerSimonian-Laird tau^2 estimate to
 # a small positive FRACTION of the cross-sectional Var(wallet means) so that even when the
-# precision-weighted tau^2 collapses to ~0 the shrinkage cannot fully flatten the ranking (the old
-# `max(prior_var, 1e-9)` collapsed shrink to ~0 -> every posterior == the prior mean). 0.05 is a 5%
-# backstop: it binds ONLY when tau^2 ~ 0 (in normal operation the DSL estimate exceeds it and it never
-# binds), and is small enough to preserve aggressive shrinkage.
+# precision-weighted tau^2 approaches zero, shrinkage cannot collapse every posterior to the
+# prior mean. The fractional floor preserves substantial shrinkage while tracking the scale
+# of the observed wallet means.
 _EB_PRIOR_VAR_FLOOR = 1e-9
 _EB_TAU2_FLOOR_FRAC = 0.05
 
@@ -33,14 +30,13 @@ class EBShrinkageSkill:
     the posterior tail probability. Net edge per position = ``(payoff - _eff) / _eff``.
 
     # Preconditions (the harness guarantees these; this is the reference template):
-    #   * ``ss`` is already filtered to ``resolved_at <= as_of`` (LANDMINE-2) and to the active
+    #   * ``ss`` is already filtered to ``resolved_at <= as_of`` and to the active
     #     criteria / MinTRL.
     #   * ``weights`` is a positional ndarray aligned to the ORIGINAL (un-sliced) suff_stats
     #     RangeIndex; ``ss`` MAY be a label-preserving row-slice of it, so ``weights[g.index]``
     #     stays correct. Do NOT ``reset_index`` after slicing ``ss`` (that would mis-align it).
-    #   * >= 2 candidate wallets — the cross-sectional EB prior is otherwise undefined (a single
-    #     candidate degenerates to rank 1). Wallets with < 2 effective observations have an
-    #     undefined posterior SD and are dropped from the ranking.
+    #   * Fewer than two valid wallets trigger the absolute prior-variance fallback.
+    #     An undefined or sub-floor standard deviation produces an unscoreable posterior.
     """
 
     name = "eb_shrinkage_skill"
@@ -54,16 +50,14 @@ class EBShrinkageSkill:
         df = pd.DataFrame(rows, columns=["wallet", "mean", "sd", "n_eff"]).set_index("wallet")
         # NaN a zero-dispersion wallet's sampling variance (constant net series -> sd 0, or ~1e-16
         # float noise at n>=6) so its posterior is undefined and it drops, not scores a spurious max
-        # (#436 A10 follow-up; same `_SD_FLOOR` drop as t_stat / gu_koenker / clv).
+        # under the same `_SD_FLOOR` used by the t-stat, NPMLE and CLV estimators.
         se2 = ((df["sd"] ** 2) / df["n_eff"]).where(df["sd"] > _SD_FLOOR)  # sampling var of the mean
         # EB prior variance tau^2 by the DerSimonian-Laird precision-weighted (1/se^2) positive-part
-        # moment estimator (#436 C1), over the VALID (finite-se^2) wallets only — this reconciles the
-        # B-phase se2 NaN-mask: the zero-dispersion wallets that drop downstream must not enter the
-        # tau^2 cross-section either. The old `Var(means) - mean(se^2)` subtracted the UNWEIGHTED mean
-        # sampling variance, which a handful of short-track (n<=4, huge se^2) wallets inflate until it
-        # drives prior_var negative; `max(., 1e-9)` then collapsed shrink to ~0 and flattened the whole
-        # ranking. DSL weights each wallet by its precision so the noisy short-track wallets cannot drag
-        # tau^2 down, and the positive-part keeps it >= 0. Floor to a small fraction of the cross-
+        # moment estimator over wallets with valid finite sampling variance.
+        # Zero-dispersion wallets excluded from scoring must also be excluded from
+        # the tau^2 cross-section. Precision weighting prevents noisy short-track
+        # wallets from driving prior variance negative, and positive-part truncation
+        # keeps tau^2 >= 0. Floor to a small fraction of the cross-
         # sectional Var(means) so a genuine-zero tau^2 still leaves a usable (non-degenerate) ranking;
         # fall back to the absolute floor for a <2-valid-candidate input (undefined cross-section). mu0
         # stays the unweighted cross-sectional mean — a location estimate is well-defined for every
@@ -89,9 +83,8 @@ class EBShrinkageSkill:
         post_mean = mu0 + shrink * (df["mean"] - mu0)
         post_sd = np.sqrt(shrink * se2)            # NaN se2 (zero-dispersion) -> NaN score -> dropped
         df["score"] = norm.cdf(post_mean / post_sd)             # P(edge > 0)
-        # Drop wallets with an undefined posterior (n_eff <= 1 -> NaN SD): unscoreable, not
-        # low-scoring. (Hardening over issue #421's reference snippet, whose `.astype(int)`
-        # would raise on NaN ranks; the upstream MinTRL gate normally removes these first.)
+        # Undefined posteriors cannot be ranked. Drop them before converting ranks to integers,
+        # which would fail on NaN.
         df = df[df["score"].notna()].copy()
         df["rank"] = df["score"].rank(ascending=False, method="first").astype(int)
         return df[["score", "rank"]]
@@ -99,10 +92,9 @@ class EBShrinkageSkill:
 
 class TStatBaseline:
     """Raw net-edge t-statistic per wallet — the literature-confirmed winner's-curse BASELINE
-    (issue #421 ``t_stat_baseline``; the bar every challenger must beat, and the §Acceptance
-    benchmark). Net edge per position = ``(payoff - _eff) / _eff``; ``score = mean / SE =
-    mean * sqrt(n_eff) / sd``. Deliberately NO shrinkage and NO deflation — it is the OLD ranker's
-    core, so the bake-off can measure each challenger's lift over it.
+    benchmark ``t_stat_baseline``. Net edge per position is ``(payoff - _eff) / _eff``.
+    ``score = mean / SE = mean * sqrt(n_eff) / sd``. The estimator applies neither
+    shrinkage nor deflation, providing the reference for challenger lift.
 
     # Precondition: as EBShrinkageSkill (resolved_at <= as_of, positional ``weights`` aligned to
     # the un-sliced index). Wallets with < 2 effective obs or zero dispersion (undefined SE) drop.
@@ -118,7 +110,7 @@ class TStatBaseline:
             rows.append((wallet, mean, sd, n_eff))
         df = pd.DataFrame(rows, columns=["wallet", "mean", "sd", "n_eff"]).set_index("wallet")
         se = df["sd"] / np.sqrt(df["n_eff"])
-        # A10 (#436): zero-dispersion wallets (sd <= _SD_FLOOR) are DROPPED here, not ranked #1 with
+        # Drop wallets with sd <= _SD_FLOOR to prevent them ranking first with
         # +inf. This is deliberate and winner's-curse-robust: a constant streak (5/5 -> sd 0.0, 6/6
         # -> sd ~1e-16 float noise) has an UNDEFINED — not maximal — t-stat, and admitting it top
         # would reinstate exactly the small-sample curse this harness exists to kill. `_SD_FLOOR`
@@ -184,8 +176,8 @@ def _npmle_em_kernel(log_like, max_iter, tol):
 
 
 def _npmle_em(log_like: np.ndarray, *, max_iter: int, tol: float) -> "tuple[np.ndarray, list]":
-    """Kiefer-Wolfowitz NPMLE mixing weights by EM in LOG space (#436 C2). numba-accelerated via
-    :func:`_npmle_em_kernel`; :func:`_npmle_em_pyloop` is the original numpy/scipy reference.
+    """Kiefer-Wolfowitz NPMLE mixing weights by EM in log space.
+    :func:`_npmle_em_kernel` uses Numba. :func:`_npmle_em_pyloop` is the NumPy/SciPy reference.
 
     ``log_like[i, k] = log N(x_i; grid_k, se_i^2)``. Returns ``(pi, ll_history)`` — the grid mixing
     distribution and the per-iteration marginal log-likelihood. The E-step normalises via log-sum-exp
@@ -197,7 +189,7 @@ def _npmle_em(log_like: np.ndarray, *, max_iter: int, tol: float) -> "tuple[np.n
 
 
 def _npmle_em_pyloop(log_like: np.ndarray, *, max_iter: int, tol: float) -> "tuple[np.ndarray, list]":
-    """Reference numpy/scipy EM (pre-numba). Retained as the equivalence oracle for the kernel."""
+    """NumPy/SciPy EM reference for checking kernel equivalence."""
     pi = np.full(log_like.shape[1], 1.0 / log_like.shape[1])
     ll_history: list = []
     for _ in range(max_iter):
@@ -217,7 +209,7 @@ def _npmle_em_pyloop(log_like: np.ndarray, *, max_iter: int, tol: float) -> "tup
 
 def _npmle_scores(x: np.ndarray, se: np.ndarray, grid: np.ndarray, *, max_iter: int,
                   tol: float) -> "tuple[np.ndarray, list]":
-    """Posterior ``P(theta > 0 | data)`` per wallet under the EM-fit NPMLE prior (#436 C2).
+    """Posterior ``P(theta > 0 | data)`` per wallet under the EM-fit NPMLE prior.
 
     Builds the log-likelihood matrix, fits ``pi`` via ``_npmle_em``, and forms the positive-tail
     posterior in LOG space (so it never underflows a far-from-grid precise wallet to 0.0). The
@@ -239,10 +231,9 @@ def _npmle_scores(x: np.ndarray, se: np.ndarray, grid: np.ndarray, *, max_iter: 
 
 
 class GuKoenkerNPMLE:
-    """NPMLE compound-decision ranking (Gu-Koenker, Econometrica 2023) — issue #421 LIKELY
-    HEADLINE. Estimate the latent skill distribution ``G`` non-parametrically (Kiefer-Wolfowitz
-    MLE on a fixed grid, by EM — pure ``scipy``/``numpy``, NO R ``REBayes`` bridge so the drift
-    guard runs in CI's Python-only env), then score each wallet by the posterior tail probability
+    """NPMLE compound-decision ranking (Gu-Koenker, Econometrica 2023). Estimate the
+    latent skill distribution ``G`` non-parametrically by fixed-grid Kiefer-Wolfowitz
+    MLE using Numba-accelerated EM with no R bridge, then score each wallet by the posterior tail probability
     ``P(edge > 0 | data)``. Beats the parametric normal-normal EB prior on the fat-tailed,
     heteroskedastic-precision regime (per-wallet SE varies widely with trade count).
 
@@ -251,7 +242,7 @@ class GuKoenkerNPMLE:
     ``theta > 0``: ``sum_k pi_k N(x_i; g_k, s_i^2) [g_k>0] / sum_k pi_k N(x_i; g_k, s_i^2)``.
     The EM E-step and the posterior are computed in LOG space (log-sum-exp) so a far-from-grid precise
     wallet is not underflowed to score 0.0, and the ``g_k == 0`` boundary splits its mass 0.5/0.5 so
-    ``[g_k > 0]`` is deterministic (#436 C2). ``max_iter`` is a safety ceiling — the ``tol`` break
+    ``[g_k > 0]`` is deterministic. ``max_iter`` is a safety ceiling — the ``tol`` break
     converges well before it on real data; the drift guard pins the verdict invariant to the cap.
 
     # Precondition: as EBShrinkageSkill. Wallets with < 2 effective obs (undefined SE) drop.
@@ -319,7 +310,7 @@ def _weighted_clv_tstat(
 
 def clv_diagnostic(in_sample: pd.DataFrame, follow: pd.DataFrame,
                    weights: "np.ndarray | None") -> dict:
-    """Diagnostic-only proxy/true CLV t-stat + per-source coverage over a followed set (issue #466).
+    """Diagnostic-only proxy/true CLV t-stat and per-source coverage over a followed set.
 
     REPORTS, never gates — the bake-off verdict objective stays realized-$ + CLOB-MTM; this rides
     alongside as a diagnostic. For each close source (``close_proxy`` -> ``proxy_clv``,
@@ -327,14 +318,14 @@ def clv_diagnostic(in_sample: pd.DataFrame, follow: pd.DataFrame,
     :func:`_weighted_clv_tstat`'s per-wallet ``score``) over the ``follow`` wallets' positions in the
     LAST-``as_of`` in-sample split, plus the fraction of those positions carrying a non-NaN close.
 
-    Alignment contract (the one way this could go wrong — plan-review B1 / P2-S7): ``weights`` is the
+    For positional alignment, ``weights`` is the
     positional uniqueness array of the SAME reset-indexed ``in_sample`` (``split_walkforward`` ->
     ``reset_index(drop=True)``). ``in_sample`` is filtered to ``follow.wallet`` with a LABEL-PRESERVING
     ``.isin`` slice (its index is retained) and the FULL ``weights`` array is passed through unchanged,
     so ``_weighted_clv_tstat``'s positional ``weights[g.index]`` stays aligned. A ``reset_index`` after
     the slice, or a pre-filtered ``weights``, would re-introduce the positional misalignment.
 
-    The two coverage figures are INDEPENDENT (P2-S2): ``close_proxy`` (last pre-resolution trade) and
+    The coverage figures are independent. ``close_proxy`` (last pre-resolution trade) and
     ``true_clv_close`` (CLOB series) are independent left-joins in ``suff_stats.materialize`` — neither
     gates the other, so there is no ``true_cov <= proxy_cov`` invariant.
 
@@ -365,7 +356,7 @@ def clv_diagnostic(in_sample: pd.DataFrame, follow: pd.DataFrame,
 
 
 class ProxyCLV:
-    """Closing-Line-Value skill per wallet (issue #421 ``proxy_clv``): ``CLV = close - entry`` on
+    """Per-wallet ``proxy_clv`` measures ``CLV = close - entry`` on
     the bought outcome, where ``close`` is the last pre-resolution trade price (the suff_stats
     ``close_proxy`` column).
 
@@ -382,13 +373,13 @@ class ProxyCLV:
 
 
 class TrueCLV:
-    """True closing-line-value skill per wallet (issue #429 PR4): ``CLV = close - entry`` on the
+    """True closing-line-value skill per wallet measures ``CLV = close - entry`` on the
     bought outcome, where ``close`` is the CLOB mid at/just-before the market CLOSE (the suff_stats
     ``true_clv_close`` column) — pinned to ``t ≤ LEAST(COALESCE(end_date_unix, resolved_at_unix),
-    resolved_at_unix)`` (issue #436 B5: capped at resolution, so an early-resolved in-sample market
+    resolved_at_unix)`` (capped at resolution so an early-resolved in-sample market
     cannot pull a post-``as_of`` close) rather than ``proxy_clv``'s last pre-resolution *trade*
-    price. The CLOB series is best-effort (PR2's
-    measured ~63.6% ceiling), so positions with no series get a NaN ``true_clv_close`` and are
+    price. CLOB coverage is partial (measured market-level ceiling of about 63.6%),
+    so positions with no series get a NaN ``true_clv_close`` and are
     dropped; an all-NaN column (CLOB views absent / pre-backfill) yields an empty ranking,
     eliminated downstream — not a crash.
 
@@ -401,7 +392,6 @@ class TrueCLV:
         return _weighted_clv_tstat(ss, weights, "true_clv_close")
 
 
-# Registered by `.name` (issue #421 "Architecture" — each module registered by .name).
 REGISTRY: "dict[str, type]" = {
     cls.name: cls
     for cls in (EBShrinkageSkill, TStatBaseline, GuKoenkerNPMLE, ProxyCLV, TrueCLV)

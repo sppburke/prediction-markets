@@ -10,17 +10,17 @@ use pe_core_types::{
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-/// Transport a trade observation arrived on (#530). The copy-budget admission
+/// Transport a trade observation arrived on. The copy-budget admission
 /// rule and the split health surfaces key on this: in websocket-primary mode an
 /// observation from either source older than the calibrated copy budget is
-/// admitted for bookkeeping but stages no copy (#546), and the disposition
+/// admitted for bookkeeping but stages no copy, and the disposition
 /// records which transport carried it; websocket observations are the primary
 /// low-latency path. Serde-defaulted to `RestPoll` so fixtures and recordings
 /// from before the field existed replay unchanged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TradeProvenance {
-    /// Observed by the REST `/activity` poller (today's always-on fallback).
+    /// Observed by the REST activity poller, including the `/v2/activity` fallback.
     #[default]
     RestPoll,
     /// Observed on the live-data activity websocket (primary push path).
@@ -35,9 +35,8 @@ pub struct IncomingTrade {
     pub outcome_id: OutcomeId,
     pub side: Side,
     pub price: Price,
-    /// Exact six-decimal leader share amount. The field name is retained for
-    /// wire compatibility with version-one frames; its type is no longer a
-    /// whole-contract projection (#544).
+    /// Exact six-decimal leader share amount, including fractional shares.
+    /// The field name preserves wire compatibility with version-one frames.
     pub contracts: ShareAmount,
     #[serde(with = "time::serde::rfc3339")]
     pub observed_at: OffsetDateTime,
@@ -47,7 +46,7 @@ pub struct IncomingTrade {
     /// Venue transaction hash retained separately from the v2 `g2:` identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction_hash: Option<String>,
-    /// Which transport observed this trade (#530). Defaulted for pre-field recordings.
+    /// Which transport observed this trade. Defaults to `RestPoll` for older recordings.
     #[serde(default)]
     pub provenance: TradeProvenance,
 }

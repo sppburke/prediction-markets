@@ -1,13 +1,11 @@
 //! Polymarket Gamma API client — fetches market schedule (`endDate`) and `liquidity` data for the
 //! bootstrap cache.
 //!
-//! Endpoint: `GET https://gamma-api.polymarket.com/markets?condition_ids=…`. As of issue #382 this
-//! delegates to the shared [`GammaMarketsClient`] in `pe-source-polymarket-public`, which batches
-//! many condition_ids per request via repeat-key query params (`condition_ids=A&condition_ids=B&…`,
-//! 50/request). A Tier-1 live probe (#382 Phase 0, `scripts/probe_gamma_ua.py`) confirmed repeat-key
-//! batching works for **both** the plain (open) and `&closed=true` variants — the earlier "multi-ID
-//! batching fails silently" claim was wrong for the repeat-key form. Batched throughput is ~50× the
-//! old per-ID ~20 req/s.
+//! The shared [`GammaMarketsClient`] in `pe-source-polymarket-public` calls
+//! `GET https://gamma-api.polymarket.com/markets?condition_ids=…` with up to
+//! 50 IDs per request. Repeat-key parameters (`condition_ids=A&condition_ids=B&…`)
+//! work for both the plain (open) and `&closed=true` variants, as verified by
+//! `scripts/probe_gamma_ua.py`. Full batches process 50 IDs per request.
 //!
 //! Rate limit: the global 20 req/s gate (`GAMMA_MIN_INTERVAL_MS` = 50 ms) is still enforced by
 //! [`ReqwestFetcher`](pe_source_polymarket_public::ReqwestFetcher)'s shared mutex; batching cuts the
@@ -16,8 +14,8 @@
 //!
 //! Each loop reads its skip-set once, fetches the remainder in batches, then writes the cache serially
 //! as the demuxed map is iterated. An id Gamma does not return (an unknown market — Gamma answers
-//! `200 []`) is treated exactly as the pre-#382 per-ID path treated an empty response: a NULL schedule
-//! row (schedule passes) or a skip (liquidity pass).
+//! `200 []`) receives a NULL schedule row on insert passes and is skipped
+//! by the liquidity pass.
 
 use std::collections::HashSet;
 
@@ -94,9 +92,8 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
 
         let mut inserted = 0usize;
         for id in &to_fetch {
-            // A 4xx-skipped chunk's ids are left untouched (no NULL row) so they retry next run,
-            // matching the pre-#382 per-ID `Fatal → skip`. An id Gamma omits from a 200 (unknown
-            // market) is absent from `markets` → NULL row, as the per-ID empty response produced.
+            // Leave skipped 4xx chunks untouched for retry. An ID omitted from a
+            // successful response represents an unknown market and gets a NULL row.
             if unfetched.contains(id.as_str()) {
                 continue;
             }
@@ -140,9 +137,8 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
 
         let mut rewritten = 0usize;
         for id in market_ids {
-            // Unfetched (4xx chunk), absent (Gamma doesn't list it), or present-without-endDate → no
-            // UPDATE (row stays NULL), matching the per-ID `Fatal/None → continue`. UPDATE-only, so
-            // an unfetched id is harmless either way (no row written).
+            // This UPDATE-only pass leaves the row NULL for skipped chunks,
+            // unlisted markets and responses without an end date.
             let Some(end_date_unix) = res.markets.get(id).and_then(|m| m.end_date_unix) else {
                 continue;
             };
@@ -160,7 +156,7 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
     }
 
     /// Backfill `market_schedules` rows for resolved markets that never had their schedule fetched
-    /// while open (issue #137 durable follow-up).
+    /// while open.
     ///
     /// Unlike [`Self::rewrite_null_schedules`] (which UPDATEs existing NULL rows), this INSERTs via
     /// [`WalletCache::insert_schedule`] (`INSERT OR IGNORE`) using the `&closed=true` batched variant.
@@ -208,7 +204,7 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
 
     /// Backfill `start_date_unix` (Gamma `createdAt`) on existing schedule rows whose value is NULL,
     /// by re-fetching with the `&closed=true` batched variant and UPDATEing each row via
-    /// [`WalletCache::update_schedule_start_date`] (issue #421 PR4 — the entry-timing CLV feature).
+    /// [`WalletCache::update_schedule_start_date`] for the entry-timing CLV feature.
     ///
     /// Mirrors [`Self::rewrite_null_schedules`] (the `endDate` analogue): UPDATE-only with a
     /// `WHERE start_date_unix IS NULL` guard, so an unfetched/4xx id, a market Gamma no longer lists,
@@ -255,7 +251,7 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
     ///
     /// Calls [`WalletCache::liquid_market_ids`] once up front to build the skip set, then fetches the
     /// remainder via the plain (open) batched endpoint. The `liquidity` value changes over time, so
-    /// re-fetches use `INSERT OR REPLACE`; the skip-set still suppresses re-fetch within one run.
+    /// the cache supports `INSERT OR REPLACE`, but this pass skips existing rows across runs.
     /// Markets where Gamma returns no `liquidity` (or that Gamma no longer lists) are skipped — no row
     /// is written and the market is re-attempted next run.
     ///
@@ -287,8 +283,7 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
 
         let mut inserted = 0usize;
         for id in &to_fetch {
-            // Unfetched (4xx chunk) or no-liquidity → skip (no upsert), matching the per-ID path
-            // (upsert-only on Some, so an unfetched id is harmless — no row written).
+            // Skipped chunks and missing liquidity leave no row, allowing a later retry.
             let Some(liquidity_usd) = res.markets.get(id).and_then(|m| m.liquidity) else {
                 continue;
             };
@@ -304,8 +299,8 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
         Ok(inserted)
     }
 
-    /// Fused open-market pass: fetch schedules **and** liquidity for `market_ids` in a single
-    /// batched `OpenOnly` request (issue #382 — the deferred schedule/liquidity fusion). Gamma's
+    /// Fetch schedules **and** liquidity in one `OpenOnly` client call, split
+    /// into HTTP batches as needed. Gamma's
     /// open `/markets` row already carries both `endDate` and `liquidity`, so the two separate passes
     /// ([`Self::fetch_schedules`] + [`Self::fetch_market_liquidity`]) refetch the same overlapping
     /// markets twice on a cold cache; fusing them halves the open-pass request volume.
@@ -399,7 +394,7 @@ pub fn load_liquidity(cache: &WalletCache) -> Result<LiquidityIndex, BootstrapEr
 }
 
 /// Load resolutions for only `markets` into a [`ResolutionIndex`] (the injected-set
-/// bake-off path, #453; bounded to the traded markets, mirroring the bounded CLOB-mark
+/// bake-off path, bounded to the traded markets, mirroring the bounded CLOB-mark
 /// load). Identical to [`load_resolutions`] restricted to `markets`.
 pub fn load_resolutions_for_markets(
     cache: &WalletCache,
@@ -409,7 +404,7 @@ pub fn load_resolutions_for_markets(
 }
 
 /// Load schedules for only `markets` into a [`ScheduleIndex`] (the injected-set
-/// bake-off path, #453). Identical to [`load_schedules`] restricted to `markets`.
+/// bake-off path). Identical to [`load_schedules`] restricted to `markets`.
 pub fn load_schedules_for_markets(
     cache: &WalletCache,
     markets: &HashSet<MarketId>,
@@ -486,7 +481,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut cache = WalletCache::open(&dir.path().join("cache.db")).unwrap();
 
-        // Pre-insert one market as already-scheduled.
         cache
             .insert_schedule("0xa", Some(1_700_000_000), 1_700_000_001)
             .unwrap();
@@ -598,7 +592,7 @@ mod tests {
     }
 
     fn closed_with_created_at_fixture() -> Vec<u8> {
-        // issue #421 PR4: a closed market carrying both createdAt and endDate.
+        // A closed market carrying both createdAt and endDate.
         fixture_bytes(
             r#"[{"conditionId":"0xcond","closed":true,"createdAt":"2024-01-10T00:00:00Z","endDate":"2024-01-15T00:00:00Z","outcomes":"[\"Yes\",\"No\"]"}]"#,
         )
@@ -774,9 +768,7 @@ mod tests {
             ))
             .unwrap();
 
-        // Schedule written for the not-yet-scheduled (0xa, 0xc); 0xb suppressed by its skip-set.
         assert_eq!(schedule_rows, 2, "schedule written for 0xa + 0xc, not 0xb");
-        // Liquidity written for the not-yet-liquid (0xa, 0xb); 0xc suppressed by its skip-set.
         assert_eq!(
             liquidity_rows, 2,
             "liquidity written for 0xa + 0xb, not 0xc"

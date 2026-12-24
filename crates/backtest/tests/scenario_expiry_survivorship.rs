@@ -1,21 +1,15 @@
-//! Scenario tests for the expiry-filter survivorship bias fix (issue #102) and
-//! the `require_known_expiry` strict-mode flag (issue #137, sub-PR 1).
+//! Scenario tests for expiry filtering and survivorship bias.
 //!
-//! Pre-#102: when `max_hours_to_expiry` was configured and a market had no resolution
-//! entry, the signal was silently skipped (survivorship bias — only markets we
-//! "know" were short-lived would be traded). Post-#102: `None` resolution means
-//! "allow" (unknown expiry → don't suppress).
-//!
-//! Pre-#137: a schedule row with `end_date_unix = None` returned `allow` regardless
-//! of the resolution index — an inconsistency vs. the "row absent" path, which was
-//! consulting the resolution. Post-#137: NULL `end_date_unix` falls through to the
-//! resolution lookup; only when BOTH are absent does the `require_known_expiry` flag
-//! decide (false → allow, true → suppress).
+//! With `max_hours_to_expiry` configured, a usable schedule takes precedence.
+//! Missing and NULL schedule dates both fall back to the resolution timestamp.
+//! If both timestamps are unavailable, `require_known_expiry` suppresses the
+//! signal by default. Explicitly setting it to `false` allows unknown expiries
+//! to avoid selecting only markets with recorded resolutions.
 //!
 //! Scenarios:
 //! 1. `unknown_expiry_market_allowed_through` — market has no resolution entry and
 //!    `max_hours_to_expiry` is set; signal must be copied (not suppressed) under
-//!    default `require_known_expiry: false`.
+//!    explicitly configured `require_known_expiry: false`.
 //! 2. `known_far_expiry_is_suppressed` — market with a resolution time beyond the
 //!    configured window IS suppressed; total_copies == 0 for that market.
 //! 3. `suppression_pct_zero_without_filter` — `max_hours_to_expiry = None` yields
@@ -23,16 +17,13 @@
 //! 4. `expiry_filter_uses_schedule_over_resolution` — Some(end_date) wins over a
 //!    contradicting resolution timestamp.
 //! 5. `null_schedule_falls_through_to_resolution` — NULL `end_date_unix` is treated
-//!    identically to "row absent" — both consult the resolution index. (Replaces
-//!    the pre-#137 `expiry_filter_null_end_date_allows_through` test which asserted
-//!    the buggy behaviour.)
+//!    identically to "row absent" — both consult the resolution index.
 //! 6. `expiry_filter_falls_back_to_resolution_when_no_schedule` — row absent +
 //!    far resolution → suppressed.
 //! 7. `require_known_expiry_suppresses_null_schedule_no_resolution` — strict mode:
 //!    NULL end_date + no resolution → suppressed.
-//! 8. `require_known_expiry_off_allows_null_schedule_no_resolution` — default mode:
-//!    NULL end_date + no resolution → allowed (regression guard for the
-//!    behavioural-no-op default).
+//! 8. `require_known_expiry_off_allows_null_schedule_no_resolution` — explicitly
+//!    disabling strict mode allows a NULL end date with no resolution.
 //! 9. `require_known_expiry_suppresses_missing_market` — strict mode: row absent +
 //!    no resolution → suppressed.
 
@@ -169,9 +160,9 @@ fn default_strategy() -> WinnerFollowStrategy {
 
 // ── Scenario 1 ────────────────────────────────────────────────────────────────
 
-/// PASS: a market with no resolution entry is NOT suppressed when max_hours_to_expiry
-///       is set. The post-fix behavior is `None => allow`.
-/// FAIL: total_copies == 0 (old survivorship-bias behavior: `None => skip`).
+/// PASS: with `require_known_expiry = false`, the expiry filter permits
+///       signals without a schedule or resolution and copies close.
+/// FAIL: `total_copies == 0`.
 #[tokio::test]
 async fn unknown_expiry_market_allowed_through() {
     let alice = wallet(ALICE_HEX);
@@ -181,7 +172,6 @@ async fn unknown_expiry_market_allowed_through() {
     trades.push(make_trade(alice, 9999, 70, Side::Buy, dec!(0.35), 0));
     trades.push(make_trade(alice, 9999, 72, Side::Sell, dec!(0.75), 1));
 
-    // Empty resolution index — market 9999 has no entry.
     let resolutions = ResolutionIndex::new();
 
     let dir = TempDir::new().unwrap();
@@ -216,7 +206,7 @@ async fn unknown_expiry_market_allowed_through() {
 async fn known_far_expiry_is_suppressed() {
     let alice = wallet(ALICE_HEX);
 
-    // Only the 65 qualifying trades, plus one BUY on a market that resolves 200 days out.
+    // The 65 qualifying round-trips precede a BUY on a market resolving 200 days later.
     let mut trades = winner_book(alice);
     trades.push(make_trade(alice, 9999, 70, Side::Buy, dec!(0.35), 0));
     trades.push(make_trade(alice, 9999, 75, Side::Sell, dec!(0.75), 1));
@@ -353,11 +343,9 @@ async fn expiry_filter_uses_schedule_over_resolution() {
 
 /// PASS: when a market is in ScheduleIndex with a NULL `end_date_unix` AND the
 ///       resolution index has a far-future timestamp, the trade is suppressed
-///       via the fallback chain. This is the issue #137 sub-PR 1 fix — NULL
-///       end_date now behaves identically to "row absent" (both consult
-///       resolution), eliminating the pre-fix asymmetry where a NULL row
-///       allowed every trade through regardless of resolution data.
-/// FAIL: NULL end_date short-circuits to allow (the pre-fix bug).
+///       via the fallback chain. Both a NULL end date and a missing schedule
+///       must consult the resolution index.
+/// FAIL: a NULL end date bypasses the known resolution timestamp.
 #[tokio::test]
 async fn null_schedule_falls_through_to_resolution() {
     let alice = wallet(ALICE_HEX);
@@ -513,11 +501,9 @@ async fn require_known_expiry_suppresses_null_schedule_no_resolution() {
 
 // ── Scenario 8 ────────────────────────────────────────────────────────────────
 
-/// PASS: default mode (`require_known_expiry: false`) + NULL `end_date_unix` + no
-///       resolution → trade is allowed through. Regression guard ensuring Sub-PR
-///       1 ships as a behavioural no-op for tests/data that lack schedule data.
-/// FAIL: trade is suppressed despite the default-false flag (would break the
-///       behavioural-no-op contract for Sub-PR 1).
+/// PASS: explicitly setting `require_known_expiry` to `false` permits trades
+///       with a NULL `end_date_unix` and no resolution.
+/// FAIL: unknown expiry suppresses trades despite the permissive override.
 #[tokio::test]
 async fn require_known_expiry_off_allows_null_schedule_no_resolution() {
     let alice = wallet(ALICE_HEX);

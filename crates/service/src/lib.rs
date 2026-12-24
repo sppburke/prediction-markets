@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-//! Library target for `pe-service` — exposes internal modules for scenario tests.
-//! Production code lives in `main.rs`.
+//! Service modules shared by the production binary and scenario tests.
 
 #[path = "../build_identity.rs"]
 pub mod build_identity;

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum ExecutionMode {
     /// Record only; no `OrderIntent` emitted.
     Shadow,
-    /// Paper-copy; Kelly fraction = 0.10. Execution handled by `execution-core` (#18).
+    /// Paper-copy uses a default Kelly fraction of 0.10 and `execution-core` execution primitives.
     Paper,
     /// First live stage; Kelly fraction = 0.25. `ModeDefault` resolves to 25 bps here; the
     /// production per-trade cap policy (reviewed `unlimited`, valid post-activation rows) is

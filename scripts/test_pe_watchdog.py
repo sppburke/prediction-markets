@@ -224,7 +224,7 @@ class Rules(unittest.TestCase):
         self.assertTrue(m[0].startswith("RESOLVED: new ranking batch 159"))
 
     def test_late_follows_the_usual_gap(self):
-        # 2026-12-18: batch 238 came 11.04 h after 237 while batches were usually 10.65 h apart.
+        # An 11.04 h gap is within the lateness margin when the usual gap is 10.65 h.
         usual = dt.timedelta(hours=10.65)
         for age_h, late in ((11.04, False), (12.65, False), (12.66, True)):
             with self.subTest(age_h=age_h):
@@ -474,7 +474,7 @@ class Readiness(unittest.TestCase):
         self.assertNotIn("not_ready_other", s)
 
     def test_replayed_november_20_night_is_silent(self):
-        # Not ready, feed only, 12:03-12:05 and 12:09-12:13 AM CT; ready otherwise.
+        # Feed-only failures occupy minutes 3–5 and 9–13 relative to T0, with ready answers otherwise.
         _, sent = self.answers({minute: obs(ok=False, issues=FEED) if minute in (3, 4, 5, 9, 10, 11, 12, 13) else obs()
                                 for minute in range(20)})
         self.assertEqual(sent, {})
@@ -1066,8 +1066,8 @@ class Events(unittest.TestCase):
         self.assertTrue(all("\n" not in line for line in m))
 
     def test_isolated_failed_supabase_reads_are_silent(self):
-        # Each alone: five failed settings reads in the 14 days before 2026-11-19 (45 min to 11 days apart), one
-        # failed credential read in the 13 days to 2026-12-02.
+        # Isolated settings and credential read failures must stay silent even when they recur
+        # 45 minutes apart, outside the burst window.
         s = QUIET
         for n, message in enumerate(READS):
             now = T0 + dt.timedelta(minutes=45 * n)
@@ -1483,10 +1483,10 @@ class Reads(unittest.TestCase):
 
     def test_observe_preserves_quick_batch_request_and_handles_fetch_errors(self):
         conf = {"PE_HEALTH_URL": "http://ready", "PE_SUPABASE_URL": "https://db/", "PE_SUPABASE_ANON_KEY": "anon"}
-        # The gaps before batch 225 (2026-12-15), newest first: the planned stop's 25.97 h is the largest of seven,
-        # so the usual gap is the fourth smallest, 10.52 h (not 10.445 h, the median of the other six).
+        # The planned stop's 25.97 h gap is the largest of seven, ordered newest first.
+        # The median includes that gap and is 10.52 h. Excluding it would give 10.445 h.
         rows = batch_rows(25.97, 10.91, 10.52, 10.37, 10.27, 10.57, 10.24)
-        rows[0]["batch_id"] = "164"  # ids skip, as 237 follows 231
+        rows[0]["batch_id"] = "164"  # Batch IDs can have gaps.
         with patch.object(w, "read_host", side_effect=lambda h, c: host_result(h)), patch.object(w, "fetch_json", side_effect=[
                 (200, {"ready": True}), (200, rows)]) as fetch:
             o = w.observe(conf, {})

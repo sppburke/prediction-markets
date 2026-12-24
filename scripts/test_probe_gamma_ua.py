@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic guard for the reusable pure logic in `scripts/probe_gamma_ua.py` (issue #382 Phase 0).
+"""Deterministic guard for the reusable pure logic in `scripts/probe_gamma_ua.py`.
 
 The probe itself makes live Gamma/CLOB calls and is never run in CI. This test covers only its
 network-free helpers — `build_url` (the repeat-key batch URL shape the Rust `GammaMarketsClient`

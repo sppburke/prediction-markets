@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drift guard for the bake-off set-transition policies (issue #421, PR5).
+"""Drift guard for the bake-off set-transition policies.
 
 The policy is the first-class axis (unit of evaluation). Covers all four required members:
 ``policy_full_rerank`` (memoryless wholesale replace), ``policy_knockout_backfill`` (keep + evict
@@ -50,7 +50,7 @@ class _FakeDemoter:
 
     def demote_set(self, live_pnl, *, as_of) -> set:
         # consistent with should_demote (membership-only): the policy filters prev by this set, so
-        # `w not in demote_set` <=> `not should_demote(w)`, matching the old per-wallet loop.
+        # `w not in demote_set` <=> `not should_demote(w)` for every incumbent.
         return set(self.demote)
 
 
@@ -101,9 +101,9 @@ class HybridDisplacementTest(unittest.TestCase):
         self.assertIn("a", set(out["wallet"]))                   # proven a survives despite x
 
     def test_future_period_evidence_excluded(self) -> None:
-        # B2 (#436): live_pnl accumulates each step's forward-horizon window, so it holds rows with
-        # period_end > as_of from PRIOR steps. The proven count must mirror the demoter's as_of
-        # filter — a future period must NOT mark an incumbent "proven" and shield it from displacement.
+        # This fixture deliberately supplies a future live_pnl row. The proven count must
+        # mirror the demoter's as_of filter so future evidence cannot shield an incumbent
+        # from displacement.
         live = pd.DataFrame({"wallet": ["a"] * 5,
                              "period_end": [10, 20, 30, 40, 200],  # only 4 are <= as_of=100
                              "realized_pnl": [1.0] * 5})

@@ -5,7 +5,7 @@ use crate::db::DbError;
 use crate::gamma::GammaError;
 use crate::resolve::ResolveError;
 
-/// Top-level error for `run` / `resolve` / report generation.
+/// Top-level error for `run`, `resolve`, report generation and `sweep`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("config: {0}")]

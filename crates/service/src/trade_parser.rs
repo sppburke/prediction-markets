@@ -1,11 +1,9 @@
 //! Parse Polymarket trade observations into typed [`IncomingTrade`]s.
 //!
-//! ONE normalization path serves both transports (#530): the REST
-//! `/activity?type=TRADE` poller and the live-data activity websocket carry the
-//! same camelCase payload shape, so both funnel through [`convert_trade`] and
-//! produce identical trades by construction — the transport differs only in
-//! [`TradeProvenance`]. The websocket sends its numerics as JSON strings where
-//! REST sends numbers; the flexible deserializers below accept both.
+//! These REST-array and websocket-object helpers share [`convert_trade`] and accept
+//! numeric fields as JSON numbers or decimal strings. The strict REST helper serves
+//! the organic canary. Runtime websocket ingestion and fixed-end reconciliation
+//! use the source crate's observation and activity-page parsers.
 
 use pe_copy_signal_engine::{IncomingTrade, TradeProvenance};
 use pe_core_types::{
@@ -45,21 +43,21 @@ type TradeResponse = Vec<RawTrade>;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTrade {
-    /// Unique trade identifier (on-chain tx hash).
+    /// On-chain transaction hash used as the trade ID by this converter.
     transaction_hash: String,
     /// Market condition ID (hex string).
     condition_id: String,
     side: String,
-    /// Number of contracts (integral in practice; floored before use).
+    /// Contract quantity, floored to whole contracts by this converter.
     size: Decimal,
-    /// Yes-outcome price in [0, 1].
+    /// Price of the traded outcome in [0, 1].
     price: Decimal,
     /// Unix timestamp in seconds or milliseconds — normalised below. REST sends
     /// a number; the websocket sends a decimal string; both accepted.
     #[serde(deserialize_with = "de_i64_flexible")]
     timestamp: i64,
-    /// Outcome index: 0 = YES, 1 = NO. Older records may omit it; ordinary ingestion preserves
-    /// its historical outcome-zero default while the canary's strict parser rejects the omission.
+    /// Market-specific outcome index. The permissive converter defaults an omitted index
+    /// to zero, while the canary's strict parser rejects the omission.
     /// REST sends a number; the websocket sends a decimal string; both accepted.
     #[serde(default, deserialize_with = "de_opt_u16_flexible")]
     outcome_index: Option<u16>,
@@ -106,8 +104,8 @@ fn de_opt_u16_flexible<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D
 
 /// Parse a raw `UserTradeActivity` response for `wallet` into a vec of [`IncomingTrade`]s.
 ///
-/// Trades whose size cannot be converted to u64 are skipped with a warning log;
-/// other parse errors return `Err`.
+/// Response deserialization errors return `Err`. Individual conversion failures,
+/// including invalid size, side or timestamp, are logged and skipped.
 pub fn parse_trades(
     bytes: &[u8],
     wallet: pe_core_types::WalletAddress,
@@ -115,10 +113,8 @@ pub fn parse_trades(
     parse_trades_counted(bytes, wallet).map(|(trades, _)| trades)
 }
 
-/// [`parse_trades`] that also reports how many rows were dropped as unparseable (#511):
-/// a dropped row is a trade the poller can never deliver or hold for, so the caller must
-/// FREEZE the cursor rather than advance over it (advancing would be the same silent-loss
-/// class the held cursor exists to close).
+/// [`parse_trades`] with a count of skipped conversion failures. A cursor-based
+/// caller must account for skipped rows before advancing to avoid silent loss.
 pub fn parse_trades_counted(
     bytes: &[u8],
     wallet: pe_core_types::WalletAddress,
@@ -140,9 +136,8 @@ pub fn parse_trades_counted(
     Ok((out, malformed))
 }
 
-/// Parse a live-canary page without dropping an individual malformed trade. Ordinary paper
-/// ingestion keeps its warn-and-skip posture; a canary wallet is unavailable unless its complete
-/// page can be reconstructed.
+/// The organic canary requires the complete page. Any malformed trade or missing
+/// outcome index makes the wallet unavailable, unlike the permissive [`parse_trades`] helper.
 pub fn parse_trades_strict(
     bytes: &[u8],
     wallet: pe_core_types::WalletAddress,
@@ -166,9 +161,7 @@ pub fn parse_trades_strict(
 /// The wallet comes from the payload's own `proxyWallet` (the websocket is a
 /// platform-wide firehose; there is no per-wallet request context). All other
 /// normalization is byte-identical to the REST path via [`convert_trade`].
-/// `received_at` is INJECTED (review F7): live ingest passes the frame receipt
-/// instant; source-log replay passes the envelope's recorded `received_at`, so
-/// replay reconstructs the exact original trade.
+/// Supply the recorded `received_at` to reproduce the same trade from the same payload.
 pub fn parse_ws_trade(
     payload: &[u8],
     received_at: OffsetDateTime,
@@ -189,7 +182,7 @@ fn convert_trade(
 ) -> Result<IncomingTrade, TradeParseError> {
     let price = Price(raw.price);
 
-    // Floor to integer contracts (fractional contracts are not valid).
+    // This converter retains whole contracts only, even when the source reports fractional shares.
     let contracts =
         raw.size
             .floor()
@@ -301,7 +294,7 @@ mod tests {
         assert!(parse_trades(json, dummy_wallet()).unwrap().is_empty());
     }
 
-    // #530: the SAME trade observed via websocket (string numerics, proxyWallet in
+    // The same trade observed via websocket (string numerics, proxyWallet in
     // payload, extra UI fields) and via REST (numbers, wallet from request context)
     // must normalize identically — dedup-equivalence by construction.
     #[test]
@@ -347,7 +340,7 @@ mod tests {
         ));
     }
 
-    // Issue #159: outcomeIndex > 255 must parse, matching the bootstrap-side DTO.
+    // outcomeIndex > 255 must parse, matching the bootstrap-side DTO.
     #[test]
     fn outcome_index_above_u8_max_propagated() {
         let json = br#"[{"transactionHash":"0xabc","conditionId":"0xcond","side":"BUY","size":5,"price":0.55,"timestamp":1704067200,"outcomeIndex":999}]"#;

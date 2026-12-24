@@ -1,11 +1,8 @@
-"""Modular wallet-ranking evaluation harness — typed plugin contracts (issue #421, PR1).
+"""Typed plugin contracts for the modular wallet-ranking evaluation harness.
 
-Permanent backbone for the Phase-0 ranker bake-off. Every estimator / signal-combiner /
-deflator / selector / set-transition policy / integrity-filter / capacity-filter / demoter /
-validator is a swappable module behind one of the typed ``Protocol``s defined here, so the
-bake-off can sweep ``(estimator x combiner x deflation x selector x filters x criteria x
-policy)`` configs without re-architecture. The cited menu and seams live in issue #421
-(see "THE BAKE-OFF MENU" and "Module contracts").
+The protocols define interchangeable ranking and evaluation components. The bake-off
+grid varies estimator, deflator, policy, criteria and churn cost. Selector choice is
+coupled to the policy.
 
 ``scripts/`` is a flat (non-package) module collection, so importing this sub-package
 bootstraps its parent dir onto ``sys.path`` — submodules can then reuse the production
@@ -24,16 +21,16 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-# --- Frame aliases (columns/dtypes pinned in suff_stats.py and issue #421 "Module contracts"). ---
-SuffStats = pd.DataFrame      # one row per QUALIFYING first-buy position; every module reads it
+# --- Frame aliases. The position schema is defined in suff_stats.py. ---
+SuffStats = pd.DataFrame      # one row per qualifying first-buy position
 WalletScores = pd.DataFrame   # indexed by wallet; cols: score:float (higher=better), rank:int (1=best)
 FollowSet = pd.DataFrame      # {wallet, weight}: hard top-k -> 1.0, soft/online -> continuous
 
 
 @runtime_checkable
 class Estimator(Protocol):
-    """Per-wallet skill score. MUST read only rows with ``resolved_at <= as_of`` (LANDMINE-2
-    look-ahead guard; enforced by PR2's ``oos_validation``). ``weights[i]`` is the weight for the
+    """Per-wallet skill score. ``oos_validation`` enforces ``resolved_at <= as_of``
+    to prevent look-ahead. ``weights[i]`` is the weight for the
     ``ss`` row with index label ``i`` (so ``weights[g.index]`` is valid). Compute
     ``uniqueness_weights`` on the EXACT frame passed to ``score`` — e.g. a ``split_walkforward``
     reset-index slice (per-step weights) — or pass full-frame weights with a label-preserving slice
@@ -56,7 +53,7 @@ class SignalCombiner(Protocol):
 @runtime_checkable
 class Deflator(Protocol):
     """Multiple-testing deflation. Per-wallet (``n_trials`` = candidate count) AND grid-level
-    (``n_trials`` = the pre-registered ``N_GRID``; issue #421 "Grid pre-registration")."""
+    (``n_trials`` = the full pre-registered multiplicity, including unscored confirmatory alternatives)."""
 
     name: str
 
@@ -76,8 +73,8 @@ class Selector(Protocol):
 
 @runtime_checkable
 class SetTransitionPolicy(Protocol):
-    """First-class axis: how the followed set EVOLVES period-to-period; owns churn accounting.
-    ``live_pnl`` schema = the pe-backtest P&L handoff (issue #421 "pe-backtest P&L handoff")."""
+    """Determine how the followed set evolves between periods. The driver computes churn.
+    ``live_pnl`` contains realized rows from the pe-backtest P&L handoff."""
 
     name: str
 
@@ -129,9 +126,9 @@ class Validator(Protocol):
 
 @dataclass(frozen=True)
 class Criteria:
-    """One settable point on the criteria grid (issue #421 "Criteria grid")."""
+    """One point on the criteria grid."""
 
-    active_within_secs: int   # active_as_of_T: 24/48/72h per-wallet last-trade clock (#357)
+    active_within_secs: int   # maximum age of the last in-sample entry in seconds, zero disables the gate
     ttr_hours: float          # TTR horizon: 24/48/72
     price_min: float
     price_max: float

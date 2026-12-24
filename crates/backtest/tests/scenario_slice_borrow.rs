@@ -1,4 +1,4 @@
-//! Operator/regression tests for issue #156: `run_simulation` and the
+//! Regression tests ensure `run_simulation` and the
 //! Kelly-fraction sweep must share a single pre-sorted `&[RawTrade]` slice
 //! across rayon workers instead of cloning a `Vec<RawTrade>` per fraction.
 //!
@@ -8,9 +8,8 @@
 //!    small winner fixture (the happy path of the new contract).
 //! 2. `sweep_with_shared_slice_produces_one_run_per_fraction` — a 3-fraction
 //!    sweep using `SweepContext::all_trades = &[RawTrade]` and
-//!    `run_one_kelly_fraction` produces exactly 3 distinct reports, proving
-//!    the slice is shared safely across rayon workers without per-thread
-//!    clones.
+//!    `run_one_kelly_fraction` produces three runs with distinct fractions
+//!    from the same borrowed input.
 //! 3. `sweep_reports_are_deterministic_across_repeated_runs` — running the
 //!    same sweep twice on the identical slice yields field-equal reports per
 //!    Kelly fraction. Guards against accidental mutation of the shared slice
@@ -19,7 +18,7 @@
 //!    the precondition `all_trades.is_sorted_by_key(|t| t.timestamp.0)` is
 //!    enforced via `debug_assert!`. The test is gated to `cfg(debug_assertions)`
 //!    because release builds elide the assertion (this is the documented
-//!    contract; see the `# Precondition` block on `run_simulation`).
+//!    contract documented under `# Precondition` on `run_simulation_with`).
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -235,8 +234,8 @@ async fn sweep_with_shared_slice_produces_one_run_per_fraction() {
 // ── Scenario 3 ────────────────────────────────────────────────────────────────
 
 /// PASS: two identical sweeps over the shared slice produce field-equal
-///       per-fraction (`total_pnl_usd`, `total_copies`) results, proving that
-///       no per-worker state mutates the shared slice or bleeds across runs.
+///       per-fraction (`total_pnl_usd`, `total_copies`) results, guarding
+///       against observable differences across repeated runs.
 /// FAIL: any per-fraction `(total_pnl_usd, total_copies)` differs between
 ///       the two sweeps.
 #[tokio::test]
@@ -303,7 +302,7 @@ async fn sweep_reports_are_deterministic_across_repeated_runs() {
 /// `debug_assert!` is elided there — this is the documented contract: callers
 /// take responsibility for sorting, and release builds will silently produce
 /// incorrect results if the precondition is violated (see the `# Precondition`
-/// block on `run_simulation`).
+/// block on `run_simulation_with`).
 #[cfg(debug_assertions)]
 #[tokio::test]
 #[should_panic(expected = "all_trades must be sorted")]

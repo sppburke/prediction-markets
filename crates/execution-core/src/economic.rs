@@ -1,4 +1,4 @@
-//! Canonical prepared-order economics shared by paper, live, and replay (#545).
+//! Canonical prepared-order economics shared by paper, live, and replay.
 
 use pe_core_types::{
     CollateralAmount, KellyFraction, PolymarketConditionId, PolymarketTokenId, Price, Probability,
@@ -123,13 +123,13 @@ pub struct EconomicPrepared {
     pub applied_configuration_hash: String,
 }
 
-/// Inputs to the one economic composition shared by paper and live (#545). Every field is
+/// Inputs to the economic composition shared by paper and live. Every field is
 /// evidence the caller already holds; the composer adds no I/O and reads no clocks.
 pub struct EconomicInputs<'a> {
     pub market: MarketSelection,
     /// Admission artifact returned by `LiveAdmissionBuilder`.
     pub admission: &'a LiveAdmissionArtifact,
-    /// The exact collateral-path plan selected by `plan_sized_buy`.
+    /// The exact collateral-path plan selected by the venue's sized-buy planner for this route.
     pub plan: &'a LadderPlan,
     /// Receipt of the exact `/book` body walked by `plan`.
     pub book_receipt: AppendReceipt,

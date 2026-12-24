@@ -1,4 +1,4 @@
-// Admin-only account creation endpoint (#508 Phase C). The SECURITY DEFINER RPC owns the state
+// Admin-only account creation endpoint. The SECURITY DEFINER RPC owns the state
 // transition and its audit event; this route never writes the accounts table directly.
 import { NextResponse } from "next/server";
 

@@ -1,4 +1,4 @@
-// Write-only sealed credential rotation (#508 Phase C, Decision 9). Plaintext exists only long
+// Write-only sealed credential rotation. Plaintext exists only long
 // enough to encrypt once to PE_AGE_RECIPIENT; responses and metadata reads never expose it.
 import { Encrypter, armor } from "age-encryption";
 import { NextResponse } from "next/server";
@@ -63,9 +63,9 @@ export async function POST(
     .maybeSingle();
   if (readError) return NextResponse.json({ error: readError.message }, { status: 500 });
 
-  // The RPC compare-and-sets on exactly current+1 under the account lock (#508 review):
-  // a concurrent rotation makes it raise a version-conflict, surfaced below as 409 so
-  // the admin re-submits against the fresh state (never two bundles sealing one version).
+  // Concurrent requests can seal bundles for the same version before reaching the RPC.
+  // Under the account lock, only current+1 can commit. Return 409 on conflict so the admin
+  // can submit again against the fresh state.
   const bundleVersion = nextBundleVersion(previous?.bundle_version);
   const keyId = body.key_id.trim();
   const plaintext = buildCredentialPlaintext({

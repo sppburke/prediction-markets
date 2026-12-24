@@ -1,4 +1,4 @@
-"""Measure live-data feed latency: trade timestamp -> frame receipt (#530 Phase 3)."""
+"""Measure live-data feed latency from trade timestamp to frame receipt."""
 import asyncio, json, time
 import websockets
 

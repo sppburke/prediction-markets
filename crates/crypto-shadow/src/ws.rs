@@ -1,11 +1,10 @@
-//! Shared WebSocket reconnect loop for the two feed tasks, mirroring the
-//! bounded-`mpsc` + exponential-backoff pattern in
-//! `crates/source-onchain-polygon/src/live.rs`. That connector is alloy-RPC-WS
-//! (a different transport), so the pattern is mirrored, not shared.
+//! Shared WebSocket reconnect loop for Chainlink and the three exchange
+//! feeds. It uses exponential backoff and forwards frames to bounded channels.
+//! CLOB owns a separate loop for dynamic subscriptions and heartbeats.
 //!
 //! Live-path only: not exercised by the offline CI gate (which has no network).
-//! The pure frame decoders that *are* gate-tested live in `chainlink_ws` /
-//! `clob_ws`.
+//! The pure decoders for these feeds are tested offline in `chainlink_ws`
+//! and `exchange_ws`.
 
 use std::time::Duration;
 

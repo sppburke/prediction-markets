@@ -1,5 +1,5 @@
-//! Small aggregate-statistics helpers shared by the report layer and the #310
-//! offline sweep. Pure; all values are [`Decimal`] (no `f64`).
+//! Pure aggregate-statistics helpers shared by reports and the offline sweep.
+//! Financial values use [`Decimal`] and integer samples use `i64`.
 
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive as _;

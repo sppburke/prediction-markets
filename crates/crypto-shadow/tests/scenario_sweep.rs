@@ -1,15 +1,16 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Offline, deterministic fidelity AC for the #310 `sweep` subcommand (PR1).
+//! Offline, deterministic fidelity scenarios for the `sweep` subcommand.
 //!
 //! Each scenario builds a fixture DB, simulates the LIVE path over the same
-//! frames (the exact `drive` arms: `parse_clob_frame` → `on_book_update`,
-//! `parse_trade_frame` → `on_exchange_tick` → `insert_observations`), then runs
+//! frames using the live book and exchange decoders and join logic, writes
+//! observations synchronously, then runs
 //! the sweep and compares the reference cell against the live `observations`
 //! table.
 //!
-//! PASS criteria (one per scenario, printed):
+//! The first five scenarios check replay fidelity and buy-hold scoring.
+//! S6 checks scalp exits and S7 checks maker fills and settlement.
 //! - S1 reference cell reproduces live observations EXACTLY on a clean fixture.
 //! - S2 the activation gate suppresses pre-registration observations live never
 //!   emitted (and missing `frames_dropped_*` keys stamp unknown, never 0).
@@ -74,8 +75,8 @@ fn okx(price: &str, t: i64) -> String {
 }
 
 /// Fixture: a DB plus the simulated LIVE join state. `feed` persists frames to
-/// `raw_ticks` (tape order) AND processes them exactly like the live `drive`
-/// arms, writing fired observations synchronously.
+/// `raw_ticks` in tape order. It simulates live book and exchange processing
+/// with synchronous observation writes, skipping Chainlink and trade decoding.
 struct Fixture {
     _dir: TempDir,
     db_path: std::path::PathBuf,
@@ -265,7 +266,7 @@ fn s2_activation_gate_suppresses_pre_registration_observations() {
         "activation gate must reproduce live registration timing: {f:?}"
     );
 
-    // Round-3 delta: missing meta keys stamp unknown/not-clean — never 0.
+    // Missing meta keys make validity unknown and must never default to zero.
     assert!(!out.tape_validity.valid);
     assert!(
         out.tape_validity

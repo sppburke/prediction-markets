@@ -51,10 +51,9 @@ impl BtcSeriesKind {
 
 /// A decoded Chainlink BTC/USD tick from the RTDS `crypto_prices` feed
 /// (Chainlink source). This is the **settlement** value the 5m/15m markets
-/// resolve on. The live feed needs a sponsored Chainlink key (issue #300 AC2.3,
-/// deferred); the corrected decoder is landed and captured to `raw_ticks` now,
-/// but does not yet drive observations — the realized-outcome join is future
-/// work. The observation **trigger** is the exchange-consensus median (see
+/// resolve on. Live Chainlink data requires a sponsored key. The harness
+/// retains raw frames in `raw_ticks` and obtains realized outcomes through
+/// Gamma. The observation **trigger** is the exchange-consensus median (see
 /// [`ExchangeTick`] / [`MoveEvent`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainlinkTick {
@@ -117,7 +116,7 @@ impl MoveDirection {
     }
 
     /// Parse the stable label back to a direction (inverse of [`Self::as_str`]).
-    /// Used by the #310 sweep to read `observations` rows back for the
+    /// Used by the offline sweep to read `observations` rows back for the
     /// reference-cell fidelity compare.
     pub fn from_str_label(s: &str) -> Option<Self> {
         match s {
@@ -155,8 +154,8 @@ pub struct BookUpdate {
     /// Best ask (lowest sell), if the book had any asks.
     pub best_ask: Option<Price>,
     /// Source-supplied observation time, epoch milliseconds; `None` if the frame
-    /// omitted or carried an unparseable timestamp (e.g. `price_change` frames,
-    /// which carry none). This is the source publisher's clock, kept for offline
+    /// omitted a usable timestamp or the decoder ignored it, as for
+    /// `price_change` envelopes. This is the publisher's clock, kept for offline
     /// analysis and `raw_ticks` correlation; it does **not** drive
     /// `feed_to_book_lag_ms`, which uses the node-receive clock (see
     /// [`EdgeObservation::feed_to_book_lag_ms`]).
@@ -175,8 +174,8 @@ impl BookUpdate {
 
 /// A decoded Polymarket CLOB trade print from a `last_trade_price` frame — the
 /// maker-fill-simulation input. `taker_is_buy` is the raw taker side (BUY=true).
-/// Side-agnostic w.r.t. YES/NO: the YES/NO `side` resolution happens in the join
-/// layer, not here, so this stays a pure decoder output. `transaction_hash` is
+/// The decoder preserves the raw outcome token. The join supplies the series
+/// label, and scorers select the token by move direction. `transaction_hash` is
 /// the natural on-chain dedup key (verified present + unique per print on the
 /// live market channel, 2026-06-09). `condition_id` is the frame's own `market`
 /// field — the **authoritative** market id, present on every print, so a trade
@@ -214,8 +213,8 @@ pub struct BtcMarketMeta {
     pub tick: Decimal,
 }
 
-/// One computed edge observation row. All edges are net of the verified
-/// `crypto_fees_v2` taker fee; `None` fields mean an input was unavailable
+/// One computed observation with gross edges and net edges after the
+/// `crypto_fees_v2` taker fee. `None` fields mean an input was unavailable
 /// (book not yet seen, range-start not yet captured).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgeObservation {
@@ -223,17 +222,16 @@ pub struct EdgeObservation {
     pub series: BtcSeriesKind,
     pub observed_at_ms: i64,
     /// Exchange-consensus median BTC value at the triggering move — the **signal**
-    /// value. This is **not** the Chainlink settling value; settlement validation
-    /// is deferred (issue #300 AC2.3, blocked on the sponsored Chainlink key).
+    /// value, distinct from the Chainlink settling value. Direct Chainlink
+    /// validation requires a sponsored key.
     pub signal_value: Decimal,
     /// Window-open consensus median (the directional reference), captured at the
     /// first in-window tick. `None` until captured.
     pub range_start_value: Option<Decimal>,
     /// Signal-implied P(up): `1` if `signal_value > range_start`, `0.5` on a tie,
     /// `0` if below; `None` if range-start is not yet known. This is the
-    /// exchange-signal direction **at trigger time**, not the settled outcome
-    /// (which needs the deferred Chainlink settlement feed). Overstates certainty
-    /// mid-window (see the issue's open risks).
+    /// exchange-signal direction **at trigger time**. It overstates certainty
+    /// mid-window. Realized scoring uses the settled outcome reported by Gamma.
     pub instantaneous_prob_up: Option<Decimal>,
     /// YES-side top-of-book ask / mid at the move (the Up-buy entry price).
     pub best_ask: Option<Decimal>,
@@ -252,13 +250,12 @@ pub struct EdgeObservation {
     /// `signal_received_ms - book_received_ms`: the latest book's staleness **at
     /// the node** when the triggering median tick was received — a single coherent
     /// at-the-node clock for both feeds, **not** cross-venue propagation latency.
-    /// `None` only if no book has been seen for this market. With ~1k
+    /// `None` when no YES book is available, even if a NO book exists. With ~1k
     /// `price_change`/s the latest book is near-always fresh, so the p50/p95 skew
     /// is small; read it alongside the `meta` vantage point.
     pub feed_to_book_lag_ms: Option<i64>,
     /// Magnitude of the triggering consensus move, in basis points (non-negative).
     pub move_magnitude_bps: Decimal,
-    /// Direction of the triggering consensus move.
     pub move_direction: MoveDirection,
 }
 
@@ -300,7 +297,7 @@ impl TryFrom<&str> for FeedSource {
     type Error = DecodeError;
 
     /// Inverse of [`Self::as_str`] — decodes the `raw_ticks.source` column for
-    /// the #310 offline sweep. Unknown labels are a [`DecodeError::InvalidValue`]
+    /// the offline sweep. Unknown labels are a [`DecodeError::InvalidValue`]
     /// (a tape written by a newer schema, or corruption), never a silent skip.
     fn try_from(s: &str) -> Result<Self, DecodeError> {
         match s {
@@ -327,8 +324,9 @@ impl From<ExchangeVenue> for FeedSource {
 }
 
 /// A raw inbound frame forwarded from a WS task to the join loop. The join loop
-/// persists every frame to `raw_ticks` (always) before decoding, so a corrected
-/// decoder/fee can recompute offline without re-collecting live data.
+/// decodes each received frame before buffering its raw payload for batched
+/// persistence in `raw_ticks`, including decode failures. This supports
+/// offline recomputation without collecting live data again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedFrame {
     pub source: FeedSource,
@@ -349,8 +347,8 @@ pub enum DecodeError {
     InvalidValue(String),
 }
 
-/// Current wall-clock as epoch milliseconds. Live-path only (non-deterministic);
-/// never used inside pure compute or tests.
+/// Current wall clock in epoch milliseconds. Pure computations receive time
+/// as data. Runner tests also use this clock to construct relative fixtures.
 pub fn now_unix_ms() -> i64 {
     let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
     i64::try_from(nanos / 1_000_000).unwrap_or(i64::MAX)

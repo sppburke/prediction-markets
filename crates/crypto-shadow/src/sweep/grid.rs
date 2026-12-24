@@ -1,4 +1,4 @@
-//! The 480-cell parameter grid (issue #310). Axes are canonical in
+//! The 480-cell parameter grid. Axes are canonical in
 //! `docs/_GLOSSARY.md` (`crypto_shadow_sweep_grid_axes`); every cell runs the
 //! real detection path (`JoinState` + `MoveDetector`) — never a reimplementation.
 
@@ -6,14 +6,11 @@ use rust_decimal::Decimal;
 
 use crate::consensus::ConsensusParams;
 
-/// `threshold_bps` axis: 1..=10 bps.
 const THRESHOLDS_BPS: [i64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 /// `window_ms` axis. The 50 ms window is near-degenerate (~40 ms aggregate
 /// inter-tick floor) — included but flagged via [`Cell::near_degenerate_window`].
 const WINDOWS_MS: [i64; 8] = [50, 100, 150, 200, 300, 500, 750, 1000];
-/// `cooldown_ms` axis.
 const COOLDOWNS_MS: [i64; 3] = [500, 1000, 2000];
-/// `top_n_venues` axis.
 const TOP_N: [usize; 2] = [2, 3];
 /// Every grid cell runs the live `min_venues` default. Canonical:
 /// `docs/_GLOSSARY.md` `crypto_shadow_min_venues` (cross-reference, no second

@@ -29,37 +29,37 @@ pub struct WinnerFollowReport {
     pub simulation_end: OffsetDateTime,
     pub bankroll_initial: Decimal,
     pub bankroll_final: Decimal,
-    /// Slippage applied to each fill, in basis points of the signal price.
+    /// Modeled BUY and SELL slippage in basis points of the signal price.
+    /// Resolution fills use the settlement price directly.
     /// Canonical default: `backtest_slippage_bps = 100`.
     pub slippage_assumption_bps: u32,
     /// Number of copy positions still open at the simulation *end* (the terminal
     /// log line). These are excluded from `total_pnl_usd` because their final PnL
     /// is unknown. Distinct from the per-window `PeriodPnlRow.open_at_horizon`
-    /// (issue #436 Phase E), which counts positions open at a forward-MTM window's
-    /// horizon — renamed here (Phase F / F3b) so the two cannot be conflated.
+    /// count, which measures positions open at a forward-MTM window's horizon.
     pub open_at_sim_end: u64,
-    /// Fraction (0–1) of buy signals suppressed by `max_hours_to_expiry` because
-    /// the market's resolution was too far out or unknown pre-fix. Zero when
+    /// Percentage (0–100) of BUY signals suppressed because expiry exceeds
+    /// the configured window or is unknown in strict mode. Zero when
     /// `max_hours_to_expiry` is not configured.
     #[serde(default)]
     pub expiry_filter_suppression_pct: Decimal,
-    /// Per-calendar-quarter suppression fraction (key: `"YYYY-Qn"`). Empty when
+    /// Per-calendar-quarter suppression percentage (key: `"YYYY-Qn"`). Empty when
     /// `max_hours_to_expiry` is not configured.
     #[serde(default)]
     pub expiry_suppression_by_quarter: BTreeMap<String, Decimal>,
     /// Fraction (0–100, percentage) of BUY signals suppressed by the
-    /// `max_signal_price` cap (issue #142) — i.e. signals whose
+    /// `max_signal_price` cap — i.e. signals whose
     /// slippage-adjusted `fill_price` was ≥ the cap. Zero when
     /// `max_signal_price = None`. Denominator is BUY signals that reached the
     /// gate (after slippage clamp, before flat-USD and Kelly).
     #[serde(default)]
     pub high_price_suppression_pct: Decimal,
-    /// Per-calendar-quarter suppression fraction (key: `"YYYY-Qn"`) for the
+    /// Per-calendar-quarter suppression percentage (key: `"YYYY-Qn"`) for the
     /// `max_signal_price` cap. Empty when `max_signal_price = None`.
     #[serde(default)]
     pub high_price_suppression_by_quarter: BTreeMap<String, Decimal>,
     /// Count of BUY trades where the liquidity clamp reduced `contracts_count`
-    /// (known market, gate enabled, depth above floor, clamp was binding).
+    /// (known market, gate enabled, depth at or above the floor, clamp binding).
     #[serde(default)]
     pub liquidity_clamps_fired: u64,
     /// Sum of contracts removed by the clamp across all firings (i.e.,
@@ -67,7 +67,7 @@ pub struct WinnerFollowReport {
     /// per firing = `liquidity_clamp_contracts_reduced / liquidity_clamps_fired`.
     #[serde(default)]
     pub liquidity_clamp_contracts_reduced: u64,
-    /// Count of BUY trades where Gamma `liquidity` was present but below
+    /// Count of BUY trades where Gamma `liquidity` was positive but below
     /// `liquidity_min_required_usd` (clamp bypassed; passthrough with warn).
     /// Distinguishes "low-quality data" from "clamp inactive due to depth ok".
     #[serde(default)]
@@ -80,11 +80,8 @@ pub struct WinnerFollowReport {
     pub liquidity_unknown_markets: u64,
     /// Count of times `leader_win_rate_p_shrunk` was called during this run.
     /// Denominator for the snapshot-aware-prior activation rate:
-    /// `snapshot_prior_signals / total_signals_evaluated`. In the current flow
-    /// this equals the count of `strategy.evaluate()` invocations because the
-    /// win-rate calc precedes every evaluate; if a future refactor moves
-    /// it behind an earlier filter, this counter's name will drift from its
-    /// semantics — rename or move accordingly at that point. See issue #129.
+    /// `snapshot_prior_signals / total_signals_evaluated`. Signals rejected
+    /// during sizing still contribute to this denominator.
     #[serde(default)]
     pub total_signals_evaluated: u64,
     /// Count of signals where the snapshot-aware prior strengthened the
@@ -104,7 +101,7 @@ pub struct WinnerFollowReport {
 
 impl WinnerFollowReport {
     /// Record a liquidity-clamp firing — incremented when `clamped < contracts_count`
-    /// for a known market with the gate enabled and depth above floor.
+    /// for a known market with the gate enabled and depth at or above the floor.
     pub fn record_liquidity_clamp(&mut self, reduced: u64) {
         self.liquidity_clamps_fired += 1;
         self.liquidity_clamp_contracts_reduced = self
@@ -132,9 +129,10 @@ pub struct KellySweepRun {
     pub report: WinnerFollowReport,
 }
 
-/// Output of a Kelly-fraction sweep — N sequential backtests on identical data.
+/// Output of independent Kelly-fraction backtests on identical data, run in parallel.
 ///
-/// Written to `${output_dir}/{stem-}kelly-sweep-{ISO8601}.json`.
+/// Written to `${output_dir}/{stem-}kelly-sweep-{timestamp}.json` with
+/// colons in the RFC 3339 timestamp replaced by hyphens.
 /// Per-run `report.json` / `trades.ndjson` are suppressed in sweep mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KellySweepReport {
@@ -148,7 +146,7 @@ pub struct KellySweepReport {
 }
 
 impl KellySweepReport {
-    /// Render a markdown comparison table to stdout.
+    /// Return a Markdown comparison table with one row per sweep run.
     pub fn to_markdown_table(&self) -> String {
         let mut out = String::new();
         out.push_str("| Kelly fraction | Total PnL (USD) | Sharpe | Max DD % | Win rate % | Copies | Open at sim end |\n");
@@ -188,7 +186,7 @@ pub struct TradeFill {
     pub all_in_debit: Decimal,
 }
 
-/// Per-operator PnL accumulator.
+/// Aggregate realized PnL and closed-copy counts. The report map uses the `total` key.
 #[derive(Debug, Default)]
 pub struct PnlAccumulator {
     pub per_operator: HashMap<String, Decimal>,
@@ -255,7 +253,7 @@ pub fn max_drawdown_pct(daily_bankroll: &[Decimal]) -> Decimal {
         .unwrap_or(Decimal::ZERO)
 }
 
-/// Integer Newton's method sqrt for Decimal.
+/// Decimal square root by Newton iteration with an `f64` seed.
 ///
 /// Accurate to within 1 ULP for values typical of daily PnL variance.
 fn decimal_sqrt(x: Decimal) -> Decimal {

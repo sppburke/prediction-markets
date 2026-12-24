@@ -16,8 +16,6 @@ use pe_trader_index::{ClosedTrade, RankerConfig, TraderLedger, WatchlistTier, bu
 use rust_decimal_macros::dec;
 use time::macros::datetime;
 
-// ─── helpers ─────────────────────────────────────────────────────────────────
-
 // Frozen snapshot: 2024-07-01 00:00:00 UTC → unix = 1_719_792_000
 const NOW_UNIX: i64 = 1_719_792_000;
 
@@ -75,7 +73,7 @@ fn closed_trade(market_n: u8, day_offset: u32, trade_n: u32) -> ClosedTrade {
 fn fully_eligible_active_leader() {
     let w = wallet(0x01);
 
-    // 65 trades spread evenly across 32 markets (markets 0–31 repeated) and 165 days.
+    // The 65 trades cycle through markets 0–31 at odd day offsets from 1 through 129.
     let trades: Vec<ClosedTrade> = (0u32..65)
         .map(|i| {
             let market_n = (i % 32) as u8;
@@ -116,7 +114,7 @@ fn fully_eligible_active_leader() {
 fn incubator_only_insufficient_trades() {
     let w = wallet(0x02);
 
-    // 8 trades across 3 markets within 22 days (inside both 60-d incubator and 90-d active windows).
+    // Eight trades across three markets within 22 days fall inside both default look-back windows.
     let trades: Vec<ClosedTrade> = (0u32..8)
         .map(|i| {
             let market_n = (i % 3) as u8;

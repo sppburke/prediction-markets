@@ -1,4 +1,4 @@
-//! Scenario tests for the per-market position cap (issue #138).
+//! Scenario tests for the per-market position cap.
 //!
 //! `BacktestConfig::max_positions_per_market = Some(n)` blocks new BUY opens on
 //! any `market_id` that already has `n` concurrent open positions across every
@@ -16,10 +16,10 @@
 //! 3. `cap_counts_across_outcomes` — leader A BUYs outcome 0, leader B BUYs
 //!    outcome 1 of the same binary market. `cap = Some(1)` blocks the second.
 //!    Proves the cap is keyed on `market_id`, not `(market_id, outcome_id)`.
-//! 4. `cap_slot_reopens_after_sell` — A BUYs, A SELLs (line ~830 close path),
+//! 4. `cap_slot_reopens_after_sell` — A BUYs, A SELLs to release the slot,
 //!    B BUYs the same market on a later day. With `cap = Some(1)` both fill.
-//! 5. `cap_slot_reopens_after_resolution` — A BUYs, market resolves (line ~371
-//!    sweep path — structurally different from SELL), B BUYs the same market
+//! 5. `cap_slot_reopens_after_resolution` — A BUYs, the resolution sweep
+//!    releases the slot independently of SELL, and B BUYs the same market
 //!    on a later day. With `cap = Some(1)` both fill.
 //! 6. `cap_uncapped_preserves_baseline` — `cap = None` with two leaders on the
 //!    same market produces two fills. Regression guard.
@@ -138,8 +138,8 @@ fn base_config(dir: &TempDir, cap: Option<NonZeroU32>) -> BacktestConfig {
         kelly_p_extra_per_missing_snapshot: 0,
         liquidity_take_fraction: dec!(0),
         liquidity_min_required_usd: dec!(200),
-        // Flat-USD short-circuit gives deterministic 1-contract fills and
-        // proves the cap gate fires before any sizing branch.
+        // Flat-USD sizing isolates the position cap from Kelly sizing.
+        // The cap must also govern this short-circuit path.
         flat_usd: Some(dec!(1)),
         no_buy_within_horizon_days: None,
         require_known_expiry: false,
@@ -333,8 +333,8 @@ async fn cap_counts_across_outcomes() {
 
 // ── Scenario 4 ────────────────────────────────────────────────────────────────
 
-/// PASS: A BUYs market 503 on day 30, A SELLs day 32 (line ~830 close path
-///       decrements the counter), B BUYs day 33 — both fills land under
+/// PASS: A BUYs market 503 on day 30, A SELLs day 32 to decrement the
+///       position counter, B BUYs day 33 — both fills land under
 ///       `cap = Some(1)` because the slot reopened after the SELL.
 /// FAIL: 1 fill → SELL close path failed to decrement `by_market_count`.
 #[tokio::test]
@@ -388,7 +388,7 @@ async fn cap_slot_reopens_after_sell() {
 // ── Scenario 5 ────────────────────────────────────────────────────────────────
 
 /// PASS: A BUYs market 504 on day 30; market resolves day 31 (resolution
-///       sweep, line ~371 close path — structurally distinct from SELL); B
+///       sweep, structurally distinct from SELL). B
 ///       BUYs day 32. With `cap = Some(1)` both fills land because the sweep
 ///       reopened the slot.
 /// FAIL: 1 fill → resolution sweep close path failed to decrement counter.

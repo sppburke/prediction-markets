@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drift guard for the bake-off demoter (issue #421, PR5).
+"""Drift guard for the bake-off demoter.
 
 The empirical-Bernstein demoter fires only on a PROVEN loser — the optimistic upper confidence
 bound on per-period P&L is still negative AND cumulative P&L is negative AND there is enough
@@ -56,8 +56,8 @@ class EmpiricalBernsteinDemoterTest(unittest.TestCase):
 
     def test_demote_set_matches_should_demote_loop(self) -> None:
         # `demote_set` (one groupby over the closed periods) is BIT-IDENTICAL to calling `should_demote`
-        # per wallet — the O(n) replacement for the per-incumbent object-`==` rescan the policy did in
-        # its selection loop. Mixed population so the kept set is non-trivial.
+        # per wallet. One O(n) groupby avoids rescanning object-typed wallet IDs for every
+        # incumbent. The mixed population makes the kept set non-trivial.
         lp = pd.concat([_pnl("loser", [-10.0] * 8, start=100),
                         _pnl("winner", [10.0] * 8, start=100),
                         _pnl("noisy", [1.0, -1.0, 1.0, -1.0, 1.0, -1.0], start=100),

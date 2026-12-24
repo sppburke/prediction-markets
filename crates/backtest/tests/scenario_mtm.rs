@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Scenario (#436 Phase E): the injected-set `pe-backtest` values still-open
+//! The injected-set `pe-backtest` values still-open
 //! positions at a configured forward-MTM window `(as_of, horizon]` using the CLOB
 //! `market_price_history` series, emitting the per-wallet `is_horizon_mtm` row.
 //!
@@ -11,14 +11,14 @@
 //! positions). Coverage is bounded: a position with no CLOB series at the horizon
 //! contributes 0 and is reported uncovered.
 //!
-//! Fixture (deterministic — fixed timestamps/prices, no clock, no RNG). All copies
-//! size to `floor(flat_usd / fill_price) = floor(25 / 0.50) = 50` contracts at a
-//! `0.50` cost basis (slippage 0). Window: `as_of = D10`, `horizon = D30`.
+//! The deterministic fixture uses fixed timestamps and prices. With zero slippage,
+//! a $25 budget buys 49 contracts at 0.50 for a $24.99 all-in debit including fees.
+//! The window runs from `as_of = D10` through `horizon = D30`.
 //!   - Wallet A buys `mkt-cover` at **D25** (after as_of), never resolves → open at
-//!     horizon only. CLOB mark 0.70 at D28. Flow = (0.70−0.50)·50 = **+10**.
+//!     horizon only. CLOB mark 0.70 at D28. Flow = 0.70·49 − 24.99 = **+9.31**.
 //!   - Wallet B buys `mkt-span` at **D5** (before as_of), never resolves → open at
 //!     BOTH boundaries. CLOB 0.55 at D8 (≤ as_of), 0.65 at D28 (≤ horizon). Flow =
-//!     (0.65−0.50)·50 − (0.55−0.50)·50 = 7.5 − 2.5 = **+5** (the as_of leg is the
+//!     (0.65−0.55)·49 = **+4.90** (the as_of leg is the
 //!     flow's defining subtraction).
 //!   - Wallet D buys `mkt-nocover` at D15, never resolves → open at horizon, NO CLOB
 //!     series → flow **0**, open_at_horizon 1, marked_at_horizon 0 (coverage-bounded).
@@ -26,7 +26,7 @@
 //!     → realized on a day row, NOT marked (closed before the horizon). A's D25 trade
 //!     extends the date axis so the sweep closes it.
 //!
-//! Four independent PASS criteria, one per test (no compound assertions).
+//! Separate scenarios cover valuation, coverage, settlement, telescoping and lag diagnostics.
 
 use std::collections::HashSet;
 
@@ -303,7 +303,7 @@ fn scenario_mtm_flow_subtracts_as_of_leg_for_spanning_position() {
 #[test]
 fn scenario_mtm_uncovered_open_position_is_zero_but_counted() {
     // PASS: a position open at the horizon with no CLOB series contributes 0 to the mark but is
-    // counted as open_at_horizon=1 / marked_at_horizon=0 (coverage-bounded, E3). FAIL otherwise.
+    // counted as open_at_horizon=1 / marked_at_horizon=0 under bounded coverage. FAIL otherwise.
     let (rows, _a, _b, d, _e) = run_fixture();
     let row = mtm_row(&rows, &d).expect("wallet D must have a horizon MTM row (open, uncovered)");
     let pass = row.unrealized_pnl == 0.0 && row.open_at_horizon == 1 && row.marked_at_horizon == 0;
@@ -451,8 +451,8 @@ fn scenario_mtm_partial_coverage_telescopes_no_double_count() {
     );
 }
 
-/// Build a fixture for the F3a resolution-lag + open-fraction diagnostics (issue
-/// #436 Phase F). Window `as_of = D10`, `horizon = D30`. No CLOB marks — the rows
+/// Build a fixture for resolution-lag and open-fraction diagnostics.
+/// Window `as_of = D10`, `horizon = D30`. No CLOB marks — the rows
 /// survive via `open_at_horizon > 0`; coverage is not under test here, the
 /// resolution lag and the open-fraction denominator are.
 ///   - P (0x77): buys `mkt-late` at **D25**; it resolves at **D40** (after the
@@ -621,14 +621,14 @@ fn scenario_mtm_open_fraction_denominator_counts_closed_in_window() {
     );
 }
 
-/// #445 defect 3 fixture: a single QUIET wallet whose only trade is a BUY that resolves INSIDE the
+/// A quiet wallet's only trade is a BUY that resolves inside the
 /// window with NO later trade to advance the simulation date axis past the resolution. Window
 /// `as_of = D10`, `horizon = D30`.
 ///   - Wallet Z buys `mkt-quiet` at **D12**; it resolves (Z wins, outcome 0) at **D20** (inside the
 ///     window). Z has no other trade, so the per-day resolution sweep — whose last date is D12 —
 ///     never reaches D20. A STALE pre-resolution CLOB mark (0.60 at D18) exists, so WITHOUT the
-///     end-of-run sweep Z would be marked at (0.60−0.50)·50 = +5 (wrong) instead of realized at
-///     (1.0−0.50)·50 = +25.
+///     end-of-run sweep Z would be marked at 0.60·49 − 24.99 = +4.41.
+///     Settlement realizes 1.0·49 − 24.99 = +24.01.
 fn run_quiet_resolution_fixture() -> (Vec<PnlRow>, String) {
     let dir = tempfile::TempDir::new().unwrap();
     let cache_path = dir.path().join("cache.db");
@@ -652,7 +652,7 @@ fn run_quiet_resolution_fixture() -> (Vec<PnlRow>, String) {
         // sweep (its last date is D12) never reaches it — only the end-of-run sweep can close it.
         let r = T0 + 20 * SEC_PER_DAY;
         cache.insert_resolution("mkt-quiet", Some(0), r, r).unwrap();
-        // A STALE pre-resolution CLOB mark (0.60 at D18): without the fix Z is mismarked at +5.
+        // Using the stale D18 mark of 0.60 would value Z's gain at +4.41.
         cache
             .upsert_token_conditions_batch(
                 &[("tok-quiet".to_owned(), "mkt-quiet".to_owned(), 0)],
@@ -729,7 +729,7 @@ fn run_quiet_resolution_fixture() -> (Vec<PnlRow>, String) {
 fn scenario_mtm_quiet_wallet_in_window_resolution_is_realized_not_marked() {
     // PASS: a copied position that resolves INSIDE the window with no later trade to advance the date
     // axis is realized on a day row INSIDE `(as_of, horizon]` (+24.01 after the modeled fee) and is NOT marked at the stale
-    // CLOB mid (no horizon MTM row). Without the #445 end-of-run sweep it would be mismarked at +5
+    // CLOB mid (no horizon MTM row). Without the end-of-run sweep it would be mismarked at +4.41
     // (the stale 0.60 mark) and emit no realized row. FAIL otherwise.
     let (rows, z) = run_quiet_resolution_fixture();
     let realized: Vec<&PnlRow> = rows
@@ -754,7 +754,7 @@ fn scenario_mtm_quiet_wallet_in_window_resolution_is_realized_not_marked() {
     );
 }
 
-/// #454 follow-up fixture: ONE wallet with several open-at-horizon positions whose
+/// One wallet has several open-at-horizon positions whose
 /// markets resolve at DISTINCT post-horizon times (plus one censored), so the emitted
 /// `resolution_lags_secs` array has > 1 element. Window `as_of = D10`, `horizon = D30`.
 /// All five buys are at D12 (no later trade), so the per-day sweep never reaches any
@@ -852,7 +852,7 @@ fn run_sorted_lags_fixture() -> (Vec<PnlRow>, String) {
 fn scenario_mtm_resolution_lags_are_sorted_deterministically() {
     // PASS: a wallet's resolution_lags_secs array is emitted in canonical ASCENDING order
     // (not open_positions HashMap-iteration order), so the bake-off MTM output is
-    // byte-reproducible run-to-run (#454 follow-up). FAIL otherwise.
+    // byte-reproducible run-to-run. FAIL otherwise.
     let (rows, w) = run_sorted_lags_fixture();
     let row = mtm_row(&rows, &w).expect("wallet must have a horizon MTM row");
     let want = vec![

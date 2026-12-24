@@ -1,14 +1,12 @@
-//! Pure copy-entry gate: copy only a leader's *first-ever BUY entry* into a market
-//! (issues #290, #339).
+//! Copy only a leader's *first-ever BUY entry* into a market.
 //!
-//! The original leader-price band was removed in #339. The current fill-price band is
-//! enforced later in the orchestrator, and live sizing uses that fill basis (see
-//! `evaluate_at_price`).
-//! [`CopyEntryGate`] now enforces the BUY-only first-entry criterion (the resolution
+//! The orchestrator enforces the fill-price band separately. Sizing uses the
+//! current fill basis (see `evaluate_at_price`).
+//! [`CopyEntryGate`] enforces the BUY-only first-entry criterion (the resolution
 //! horizon and hold-to-resolution behaviour are enforced elsewhere — see
 //! `docs/19-WINNER-FOLLOW-STRATEGY.md`). It is pure and synchronous so it can be
 //! unit-tested in isolation; its per-wallet market history is rebuilt before producers
-//! from version-two paper-state records (#544).
+//! from version-two paper-state records.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -43,7 +41,7 @@ impl fmt::Display for GateReject {
     }
 }
 
-/// Reserved construction marker for the durable gate projection (#544).
+/// Reserved construction marker for the durable gate projection.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CopyEntryGateConfig;
 
@@ -69,7 +67,8 @@ impl CopyEntryGate {
 
     /// Merge preloaded history for wallets about to join the live set.
     ///
-    /// Used only after a durable bucket/import transaction commits.
+    /// Durable admissions merge committed history. The organic canary also seeds history
+    /// when a wallet joins its watchlist.
     pub fn merge_history(&mut self, additional: HashMap<WalletAddress, HashSet<MarketId>>) {
         for (wallet, markets) in additional {
             self.history.entry(wallet).or_default().extend(markets);
@@ -106,7 +105,8 @@ impl CopyEntryGate {
 
     /// Record an admitted BUY entry so a same-session re-entry into `market` is blocked.
     ///
-    /// Called only after the bucket transaction durably consumes history.
+    /// Durable bucket and frame paths publish committed history here. Legacy admissions
+    /// can record a tentative entry that is rolled back on failure.
     pub fn record_entry(&mut self, wallet: WalletAddress, market: &MarketId) {
         self.history
             .entry(wallet)
@@ -149,7 +149,6 @@ mod tests {
         MarketId(VenueMarketId(hex.to_string()))
     }
 
-    /// A `LeaderSignal` for `wallet` entering `market` at `price` with `action`.
     fn signal(action: LeaderAction, market_id: MarketId, price: Price) -> LeaderSignal {
         let ts = OffsetDateTime::UNIX_EPOCH;
         LeaderSignal {

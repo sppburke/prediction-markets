@@ -42,8 +42,8 @@ def paired_t_vs_baseline(matrix: pd.DataFrame, baseline_key: str) -> pd.DataFram
     """Per-config paired per-period t vs the baseline on the zero-filled panel.
 
     Returns a frame indexed by config with ``paired_t``, ``periods_positive``, ``cum_return``
-    and ``period_sd`` — ALL on the zero-filled panel (a no-signal period is an economic $0,
-    A2), sorted by ``paired_t`` descending. A paired diff with sd at/below the shared
+    and ``period_sd`` on the zero-filled panel, sorted by descending ``paired_t``.
+    A no-signal period earns zero. A paired diff with sd at/below the shared
     ``_SD_FLOOR`` yields ``NaN`` (never a float-noise t-stat).
     """
     if baseline_key not in matrix.columns:
@@ -56,7 +56,7 @@ def paired_t_vs_baseline(matrix: pd.DataFrame, baseline_key: str) -> pd.DataFram
         diff = z[cfg] - z[baseline_key]
         sd = float(diff.std(ddof=1))
         n = len(diff)
-        # _SD_FLOOR (ranker_sd_floor, #436/#438): a float-fragile `sd > 0` can pass on
+        # _SD_FLOOR mirrors ranker_sd_floor. A bare `sd > 0` can pass on
         # catastrophic-cancellation noise and mint a ~1e16 t-stat for a constant diff.
         t = float(diff.mean() / (sd / np.sqrt(n))) if sd > _SD_FLOOR else float("nan")
         out.append({
@@ -81,7 +81,7 @@ def compose_bench(matrix: pd.DataFrame, baseline_key: str) -> dict:
     """Apply the registered rule: per family, the max-paired-t eligible arm."""
     table = paired_t_vs_baseline(matrix, baseline_key)
     z = matrix.fillna(0.0)
-    # Never-live guard (#475 crown bar, mirrored): an all-zero column is a config that held
+    # Treat an all-zero column as a configuration that held
     # nothing in every period — "never trade" can out-pair a losing baseline but is not a
     # benchable ranking method.
     never_live = {c for c in matrix.columns if (z[c] == 0.0).all()}

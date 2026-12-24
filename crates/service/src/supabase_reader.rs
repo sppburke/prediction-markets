@@ -1,14 +1,14 @@
-//! Supabase (PostgREST) reader for the copy-trade wallet-ranking handoff (issue #339).
+//! Supabase (PostgREST) reader for the copy-trade wallet-ranking handoff.
 //!
-//! The local ranker pushes append-only ranking batches to Supabase
-//! (`scripts/push_ranking_to_supabase.py`); `pe-service` reads the `latest_ranking`
-//! view and maps each row to a [`WatchlistEntry`]. The mapping is pure and unit-tested;
-//! [`fetch`] is the only I/O.
+//! The local ranker publishes append-only batches through
+//! `scripts/push_ranking_to_supabase.py`. Ordinary reads pin a batch and page
+//! through `ranking_entries`. The strict canary reads `latest_ranking`.
+//! Mapping a valid row to a [`WatchlistEntry`] is pure.
 //!
 //! Numeric columns are decoded exactly through the query-level `::text` aliases
 //! (`hit_rate_text`/`ls_tstat_text`, [`RANKING_EXACT_SELECT`]): PostgREST serializes an
 //! uncast `numeric` as a JSON number, which `serde_json` (no `arbitrary_precision`)
-//! stores as **f64** — lossy at precision boundaries (#514). The alias-free
+//! stores as **f64** — lossy at precision boundaries. The alias-free
 //! [`serde_json::Value`] path remains as the fallback for previously recorded bodies
 //! (canary replay), and is best-effort at f64 precision only.
 
@@ -85,8 +85,8 @@ fn observed_canary_contract(
     }
 }
 
-/// One row of the `latest_ranking` view. Unused columns (`batch_id`, `rank`, `ls_edge`,
-/// `fill_rate`, `avg_price`) are ignored by serde.
+/// Ranking row shared by the latest view and batch-pinned reads. Batch identity
+/// and rank are retained for validation. Serde ignores unused score columns.
 #[derive(Debug, Deserialize)]
 struct RankingRow {
     #[serde(default)]
@@ -94,23 +94,23 @@ struct RankingRow {
     #[serde(default)]
     rank: Option<i64>,
     wallet_hex: String,
-    /// Mean payoff among REPRICED positions ∈ [0,1] = Kelly `p` (#536). → `win_rate_bps`.
+    /// Mean payoff among repriced positions in [0,1], mapped to `win_rate_bps` for Kelly `p`.
     #[serde(default)]
     hit_rate: Option<serde_json::Value>,
     /// Latency-shifted net-edge t-stat. → `leader_score_bps` (ordering only).
     #[serde(default)]
     ls_tstat: Option<serde_json::Value>,
-    /// Number of REPRICED positions (reference-oracle sample found, #536) in the
+    /// Number of repriced positions with a reference-oracle sample in the
     /// eligibility window. → `closed_trades_in_window`.
     #[serde(default)]
     n_trades: Option<i64>,
-    /// Wallet's real last on-chain trade time (unix seconds), stamped by the ranker (#357).
+    /// Wallet's real last on-chain trade time (Unix seconds), stamped by the ranker.
     /// Absent column or JSON `null` → `None`, excluded from bench reads. Present values seed the
-    /// poll cursor / inactivity clock (#357 PR-3) regardless of age; inactivity belongs to the
+    /// poll cursor and inactivity clock regardless of age. Inactivity belongs to the
     /// knockout (`knockout` membership mode only). This value never affects the row→entry map.
     #[serde(default)]
     last_trade_unix: Option<i64>,
-    /// Exact text projection of `hit_rate` ([`RANKING_EXACT_SELECT`], #514). Preferred
+    /// Exact text projection of `hit_rate` ([`RANKING_EXACT_SELECT`]). Preferred
     /// when present; absent on previously recorded alias-free bodies, which fall back to
     /// the f64-precision `Value` path.
     #[serde(default)]
@@ -121,18 +121,18 @@ struct RankingRow {
 }
 
 /// PostgREST select for every `latest_ranking` read: all columns plus exact `::text`
-/// aliases for the two numeric score columns (#514). Additive — no column enumeration —
+/// aliases for the two numeric score columns. Additive — no column enumeration —
 /// so a schema change cannot silently drop a column from the paper watchlist read.
 const RANKING_EXACT_SELECT: &str = "*,hit_rate_text:hit_rate::text,ls_tstat_text:ls_tstat::text";
 
-/// Survivor gate applied to EVERY `latest_ranking` read (#518). The published batch is a
+/// Survivor gate applied to every `latest_ranking` read. The published batch is a
 /// ranked bench; only rows carrying the ranker's `survives` verdict are Leaders, so only they
 /// may reach the live watchlist. Fail-closed by construction: `is.true` excludes SQL NULL, so a
-/// batch with no verdict (pre-#518, or a legacy replayed publication) admits nobody rather than
+/// batch with no verdict, including a legacy replayed publication, admits nobody rather than
 /// admitting everybody. `active_watchlist_size` is therefore a pure cap, not the followed count.
 const RANKING_SURVIVOR_FILTER: &str = "survives=is.true";
 
-/// `latest_ranking` read URL shared by the ordinary fetch and the canary (#514).
+/// `latest_ranking` read URL for the strict canary.
 fn latest_ranking_url(base_url: &str, limit: usize) -> String {
     format!(
         "{}/rest/v1/latest_ranking\
@@ -141,7 +141,7 @@ fn latest_ranking_url(base_url: &str, limit: usize) -> String {
     )
 }
 
-/// Batch-pinned survivor read over the `ranking_entries` base table (#542). `latest_ranking` is
+/// Batch-pinned survivor read over the `ranking_entries` base table. `latest_ranking` is
 /// `select e.* from ranking_entries e where e.batch_id = (select max(batch_id) …)`
 /// (`scripts/supabase_schema.sql`), so the same columns, select aliases, survivor filter, and
 /// rank ordering apply — only the moving `max(batch_id)` predicate is replaced by an explicit one.
@@ -156,8 +156,8 @@ fn batch_ranking_url(base_url: &str, batch_id: i64) -> String {
 
 pub(crate) const RANKING_PAGE_SIZE: usize = 1_000;
 
-/// Strict canary-only ranking read. Unlike the ordinary paper reader, this rejects malformed,
-/// stale, duplicate, incomplete, or cross-batch rows and raw-captures the owning batch timestamp.
+/// The strict canary rejects malformed, stale, duplicate, incomplete or cross-batch rows
+/// and captures the owning batch timestamp. Ordinary pinned reads also reject foreign batches.
 pub async fn fetch_canary_observed(
     client: &reqwest::Client,
     base_url: &str,
@@ -443,7 +443,7 @@ pub(crate) async fn get_observation(
 
 /// Parse a PostgREST numeric cell (JSON number or string) into a [`Decimal`].
 ///
-/// This path is best-effort, NOT lossless (#514): `serde_json` without
+/// This path can lose precision because `serde_json` without
 /// `arbitrary_precision` stores a fractional JSON number as f64, so
 /// `Number::to_string` yields the f64 round-trip literal, not the column's exact value
 /// (e.g. `0.000149999999999999999999` arrives as `0.00015`). Exactness comes from the
@@ -482,7 +482,7 @@ fn map_row(row: &RankingRow) -> Option<WatchlistEntry> {
     let wallet: WalletAddress =
         serde_json::from_value(serde_json::Value::String(row.wallet_hex.clone())).ok()?;
 
-    // `hit_rate` is the outcome rate among REPRICED positions (#536: the ranker's minute
+    // `hit_rate` is the outcome rate among repriced positions (the ranker's minute
     // reference oracle decides which positions count) — downstream this is the Kelly
     // probability input for Kelly-mode sizing and probability-bearing canary decisions.
     let win_rate_bps = exact_cell(row.hit_rate_text.as_deref(), row.hit_rate.as_ref())
@@ -519,12 +519,12 @@ fn map_row(row: &RankingRow) -> Option<WatchlistEntry> {
 }
 
 /// Assemble fetched rows into a [`Watchlist`] (all tier `Active`, snapshot stamped now) plus
-/// the side-map of each valid wallet's real last-trade time (#357).
+/// the side-map of each valid wallet's real last-trade time.
 ///
 /// The map is keyed by the same validated [`WalletAddress`] that enters the watchlist — a
 /// bad-hex row is skipped from BOTH — and holds only rows that carry a `last_trade_unix`
-/// (absent → omitted, never a sentinel). #357 PR-3 consumes it to seed each wallet's poll cursor
-/// (the inactivity clock) at bootstrap (`main.rs`) and backfill admission.
+/// (absent → omitted, never a sentinel). Bootstrap and backfill use it for cursor seeding.
+/// Inactivity uses the activity clock with the delivery cursor as fallback.
 fn to_watchlist(rows: &[RankingRow]) -> (Watchlist, HashMap<WalletAddress, i64>) {
     let mut entries: Vec<WatchlistEntry> = Vec::with_capacity(rows.len());
     let mut last_trade: HashMap<WalletAddress, i64> = HashMap::new();
@@ -680,7 +680,7 @@ pub(crate) async fn fetch_batch_existence(
 ///
 /// `latest_ranking` is a moving view over `max(batch_id)` (`scripts/supabase_schema.sql`), so a
 /// full re-rank that triggers on batch `B` and then reads the view can apply rows from a newer
-/// batch while committing the marker `B` (#542). Reading the `ranking_entries` base table pinned
+/// batch while committing the marker `B`. Reading the `ranking_entries` base table pinned
 /// to `B` makes the trigger, the applied rows, and the marker name one batch. Every returned row
 /// must carry `B`; anything else fails closed.
 pub async fn fetch_batch(
@@ -740,8 +740,8 @@ pub async fn fetch(
 }
 
 /// Build the PostgREST query string for [`fetch_candidates`]: the SURVIVING
-/// batch-pinned `ranking_entries` rows ([`RANKING_SURVIVOR_FILTER`], #518; with the
-/// [`RANKING_EXACT_SELECT`] score aliases, #514) excluding `exclude`,
+/// batch-pinned `ranking_entries` rows (using [`RANKING_SURVIVOR_FILTER`] and
+/// [`RANKING_EXACT_SELECT`] score aliases) excluding `exclude`,
 /// with a non-null ranked last-trade value, ordered by rank. Pure (no network)
 /// so the `not.in.` and `not.is.null` filters are unit-testable. Excluded wallets render as
 /// canonical lowercase `0x` hex (matching `latest_ranking.wallet_hex`) and are sorted + deduped for a
@@ -768,15 +768,15 @@ fn candidates_query(exclude: &[WalletAddress], batch_id: i64) -> String {
 }
 
 /// Fetch all on-deck candidates from the recorded `batch_id`, excluding any wallet in
-/// `exclude` (the current live ∪ evicted set), ordered by rank. Used by the maintenance tick
-/// (issue #350 WS1 PR-D) to backfill freed live slots from the Supabase bench.
+/// `exclude`, ordered by rank. Maintenance excludes structural members, evictions,
+/// deferred and cooling wallets, and unrecoverably fenced wallets before backfill.
 ///
 /// `GET {base_url}/rest/v1/ranking_entries?select=<exact-aliases>&survives=is.true&batch_id=eq.<batch>&wallet_hex=not.in.(<exclude>)&last_trade_unix=not.is.null&order=rank`
 /// with the same token in both headers (see [`auth_token`]). The server-side `not.in.` filter
 /// is an over-fetch optimisation, not a correctness boundary: it is matched case-sensitively
 /// against `ranking_entries.wallet_hex` (canonical lowercase), and
-/// [`crate::live_watchlist::LiveWatchlist::replace`] independently dedups the results against
-/// the live and evicted sets by byte-equality, so a casing miss cannot re-admit a wallet.
+/// maintenance filters candidates by wallet identity before publication.
+/// [`crate::live_watchlist::LiveWatchlist::replace`] also deduplicates membership by wallet.
 ///
 /// Ranked survivors are prepared regardless of the ranked value's age; missing values stay
 /// excluded. Under `knockout` membership mode, inactivity is decided by the existing knockout
@@ -802,7 +802,7 @@ pub async fn fetch_candidates(
 
 /// Fetch the current (max) `batch_id` from `ranking_batches`, or `None` when no batch exists.
 ///
-/// The maintenance tick (#350 WS1 PR-D) calls this each round to detect a fresh ranking push:
+/// The maintenance tick calls this each round to detect a fresh ranking push:
 /// when the batch id changes it clears its in-memory evicted-set, so a wallet evicted under the
 /// previous batch can be re-admitted once the ranker re-promotes it on new information. On any
 /// error the caller keeps its current batch marker (no spurious clear).
@@ -841,11 +841,10 @@ pub async fn fetch_latest_batch_id(
 /// Build the single-row PostgREST insert body for a `wallet_lifecycle_events` `demote` row.
 /// Pure (no network) so the payload shape is unit-testable. `live_pnl` is emitted as a decimal
 /// *string* — Postgres coerces text → `numeric`, so no `f64` ever touches the money column — and
-/// `from_batch_id` is always `null` (the demotion is driven by live P&L, not a ranking batch).
+/// `from_batch_id` is always `null`, including for inactivity and ranking rotations.
 ///
-/// `last_trade_unix` (#357) is the wallet's real last-trade time (its poll cursor at eviction =
-/// the inactivity clock), recorded for the audit row; `None` (a never-polled wallet evicted on
-/// another trigger) serializes as JSON `null`, never a sentinel.
+/// `last_trade_unix` records the inactivity clock at eviction, using the activity
+/// timestamp with a delivery-cursor fallback. `None` serializes as JSON `null`.
 fn lifecycle_demote_body(
     wallet_hex: &str,
     reason: &str,
@@ -868,7 +867,7 @@ fn lifecycle_demote_body(
 ///
 /// The service-role secret bypasses RLS (the table is RLS-enabled with no anon policy — see
 /// `scripts/supabase_schema.sql`); with only the anon key this POST is rejected and the caller
-/// logs + continues, since the eviction itself is already durable in the live set.
+/// logs and continues because the membership change has already been published.
 ///
 /// `POST {base_url}/rest/v1/wallet_lifecycle_events`.
 #[allow(clippy::too_many_arguments)]
@@ -994,7 +993,7 @@ mod tests {
         assert_eq!(wl.entries.len(), 1);
         assert_eq!(wl.active_count, 1);
         assert_eq!(wl.incubator_count, 0);
-        // No row carried a last_trade_unix, so the side-map is empty (#357).
+        // Missing last_trade_unix values produce no side-map entries.
         assert!(last_trade.is_empty());
     }
 
@@ -1002,14 +1001,13 @@ mod tests {
     fn auth_token_prefers_secret_for_both_headers() {
         // Both set -> secret (sent in BOTH apikey + Bearer; mixing 401s with `sb_` keys).
         assert_eq!(auth_token("anon", "secret"), "secret");
-        // No secret -> fall back to the publishable/anon key for both headers.
         assert_eq!(auth_token("anon", ""), "anon");
         assert_eq!(auth_token("", "secret"), "secret");
         assert_eq!(auth_token("", ""), "");
     }
 
     const EXACT_SELECT: &str = "select=*,hit_rate_text:hit_rate::text,ls_tstat_text:ls_tstat::text";
-    /// Select + survivor gate, in the order both builders emit them (#514, #518).
+    /// Select and survivor gate in the order the query builders emit them.
     const EXACT_SELECT_SURVIVORS: &str =
         "select=*,hit_rate_text:hit_rate::text,ls_tstat_text:ls_tstat::text&survives=is.true";
 
@@ -1064,8 +1062,7 @@ mod tests {
 
     #[test]
     fn every_latest_ranking_read_carries_the_exact_aliases() {
-        // The canary URL and both ordinary batch queries (#514)
-        // query request the exact `::text` score projections.
+        // The canary URL and candidate query must request exact `::text` score projections.
         assert_eq!(
             latest_ranking_url("https://example.test/", 25),
             format!(
@@ -1078,7 +1075,7 @@ mod tests {
 
     #[test]
     fn exact_alias_beats_the_f64_value_path_at_the_bps_boundary() {
-        // Kelly `p` boundary (#514): the exact column value rounds to 1 bps, but the same
+        // At this Kelly `p` boundary, the exact column value rounds to 1 bps, but the same
         // value through serde_json's f64 number arrives as 0.00015 and rounds to 2 bps.
         const BOUNDARY: &str = "0.000149999999999999999999";
         let mut exact = row(HEX_A, json!(null), json!(null), Some(1));
@@ -1148,7 +1145,7 @@ mod tests {
 
     #[test]
     fn ranking_row_last_trade_unix_deser_int_null_absent() {
-        // PostgREST sends the column as an int, JSON null, or omits it (serde default) → None.
+        // An integer becomes Some(timestamp). JSON null and an omitted field both become None.
         let present: RankingRow = serde_json::from_value(
             json!({"wallet_hex": HEX_A, "last_trade_unix": 1_700_000_000_i64}),
         )
@@ -1197,7 +1194,7 @@ mod tests {
             entry["from_batch_id"].is_null(),
             "from_batch_id is always null"
         );
-        // The real last-trade time (the inactivity clock) is recorded for the audit (#357).
+        // The audit records the real last-trade time used for inactivity.
         assert_eq!(entry["last_trade_unix"], json!(1_700_000_000));
     }
 
@@ -1225,7 +1222,7 @@ mod tests {
         axum::extract::State(state): axum::extract::State<CanaryRankingFixture>,
         axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
     ) -> axum::Json<serde_json::Value> {
-        // The production canary read requests the exact aliases (#514); the alias-free
+        // The production canary read requests the exact aliases. The alias-free
         // response below pins the recorded-body fallback path.
         assert_eq!(
             query.get("select").map(String::as_str),
@@ -1484,9 +1481,9 @@ mod tests {
 
     #[tokio::test]
     async fn canary_ranking_rejects_an_empty_survivor_filtered_response() {
-        // #518 makes an EMPTY 2xx reachable for the first time: the survivor filter yields no
-        // rows when the newest batch carries no verdicts (pre-#518, or a legacy replayed
-        // publication) or endorses nobody. The canary must treat that as an observed-contract
+        // A successful survivor-filtered read can return no rows when a batch has
+        // no verdicts, including legacy publications, or endorses nobody.
+        // The canary must treat that as an observed-contract
         // failure, not as "no wallets to copy". The fixture returns a decoded empty LIST — an
         // empty BODY would fail one step earlier, at deserialization, and prove nothing here.
         let app = axum::Router::new().route(

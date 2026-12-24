@@ -1,7 +1,8 @@
-//! Pure Polygon JSON-RPC finality and Polymarket V2 `OrderFilled` verification (#545).
+//! Pure Polygon JSON-RPC finality and Polymarket V2 `OrderFilled` verification.
 //!
-//! Transport stays service-owned. This module accepts retained response bytes and validates only
-//! the exact V2 exchange/order identity frozen by [`PreparedPolymarketBuy`].
+//! Transport stays service-owned. Retained response bytes support finality checks, router
+//! redemption block-window verification and fill validation against the exchange and order
+//! identity frozen by [`PreparedPolymarketBuy`], including ExchangeV3 routes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr as _;
@@ -135,7 +136,7 @@ struct WireLog {
     removed: bool,
 }
 
-/// Parse and require the chain id result returned by `eth_chainId`.
+/// Parse the `eth_chainId` result as a quantity. The caller checks the expected chain ID.
 pub fn parse_chain_id_response(bytes: &[u8]) -> Result<u64, ReceiptError> {
     let result = rpc_result(bytes)?;
     let raw = result.as_str().ok_or(ReceiptError::MalformedRpc)?;
@@ -296,8 +297,9 @@ pub fn verify_router_events(
     Ok(())
 }
 
-/// Decode every log for the prepared order. Unrelated contracts, topics, and order hashes are
-/// ignored; once the prepared order hash matches, every remaining identity and ABI word is strict.
+/// Ignore unrelated emitters, event signatures and order hashes. For matching logs require
+/// the expected topic count, maker, side, token, builder and metadata, and checked amount words.
+/// The fourth topic is not compared against a prepared counterparty.
 pub fn decode_order_fills(
     receipt: &MatchedReceipt,
     prepared: &PreparedPolymarketBuy,

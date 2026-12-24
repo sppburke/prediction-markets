@@ -1,9 +1,9 @@
-//! Gamma market scope for the ranker and participant discovery (#784, #800).
+//! Gamma market scope for the ranker and participant discovery.
 //!
-//! This command lists every Gamma series, keeps those with a requested recurrence and gate F's
-//! usable non-test slug (#871), walks each one's events through the documented `/events/keyset`
-//! endpoint back to an end-date floor, leaves out every event whose own slug fails the same rule
-//! (#892), and writes the markets' condition ids with every page's hash, cursor chain and times.
+//! The command lists the Gamma catalog or reads pinned series by id. It keeps requested
+//! recurrences with usable non-test slugs under gate F, walks `/events/keyset` back to the
+//! end-date floor and excludes events whose own slugs fail the same rule. The scope records
+//! condition ids and each page's hash, cursor chain and times.
 //! Any surprise in a reply fails the command (exit 1); exhausted transient fetches and Gamma
 //! inconsistencies exit 75 so the loop supervisor retries the retained cycle. Nothing touches the
 //! cache.
@@ -106,8 +106,8 @@ pub struct ScopeSeries {
     pub slug: Option<String>,
 }
 
-/// Why a series of a requested recurrence, or an event of a kept series, stays out of the scope: gate F's slug rule
-/// (#869, #871), which each event's own slug must also pass (#892).
+/// Gate F's slug rule excludes series of a requested recurrence and applies independently
+/// to each event's own slug within a kept series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExclusionReason {
@@ -115,7 +115,7 @@ pub enum ExclusionReason {
     TestSeries,
     /// The slug is absent, null, not a string or blank.
     NoSlug,
-    /// An event's own slug starts with Polymarket's test prefix (#892).
+    /// An event's own slug starts with Polymarket's test prefix.
     TestEvent,
 }
 
@@ -139,7 +139,7 @@ pub(crate) fn series_exclusion(slug: Option<&str>) -> Option<ExclusionReason> {
     }
 }
 
-/// The same rule on an event's own slug (#892): Polymarket lists test events inside production series.
+/// Apply the same rule to an event's own slug because Polymarket lists test events inside production series.
 pub(crate) fn event_exclusion(slug: Option<&str>) -> Option<ExclusionReason> {
     series_exclusion(slug).map(|reason| match reason {
         ExclusionReason::TestSeries => ExclusionReason::TestEvent,
@@ -147,7 +147,7 @@ pub(crate) fn event_exclusion(slug: Option<&str>) -> Option<ExclusionReason> {
     })
 }
 
-/// An event of a kept series that the slug rule leaves out (#892), with the markets it listed. `event_id` is Gamma's
+/// An event of a kept series that the slug rule leaves out, with the markets it listed. `event_id` is Gamma's
 /// id as canonical decimal text; `slug` is the judged value when it is a string, blank included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExcludedEvent {
@@ -158,10 +158,10 @@ pub struct ExcludedEvent {
     pub condition_ids: Vec<String>,
 }
 
-/// The kept markets and excluded events of one or more sweeps (#892). A market is never both kept and excluded, and
-/// one event id always carries one record: a repeat coalesces only when it is identical. A breach is Gamma
-/// inconsistency, so it fails temporarily (exit 75), as a disagreeing embedded slug does, rather than stopping the loop
-/// or silently dropping or keeping a market. Participant discovery merges its two sweeps through the same checks.
+/// Kept markets and excluded events from one or more sweeps. A market cannot be both kept and excluded.
+/// Repeated excluded event ids must have identical records. Conflicts and embedded series slugs that fail
+/// gate F are temporary Gamma inconsistencies (exit 75). Participant discovery merges its two sweeps
+/// through the same checks.
 #[derive(Debug, Default)]
 pub(crate) struct ScopeMembership {
     kept: BTreeSet<String>,
@@ -314,10 +314,10 @@ pub struct MarketScope {
     pub started_at_unix: i64,
     pub completed_at_unix: i64,
     pub series: Vec<ScopeSeries>,
-    /// Requested-recurrence series that gate F's slug rule keeps out (#871); omitted when there are none.
+    /// Requested-recurrence series that gate F's slug rule keeps out. Omitted when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excluded_series: Vec<ExcludedSeries>,
-    /// Events of kept series whose own slug the rule keeps out (#892), in walk order; omitted when there are none.
+    /// Events of kept series whose own slug the rule keeps out, in walk order. Omitted when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excluded_events: Vec<ExcludedEvent>,
     pub pages: Vec<ScopePage>,
@@ -752,12 +752,10 @@ async fn list_series<F: ScopeFetcher + Sync>(
     })
 }
 
-/// Label one event's markets after proving it belongs to a requested, walked series whose embedded
-/// slug passes gate F's rule. Gate F reads exactly this first embedded series, so a disagreement with
-/// the kept series fails the walk temporarily (exit 75), as a changed by-id slug does, rather than
-/// stopping the loop or silently shrinking the scope. The event's markets are validated whatever its
-/// own slug; an event whose own slug fails the rule is recorded with its markets instead of keeping
-/// them (#892), and needs a decimal id to be recorded.
+/// Gate F reads the first embedded series. Its id and recurrence must match the walked series,
+/// and an embedded slug that fails gate F causes a temporary failure (exit 75).
+/// Markets are validated regardless of the event's own slug. An excluded event needs a decimal
+/// id and is recorded with its markets.
 fn collect_event(
     url: &str,
     series_id: &str,
@@ -1144,7 +1142,7 @@ mod tests {
         Ok(serde_json::to_vec(&row).unwrap())
     }
 
-    /// FAIL: a pin of both recurrences (the configuration after 11/30) loses a pinned series that the catalog listing
+    /// FAIL: a pin of both recurrences loses a pinned series that the catalog listing
     /// omits, or consults the listing at all.
     #[tokio::test]
     async fn a_pin_of_both_recurrences_keeps_a_series_the_catalog_omits() {
@@ -1718,7 +1716,7 @@ mod tests {
         }
     }
 
-    /// Gate F's slug rule (#871): a usable slug outside Polymarket's test namespace is kept; a test slug, or an
+    /// Gate F keeps a usable slug outside Polymarket's test namespace. A test slug, or an
     /// absent, null, non-string or blank one (admission's `str::trim` rule), is excluded.
     #[test]
     fn series_exclusion_mirrors_gate_f() {
@@ -2036,7 +2034,7 @@ mod tests {
         assert!(!schedules.as_object().unwrap().contains_key(&condition(5)));
     }
 
-    /// FAIL (#892): an event of a kept series whose own slug starts with `polyv2`, or is absent, null, not a string or
+    /// FAIL: an event of a kept series whose own slug starts with `polyv2`, or is absent, null, not a string or
     /// blank, adds a condition id, is not recorded with its reason, canonical id, verbatim string slug and sorted
     /// markets, or changes a page's row count or a production event elsewhere.
     #[tokio::test]
@@ -2116,7 +2114,7 @@ mod tests {
         assert_eq!(written["excluded_events"][2]["slug"], Value::Null);
     }
 
-    /// FAIL (#892): a repeated excluded event (one canonical id, "09" and 9 alike) that is identical is recorded twice,
+    /// FAIL: a repeated excluded event (one canonical id, "09" and 9 alike) that is identical is recorded twice,
     /// or one that differs in slug, reason, markets or series is accepted.
     #[tokio::test]
     async fn repeated_exclusions_coalesce_only_when_identical() {
@@ -2206,7 +2204,7 @@ mod tests {
         }
     }
 
-    /// FAIL (#892): a market listed by both a kept and an excluded event, in either order, on one page, across pages or
+    /// FAIL: a market listed by both a kept and an excluded event, in either order, on one page, across pages or
     /// across series, is kept, dropped or anything but a temporary failure (exit 75) naming the market and both events.
     #[tokio::test]
     async fn a_market_is_never_both_kept_and_excluded() {
@@ -2270,7 +2268,7 @@ mod tests {
         }
     }
 
-    /// FAIL (#892): an excluded event without a decimal id, or with a malformed market, is recorded or fails any way
+    /// FAIL: an excluded event without a decimal id, or with a malformed market, is recorded or fails any way
     /// but the reply-anomaly exit 1; a kept event now needs an id.
     #[tokio::test]
     async fn an_excluded_event_needs_a_decimal_id_and_valid_markets() {
@@ -2307,7 +2305,7 @@ mod tests {
         assert!(scope.excluded_events.is_empty());
     }
 
-    /// FAIL (#892): on real Gamma event shapes, a test event's market is kept, a production one dropped, the digest or
+    /// FAIL: on real Gamma event shapes, a test event's market is kept, a production one dropped, the digest or
     /// page provenance wrong, an excluded event's ids not its own, or a competing error reported in another order.
     /// Fixture `gamma_keyset_zec_mixed.json`: two production and two `polyv2zec` events (fields trimmed, extra fields
     /// kept) from the reply to

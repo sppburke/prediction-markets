@@ -1,8 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Scenario: datadash.xyz cohort discovery against the real captured contract
-//! (issue #365).
+//! Scenario: datadash.xyz cohort discovery against the real captured contract.
 //!
 //! Loads the committed fixtures captured live from `api.datadash.xyz` on
 //! 2026-06-17 (`tests/fixtures/datadash_list_cohorts.json` +
@@ -50,7 +49,6 @@ fn tmp_cache() -> (TempDir, WalletCache) {
 async fn real_contract_exclusion_end_to_end() {
     let (_d, mut cache) = tmp_cache();
 
-    // Production parsers — pin the live shape.
     let cohorts = parse_list_cohorts(LIST_COHORTS).unwrap();
     let real_addrs = parse_list_cohort_wallets(LIST_WALLETS).unwrap();
     assert_eq!(cohorts.len(), 9, "captured ListCohorts has 9 cohorts");

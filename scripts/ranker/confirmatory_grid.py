@@ -1,8 +1,8 @@
-"""The pre-registered confirmatory small-grid for the #466 bake-off mode.
+"""The pre-registered small grid for confirmatory bake-off runs.
 
 This module IS the pre-registration: committing it (its git SHA) ties every ``--confirmatory`` run
 to the exact 13-config family it declares. A new family ⇒ a new commit. The grid is drawn from the
-run17 exploratory bake-off's strongest signal (issue #451): **MinTRL-20** (an established track
+exploratory evidence favoring **MinTRL-20** (an established track
 record) appeared in 34/50 top configs, and **stateful policies** (``policy_online_weighting`` /
 ``policy_hybrid_displacement``) dominated the memoryless ``policy_full_rerank``; the estimator axis
 barely mattered. Scoring fewer, coherent configs gives a far gentler PBO/SPA/Romano-Wolf correction,
@@ -18,9 +18,9 @@ The family (13 configs), all ``deflator="none"`` to match the baseline:
 
 The honest multiplicity is preserved by design (Bailey-López de Prado): the Deflated-Sharpe bar
 still deflates for the FULL pre-screen ``n_grid_full`` (960 on a full-coverage cache, built by the
-shared ``build_default_axes``), while the bootstrap validators run on the executed 13-config matrix.
-This is hypothesis-LOCKING on the same data, not independent confirmation — #417 should treat a
-WINNER here as necessary-not-sufficient, pending the forward paper-trade. No import-time side effects.
+shared ``build_default_axes``), while bootstrap validators use the executed subset after
+coverage preflight. Reusing the exploratory data provides descriptive evidence only.
+The paired forward adjudication is superseded in docs/32.
 """
 from . import Criteria
 from .bakeoff import (

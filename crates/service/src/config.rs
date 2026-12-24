@@ -14,7 +14,7 @@ use thiserror::Error;
 ///
 /// ## Loading order (lowest → highest priority)
 /// 1. Struct defaults (`#[serde(default)]`).
-/// 2. TOML file (when a path is provided as the first CLI argument).
+/// 2. TOML file (when a path is provided as the first non-flag CLI argument).
 /// 3. `PE_*` environment variables.
 ///
 /// ## TOML structure
@@ -56,29 +56,29 @@ pub struct ServiceConfig {
     #[serde(default = "default_event_log_path")]
     pub event_log_path: PathBuf,
 
-    /// #530: enable the live-data activity websocket as the primary trade
+    /// Enable the live-data activity websocket as the primary trade
     /// observation path (`wss://ws-live-data.polymarket.com`, attributed
     /// firehose). Boot-owned; default OFF — disabled mode is byte-identical to
     /// poll-only operation, which is also the rollback path. NEVER disable
     /// while a Δ=2 ranking batch is latest (reverse-order rollback: restore a
-    /// Δ=20 batch first — see issue #530).
+    /// Δ=20 batch first).
     #[serde(default)]
     pub polymarket_activity_ws_enabled: bool,
 
-    /// #530: append-only event log for raw websocket source frames (watchlist-
-    /// filtered), separate from the paper fill log so existing consumers stay
-    /// byte-identical. Written durably (append+sync) BEFORE decision delivery.
+    /// Append-only source log for watchlist-filtered websocket frames, REST pages,
+    /// and other replay evidence. It is separate from the paper log. Source evidence
+    /// is durably appended and synchronized before decision delivery.
     #[serde(default = "default_source_event_log_path")]
     pub source_event_log_path: PathBuf,
 
-    /// #530/#546: the calibrated copy budget in seconds. While the websocket path
+    /// The calibrated copy budget in seconds. While the websocket path
     /// is enabled, an observation from EITHER source (REST poll or activity
     /// websocket) older than this is admitted for bookkeeping with a typed
     /// no-copy disposition and stages no copy — checked at the early admission
     /// gate and again immediately before dispatch staging, so channel or gate
     /// delay cannot turn a fresh observation into a stale copy. The ranker's
     /// latency shift stays at 2 s while the owner permits copies through the
-    /// 120 s window (issue #710).
+    /// 120 s window.
     #[serde(default = "default_copy_latency_budget_secs")]
     pub copy_latency_budget_secs: u64,
 
@@ -92,7 +92,8 @@ pub struct ServiceConfig {
     #[serde(default = "default_status_path")]
     pub status_path: PathBuf,
 
-    /// Seconds between `status.json` snapshots. `0` disables the writer. Default: 30.
+    /// Seconds between `status.json` snapshots. `0` disables periodic writes but retains
+    /// the final shutdown snapshot. Default: 30.
     /// See `docs/_GLOSSARY.md`: `status_interval_secs`.
     #[serde(default = "default_status_interval_secs")]
     pub status_interval_secs: u64,
@@ -104,7 +105,7 @@ pub struct ServiceConfig {
     pub paper_state_db_path: PathBuf,
 
     /// One-time captured v1 wallet/market history input used only by the
-    /// schema-v2 migration path (#544).
+    /// schema-v2 migration path.
     #[serde(default = "default_legacy_wallet_history_path")]
     pub legacy_wallet_history_path: PathBuf,
 
@@ -123,31 +124,29 @@ pub struct ServiceConfig {
     #[serde(default = "default_max_resolution_horizon_secs")]
     pub max_resolution_horizon_secs: u64,
 
-    /// Drop entry signals whose market resolves *sooner* than this many seconds from
-    /// now — a copy cannot realistically fill and hold a market about to resolve. Set
-    /// to 0 to disable. Default: 60 (docs/29: the 1-minute copy floor; sub-minute
-    /// "breaks down"). See `docs/_GLOSSARY.md`: `min_resolution_horizon_secs`.
+    /// Minimum seconds until the next UTC midnight after the scheduled resolution marker.
+    /// A shorter horizon leaves too little time to fill and hold a copy. Set to 0 to disable.
+    /// Default: 60. See `docs/_GLOSSARY.md`: `min_resolution_horizon_secs`.
     #[serde(default = "default_min_resolution_horizon_secs")]
     pub min_resolution_horizon_secs: u64,
 
-    // ── Copy-entry gate (first-ever-entry; issues #290, #339) ─────────────────
-    /// Maximum *current* market price at which a BUY copy will fill, as a decimal string.
-    /// Mirrors the issue-#142 backtest `max_signal_price` cap so live sizing matches
-    /// backtest: a BUY whose current price is `>=` this is skipped (catastrophic payoff
-    /// geometry near $1). Set to `"0"` to disable. See `docs/_GLOSSARY.md`: `max_fill_price`.
+    // ── Copy-entry gate (first-ever-entry) ─────────────────
+    /// Exclusive BUY fill-price ceiling as a decimal string. A fill basis at or above
+    /// the ceiling is rejected to avoid catastrophic payoff geometry near $1. This
+    /// mirrors the backtest `max_signal_price` cap. Set to `"0"` to disable.
+    /// See `docs/_GLOSSARY.md`: `max_fill_price`.
     #[serde(default = "default_max_fill_price")]
     pub max_fill_price: String,
 
-    /// Minimum *current* market price at which a BUY copy will fill, as a decimal string —
-    /// the run28 entry-band lower bound (0.15), enforced at copy time so selection and
-    /// deployment share the filter (the #468 lesson). Mirrors the backtest
-    /// `min_signal_price` floor semantics exactly: a BUY whose current price is `<` this
-    /// is skipped (the boundary value itself fills). Set to `"0"` to disable.
+    /// Inclusive BUY fill-price floor as a decimal string. The copy gate shares the
+    /// backtest `min_signal_price` lower-bound semantics so selection and deployment
+    /// use the same filter. A fill basis below the floor is rejected. Equality passes
+    /// this gate. Set to `"0"` to disable.
     /// See `docs/_GLOSSARY.md`: `min_fill_price`.
     #[serde(default = "default_min_fill_price")]
     pub min_fill_price: String,
 
-    /// Watchlist MEMBERSHIP owner between ranking batches (2026-07-03 run28 cutover):
+    /// Watchlist membership owner between ranking batches:
     /// `knockout` (legacy default — membership changes only via knockout + backfill) or
     /// `full_rerank` (the newest ranking batch's configured top-N replaces the live set each batch
     /// transition). Boot-frozen: the maintenance loop is built once at startup, so a mode
@@ -157,42 +156,45 @@ pub struct ServiceConfig {
     #[serde(default = "default_watchlist_membership_mode")]
     pub watchlist_membership_mode: String,
 
-    // ── Live wallet source (Supabase ranking handoff, issues #339, #370) ──────
-    /// Supabase project REST base URL (e.g. `https://<ref>.supabase.co`). This is the
-    /// **sole** wallet source (#370): there is no leaderboard/seed fallback, so the service
-    /// hard-fails at boot if it resolves empty or unreachable. Set via `PE_SUPABASE_URL`.
+    // ── Live wallet source (Supabase ranking handoff) ──────
+    /// Supabase project REST base URL (e.g. `https://<ref>.supabase.co`). Supabase is
+    /// the sole ranking source, with no leaderboard or seed fallback. Boot requires a
+    /// reachable configuration source and nonempty initial membership unless a synchronized
+    /// post-Start record establishes an empty generation. Set via `PE_SUPABASE_URL`.
     /// See `docs/_GLOSSARY.md`: `supabase_url`.
     #[serde(default)]
     pub supabase_url: String,
 
-    /// Supabase anon (publishable) API key — sent as the `apikey` header. Injected via
-    /// `PE_SUPABASE_ANON_KEY` from `.env`; never committed, never logged.
+    /// Supabase anon (publishable) API key. When the service-role secret is absent,
+    /// the shared token selector uses this key for both `apikey` and bearer authorization.
+    /// Injected via `PE_SUPABASE_ANON_KEY` from `.env`. Never commit or log it.
     #[serde(default)]
     pub supabase_anon_key: String,
 
-    /// Supabase service-role (secret) API key — sent as the `Authorization: Bearer`
-    /// token, bypassing RLS for the server-side read. Injected via `PE_SUPABASE_SECRET_KEY`
+    /// Supabase service-role secret, preferred for both `apikey` and bearer authorization
+    /// on privileged reads and writes. Injected via `PE_SUPABASE_SECRET_KEY`
     /// from `.env`; never committed, never logged.
     #[serde(default)]
     pub supabase_secret_key: String,
 
-    /// Seconds between live-watchlist refresh polls against Supabase. The refresh loop is
-    /// spawned only when `supabase_url` is non-empty and this is `> 0`. Default: 300.
+    /// Seconds between Supabase watchlist score refreshes. Zero disables score refreshes
+    /// while the projection worker continues to process updates and retries. Default: 300.
     /// See `docs/_GLOSSARY.md`: `supabase_refresh_interval_secs`.
     #[serde(default = "default_supabase_refresh_interval_secs")]
     pub supabase_refresh_interval_secs: u64,
 
-    // ── Paper-trade Supabase sink (issue #343) ───────────────────────────────
-    /// Enable the best-effort paper-fill / settlement sink to Supabase. Off by default;
-    /// the sink is spawned only when this is `true` **and** `supabase_url` is non-empty.
+    // ── Paper-trade Supabase sink ───────────────────────────────
+    /// Enable the best-effort Supabase paper-fill and settlement sink. Off by default.
+    /// The sink runs only when enabled with a nonempty `supabase_url` and
+    /// `supabase_authoritative` is false.
     /// Requires the service-role `supabase_secret_key` — under RLS the anon key can only
     /// read, so anon-only writes 403 (the sink would never persist anything).
     /// `PE_SUPABASE_SINK_ENABLED`. See `docs/_GLOSSARY.md`: `supabase_sink_enabled`.
     #[serde(default)]
     pub supabase_sink_enabled: bool,
 
-    /// Bounded capacity of the trade-path → sink event channel. Drop-on-full (the periodic
-    /// reconcile heals drops). Default: 256. See `docs/_GLOSSARY.md`:
+    /// Bounded capacity of the sink event channel. Sends drop on full and periodic
+    /// reconciliation catches up from SQLite. Default: 256. See `docs/_GLOSSARY.md`:
     /// `supabase_sink_channel_capacity`.
     #[serde(default = "default_supabase_sink_channel_capacity")]
     pub supabase_sink_channel_capacity: usize,
@@ -203,8 +205,8 @@ pub struct ServiceConfig {
     #[serde(default = "default_supabase_sink_reconcile_interval_secs")]
     pub supabase_sink_reconcile_interval_secs: u64,
 
-    // ── Supabase authoritative paper-state (issue #397) ───────────────────────
-    /// Make Supabase the active financial-era authority (issue #545). After a verified Start,
+    // ── Supabase authoritative paper-state ───────────────────────
+    /// Make Supabase the active financial-era authority. After a verified Start,
     /// every fill/resolution uses the Prepared → authority → exact local projection → Final
     /// protocol and an unmatched Prepared is reconciled before successor financial work.
     /// Before Start, financial entry and resolution fail closed. The best-effort analytics sink
@@ -214,16 +216,16 @@ pub struct ServiceConfig {
     #[serde(default)]
     pub supabase_authoritative: bool,
 
-    // ── Liquidity-at-fill capture (#350 WS2 PR-H) ─────────────────────────────
+    // ── Liquidity-at-fill capture ─────────────────────────────
     /// Bounded capacity of the trade-path → liquidity-snapshot worker channel. Drop-on-full:
     /// a full channel drops the snapshot request so the BUY fill path never blocks (capture
-    /// is best-effort analytics). The snapshot worker is spawned under the same gate as the
-    /// Supabase sink (`supabase_sink_enabled` + non-empty `supabase_url`). Default: 256.
-    /// `PE_SNAPSHOT_CHANNEL_CAPACITY`. See `docs/_GLOSSARY.md`: `snapshot_channel_capacity`.
+    /// is best-effort analytics). The worker requires `supabase_sink_enabled` and a nonempty
+    /// `supabase_url`, including in authoritative mode. Configure its capacity in TOML.
+    /// Default: 256. See `docs/_GLOSSARY.md`: `snapshot_channel_capacity`.
     #[serde(default = "default_snapshot_channel_capacity")]
     pub snapshot_channel_capacity: usize,
 
-    // ── Watchlist maintenance (#350 WS1 PR-D) ─────────────────────────────────
+    // ── Watchlist maintenance ─────────────────────────────────
     /// Seconds between maintenance ticks (inactivity + underperformance knockout + atomic
     /// backfill). `0` disables the tick entirely (skipped, not a zero-duration loop).
     /// Default: 600. See `docs/_GLOSSARY.md`: `maintenance_interval_secs`.
@@ -234,7 +236,7 @@ pub struct ServiceConfig {
     /// unless it is a proven winner (then spared up to `inactivity_hard_cap_secs`).
     /// Applies only under `watchlist_membership_mode = knockout`; under `full_rerank` the
     /// knockout removes only underperformers.
-    /// Inactivity uses the activity clock (#511), falling back to the delivery cursor. Ranking
+    /// Inactivity uses the activity clock, falling back to the delivery cursor. Ranking
     /// timestamps seed the activity clock without an admission grace period. Default: 259_200
     /// (72 h). See
     /// `docs/_GLOSSARY.md`: `inactivity_threshold_secs`.
@@ -249,7 +251,7 @@ pub struct ServiceConfig {
     #[serde(default = "default_inactivity_hard_cap_secs")]
     pub inactivity_hard_cap_secs: u64,
 
-    /// Accepted for configuration compatibility only. Since #588 it has no runtime effect:
+    /// Accepted for configuration compatibility only. It has no runtime effect because
     /// membership maintenance reads the complete pinned ranking batch instead of over-fetching freed slots. Default: 10. See
     /// `docs/_GLOSSARY.md`: `bench_overfetch`.
     #[serde(default = "default_bench_overfetch")]
@@ -330,11 +332,11 @@ fn default_max_fill_price() -> String {
 }
 
 fn default_watchlist_membership_mode() -> String {
-    "knockout".to_string() // legacy hold-until-knockout; the cutover sets full_rerank via env
+    "knockout".to_string() // Hold membership until knockout unless full_rerank is configured.
 }
 
 fn default_min_fill_price() -> String {
-    "0.15".to_string() // run28 entry-band lower bound (2026-07-03 cutover)
+    "0.15".to_string() // Inclusive entry-band lower bound.
 }
 
 const fn default_supabase_refresh_interval_secs() -> u64 {
@@ -434,10 +436,9 @@ fn default_gamma_base_url() -> String {
 }
 
 const fn default_gamma_resolution_poll_interval_secs() -> u64 {
-    // 2 minutes (issue #343 step 12): settled markets and "just resolved" wins lag
-    // actual resolution by ≤2 min instead of ≤1 h. The poll is gated to markets with
-    // open unsettled positions and rate-limited (50 ms min-interval), so the ~30×
-    // frequency rise is bounded by the open-position set, not the full universe.
+    // The two-minute delay separates resolution polls for open unsettled positions.
+    // The CLOB fetcher enforces a 200 ms minimum interval. Request time and failed
+    // polls can extend the delay between resolution and discovery.
     // Canonical default lives in `docs/_GLOSSARY.md`.
     120
 }
@@ -569,7 +570,7 @@ pub fn load(path: Option<&Path>) -> Result<ServiceConfig, ServiceConfigError> {
             ServiceConfigError::Invalid(format!("gamma_base_url must be a valid URL: {error}"))
         })?;
     }
-    // #530: the copy budget parameterizes a fail-closed admission rule; an absurd
+    // The copy budget parameterizes a fail-closed admission rule; an absurd
     // value is a config error, not a posture. The owner permits copies through
     // 120 s while the ranker's latency shift stays at 2 s.
     if !valid_copy_latency_budget_secs(cfg.copy_latency_budget_secs) {
@@ -609,9 +610,8 @@ mod tests {
 
     #[test]
     fn copy_latency_budget_bounds_are_enforced() {
-        // #530 review F6: the budget parameterizes a fail-closed rule; absurd
-        // values are config errors (0 disables it silently; >1h is nonsense and
-        // the huge-u64 wrap class).
+        // Reject zero and values above one hour at load time so invalid budgets
+        // cannot weaken the fail-closed admission rule or overflow conversions.
         for bad in ["0", "5000", "99999999999999999999"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("svc.toml");
@@ -713,7 +713,7 @@ mode = "shadow"
     fn checked_in_service_config_names_the_legacy_history_file() {
         // The version-two migration imports the captured legacy history once
         // from this boot-owned path; the production service keeps the file
-        // under `smoke-test/`, not at the working-directory default (#555).
+        // under `smoke-test/`, not at the working-directory default.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../smoke-test/service.toml");
         // The checked-in file alone, without the environment overlay `load` applies.
         let cfg: ServiceConfig = Figment::new().merge(Toml::file(&path)).extract().unwrap();
@@ -735,10 +735,9 @@ mode = "shadow"
     #[test]
     fn retired_watchlist_keys_are_rejected() {
         use std::io::Write as _;
-        // #370: `watchlist_size` and `seed_watchlist_path` were removed when Supabase became
-        // the sole wallet source. `deny_unknown_fields` makes a stale config carrying either
-        // key fail loudly at load — a deploy that forgets to drop them from the live TOML
-        // hard-fails fast instead of silently ignoring a now-meaningless setting.
+        // Supabase is the sole ranking source. `deny_unknown_fields` must reject stale
+        // `watchlist_size` and `seed_watchlist_path` keys at load so a deployment cannot
+        // silently rely on settings that have no effect.
         for stale in ["watchlist_size = 0", "seed_watchlist_path = \"x.json\""] {
             let mut f = tempfile::NamedTempFile::new().unwrap();
             writeln!(f, "{stale}").unwrap();
@@ -778,7 +777,7 @@ mode = "shadow"
 
     #[test]
     fn service_config_seed_matches_boot_defaults() {
-        // #544: new installs seed exactly the mandatory hot snapshot. Restart-owned values retain
+        // New installs seed exactly the mandatory hot snapshot. Restart-owned values retain
         // their ServiceConfig TOML/env contracts but have no service_config rows.
         let manifest = env!("CARGO_MANIFEST_DIR");
         let sql = std::fs::read_to_string(format!("{manifest}/../../scripts/supabase_schema.sql"))

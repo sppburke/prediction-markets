@@ -1,4 +1,4 @@
-//! Polymarket token identity authority with generation-bound durable caching (#555).
+//! Polymarket token identity authority with generation-bound durable caching.
 //!
 //! Fresh Gamma pages become usable only after the service's single source-log
 //! owner acknowledges their durable append. Verified identities retain that
@@ -144,7 +144,7 @@ struct IdentityCache {
     identities: HashMap<PolymarketTokenId, CachedIdentity>,
     /// Completed condition lookups, including empty results, last for this resolver's process
     /// lifetime. Refetching each bracket read would put Gamma requests inside the stability
-    /// window and re-record pages (R2 observed 78 wallets across 7,154 conditions).
+    /// window and re-record pages.
     discovered_conditions: HashMap<String, BTreeSet<PolymarketTokenId>>,
     rejected: BTreeSet<String>,
     rejected_tokens: BTreeSet<PolymarketTokenId>,
@@ -1570,9 +1570,9 @@ fn page_markets(pages: &[IdentityPage]) -> Vec<(Option<String>, Vec<String>)> {
 /// The Gamma decoder's `clobTokenIds` coercion (`deserialize_clob_token_ids` in
 /// pe-source-polymarket-public's gamma_markets.rs), so enumeration and verification agree on
 /// every token: a stringified array of strings, or a native array with each entry coerced to its
-/// string form, positions preserved; any other shape yields no tokens. It is mirrored here because
-/// that crate is a Forge runtime input held unchanged until #740 merges;
-/// `clob_token_ids_matches_the_gamma_decoder` pins the two together.
+/// string form, positions preserved; any other shape yields no tokens. The source crate is a
+/// Forge runtime input. `clob_token_ids_matches_the_gamma_decoder` keeps this implementation
+/// aligned with its decoder.
 fn clob_token_ids(value: &serde_json::Value) -> Vec<String> {
     match value {
         serde_json::Value::String(encoded) => {
@@ -4649,7 +4649,7 @@ mod tests {
                     resolver.release_indexed_boot_pages().await;
                     assert!(resolver.cache.read().await.boot_pages.is_empty());
                 }
-                // Also drop the entire process state before brackets finish or boot.extend runs.
+                // Restart after both bracket lookups, with or without the receipt-index extension.
                 drop(resolver);
                 drop(paper);
                 let paper = Arc::new(PaperStateDb::open(&db_path).unwrap());

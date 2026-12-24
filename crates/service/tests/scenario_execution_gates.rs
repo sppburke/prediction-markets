@@ -1,13 +1,10 @@
-//! Scenario tests for the copy-entry gate (issue #290) end-to-end through the
-//! orchestrator: a leader trade flows `handle_trade` → `CopyEntryGate::admit` →
-//! strategy → dispatcher, and we assert on the resulting paper-fill count.
+//! Pre-Start orchestrator scenarios for copy-entry classification and financial refusal.
 //!
-//! A fill is produced only when the gate admits the signal AND the flat-sizing
-//! strategy path fills; the contrast against an otherwise-identical admitted case
-//! isolates the gate as the cause of a 0-fill outcome.
+//! The fixtures exercise different histories, price bands, and book inputs. Without
+//! a verified Start, the financial guard prevents fills before sizing and book access.
+//! Zero fills alone cannot establish which later price or sizing rule would apply.
 //!
-//! Determinism: fixed wallet/market/timestamps, no clocks, no network. Each
-//! scenario prints a PASS line.
+//! Fixtures use fixed wallets, markets, and trade timestamps with local data sources.
 //!
 //! Run with: cargo nextest run -p pe-service --features scenario
 
@@ -55,8 +52,6 @@ use tokio::sync::mpsc;
 mod support;
 use support::{LegacyFillSource, LegacyPaperFill, install_empty_anchor, send_trade_bucket};
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
 fn leader_wallet() -> WalletAddress {
     serde_json::from_str("\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"").unwrap()
 }
@@ -102,9 +97,8 @@ fn entry_trade(id: &str, market_id: MarketId, price: Decimal) -> IncomingTrade {
     }
 }
 
-/// Strategy config that deterministically fills via the flat sizing path. The per-trade
-/// cap is `Unlimited` so these gate/sizing scenarios measure the sizing math itself, not a
-/// bankroll-percentage clamp (the cap is exercised by the risk-engine's own tests).
+/// Flat-dollar sizing with an unlimited per-trade cap removes the bankroll-percentage
+/// clamp from the fixture configuration. The pre-Start guard still prevents execution.
 fn flat_fill_config() -> WinnerFollowConfig {
     WinnerFollowConfig {
         sizing_mode: SizingMode::Dollar { usd: dec!(100) },
@@ -113,19 +107,19 @@ fn flat_fill_config() -> WinnerFollowConfig {
     }
 }
 
-/// First-entry gate with the given fail-closed posture (no band since #339).
+/// The first-entry gate has no configurable fail-closed flag or price band.
 fn band_config(_fail_closed: bool) -> CopyEntryGateConfig {
     CopyEntryGateConfig
 }
 
-/// Mid-price cache fixture quoting `price` for both outcomes of every market in `markets`,
-/// so an admitted signal can fetch a current price and reach a fill (#339).
+/// Mid-price cache fixture quoting `price` for both outcomes of every supplied market.
+/// The pre-Start scenarios do not establish that a quote reaches fill resolution.
 fn mid_cache_for(markets: &[MarketId], price: &str) -> MidPriceCache<FixtureFetcher> {
     const BASE: &str = "http://gamma.test";
     let mut fx = HashMap::new();
     for m in markets {
-        // Single-id `OpenOnly` batch URL the shared GammaMarketsClient builds (#382 Phase 3b);
-        // the orchestrator fetches one market per signal, so each is a batch-of-one.
+        // Match the shared GammaMarketsClient's single-id `OpenOnly` batch URL.
+        // Each fixture response covers one market.
         let url = format!("{BASE}/markets?condition_ids={m}&limit=500");
         let body = format!(
             r#"[{{"conditionId":"{m}","outcomePrices":"[\"{price}\",\"{price}\"]","clobTokenIds":"[\"{m}-0\",\"{m}-1\"]"}}]"#
@@ -182,7 +176,7 @@ async fn run_gate(
     history: HashMap<WalletAddress, HashSet<MarketId>>,
     trades: Vec<IncomingTrade>,
 ) -> usize {
-    // Fill-price band disabled; markets quoted at 0.60 (in flat-fill range).
+    // Disable both fill-price bounds and quote each fixture market at 0.60.
     run_gate_capped(
         dir,
         gate_config,
@@ -195,9 +189,8 @@ async fn run_gate(
     .await
 }
 
-/// Like [`run_gate`] but with an explicit fill-price band (`max_fill_price` cap +
-/// `min_fill_price` floor) and `mid_price` quote, to exercise the #339 current-price
-/// cap gate and the run28 band-floor gate (#468 parity).
+/// Like [`run_gate`] with explicit `max_fill_price`, `min_fill_price`, and `mid_price`
+/// inputs. These pre-Start fixtures check financial refusal under each configuration.
 async fn run_gate_capped(
     dir: &TempDir,
     gate_config: CopyEntryGateConfig,
@@ -251,11 +244,11 @@ async fn run_gate_capped(
             bankroll: Decimal::from(10_000u32),
             mode: ExecutionMode::Paper,
             signal_config: SignalConfig::default(),
-            max_resolution_horizon_secs: 0, // horizon gate disabled; isolate the entry gate
+            max_resolution_horizon_secs: 0, // Horizon bounds are disabled in this pre-Start fixture.
             min_resolution_horizon_secs: 0,
             max_fill_price,
             min_fill_price,
-            // Preserve the historical gate fixture's sizing basis.
+            // Keep the fixture's price-impact cap at 100 basis points.
             price_impact_cap_bps: 100,
             entry_gate_config: gate_config,
             runtime_config: None,
@@ -296,9 +289,8 @@ fn history_with(
 
 // ── First-entry scenarios ─────────────────────────────────────────────────────
 
-/// PASS: a first entry into a market NOT in the leader's history (but the leader is
-///       known) produces exactly one fill.
-/// FAIL: zero fills (gate wrongly treated a new market as a re-entry).
+/// A known leader's first entry into a new market cannot create a financial fill
+/// before Start, even when its history contains a different market.
 #[tokio::test]
 async fn first_entry_admits_new_market() {
     let dir = TempDir::new().unwrap();
@@ -314,8 +306,8 @@ async fn first_entry_admits_new_market() {
     println!("PASS: pre-Start entry is classified but cannot write a financial fill");
 }
 
-/// PASS: an entry into a market ALREADY in the leader's history produces zero fills.
-/// FAIL: any fill (gate failed to block a re-entry).
+/// A trade in a market already present in leader history produces zero pre-Start fills.
+/// The fill count alone cannot distinguish the entry gate from the financial guard.
 #[tokio::test]
 async fn first_entry_blocks_known_market() {
     let dir = TempDir::new().unwrap();
@@ -331,10 +323,8 @@ async fn first_entry_blocks_known_market() {
     println!("PASS: first-entry blocks a market already in leader history (0 fills)");
 }
 
-/// PASS: a SELL observed from a flat leader ledger is rejected, and because it does not
-///       consume market-level first-entry history, a later BUY of the other outcome in the
-///       same market is admitted. The only recorded fill side is BUY.
-/// FAIL: a SELL fill is recorded, or the rejected SELL prevents the later BUY.
+/// A SELL from a flat leader ledger followed by a BUY of the other outcome in the
+/// same market produces no recorded fill sides before Start.
 #[tokio::test]
 async fn sell_is_rejected_without_consuming_first_entry_history() {
     let dir = TempDir::new().unwrap();
@@ -353,7 +343,7 @@ async fn sell_is_rejected_without_consuming_first_entry_history() {
 
 // ── Durable history posture ──────────────────────────────────────────────────
 
-/// A complete reconciled wallet with no prior markets admits its first entry.
+/// Complete reconciled history with no prior markets still yields zero pre-Start fills.
 #[tokio::test]
 async fn complete_history_admits_first_entry_without_prior_markets() {
     let dir = TempDir::new().unwrap();
@@ -383,11 +373,10 @@ async fn incomplete_history_blocks_admission_preparation() {
     println!("PASS: incomplete durable history blocks admission preparation");
 }
 
-// ── Current-price cap scenarios (#339) ────────────────────────────────────────
+// ── Price-cap scenarios ────────────────────────────────────────
 
-/// PASS: a first entry whose CURRENT market price (0.60) is at/above `max_fill_price`
-///       (0.50) produces zero fills — the BUY cap suppresses it.
-/// FAIL: any fill (the max_fill_price cap failed to fire).
+/// A 0.60 quote with a 0.50 ceiling produces zero pre-Start fills.
+/// The Start guard prevents this fixture from proving price-cap rejection.
 #[tokio::test]
 async fn max_fill_price_blocks_high_current_price() {
     let dir = TempDir::new().unwrap();
@@ -405,8 +394,7 @@ async fn max_fill_price_blocks_high_current_price() {
     println!("PASS: max_fill_price caps a BUY whose current price is at/above the cap (0 fills)");
 }
 
-/// PASS: the same entry with the cap ABOVE the current price (0.70 > 0.60) fills.
-/// FAIL: zero fills (the cap wrongly suppressed an in-range BUY).
+/// A 0.60 quote below the 0.70 ceiling still produces zero fills before Start.
 #[tokio::test]
 async fn max_fill_price_admits_below_cap() {
     let dir = TempDir::new().unwrap();
@@ -424,11 +412,10 @@ async fn max_fill_price_admits_below_cap() {
     println!("PASS: an in-band pre-Start BUY still cannot create financial state");
 }
 
-// ── Band-floor scenarios (run28 cutover; #468 selection↔deployment parity) ─────
+// ── Band-floor scenarios (selection and deployment parity) ─────
 
-/// PASS: a first entry whose CURRENT market price (0.10) is below `min_fill_price`
-///       (0.15) produces zero fills — the band floor suppresses it.
-/// FAIL: any fill (the min_fill_price floor failed to fire).
+/// A 0.10 quote below the 0.15 floor produces zero pre-Start fills.
+/// The fixture cannot isolate the band floor as the rejection cause.
 #[tokio::test]
 async fn min_fill_price_blocks_low_current_price() {
     let dir = TempDir::new().unwrap();
@@ -446,12 +433,9 @@ async fn min_fill_price_blocks_low_current_price() {
     println!("PASS: min_fill_price blocks a BUY whose current price is below the floor (0 fills)");
 }
 
-/// PASS: a copy whose FILL price is EXACTLY the floor fills — the bound is inclusive
-///       (`< floor` skips), mirroring the backtest `min_signal_price` semantics. Leader
-///       0.15 → fill 0.15 × 1.05 = 0.1575, and the floor is set to exactly 0.1575, so the
-///       comparison is `0.1575 < 0.1575` = false → admit. (Pins the strict-`<` boundary
-///       on the fill basis; a `<`→`<=` regression would flip this to 0 fills.)
-/// FAIL: zero fills (the floor wrongly suppressed the boundary value).
+/// The configured floor equals the hypothetical 5% haircut price (0.15 × 1.05 = 0.1575).
+/// Before Start the result is zero fills, so this fixture does not distinguish inclusive
+/// from exclusive floor comparisons.
 #[tokio::test]
 async fn min_fill_price_admits_boundary_value() {
     let dir = TempDir::new().unwrap();
@@ -461,25 +445,22 @@ async fn min_fill_price_admits_boundary_value() {
         HashMap::new(),
         vec![entry_trade("at-floor", market("0xnew"), dec!(0.15))],
         Decimal::ZERO,
-        dec!(0.1575), // floor == the fill price (leader 0.15 × 1.05)
-        "0.60",       // mid irrelevant to gating now; kept in flat-fill range
+        dec!(0.1575), // Floor equals the hypothetical haircut price (0.15 × 1.05).
+        "0.60",       // Fixture quote, also used to construct the ask book.
     )
     .await;
     assert_eq!(fills, 0);
     println!("PASS: a boundary-price pre-Start BUY still cannot create financial state");
 }
 
-// ── Fill-basis sizing/gating (this PR: size + gate off the fill price, not the mid) ──
+// ── Fill-price sizing and gating with divergent mid prices ──
 
-/// PASS: with the Gamma mid (0.20) diverging sharply from the leader price (0.50), the
-///       flat-$100 copy's notional (contracts × fill) is ~$100 — sized off the fill
-///       price, NOT the mid. The old mid-based sizing (floor(100/0.20)=500 contracts)
-///       would have produced a ~$260 notional.
-/// FAIL: notional tracks the divergent mid (≫ $100).
+/// With a 0.20 Gamma quote and 0.50 leader price, the pre-Start guard leaves no
+/// recorded fill. This fixture supplies divergent prices without measuring notional.
 #[tokio::test]
 async fn notional_stable_when_mid_diverges_from_leader() {
     let dir = TempDir::new().unwrap();
-    // Caps disabled (Decimal::ZERO) to isolate sizing; leader 0.50, mid 0.20 (2.5× off).
+    // Both price bounds are disabled. The leader price is 2.5 times the fixture quote.
     let fills = run_gate_capped(
         &dir,
         band_config(false),
@@ -495,13 +476,12 @@ async fn notional_stable_when_mid_diverges_from_leader() {
     println!("PASS: divergent pre-Start pricing cannot fabricate a financial fill");
 }
 
-/// PASS: a leader BUY at 0.86 is rejected by the 0.85 max cap, because the FILL price
-///       0.86 × 1.05 = 0.903 ≥ 0.85 — the exact case a mid-based gate let through live.
-/// FAIL: any fill (the cap keyed off a mid < 0.85 and missed the 0.903 fill).
+/// The leader price exceeds the 0.85 ceiling while the fixture quote is below it.
+/// Pre-Start refusal yields zero fills without establishing which price the cap uses.
 #[tokio::test]
 async fn max_cap_rejects_leader_whose_fill_exceeds_cap() {
     let dir = TempDir::new().unwrap();
-    // Mid quotes 0.83 (would pass a mid-based 0.85 cap); leader 0.86 → fill 0.903.
+    // The 0.83 quote and 0.86 leader price fall on opposite sides of the 0.85 cap.
     let fills = run_gate_capped(
         &dir,
         band_config(false),
@@ -516,10 +496,9 @@ async fn max_cap_rejects_leader_whose_fill_exceeds_cap() {
     println!("PASS: max cap rejects leader 0.86 (fill 0.903 ≥ 0.85) despite a 0.83 mid");
 }
 
-// ── Best-ask fill basis (#486) ────────────────────────────────────────────────
-// A paper BUY in `clob_best_ask` mode fills from the mandatory fresh CLOB ladder evidence (sizing +
-// band-gate key off it); no usable ask fails closed. The production copy-entry gate rejects SELLs
-// before this path; every retired non-paper mode is rejected before `/book` or fill resolution.
+// ── Best-ask book fixtures ────────────────────────────────────────────────
+// The fixtures supply CLOB ladders and failure cases. Without a verified Start,
+// financial execution stops before book access or fill resolution.
 
 const BA_HEX: &str = "0xbestask";
 const BA_TOKEN: &str = "0xbestask-0"; // outcome 0's token (mid_cache_with_tokens emits "{hex}-{i}")
@@ -567,9 +546,8 @@ fn mid_cache_with_tokens(hex: &str, price: &str) -> MidPriceCache<FixtureFetcher
     MidPriceCache::with_fetcher(FixtureFetcher::new(fx), BASE.to_string())
 }
 
-/// The FIRST paper fill's `(contracts, price, fill_source)`, replayed from the log — the
-/// event-log round-trip that also exercises AC7(i) (a `Some`-recorded fill reconstructs its
-/// exact stored price + provenance on replay).
+/// Decode the first legacy paper fill's contracts, price, and provenance when present.
+/// The pre-Start scenarios expect no such record.
 fn first_paper_fill_full(dir: &TempDir) -> Option<(u64, Decimal, LegacyFillSource)> {
     let path = dir.path().join("paper.log");
     if !path.exists() {
@@ -669,14 +647,12 @@ async fn run_bestask<B: ClobBookFetcher + 'static>(
     (paper_fill_count(dir), first_paper_fill_full(dir))
 }
 
-/// AC1 (+AC7(i)): a paper BUY in `clob_best_ask` mode fills at the fresh best-ask, sized off it,
-/// tagged `ClobBestAsk`, and the price/provenance survive an event-log replay. The book carries a
-/// zero-size dust level at a lower price that the `size > 0` guard must skip.
-/// PASS: recorded price == best-ask 0.55, contracts == floor(100/0.55) == 181, source ClobBestAsk.
+/// The fixture places zero-size dust below a usable 0.55 ask. A pre-Start BUY produces
+/// no fill or recorded provenance, so this case does not exercise ladder sizing.
 #[tokio::test]
 async fn best_ask_buy_fills_at_ask_and_sizes_off_it() {
     let dir = TempDir::new().unwrap();
-    // Dust level 0.50 @ size 0 must NOT set the basis; the usable best-ask is 0.55.
+    // The fixture includes a zero-size 0.50 level below the usable 0.55 ask.
     let books = HashMap::from([(
         BA_TOKEN.to_string(),
         book(&[(dec!(0.50), dec!(0)), (dec!(0.55), dec!(1000))]),
@@ -694,8 +670,8 @@ async fn best_ask_buy_fills_at_ask_and_sizes_off_it() {
     println!("PASS: pre-Start best-ask evidence cannot create a legacy fill");
 }
 
-/// #544: a paper BUY with no usable ask (empty book or fetch error) fails closed before fill
-/// resolution. The retired `Fallback` tag remains decode-only for historical replay.
+/// Empty-book and fetch-error fixtures both produce zero pre-Start fills.
+/// The legacy `Fallback` tag remains decode-only for historical replay.
 #[tokio::test]
 async fn best_ask_unusable_book_fails_closed_without_fallback() {
     let dir_empty = TempDir::new().unwrap();
@@ -727,8 +703,8 @@ async fn best_ask_unusable_book_fails_closed_without_fallback() {
     println!("PASS: #544 — no usable ask fails closed; no fallback fill is constructed");
 }
 
-/// The mandatory 100 bps gate performs exactly one request, and unusable or stale evidence
-/// fails closed without a second fill-resolution fetch (#544).
+/// With the 100 bps cap configured, pre-Start refusal prevents any book request
+/// for both the error and stale-book fixtures.
 #[tokio::test]
 async fn mandatory_cap_uses_exactly_one_book_request_and_fails_closed() {
     let error_calls = Arc::new(AtomicUsize::new(0));
@@ -768,9 +744,8 @@ async fn mandatory_cap_uses_exactly_one_book_request_and_fails_closed() {
     assert_eq!(stale_calls.load(Ordering::SeqCst), 0);
 }
 
-/// AC3: the band gate keys on the ASK. A leader BUY at 0.80 (below the 0.85 cap) whose best-ask
-/// ran to 0.86 (≥ cap) is rejected — the exact case a leader-price gate would let through.
-/// PASS: 0 fills.
+/// The leader price is below the 0.85 cap and the fixture ask is above it.
+/// Zero pre-Start fills do not establish whether the gate checks the ask.
 #[tokio::test]
 async fn band_gate_rejects_on_ask_above_cap() {
     let dir = TempDir::new().unwrap();
@@ -787,9 +762,8 @@ async fn band_gate_rejects_on_ask_above_cap() {
     println!("PASS: AC3 — band gate rejects on the ask 0.86 ≥ 0.85 though leader 0.80 is in-band");
 }
 
-/// AC4: a SELL entry in `clob_best_ask` mode is rejected by the production copy-entry gate
-/// before fill-price resolution. `PanicBookFetcher` proves the `/book` path is never reached.
-/// PASS: no panic and zero paper fills.
+/// A SELL entry produces zero paper fills. `PanicBookFetcher` verifies that the
+/// scenario finishes without reaching `/book`.
 #[tokio::test]
 async fn sell_entry_is_rejected_before_best_ask_fetch() {
     let dir = TempDir::new().unwrap();
@@ -806,13 +780,12 @@ async fn sell_entry_is_rejected_before_best_ask_fetch() {
     println!("PASS: AC4 — SELL entry rejected before /book fetch, 0 fills");
 }
 
-/// AC5: `leader_haircut` mode still uses the mandatory `/book` admission/cap evidence but records
-/// the boot-frozen 5% haircut fill, tagged `LeaderHaircut`.
-/// PASS: recorded price == 0.525 (0.50 × 1.05), contracts == 190, source LeaderHaircut.
+/// A 0.50 leader BUY with ample fixture depth still produces no financial fill
+/// before Start. No haircut price, quantity, or fill-source tag is recorded.
 #[tokio::test]
 async fn leader_haircut_mode_records_haircut_fill() {
     let dir = TempDir::new().unwrap();
-    // Ample in-band depth keeps the mandatory gate non-binding for this fill-basis assertion.
+    // The fixture supplies ample in-band depth even though the Start guard prevents execution.
     let books = HashMap::from([(BA_TOKEN.to_string(), book(&[(dec!(0.50), dec!(1000))]))]);
     let (fills, first) = run_bestask(
         &dir,
@@ -827,9 +800,8 @@ async fn leader_haircut_mode_records_haircut_fill() {
     println!("PASS: retired pre-Start haircut mode cannot create a legacy fill");
 }
 
-/// A `ClobBookFetcher` that panics if `fetch_book` is ever called. AC4 uses it to prove a SELL is
-/// rejected before fill-price resolution; AC6 uses it to prove live mode performs no fill-path
-/// `/book` fetch.
+/// A `ClobBookFetcher` that panics if `fetch_book` is called, proving that the SELL
+/// and retired live-mode scenarios finish without a fill-path `/book` request.
 struct PanicBookFetcher;
 
 impl ClobBookFetcher for PanicBookFetcher {
@@ -842,14 +814,13 @@ impl ClobBookFetcher for PanicBookFetcher {
     }
 }
 
-/// A dispatcher whose LiveTiny path completes cleanly with a filled fixture order (AC6 asserts the
-/// BOOK fetcher is untouched, not the order path).
+/// Paper-log writer for the retired LiveTiny scenario, which must produce no fill.
 fn make_live_writer(dir: &TempDir) -> pe_service::paper_recovery::PaperLog {
     make_writer(dir)
 }
 
-/// AC6 (HARD GATE): an ordinary live mode never reaches the `/book` or a POST path. The dispatcher
-/// rejects it, and no paper or live event is written.
+/// The retired LiveTiny fixture must finish without a `/book` request, a paper fill,
+/// or a `live.log` file.
 #[tokio::test]
 async fn live_mode_never_fetches_book_ac6() {
     let dir = TempDir::new().unwrap();
@@ -873,8 +844,6 @@ async fn live_mode_never_fetches_book_ac6() {
             min_resolution_horizon_secs: 0,
             max_fill_price: Decimal::ZERO,
             min_fill_price: Decimal::ZERO,
-            // clob_best_ask is set deliberately: the mode gate — not the fill mode — must suppress
-            // the fetch in a live mode.
             price_impact_cap_bps: 100,
             entry_gate_config: band_config(false),
             runtime_config: None,

@@ -29,7 +29,7 @@
 //! # Durability
 //!
 //! `Writer::append` writes the frame but does not fsync per append (for throughput). Call
-//! `Writer::sync()` at commit boundaries. `Drop` calls `sync()` best-effort.
+//! `Writer::sync()` at commit boundaries. `Drop` attempts `sync()` only on an unpoisoned writer.
 
 pub mod envelope;
 pub mod error;

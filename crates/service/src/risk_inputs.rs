@@ -1,4 +1,4 @@
-//! Replayable paper/live risk-input composition and daily-mark validation (#545).
+//! Replayable paper/live risk-input composition and daily-mark validation.
 //!
 //! These reducers combine the active financial snapshot with causal price, mark, PnL, exposure,
 //! and latency evidence. Missing, stale, conflicting, or incoherent evidence fails closed with a
@@ -35,8 +35,9 @@ pub(crate) const MAX_HISTORICAL_MARK_AGE_SECS: i64 = 120;
 /// Canonical `closed_mark_lookback_secs` in `docs/_GLOSSARY.md`.
 pub(crate) const CLOSED_MARK_LOOKBACK_SECS: i64 = 1_123_200;
 
-/// Apply the strategy-wide halt overlay reconstructed from the durable paper prefix. Halt owners
-/// are deliberately ignored here: every active cause gates every new strategy entry.
+/// Apply the strategy-wide halt overlay reconstructed from the durable paper prefix,
+/// regardless of owner. Absolute loss always applies. Drawdown causes require `Stops`,
+/// and copy-latency causes require the latency switch to be enabled.
 pub(crate) fn apply_global_risk_halts(
     active: &HashSet<(RiskHaltOwner, RiskHaltCause)>,
     snapshot: &mut RiskSnapshot,
@@ -694,7 +695,7 @@ pub struct LatencyHour {
     pub p95_ms: Option<u64>,
 }
 
-/// Last two completed prior-hour values and the resulting owner-local switch state.
+/// Last two completed prior-hour values used with the current owner-local switch state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatencySamples {
     pub previous: LatencyHour,
@@ -729,8 +730,9 @@ impl From<pe_execution_core::live_journal::LiveJournalTail> for LiveLatencyJourn
     }
 }
 
-/// Derive paper latency from each Fill Final envelope's `received_at` minus its Prepared
-/// observation timestamp. Completion belongs to the hour containing the Final endpoint.
+/// Derive paper latency from each Fill Final envelope's `received_at` minus the receive
+/// time of its Prepared observation's source receipt. Completion belongs to the hour
+/// containing the Final endpoint.
 pub(crate) fn paper_latency_samples(
     era: &PaperEra,
     source_receipts: &SourceReceiptIndex,
@@ -918,7 +920,7 @@ fn paper_fill_source_receipts(era: &PaperEra) -> Result<Vec<AppendReceipt>, Risk
         .collect()
 }
 
-/// Constant-size commitment to the canonical receipt records of sequences `[0, count)` (#745).
+/// Constant-size commitment to the canonical receipt records of sequences `[0, count)`.
 ///
 /// The retention pre-commit audit rebuilds it from the receipt sidecar and compares, so damage to
 /// any retired record blocks the next commit even when the record's own checksum was recomputed.
@@ -960,8 +962,7 @@ impl ReceiptCommitment {
     }
 }
 
-/// Receipts below the in-memory window: every sequence below the committed retention boundary
-/// (#745).
+/// Receipts below the in-memory window: every sequence below the committed retention boundary.
 ///
 /// Memory keeps only this constant-size summary. The records stay in the dense receipt sidecar,
 /// which is never rewritten below the boundary once retention exists, and are read from it on
@@ -997,7 +998,7 @@ impl RetiredReceipts {
     }
 }
 
-/// What a retention preparation's scan of every receipt selects as the next boundary (#745).
+/// What a retention preparation's scan of every receipt selects as the next boundary.
 pub(crate) enum BoundaryCandidate {
     /// There are no receipts.
     Empty,
@@ -1008,7 +1009,7 @@ pub(crate) enum BoundaryCandidate {
     Frame(SourceFrameMetadata),
 }
 
-/// Inputs for the retention pre-commit audit (#745).
+/// Inputs for the retention pre-commit audit.
 pub(crate) struct RetentionAudit {
     /// Commitment to the retired receipts `[0, commitment.count())`.
     pub(crate) commitment: ReceiptCommitment,
@@ -1017,7 +1018,7 @@ pub(crate) struct RetentionAudit {
 }
 
 /// Retired receipts a retention authority depends on, read from the sidecar before the write
-/// guard, with the window base and epoch they were read against (#745).
+/// guard, with the window base and epoch they were read against.
 struct RetentionDependencies {
     base: u64,
     epoch: u64,
@@ -1033,7 +1034,7 @@ enum ReceiptSlot {
 }
 
 impl ReceiptSlot {
-    /// Resolve outside the index lock. A sidecar read failure is a missing receipt (#745).
+    /// Resolve outside the index lock. A sidecar read failure is a missing receipt.
     fn resolve(self, sequence: u64) -> Result<Option<SourceFrameMetadata>, RiskInputsUnavailable> {
         match self {
             Self::Memory(frame) => Ok(Some(frame)),
@@ -1068,14 +1069,14 @@ fn read_retired_receipt(
 
 /// Process-wide verified source receipt projection.
 ///
-/// Boot replays the source log once to retain each receipt, receive millisecond, and frame byte
-/// offset. The sole synchronized source-log coordinator records each later append before
+/// Boot reconstructs receipt metadata by replay or by restoring a checkpoint and scanning
+/// its suffix. The sole synchronized source-log coordinator records each later append before
 /// acknowledging its receipt, so runtime paper risk and exact envelope retrieval
 /// never need to replay the growing source prefix.
 ///
 /// Memory holds the receipts from the committed retention boundary to the tail, plus a
 /// constant-size summary of the retired ones below it. Retired receipts are read from the dense
-/// receipt sidecar on demand, never while the index lock is held (#745).
+/// receipt sidecar on demand, never while the index lock is held.
 #[derive(Default)]
 struct SourceReceiptIndexState {
     /// Sequences from `retired.count()` to the tail: `frames[i]` is `retired.count() + i`.
@@ -1164,10 +1165,10 @@ pub struct SourceReceiptIndex {
     source_log_path: Option<Arc<PathBuf>>,
 }
 
-/// Incomplete externally driven source-receipt projection (#572).
+/// Incomplete externally driven source-receipt projection.
 ///
-/// The staging value exposes no reads and becomes usable only after [`Self::complete`] binds its
-/// observed frames to a scanner-verified physical log tail.
+/// Staging exposes metadata for boot verification. It becomes a runtime index only after
+/// [`Self::complete`] binds the observed frames to a scanner-verified physical log tail.
 pub(crate) struct SourceReceiptIndexStaging {
     canonical_source_log_path: PathBuf,
     /// Sequences from the committed retention boundary (or zero) onward.
@@ -1315,7 +1316,7 @@ impl SourceReceiptIndexStaging {
         Ok(())
     }
 
-    /// Observe one verified source frame while constructing an external projection (#572).
+    /// Observe one verified source frame while constructing an external projection.
     pub(crate) fn observe(
         &mut self,
         byte_offset: u64,
@@ -1336,7 +1337,7 @@ impl SourceReceiptIndexStaging {
         })
     }
 
-    /// Complete an external projection only when its path and logical tail match exactly (#572).
+    /// Complete an external projection only when its path and logical tail match exactly.
     pub(crate) fn complete(
         self,
         binding: &LogTailBinding,
@@ -1559,7 +1560,7 @@ impl SourceReceiptIndex {
     }
 
     /// Pause after the lock is released and before retired receipts are read, to exercise a
-    /// concurrent retention switch or sidecar rewrite (#745).
+    /// concurrent retention switch or sidecar rewrite.
     #[cfg(all(test, feature = "scenario"))]
     pub(crate) fn checkpoint_suffix_with_pause(
         &self,
@@ -1642,7 +1643,7 @@ impl SourceReceiptIndex {
         frames: &[SourceFrameMetadata],
         binding: &LogTailBinding,
     ) -> Result<PathBuf, RiskInputsUnavailable> {
-        // A missing path is reported before any receipt conflict, as it always has been.
+        // A missing path takes precedence over any receipt conflict.
         std::fs::canonicalize(path).map_err(|_| RiskInputsUnavailable::PriceMissing)?;
         let mut previous_offset = None;
         for (index, frame) in frames.iter().enumerate() {
@@ -1700,7 +1701,7 @@ impl SourceReceiptIndex {
         Ok(staging)
     }
 
-    /// Start an externally driven source-receipt projection bound to the canonical log path (#572).
+    /// Start an externally driven source-receipt projection bound to the canonical log path.
     pub(crate) fn staging(
         source_log_path: &Path,
     ) -> Result<SourceReceiptIndexStaging, RiskInputsUnavailable> {
@@ -1780,7 +1781,7 @@ impl SourceReceiptIndex {
     }
 
     /// The receipt a retention preparation's scan of every receipt bound by `tail` selects: the
-    /// first received at or after `cutoff_millis`, else the last (#745). The retired prefix is
+    /// first received at or after `cutoff_millis`, else the last. The retired prefix is
     /// summarized by its newest receive time, so only the window is searched.
     pub(crate) fn retention_boundary_candidate(
         &self,
@@ -1818,7 +1819,7 @@ impl SourceReceiptIndex {
         })
     }
 
-    /// Inputs for the retention pre-commit audit of receipts `[0, boundary)` (#745): the retired
+    /// Inputs for the retention pre-commit audit of receipts `[0, boundary)`: the retired
     /// commitment and the in-memory receipts from the window base to `boundary`.
     pub(crate) fn retention_audit(
         &self,
@@ -1853,7 +1854,7 @@ impl SourceReceiptIndex {
 
     /// The receipt sidecar handle that serves retired receipts: the current one, or a new one
     /// opened for the first retention switch. A retention commit opens it under the checkpoint
-    /// lock before its authority can become visible (#745).
+    /// lock before its authority can become visible.
     pub(crate) fn retired_reader(&self) -> Result<Arc<std::fs::File>, RiskInputsUnavailable> {
         if let Some(reader) = self.with_read(|state| state.retired.reader.clone()) {
             return Ok(reader);
@@ -2078,7 +2079,7 @@ impl SourceReceiptIndex {
         Ok(())
     }
 
-    /// Snapshot the synchronized indexed source tail without reading the log (GitHub issue #574).
+    /// Snapshot the synchronized indexed source tail without reading the log.
     pub(crate) fn current_tail_binding(&self) -> Result<LogTailBinding, RiskInputsUnavailable> {
         let (path, physical_tail, last_sequence, last_hash) = self.with_read(|state| {
             let path = self
@@ -2226,7 +2227,7 @@ impl SourceReceiptIndex {
     }
 
     /// Pause after recovery and before extending the projection, to exercise a concurrent
-    /// retention switch (#745).
+    /// retention switch.
     #[cfg(feature = "scenario")]
     pub fn catch_up_verified_tail_with_pause(
         &self,
@@ -2235,7 +2236,7 @@ impl SourceReceiptIndex {
         self.catch_up(None, &mut |_, _| {}, Some(pause))
     }
 
-    /// Recover exactly the source-log suffix ending at `expected_tail`, reporting each frame (#572).
+    /// Recover exactly the source-log suffix ending at `expected_tail`, reporting each frame.
     pub(crate) fn catch_up_to(
         &self,
         expected_tail: u64,
@@ -2361,9 +2362,10 @@ impl SourceReceiptIndex {
         })
     }
 
-    /// Return the receipt and receive millisecond stored for `sequence`, when present (#572).
+    /// Return the receipt and receive millisecond stored for `sequence`, when present.
     ///
-    /// A retired receipt is read from the sidecar; a failed read is `PriceMissing` (#745).
+    /// The two newest retired receipts remain cached. Older retired receipts require a
+    /// sidecar read, whose failure is `PriceMissing`.
     pub fn receipt_at(
         &self,
         sequence: EventSeq,
@@ -2514,7 +2516,7 @@ impl SourceReceiptIndex {
         Ok(())
     }
 
-    /// Every receipt from sequence zero, reading retired ones from the sidecar.
+    /// Successfully resolved receipts from sequence zero onward. Failed lookups are omitted.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> BTreeMap<EventSeq, (AppendReceipt, i64)> {
         let len = self.with_read(|state| state.len().unwrap_or(0));
@@ -2525,7 +2527,7 @@ impl SourceReceiptIndex {
     }
 
     /// Write the dense receipt sidecar that production keeps beside a retained log, from an index
-    /// that still holds every receipt in memory (#745).
+    /// that still holds every receipt in memory.
     #[cfg(test)]
     pub(crate) fn write_receipt_sidecar_for_test(&self) -> std::io::Result<()> {
         self.with_read(|state| {
@@ -2552,7 +2554,7 @@ impl SourceReceiptIndex {
         })
     }
 
-    /// Bytes reserved for in-memory receipt metadata: the window's capacity (#745).
+    /// Bytes reserved for in-memory receipt metadata: the window's capacity.
     #[cfg(test)]
     pub(crate) fn retained_frame_metadata_bytes(&self) -> usize {
         self.with_read(|state| {
@@ -2560,7 +2562,7 @@ impl SourceReceiptIndex {
         })
     }
 
-    /// Window base, window length and window capacity, for lifecycle scenarios (#745).
+    /// Window base, window length and window capacity, for lifecycle scenarios.
     #[cfg(any(test, feature = "scenario"))]
     pub fn receipt_window_for_scenario(&self) -> (u64, usize, usize) {
         self.with_read(|state| {
@@ -2582,9 +2584,9 @@ fn received_at_millis(received_at: &ReceivedAt) -> Result<i64, RiskInputsUnavail
         .ok_or(RiskInputsUnavailable::Overflow)
 }
 
-/// Select the exact paper prefix named by a recorded risk audit and prove it is causal to the
-/// evaluation clock. Later durable frames are deliberately excluded even when their captured
-/// receive timestamps predate the evaluation.
+/// Failures selecting a recorded financial prefix whose final receipt must be present
+/// and received by the evaluation clock. Frames after that receipt remain excluded even
+/// when their receive timestamps predate the evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PaperPrefixError {
     #[error("financial prefix is absent from the causal paper log")]
@@ -3082,8 +3084,8 @@ mod tests {
         }
     }
 
-    /// PASS: moving risk-input diagnostics behind the service boundary preserves every display
-    /// string previously carried by the strategy error and embedded in durable decision evidence.
+    /// PASS: service-owned risk-input diagnostics preserve the exact display strings
+    /// embedded in durable decision evidence.
     #[test]
     fn risk_input_diagnostic_display_is_stable() {
         let cases = [
@@ -3533,8 +3535,8 @@ mod tests {
         assert_eq!((empty.sample_count, empty.p95_ms), (0, None));
     }
 
-    /// PASS: replacing the per-evaluation source replay with the maintained source receipt index
-    /// leaves a non-empty paper latency sample and its completed-hour p95 byte-for-byte unchanged.
+    /// PASS: source replay and the maintained receipt index produce byte-identical nonempty
+    /// paper latency samples and completed-hour p95 values.
     #[test]
     fn maintained_receipt_index_preserves_paper_latency_samples() {
         let dir = tempfile::tempdir().unwrap();
@@ -3616,8 +3618,8 @@ mod tests {
         assert_eq!(maintained.latest.sample_count, 1);
         assert_eq!(maintained.latest.p95_ms, Some(2_000));
 
-        // #745: the same samples once the sample's source receipt is retired below the two cached
-        // receipts and read from the sidecar; damaging its record makes it a missing receipt.
+        // Samples remain identical when their source receipt retires below the two cached
+        // receipts. Damaging its sidecar record must make the receipt missing.
         let mut source_writer = Writer::open(&source_path).unwrap();
         for unix in 10_000..10_003 {
             source_writer
@@ -3779,8 +3781,8 @@ mod tests {
             Err(RiskInputsUnavailable::PriceConflict)
         );
 
-        // #745: unchanged once the fills' source receipts are retired below the two cached
-        // receipts and read from the sidecar; damaging one makes it a missing receipt.
+        // Results remain unchanged when the fills' source receipts retire below the two
+        // cached receipts. Damaging a sidecar record makes its receipt missing.
         let mut writer = Writer::open(&source_path).unwrap();
         for unix in [10_001, 10_002] {
             writer.append_synced(source_input(unix, b"later")).unwrap();
@@ -4301,7 +4303,7 @@ mod tests {
         );
     }
 
-    /// PASS: replay folds each owner/cause independently and any active cause blocks entries.
+    /// PASS: replay tracks each owner and cause independently in the active halt set.
     #[test]
     fn halt_replay_keeps_independent_owner_causes() {
         let era = PaperEra {
@@ -4622,8 +4624,8 @@ mod tests {
         assert_eq!(latency_release.owner, account());
     }
 
-    /// #745: the retained receipt window answers every index method exactly as the dense
-    /// projection it replaces, reading retired receipts from the sidecar.
+    /// The retained window and dense projection must agree on the receipt and range
+    /// lookups exercised here, including reads of retired receipts from the sidecar.
     mod receipt_window {
         use super::*;
 
@@ -4760,7 +4762,7 @@ mod tests {
                 authority_over(&self.frames, &self.tail(), boundary, pins, epoch)
             }
 
-            /// The pre-#745 layout: every receipt in memory, with the authority installed.
+            /// Dense reference layout with every receipt in memory and the authority installed.
             fn dense(&self, authority: &RetentionAuthority) -> SourceReceiptIndex {
                 SourceReceiptIndex {
                     state: Arc::new(RwLock::new(SourceReceiptIndexState {
@@ -4819,7 +4821,7 @@ mod tests {
             outcome.map(|envelope| (envelope.this_hash, envelope.payload))
         }
 
-        /// Every index method, over every sequence and range, on one projection.
+        /// Receipt and range observations across one projection for comparison with the oracle.
         fn observe(index: &SourceReceiptIndex, fixture: &WindowFixture) -> Vec<String> {
             let count = fixture.count();
             let mut observed = Vec::new();
@@ -4981,8 +4983,8 @@ mod tests {
             assert_eq!(expected.len(), observed.len(), "{context}");
         }
 
-        /// PASS: boot and live switching both yield an exactly sized window whose every method
-        /// answers what the fixture's own metadata dictates (and what the dense layout answers),
+        /// PASS: boot and live switching both yield an exactly sized window whose observed
+        /// lookups agree with the fixture metadata and the dense layout,
         /// including pins just below the boundary, a pin at sequence zero, a one-frame window and
         /// no pins. FAIL: any differing answer, or a window holding retired receipts or spare
         /// capacity.

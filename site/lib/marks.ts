@@ -7,7 +7,7 @@ import type { PaperFill } from "./types";
 /** A fill's P&L at `price` (an open fill's current mark, a settled fill's resolved price), with the economics of
  * `wallet_live_stats`' realized P&L: with recorded principal and fee, BUY = price × contracts − principal − fee and
  * SELL = principal − price × contracts − fee; a fill without them keeps side_sign × (price − fill_price) × contracts.
- * `null` when an input does not parse. */
+ * Returns `null` for invalid contracts or price, or when the fallback also lacks a usable fill price. */
 export function fillPnl(
   fill: Pick<PaperFill, "side" | "contracts" | "fill_price" | "principal" | "fee">,
   price: number,

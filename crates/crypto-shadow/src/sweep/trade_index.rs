@@ -1,6 +1,6 @@
-//! Per-token trade-print index — the MM fill-simulation input (issue #310 PR3).
-//! Prints are keyed by `received_at_ms` (the node clock, per the scorer clock
-//! discipline); `traded_at_ms` rides along as data.
+//! Per-token trade-print index for MM fill simulation. Prints are ordered
+//! by `received_at_ms` on the node clock. The index retains price and taker
+//! side, leaving `traded_at_ms` in the input rows.
 
 use std::collections::HashMap;
 
@@ -104,7 +104,7 @@ mod tests {
         );
         // Window cut just before the fill print -> no fill.
         assert_eq!(ix.first_maker_fill("y", dec!(0.48), 1_450, 400), None);
-        // A tighter quote the 0.47 print does not cross... 0.47 <= 0.47 fills.
+        // A sell exactly at the resting bid fills. A bid below the print does not.
         assert_eq!(
             ix.first_maker_fill("y", dec!(0.47), 1_450, 1_000),
             Some(1_900)

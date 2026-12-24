@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drift guard for the ``suff_stats`` substrate (issue #421, PR1).
+"""Drift guard for the ``suff_stats`` substrate.
 
 Two layers:
   * end-to-end on a hermetic in-memory DuckDB (synthetic trades / resolutions / schedules
@@ -31,7 +31,7 @@ def _make_con():
     view names ``duck_extract_positions`` reads. Built via explicit DDL + parameterised INSERT
     so NULLs (voided markets) and column types are exact (avoids pandas-3.0 str-dtype scans)."""
     con = duckdb.connect()
-    # source_trade_id mirrors the real cache PK — the #530 tie-order key reads it.
+    # source_trade_id mirrors the cache primary key and breaks equal-timestamp ties.
     con.execute("CREATE TABLE trades(wallet_hex VARCHAR, market_id VARCHAR, outcome_id BIGINT, "
                 "timestamp_unix BIGINT, side VARCHAR, price_str VARCHAR, contracts BIGINT, "
                 "source_trade_id VARCHAR NOT NULL)")
@@ -74,7 +74,7 @@ def _make_con():
 
 
 def _make_clv_con():
-    """``_make_con()`` plus the OPTIONAL CLOB views the true_clv path joins (issue #429 PR4):
+    """``_make_con()`` plus the optional CLOB views joined by true_clv,
     ``token_conditions`` (token→outcome map) + ``market_price_history`` (the CLOB series). Built as
     TABLEs under the production view names — ``information_schema`` lists both tables and views, so
     ``suff_stats._relation_exists`` finds them."""
@@ -88,7 +88,7 @@ def _make_clv_con():
             ("tokN", "M2", None, 9),  # M2 token mapped but NULL outcome_index -> skipped
         ],
     )
-    # M3 close_ref = COALESCE(end_date 3300, resolved_at 3400) = 3300.
+    # M3 close_ref = LEAST(COALESCE(3300, 3400), 3400) = 3300.
     con.execute("CREATE TABLE market_price_history(market_id VARCHAR, token_id VARCHAR, "
                 "t BIGINT, price VARCHAR, source VARCHAR)")
     con.executemany(
@@ -181,10 +181,10 @@ class TrueClvMaterializeTest(unittest.TestCase):
 
 
 class TrueClvCloseClampTest(unittest.TestCase):
-    """B5 (#436): the true_clv close is pinned to ``t <= LEAST(end_date, resolved_at)``, so for an
-    EARLY-resolved market (``resolved_at < end_date``) it cannot use a post-resolution — and, for an
-    in-sample position, post-``as_of`` — CLOB tick. Runs ``_TRUE_CLV_SQL`` directly on a hermetic
-    fixture (the only true_clv consumer is in-sample scoring, where ``resolved_at <= as_of``)."""
+    """The true_clv close uses ``t <= LEAST(COALESCE(end_date, resolved_at), resolved_at)``.
+    For early resolution, the cap excludes post-resolution ticks and therefore post-``as_of``
+    ticks from resolved in-sample positions. The fixture exercises ``_TRUE_CLV_SQL`` through
+    ``true_clv_close_prices``."""
 
     @staticmethod
     def _con():
@@ -204,7 +204,7 @@ class TrueClvCloseClampTest(unittest.TestCase):
                     "t BIGINT, price VARCHAR, source VARCHAR)")
         con.executemany("INSERT INTO market_price_history VALUES (?,?,?,?,?)", [
             ("EARLY", "tE", 900, "0.60", "clob"),    # last clob <= resolved 1000 -> the true close
-            ("EARLY", "tE", 1500, "0.99", "clob"),   # post-resolution: old COALESCE(end 2000) leaked it
+            ("EARLY", "tE", 1500, "0.99", "clob"),   # Post-resolution tick that COALESCE alone would admit.
             ("NORMAL", "tN", 2400, "0.70", "clob"),  # last clob <= end 2500 -> the true close
             ("NORMAL", "tN", 2800, "0.80", "clob"),  # > end 2500 -> excluded (clamp is a no-op here)
         ])
@@ -235,10 +235,9 @@ def _raw() -> pd.DataFrame:
 
 
 class TrueClvTickOrderingGuardTest(unittest.TestCase):
-    """A3 (2026-07-01 decision record, #417): a CLOB close tick that PREDATES the position's
-    entry is not a closing line for that position — hourly-fidelity history made 70% of a
-    followed slice "close" at a tick older than the entry itself. Such positions must carry
-    NULL ``true_clv_close`` (missing), never a stale pre-entry price."""
+    """With hourly CLOB history, the last available close tick can predate a position's
+    entry. Such a tick cannot serve as that position's closing line, so ``true_clv_close``
+    must be NULL to prevent use of a stale pre-entry price."""
 
     def test_pre_entry_tick_yields_null_close(self) -> None:
         con = _make_clv_con()
@@ -254,7 +253,7 @@ class TrueClvTickOrderingGuardTest(unittest.TestCase):
 
 
 class MaterializeAsTest(unittest.TestCase):
-    """Phase-A memory path (issue #468 follow-up): ``duck_extract_positions(materialize_as=…)``
+    """The memory-bounded ``duck_extract_positions(materialize_as=…)`` path
     writes a DuckDB temp TABLE (returns None) carrying the SAME positions as the ``.df()`` path —
     so the CLV joins can run in DuckDB instead of two pandas merges; a non-identifier name is rejected."""
 

@@ -1,5 +1,6 @@
-//! `pe-crypto-shadow` binary: `run` (live collect) / `report` (offline stats) /
-//! `sweep` (offline #310 strategy sweep over a copied run DB) / `print-config`.
+//! `pe-crypto-shadow` provides `run` (live collection), `resolve` (Gamma
+//! outcomes), `report` (offline statistics), `sweep` (offline strategy sweep
+//! over a copied run DB) and `print-config`.
 //! Manual arg parsing (the workspace has no `clap` dep), exit codes, JSON
 //! tracing — matching the `pe-bootstrap` convention.
 
@@ -29,7 +30,6 @@ async fn main() {
         std::process::exit(2);
     };
 
-    // Optional `--config <path>`.
     let rest = &args[2..];
     let mut config_path: Option<PathBuf> = None;
     let mut i = 0;

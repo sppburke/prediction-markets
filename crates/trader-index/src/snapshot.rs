@@ -12,7 +12,7 @@ pub struct RawTrade {
     pub market_id: MarketId,
     pub outcome_id: OutcomeId,
     pub side: Side,
-    /// Price on [0, 1]; each contract resolves to $1 USD.
+    /// Price in `[0, 1]` per contract with a $1 face value.
     pub price: Price,
     pub contracts: ContractQty,
     pub timestamp: SourceTimestamp,

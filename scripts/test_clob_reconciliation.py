@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""stdlib-only unit tests for the issue #369 PR1 CLOB reconciliation scripts.
+"""stdlib-only unit tests for the CLOB reconciliation scripts.
 
 Covers the pure logic of `clob_vs_polygon_reconciliation.py` and
 `clob_winner_outcome_id_check.py` against in-memory sqlite fixtures — no network, no
-359 GB cache DB, fully deterministic.  The at-scale run (real CLOB API + real cache DB)
-is the production proof recorded in the PR body; this guards the logic in CI.
-
-Imports the two scripts as top-level modules via sys.path.insert (same pattern as
-test_ranker_decay.py / test_rank_72hr_consolidated.py).
+359 GB cache DB, fully deterministic. The fixtures guard the logic in CI.
+Production-scale verification requires the real CLOB API and cache DB.
 
 Run: `python3 scripts/test_clob_reconciliation.py`
   or: `pytest scripts/test_clob_reconciliation.py -v`

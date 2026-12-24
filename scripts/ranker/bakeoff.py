@@ -1,13 +1,12 @@
-"""The bake-off driver — staged sweep over the pre-registered grid (issue #421, PR5, step 8).
+"""Drive the staged bake-off over the pre-registered grid.
 
 Composes the harness modules (estimators / deflation / selectors / demotion / policies /
 oos_validation) into the three-stage sweep that emits the §Deliverable:
 
-  (8a) estimator screen on cheap point-in-time forward copy P&L — ADVISORY ranking only (#445
-       defect 4: it no longer PRUNES; its forward-payoff proxy mismatches the realized+MTM objective);
-  (8b) PRE-REGISTER ``N_GRID`` over ALL estimator axes x criteria x the 4 policies (LANDMINE-1:
-       the grid-level deflation is only valid against a trial count fixed BEFORE scoring);
-  (8c) run every registered config as a full walk-forward TRAJECTORY (the policy axis calls ``pe-backtest``
+  * Rank estimators with a cheap forward-copy proxy. This screen is advisory because
+    its objective differs from realized plus mark-to-market P&L.
+  * Freeze the grid and full trial count before scoring so deflation covers the search.
+  * Run each scored configuration as a walk-forward trajectory (the policy axis calls ``pe-backtest``
        per step via an injected ``BacktestRunner``) -> a grid-deflated leaderboard -> a recommended
        winner (with AKM/MRSW/FCR winner's-curse uncertainty) or an explicit NO-GO, cross-checked
        against the live cohort's ``paper_fills`` realized P&L.
@@ -16,10 +15,8 @@ The bake-off RUN is an OPERATOR step (it shells out to the Rust ``pe-backtest`` 
 cache); ``main`` is that entry point. CI exercises the stage functions on synthetic inputs with a
 fake ``BacktestRunner`` (no cache, no network) — every stage is a plain function over frames.
 
-Honest sentinels (issue #421 "stub/deferred"): the per-wallet activity / MinTRL gates default to
-permissive (``active_within_secs=0`` -> no recency gate; ``min_trl=0`` -> no length gate) so a
-default-constructed grid point does not silently drop candidates; the canonical defaults land in
-PR6's ``_GLOSSARY``.
+The default criteria disable recency and track-record gates with ``active_within_secs=0``
+and ``min_trl=0`` so the default level does not silently drop candidates.
 """
 # Operator ergonomics: allow ``python scripts/ranker/bakeoff.py …`` in addition to the
 # ``python -m ranker.bakeoff …`` form. Run as a bare script, this file's own directory
@@ -69,7 +66,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import kurtosis, skew
 
-from ranker_decay import _SD_FLOOR, weighted_stats  # reuse #366 statistics — gate agrees with ranker
+from ranker_decay import _SD_FLOOR, weighted_stats  # keep gate statistics aligned with the ranker
 
 from . import Criteria, FollowSet, SuffStats, WalletScores
 from .demotion import EmpiricalBernsteinDemoter
@@ -90,53 +87,49 @@ from .oos_validation import (
 from .policies import FullRerank, HybridDisplacement, KnockoutBackfill, OnlineWeighting
 from .selectors import OnlineExpWeights
 
-# issue #436 Phase E: `is_horizon_mtm` flags the single per-wallet forward-MTM row
+# `is_horizon_mtm` flags the single per-wallet forward-MTM row
 # (`unrealized_pnl` = the window flow; realized day rows carry `is_horizon_mtm=False`,
 # `unrealized_pnl=0`). `open_at_horizon`/`marked_at_horizon` are MTM coverage counts on
 # the MTM row (0 on day rows). The objective sums realized+unrealized over the window;
 # the realized-only demoter/live_pnl path filters `~is_horizon_mtm`.
-# Phase F / F3a: `positions_in_window` (open-at-horizon + closed-in-window) is the
+# `positions_in_window` (open-at-horizon + closed-in-window) is the
 # open-fraction denominator, and `resolution_lags_secs` (per open-at-horizon position,
 # `resolved_at − as_of`; `-1` = censored) is the resolution-lag distribution — ADVISORY
 # diagnostics carried on the MTM row only, never inputs to the objective or the verdict.
 _PNL_COLUMNS = ["wallet", "period_end", "realized_pnl", "unrealized_pnl", "n_fills", "notional",
                 "is_horizon_mtm", "open_at_horizon", "marked_at_horizon",
                 "positions_in_window", "resolution_lags_secs"]
-# The §Acceptance benchmark estimator + baseline policy (issue #421: beat t_stat_baseline).
+# Challengers must beat the t_stat_baseline estimator under the baseline policy.
 BASELINE_ESTIMATOR = "t_stat_baseline"
 BASELINE_POLICY = "policy_full_rerank"
 NO_DEFLATION = "none"
 
-# Glossary-canonical selection thresholds (docs/_GLOSSARY.md is the single source of truth; these
-# named constants mirror it so the gate reads a documented name, never a bare literal — issue #436
-# A6, which found `ranker_pbo_max`/`ranker_dsr_min` were glossary'd but hardcoded here and ignored).
+# Selection thresholds mirror the canonical names and values in docs/_GLOSSARY.md.
 RANKER_FDR_Q = 0.05          # ranker_fdr_q     — family significance / alpha for the winner gate
 RANKER_PBO_MAX = 0.5         # ranker_pbo_max   — leaderboard PBO (overfit) ceiling [HARD GATE]
 RANKER_DSR_MIN = 0.5         # ranker_dsr_min   — per-step per-wallet Deflated-Sharpe gate [HARD]
 # ranker_grid_dsr_min is ADVISORY (reported, not gated): the RW/SPA/PBO panel already deflates the
 # leaderboard, so gating the per-config grid-DSR on top double-counts the correction and rejects
 # genuinely-good configs (a +0.8/period config deflates to DSR≈0.93 at N=20 — below 0.95). The
-# winner's grid-DSR is surfaced + flagged when below this bar so the operator reads it (#436 A6).
+# winner's grid-DSR is flagged when below this bar for operator review.
 RANKER_GRID_DSR_MIN = 0.95   # ranker_grid_dsr_min — leaderboard grid-DSR advisory floor [REPORT]
-# B4 (#436): minimum walk-forward periods (as_of cutoffs) before the CSCV / Romano-Wolf / Hansen-SPA
+# Minimum walk-forward periods (as_of cutoffs) before the CSCV / Romano-Wolf / Hansen-SPA
 # / DSR panel is trustworthy; below it those bootstrap gates degenerate to a SILENT always-NO-GO, so
 # the winner gate emits an EXPLICIT "insufficient periods" verdict and `--steps` defaults to it.
 RANKER_MIN_PERIODS = 24      # ranker_min_periods — min as_of points for a trustworthy verdict [GATE]
-# Phase D (#436) calibrated knobs. The per-admission copy cost (D3) anchors to a real entry cost:
+# The per-admission copy cost approximates the cost of opening a position.
 # the copy-trader is a TAKER on entry and holds to resolution (no exit), so per new $25 position the
 # cost ≈ the Polymarket taker fee `25·feeRate·(1−p̄)` ≈ $0.625 at a blended ~0.05 rate and band-center
 # p̄≈0.5, plus ~$0.12 slippage ≈ $0.75 (docs/reference; swept {0, this} for sensitivity, glossary-
-# tunable). The compute ceiling (D2) bounds the deliberate search surface: `n_grid_full × steps`
+# tunable). The compute ceiling bounds the search surface. `n_grid_full × steps`
 # (the naive injected-set backtest count; the in-run memo collapses it far below this) may not exceed
 # it — the default sweep is 5·2·4·12·2 = 960 configs × 24 steps = 23 040, under the 30 000 ceiling.
-RANKER_CHURN_COST_USD = 0.75       # ranker_churn_cost_usd — per-admission copy entry cost (USD) [D3]
-RANKER_BAKEOFF_MAX_BACKTESTS = 30_000  # ranker_bakeoff_max_backtests — n_grid_full × steps cap [D2]
+RANKER_CHURN_COST_USD = 0.75       # ranker_churn_cost_usd — per-admission copy entry cost (USD)
+RANKER_BAKEOFF_MAX_BACKTESTS = 30_000  # ranker_bakeoff_max_backtests — n_grid_full × steps cap
 
-# Operator-run criteria SWEEP levels (D1). These are research-grid levels — the winning level feeds
-# #417 — so they live here + docs/31, NOT as single glossary defaults (the glossary'd swept knob is
-# `ranker_min_trl`). Each tuple is ordered OPERATOR-DEFAULT-FIRST, so `build_criteria_grid()[0]` —
-# the canonical level the 8a estimator screen runs under (A3↔D1) and the baseline config's criteria —
-# is the operator default by construction (itertools.product varies the LAST axis fastest).
+# Research sweep levels live here and in docs/31. The glossary defines `ranker_min_trl`.
+# Put operator defaults first in every tuple so `build_criteria_grid()[0]` supplies the
+# canonical screen and baseline criteria. itertools.product varies the last axis fastest.
 TTR_HOURS_LEVELS = (72.0, 24.0, 48.0)          # TTR horizon sweep (hours); 72h = operator default
 PRICE_BANDS = ((0.15, 0.85), (0.30, 0.70))     # entry-band sweep; the wide 0.15–0.85 band first
 MIN_TRL_LEVELS = (0, 20)                        # ranker_min_trl sweep; 0 = no gate (default), 20 = small
@@ -145,7 +138,7 @@ OPERATOR_DEFAULT_CRITERIA = Criteria(
     half_life_days=0.0, min_trl=0)              # == build_criteria_grid()[0]; the canonical level
 
 
-# ───────────────────────── grid (8b: pre-registration) ─────────────────────────
+# ───────────────────────── Grid pre-registration ─────────────────────────
 @dataclass(frozen=True)
 class GridPoint:
     """One pre-registered config. The selector axis is coupled into the policy in v1 (hard
@@ -169,7 +162,7 @@ class GridPoint:
 @dataclass(frozen=True)
 class BakeoffAxes:
     """The discrete levels of every grid axis — enumerated ONCE up front so ``N_GRID`` is fixed
-    before any config is scored (issue #421 §Grid pre-registration)."""
+    before any config is scored."""
 
     estimators: tuple
     deflators: tuple
@@ -184,20 +177,15 @@ class BakeoffAxes:
 
 def pre_register_grid(axes: BakeoffAxes, *, created_at: int = 0,
                       grid_override: "list | None" = None) -> dict:
-    """8b — enumerate the grid and freeze ``N_GRID`` into a run manifest. ``N_GRID`` is the
-    ``n_trials`` every grid-level Validator/Deflator is later given; nothing may be added to the
-    SCORED grid afterwards (LANDMINE-1).
+    """Freeze the scored grid before evaluation. No configurations may be added afterwards.
 
-    #466 (confirmatory mode): ``grid_override`` substitutes a hand-picked SCORED grid for the
-    cartesian ``axes.enumerate_grid()`` — so ``n_grid`` / ``grid_keys`` reflect the override (the
-    13-config matrix the bootstrap Validators run on) while the DSR multiplicity stays the full
-    pre-screen ``n_grid_full`` (driven by the ``run_bakeoff`` local, never this manifest). The
-    extra ``n_grid_full`` / ``confirmatory`` manifest fields are recorded ONLY when an override is
-    set (provenance-only), so a default run is byte-identical to before."""
+    With ``grid_override``, ``n_grid`` and ``grid_keys`` describe the scored subset used by
+    bootstrap validators. DSR uses the full multiplicity computed independently in
+    ``run_bakeoff``. Only override manifests record ``n_grid_full`` and ``confirmatory``."""
     grid = axes.enumerate_grid() if grid_override is None else list(grid_override)
     keys = [g.key for g in grid]
     if len(set(keys)) != len(keys):
-        # A8 (#436): a key collision silently merges two distinct configs into one matrix column,
+        # A key collision silently merges two distinct configs into one matrix column,
         # corrupting N_GRID and every grid-level Validator. Fail loudly at pre-registration.
         from collections import Counter
         dupes = sorted(k for k, c in Counter(keys).items() if c > 1)
@@ -231,8 +219,8 @@ def slice_by_criteria(ss: SuffStats, criteria: Criteria) -> SuffStats:
 
 
 def eligible_wallets(in_sample: SuffStats, criteria: Criteria, *, as_of: int) -> set:
-    """Wallets passing the per-``as_of`` recency + MinTRL gates (issue #421 ``active_as_of_T`` /
-    ``mintrl``): last in-sample trade within ``active_within_secs`` of ``as_of`` (0 = no gate) and
+    """Wallets passing the per-``as_of`` recency and MinTRL gates must have their
+    last in-sample entry within ``active_within_secs`` of ``as_of`` (0 = no gate) and
     at least ``min_trl`` in-sample positions (0 = no gate)."""
     if in_sample.empty:
         return set()
@@ -248,15 +236,15 @@ def eligible_wallets(in_sample: SuffStats, criteria: Criteria, *, as_of: int) ->
 def build_criteria_grid(*, ttr_hours_levels=TTR_HOURS_LEVELS, price_bands=PRICE_BANDS,
                         min_trl_levels=MIN_TRL_LEVELS, active_within_secs: int = 0,
                         half_life_days: float = 0.0) -> tuple:
-    """D1 (#436): the swept criteria grid = the cartesian product of the TTR / entry-band / MinTRL
+    """The criteria grid is the Cartesian product of the TTR, entry-band and MinTRL
     levels. The level tuples are ordered operator-default-FIRST (72h TTR, the wide 0.15–0.85 band,
     no-MinTRL-gate) and ``itertools.product`` varies the last axis fastest, so ``[0]`` — the
-    canonical level the 8a estimator screen runs under (A3↔D1) and the baseline config's criteria —
+    canonical level for both the estimator screen and the baseline configuration —
     is the operator default by construction. ``active_within_secs`` and ``half_life_days`` are held
     constant across the grid: ``half_life_days`` is carried-but-INERT in v1 (consumed by no
     estimator/filter — it only labels the config key), so sweeping it would merely duplicate grid
-    columns; wiring recency decay into estimator scoring is deferred to #417/#418. A level list with
-    a repeated entry produces a colliding config key, caught loudly by ``pre_register_grid`` (A8)."""
+    columns. Repeated levels produce colliding configuration keys, which
+    ``pre_register_grid`` rejects."""
     return tuple(
         Criteria(active_within_secs, ttr, pmin, pmax, half_life_days, trl)
         for ttr, (pmin, pmax), trl in itertools.product(
@@ -264,8 +252,8 @@ def build_criteria_grid(*, ttr_hours_levels=TTR_HOURS_LEVELS, price_bands=PRICE_
 
 
 def build_default_axes(args_like=None, *, estimators) -> "BakeoffAxes":
-    """The canonical full ``BakeoffAxes`` — the single source of truth for the DSR multiplicity
-    (#466 architecture). ``estimators`` is the POST-``true_clv_preflight`` tuple (computed in
+    """The full ``BakeoffAxes`` determine DSR multiplicity.
+    ``estimators`` is the post-``true_clv_preflight`` tuple (computed in
     ``main`` from ``ss`` + ``clv_views``); it is passed in, NOT re-derived here — this function never
     re-runs the preflight. ``args_like`` (an argparse ``Namespace``) supplies the operator's swept
     levels for a normal run; ``None`` -> the committed full-sweep defaults (3·TTR × 2·band × 2·MinTRL
@@ -293,13 +281,13 @@ def build_default_axes(args_like=None, *, estimators) -> "BakeoffAxes":
 # ───────────────────────── deflation gate (per-wallet) ─────────────────────────
 def _wallet_sharpe_moments(in_sample: SuffStats, wallets, weights=None) -> pd.DataFrame:
     """Per-wallet net-edge Sharpe moments ``[sr, n_obs, skew, kurt]`` (non-excess kurtosis) for the
-    Deflated-Sharpe gate. A4 (#436): the SR mean/sd are the UNIQUENESS-WEIGHTED
+    Deflated-Sharpe gate. The SR mean and standard deviation use the uniqueness-weighted
     ``ranker_decay.weighted_stats`` the estimators use (so the gate and the ranker agree on a
     wallet's edge); ``n_obs`` is the Kish effective sample size; skew/kurt are the (unweighted)
     shape corrections for the DSR. ``weights`` is positional, aligned to ``in_sample``'s
     RangeIndex; ``None`` -> uniform (bitwise-identical to the legacy unweighted gate). Wallets with
     < 2 effective positions or zero dispersion are omitted (zero-dispersion positives are handled by
-    the caller — see A10)."""
+    the caller)."""
     # O(n), not O(wallets x rows): group the frame ONCE instead of re-filtering `in_sample` by a string
     # == for every candidate (~billions of comparisons per cell at full-universe scale). groupby
     # (sort=False) keeps each wallet's rows in original order WITH their original RangeIndex, so `net`,
@@ -316,7 +304,7 @@ def _wallet_sharpe_moments(in_sample: SuffStats, wallets, weights=None) -> pd.Da
             continue
         w = np.ones(net.size) if weights is None else weights[g.index.to_numpy()]
         mean, sd, n_eff, _ = weighted_stats(net, w)
-        if not (n_eff >= 2 and sd > _SD_FLOOR):    # D2 (#436): float-noise sd (~1e-16) is not signal
+        if not (n_eff >= 2 and sd > _SD_FLOOR):    # float-noise dispersion (~1e-16) is not signal
             continue
         rows.append((wallet, mean / sd, n_eff,
                      float(skew(net)), float(kurtosis(net, fisher=False))))
@@ -324,11 +312,9 @@ def _wallet_sharpe_moments(in_sample: SuffStats, wallets, weights=None) -> pd.Da
 
 
 def _zero_dispersion_positive(in_sample: SuffStats, wallets) -> set:
-    """A10 (#436): wallets with >= 2 positions, exactly zero net-edge dispersion, and a positive
-    mean. Their Sharpe is UNDEFINED (not low), so the DSR gate must not silently veto an estimator's
-    pick for one — it bypasses the bar instead of being dropped as sub-threshold. (Rare in practice:
-    sd==0 requires identical net edge across positions, which differing entry prices preclude — so
-    this only ever force-keeps a wallet an estimator already chose to score.)"""
+    """Find already-scored wallets with at least two positions, positive mean net edge
+    and dispersion numerically indistinguishable from zero. Their Sharpe is undefined,
+    so the DSR threshold does not veto the estimator's choice."""
     # O(n) groupby, not the O(wallets x rows) per-wallet re-filter (returns a set, so order is
     # irrelevant). Each wallet's `net` is identical to the filter version -> same keep set, bit-identical.
     keep = set()
@@ -348,8 +334,8 @@ def apply_deflation_gate(scores: WalletScores, in_sample: SuffStats, deflator: s
     """Per-wallet deflation gate. ``none`` -> passthrough. ``deflated_sharpe`` -> keep only wallets
     whose Deflated Sharpe (``P(true SR > expected-max-null SR)`` at ``n_trials`` candidates) is at
     least ``threshold`` (``ranker_dsr_min``) — the winner's-curse correction applied at selection
-    time. ``weights`` (A4) makes the gate's Sharpe agree with the ranker's uniqueness-weighted edge;
-    zero-dispersion positive wallets bypass the bar rather than being vetoed (A10)."""
+    time. ``weights`` aligns the gate's Sharpe with the ranker's uniqueness-weighted edge.
+    Positive wallets with effectively zero dispersion bypass the bar."""
     if deflator == NO_DEFLATION or scores.empty:
         return scores
     if deflator != DeflatedSharpe.name:
@@ -362,17 +348,16 @@ def apply_deflation_gate(scores: WalletScores, in_sample: SuffStats, deflator: s
     return scores.loc[scores.index.intersection(list(keep))]
 
 
-# ───────────────────────── backtest runner seam (8c) ─────────────────────────
+# ───────────────────────── Backtest runner ─────────────────────────
 class SubprocessBacktestRunner:
-    """Real ``BacktestRunner``: shells out to the Rust ``pe-backtest`` injected-set path (PR3) and
+    """Run the Rust ``pe-backtest`` injected-set path and
     parses ``pnl_by_period.ndjson``. Writes a newline-delimited lowercase-hex wallet file, sets the
     figment env (``PE_BACKTEST_INJECTED_WALLETS_PATH`` / ``PE_BACKTEST_FLAT_USD`` (required) /
     ``PE_BACKTEST_MAX_TRADE_COUNT=0`` (bounded-load guard off) / ``PE_BACKTEST_OUTPUT_DIR`` /
     ``PE_BOOTSTRAP_CACHE_PATH``), runs the binary, and reads the per-(wallet, day) P&L it emits.
 
-    # Note: each call re-runs the full injected-set backtest (the dominant 8c cost; the operator's
-    # compute-budget feasibility check gates locking N_GRID). Used only in the operator run — CI
-    # injects a fake runner.
+    Each call runs a full injected-set backtest. The compute ceiling limits this cost
+    before grid evaluation. CI injects a fake runner.
     """
 
     def __init__(self, binary: str, cache_path: str, output_dir: str,
@@ -389,15 +374,15 @@ class SubprocessBacktestRunner:
             max_signal_price: "float | None" = None) -> pd.DataFrame:
         # Per-CALL scratch dir: `pe-backtest` writes a FIXED filename (`pnl_by_period.ndjson`) into
         # `PE_BACKTEST_OUTPUT_DIR`, so the parallel `run_trajectories` seam (concurrent backtests)
-        # requires a DISTINCT dir per call or they clobber one another's wallet file / output. A fresh
-        # dir also subsumes the #445 defect-9 stale-output unlink: a binary that emits nothing this run
-        # yields an empty frame (missing file), never a re-parse of a prior run's P&L. The result frame
+        # requires a distinct directory per call to avoid clobbering wallet files and output.
+        # A fresh directory also prevents a missing output file from reusing a prior run's P&L.
+        # A binary that emits nothing yields an empty frame. The result frame
         # is independent of the (random) dir name, so determinism is preserved; cleaned up after parse.
         self.output_dir.mkdir(parents=True, exist_ok=True)
         call_dir = Path(tempfile.mkdtemp(dir=self.output_dir))
         try:
             wallet_file = call_dir / "injected_wallets.txt"
-            # #445 defect 9: the cache stores lowercase wallet_hex and pe-backtest matches injected
+            # The cache stores lowercase wallet_hex and pe-backtest matches injected
             # wallets against it, so a stray upper/mixed-case id would silently match NOTHING.
             # Lowercase defensively (the docstring's "lowercase-hex" contract) so a casing slip
             # upstream cannot zero out the fills.
@@ -412,17 +397,16 @@ class SubprocessBacktestRunner:
                 "PE_BOOTSTRAP_CACHE_PATH": self.cache_path,
                 **self.extra_env,
             }
-            # issue #436 Phase E: pass the forward-MTM window (as_of, horizon) so the
+            # Pass the forward-MTM window (as_of, horizon) so the
             # binary marks still-open positions at the horizon (PE_BACKTEST_MTM_WINDOW_*).
             # Without it the binary keeps the unrealized_pnl=0.0 sentinel.
             if window is not None:
                 as_of, horizon_end = window
                 env["PE_BACKTEST_MTM_WINDOW_START_UNIX"] = str(int(as_of))
                 env["PE_BACKTEST_MTM_WINDOW_END_UNIX"] = str(int(horizon_end))
-            # #466 follow-up: confine the FORWARD copy to the config's criteria TTR + price band, so
-            # the forward evaluation copies under the SAME filter the wallets were selected with. Unset
-            # -> pe-backtest defaults (no TTR ceiling; 0.85 cap; no floor) = the legacy broad-copy
-            # behaviour. ttr_hours is whole-numbered (72/24/48) so int() is exact.
+            # Forward filtering passes the selection price band and TTR horizon to pe-backtest.
+            # Unset values retain the broad-copy defaults. The integer-hour argument is exact
+            # for the default TTR levels but truncates fractional CLI levels.
             if max_hours_to_expiry is not None:
                 env["PE_BACKTEST_MAX_HOURS_TO_EXPIRY"] = str(int(max_hours_to_expiry))
             if min_signal_price is not None:
@@ -436,7 +420,7 @@ class SubprocessBacktestRunner:
 
 
 def parse_pnl_by_period(path) -> pd.DataFrame:
-    """Parse a ``pnl_by_period.ndjson`` (PR3 emit) into a frame with the pinned columns. An empty
+    """Parse ``pnl_by_period.ndjson`` into a frame with the pinned columns. An empty
     or absent file yields an empty frame (an injected set may have no fills)."""
     path = Path(path)
     if not path.exists():
@@ -445,7 +429,7 @@ def parse_pnl_by_period(path) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame(columns=_PNL_COLUMNS)
     df = pd.DataFrame(rows)
-    # Back-compat (Phase F / F3a): a pre-F3a `pe-backtest` emits no resolution diagnostics. Backfill
+    # Older `pe-backtest` output can omit resolution diagnostics. Backfill
     # safe defaults so the parse never KeyErrors — `positions_in_window` falls back to the open count
     # and `resolution_lags_secs` to empty (no lags surfaced) rather than fabricating data.
     if "positions_in_window" not in df.columns:
@@ -456,7 +440,7 @@ def parse_pnl_by_period(path) -> pd.DataFrame:
 
 
 def _lag_distribution(resolved_secs: list, censored: int) -> dict:
-    """Summarize the open-at-horizon resolution-lag distribution (issue #436 Phase F / F3a): the
+    """Summarize resolution lags for positions open at the horizon, including the
     spread of ``resolved_at − as_of`` (in DAYS) for positions still open at the horizon that
     eventually settled, plus the ``censored`` count of positions whose market never resolved in the
     cache. Quantifies *how slow* the unresolved forward edge is — the resolution-speed residual that
@@ -482,8 +466,8 @@ class _SingleFlightCache:
     function of ``key`` — so it preserves bit-identical results when ``run_trajectories`` runs
     trajectories concurrently (the parallel seam needs a thread-safe backtest memo AND uniqueness
     cache, both of which are pure-of-key). With one thread it degenerates to a plain memo. ``calls``
-    counts distinct SUCCESSFUL ``factory`` invocations (a raising factory is re-raised to every waiter
-    and not counted); ``lookups`` counts total requests (so the realized dedup speedup is
+    counts successful ``factory`` invocations. Failed calls are excluded. A waiter checks for
+    a cached result before propagating the owner's failure. ``lookups`` counts requests (so speedup is
     ``lookups / calls``). ``factory`` runs OUTSIDE the lock, so a slow compute (a ``pe-backtest``
     subprocess) never blocks a hit on a different key."""
 
@@ -509,16 +493,14 @@ class _SingleFlightCache:
             with self._lock:
                 if key in self._cache:
                     return self._cache[key]
-            # The owner failed. Re-raise ITS exception (the real pe-backtest CalledProcessError, not a
-            # generic stand-in) so a parallel run fails with the same diagnostics as a serial one; the
-            # captured `exc` is read from the record this waiter already holds, so a NEW owner that has
-            # since started recomputing for future callers cannot mask it.
+            # If no retry result is already cached, propagate the original owner's exception
+            # from the waiter's held record so a later recomputing owner cannot mask it.
             if rec["exc"] is not None:
                 raise rec["exc"]
             raise RuntimeError(f"single-flight: owner failed to compute {key!r}")
         try:
             value = factory()
-        except BaseException as exc:              # publish to the waiters, wake them, then re-raise
+        except BaseException as exc:
             rec["exc"] = exc
             with self._lock:
                 self._inflight.pop(key, None)
@@ -533,27 +515,15 @@ class _SingleFlightCache:
 
 
 class MemoizingBacktestRunner:
-    """D2 (#436): an in-run memo over an inner ``BacktestRunner``, keyed on
-    ``(tuple(sorted(wallets)), flat_usd, window)``. The injected-set backtest is a deterministic,
-    order-independent pure function of the followed SET and the forward-MTM ``window`` (issue #436
-    Phase E: the Rust path marks still-open positions at the window's horizon, so the emitted
-    ``unrealized_pnl`` flow depends on ``(as_of, horizon)`` — hence ``window`` is part of the key; the
-    churn deduction still happens in Python AFTER). Two grid points sharing a followed set AT THE SAME
-    STEP re-run the SAME backtest: GUARANTEED for the two churn-cost levels (churn never changes the
-    set or the window, only the post-hoc subtraction) and common across estimators/deflators, so
-    caching collapses the churn axis exactly 2× plus every repeated (followed set, window) within ONE
-    bake-off run. (Pre-E the output was window-agnostic so identical sets deduped across steps too;
-    adding ``window`` trades that rare cross-step coincidence for the per-step horizon mark — the
-    churn-axis 2× win is preserved.)
+    """Memoize injected-set backtests within one run using sorted wallets, flat stake,
+    MTM window, maximum TTR and both signal-price bounds. The window determines horizon
+    marks and the criteria determine copied trades. Churn is deducted afterwards, so
+    configurations differing only in churn can reuse the same result.
 
-    Per-run only — instantiated fresh in ``run_bakeoff`` with NO persistence or eviction. The
-    persistent cross-run cache is the exact key/version/eviction-correctness risk this epic guards,
-    so it is deferred (#436 D2) until iteration cost proves prohibitive. The cached frame is never
-    mutated downstream (the window boolean-slice and ``pd.concat`` both copy), so it is returned
-    directly. Backed by a thread-safe ``_SingleFlightCache`` so the parallel ``run_trajectories`` seam
-    can share ONE memo across concurrent trajectories without double-running a followed set or racing
-    the counters; ``calls`` (distinct followed sets = inner invocations) and ``lookups`` (total
-    requests) read through to it and give the realized speedup ``lookups / calls``."""
+    The cache has no cross-run persistence or eviction. Downstream operations leave the
+    cached frame unchanged. Threads share a single-flight cache, while process workers
+    have private memos. ``lookups / calls`` measures requests per successful computation.
+    """
 
     def __init__(self, inner):
         self.inner = inner
@@ -564,10 +534,8 @@ class MemoizingBacktestRunner:
             max_hours_to_expiry: "float | None" = None,
             min_signal_price: "float | None" = None,
             max_signal_price: "float | None" = None) -> pd.DataFrame:
-        # #466 follow-up: the forward-copy filter (TTR + price band) changes the emitted P&L, so it
-        # MUST be part of the memo key — else two configs with the same followed set but different
-        # criteria bands would falsely share a cached frame. Unset (legacy) -> the extra key fields
-        # are all None and dedup is identical to before.
+        # TTR and price bounds change forward P&L even for identical followed sets.
+        # Include them in the key, using None for each unset legacy bound.
         key = (tuple(sorted(wallets)), flat_usd, window,
                max_hours_to_expiry, min_signal_price, max_signal_price)
         return self._cache.get_or_compute(
@@ -587,7 +555,7 @@ class MemoizingBacktestRunner:
 
 # ───────────────────────── policy construction ─────────────────────────
 def build_policy(name: str, *, k: int, demoter, displacement_margin: int):
-    """Construct a fresh stateful policy instance (issue #421: one instance per trajectory)."""
+    """Construct an isolated policy for a trajectory start or a no-signal reset."""
     if name == FullRerank.name:
         return FullRerank(k)
     if name == KnockoutBackfill.name:
@@ -599,7 +567,7 @@ def build_policy(name: str, *, k: int, demoter, displacement_margin: int):
     raise ValueError(f"unknown policy {name!r}")
 
 
-# ───────────────────────── 8a: estimator screen ─────────────────────────
+# ───────────────────────── Estimator screen ─────────────────────────
 def _forward_copy_pnl(forward: SuffStats, wallets) -> float:
     """Cheap point-in-time forward copy P&L proxy: the followed wallets' mean forward net edge
     ``(payoff - _eff)/_eff`` over their positions in the forward window (no ``pe-backtest``)."""
@@ -610,7 +578,7 @@ def _forward_copy_pnl(forward: SuffStats, wallets) -> float:
 
 
 def _uniqueness_cached(in_sample, *, key, cache):
-    """``uniqueness_weights`` memoized per ``key`` (#451). Within a single ``run_bakeoff`` the
+    """Memoize ``uniqueness_weights`` per ``key``. Within a single ``run_bakeoff`` the
     in-sample is fully determined by ``(criteria, as_of)`` — ``ss``, ``train_secs`` and
     ``horizon_secs`` are run-invariant (``BakeoffParams`` scalars, not grid axes), and the criteria
     slice + walk-forward split are deterministic in them — so ``screen_estimators`` and every config's
@@ -618,10 +586,9 @@ def _uniqueness_cached(in_sample, *, key, cache):
     ``n_grid × steps`` times. A per-run ``cache`` dict keyed on ``(criteria, as_of)`` collapses that
     to once per distinct in-sample, BIT-IDENTICALLY (same rows/order -> same positional weights, used
     read-only downstream). The cache MUST stay scoped to one ``run_bakeoff``; ``cache=None`` disables
-    it (back-compat for direct callers / tests). ``run_bakeoff`` passes a thread-safe
-    ``_SingleFlightCache`` (so the parallel ``run_trajectories`` seam computes each ``(criteria,
-    as_of)`` cold pass exactly once even under concurrency); a plain ``dict`` is still accepted for
-    single-threaded callers."""
+    it for direct callers. Threads share a ``_SingleFlightCache`` to avoid duplicate
+    computations. Serial callers and individual process workers can use private dictionaries.
+    """
     if cache is None:
         return uniqueness_weights(in_sample)
     if hasattr(cache, "get_or_compute"):          # thread-safe single-flight (parallel run_bakeoff)
@@ -640,7 +607,7 @@ def _score_cached(estimator, candidates, *, as_of, weights, key, cache):
     churn)`` config sharing the triple — 16x on the default 960-config grid (= 5 est × 12 criteria ×
     16), and the ``gu_koenker_npmle`` score alone is ~20x the cost of the other estimators (a 2000-iter
     EM). A per-run cache collapses that to once per distinct triple. ``weights`` is deliberately NOT in
-    the key: it is itself a pure function of ``(criteria, as_of)`` (the #451 uniqueness memo), so the
+    the key because the uniqueness memo fixes it for ``(criteria, as_of)``, so the
     triple already pins it. On a cache hit / store the cached frame is returned as a fresh ``.copy()``
     so the downstream ``apply_deflation_gate`` (per-config deflator) and policy step get an independent
     frame and cannot alias the shared entry — BIT-IDENTICAL to the uncached ``estimator.score`` (same
@@ -660,7 +627,7 @@ def _score_cached(estimator, candidates, *, as_of, weights, key, cache):
 
 
 def _deflation_cached(scores, in_sample, deflator, *, n_trials, weights, key, cache):
-    """``apply_deflation_gate`` memoized per ``key = (estimator, criteria, as_of, deflator)``. The gate's
+    """Memoize ``apply_deflation_gate`` by estimator, criteria, cutoff, deflator and ``n_trials``. The gate's
     kept-wallet set is a pure function of ``(in_sample[criteria,as_of], scores.index, deflator,
     n_trials, weights)`` — all fixed by that key (``scores`` comes from the per-(estimator,criteria,as_of)
     score memo, so it is identical across the policy/churn configs that share the key, and
@@ -682,9 +649,8 @@ def _deflation_cached(scores, in_sample, deflator, *, n_trials, weights, key, ca
 
 
 def _screen_one_as_of(ss_c, as_of, estimators, criteria, train_secs, horizon_secs, k, uniqueness_cache):
-    """The 8a screen's per-``as_of`` work, factored out so the split + uniqueness are computed ONCE per
-    as_of (the old estimator-outer loop recomputed ``split_walkforward`` once per estimator — 5x
-    redundant on the full frame) and so the as_of axis can be fanned out. Returns
+    """Share one split and uniqueness calculation across estimators at each cutoff.
+    Independent cutoffs can run concurrently. Returns
     ``{estimator_name: forward-copy P&L of its top-k pick}`` (a name absent = empty scores that as_of)."""
     in_sample, forward = split_walkforward(
         ss_c, as_of=as_of, train_secs=train_secs, horizon_secs=horizon_secs)
@@ -694,7 +660,7 @@ def _screen_one_as_of(ss_c, as_of, estimators, criteria, train_secs, horizon_sec
     candidates = in_sample[in_sample["wallet"].isin(eligible)]           # label-preserving slice
     if candidates.empty:
         return {}
-    weights = _uniqueness_cached(in_sample, key=(criteria, as_of), cache=uniqueness_cache)  # #451 memo
+    weights = _uniqueness_cached(in_sample, key=(criteria, as_of), cache=uniqueness_cache)
     out = {}
     for name in estimators:
         scores = ESTIMATOR_REGISTRY[name]().score(candidates, as_of=as_of, weights=weights)
@@ -723,22 +689,16 @@ def screen_estimators(ss: SuffStats, estimators: list, *, as_of_points: list,
                       criteria: "Criteria | None" = None,
                       uniqueness_cache: "dict | None" = None,
                       max_workers: int = 1, executor: str = "thread") -> list:
-    """8a — rank estimators by mean point-in-time forward copy P&L of their top-k pick and return the
-    best ``keep`` (the §Acceptance benchmark ``t_stat_baseline`` is always retained). Cheap: scores
-    once per ``as_of`` and reads the forward net edge directly. **#445 defect 4: this ranking is
-    ADVISORY ONLY** — it no longer prunes the run-set (its forward-payoff proxy mismatches the
-    realized + CLOB-MTM horizon objective), so ``run_bakeoff`` carries ALL estimators into the grid
-    and uses this return value as diagnostics, not as the run-set filter it once was.
+    """Rank estimators by mean forward copy P&L of their top-k picks. Return the best
+    ``keep`` and retain ``t_stat_baseline``. The ranking is advisory because its direct
+    payoff proxy differs from the realized plus CLOB-MTM horizon objective.
 
-    A3 (#436): the screen runs on the SAME gated universe the trajectories do — the static
-    ``slice_by_criteria`` plus the per-``as_of`` ``eligible_wallets`` recency/MinTRL gate — under the
-    canonical ``criteria`` (the singleton at Phase A; the chosen canonical level once the criteria
-    axis goes plural, D1). Without it the screen ranked estimators on a wider universe than the one
-    they were later scored on. ``criteria=None`` is the fully-permissive no-op default (back-compat).
+    Use the canonical criteria level with the same static filters and per-cutoff
+    recency and MinTRL gates as the trajectories. ``criteria=None`` is permissive.
 
     The body is as_of-outer (split + uniqueness once per as_of) and, under ``executor="process"`` with
     ``max_workers > 1``, fans the independent as_of out over a fork pool sharing ``ss_c`` copy-on-write
-    — the screen was a single-threaded ~30-min prefix on the full universe. BIT-IDENTICAL: each as_of's
+    to parallelize full-universe screening. Results are bit-identical because each cutoff's
     per-estimator fwd P&L is a deterministic pure function, and the scoreboard is assembled in fixed
     estimator order (stable tie-break) then as_of order — never partition order."""
     if criteria is None:
@@ -764,13 +724,12 @@ def screen_estimators(ss: SuffStats, estimators: list, *, as_of_points: list,
             _PROCESS_SS = None
     else:
         # Serial (thread/serial executor): one shared uniqueness cache so the trajectories reuse the
-        # screen's criteria[0] cold passes (#451). Restructured as_of-outer — fixes the 5x split.
+        # screen's criteria[0] cold passes. Each cutoff shares a split across estimators.
         uniq = uniqueness_cache if uniqueness_cache is not None else {}
         per_as_of = {as_of: _screen_one_as_of(ss_c, as_of, estimators, criteria,
                                               train_secs, horizon_secs, k, uniq)
                      for as_of in as_of_points}
-    # Aggregate in ESTIMATOR order (stable tie-break in `sorted`) over as_of order — identical to the
-    # original loop's per-name `fwd_pnls` list and mean.
+    # Aggregate in estimator order for stable ties and cutoff order for deterministic means.
     scoreboard = {}
     for name in estimators:
         fwd_pnls = [per_as_of[a][name] for a in as_of_points if name in per_as_of.get(a, {})]
@@ -782,10 +741,10 @@ def screen_estimators(ss: SuffStats, estimators: list, *, as_of_points: list,
     return survivors
 
 
-# ───────────────────────── true-CLV coverage preflight (#445 defect 10) ─────────────────────────
+# ───────────────────────── True-CLV coverage preflight ─────────────────────────
 def true_clv_preflight(ss: SuffStats, *, views_present: bool, estimators,
                        coverage_warn_pct: "int | None" = None) -> "tuple[tuple, dict]":
-    """#445 defect 10: gate the ``true_clv`` estimator on real CLOB coverage so it cannot silently
+    """Gate the ``true_clv`` estimator on real CLOB coverage so it cannot silently
     contribute an all-NaN ranking to the bake-off grid. Returns ``(filtered_estimators, report)``.
 
     Excludes ``true_clv`` (and flags it in ``report``) when it is requested AND either the CLOB views
@@ -798,7 +757,7 @@ def true_clv_preflight(ss: SuffStats, *, views_present: bool, estimators,
     ``coverage_warn_pct`` defaults to the canonical ``true_clv_coverage_warn_pct`` (``_GLOSSARY.md`` /
     ``suff_stats.TRUE_CLV_COVERAGE_WARN_PCT``); it is resolved lazily so importing ``bakeoff`` does not
     eagerly pull ``suff_stats``/duckdb. ``views_present`` is ``market_price_history`` AND
-    ``token_conditions`` both registered. No second threshold is introduced (issue contract 6)."""
+    ``token_conditions`` both registered. The coverage threshold has one canonical owner."""
     if coverage_warn_pct is None:
         from .suff_stats import TRUE_CLV_COVERAGE_WARN_PCT
         coverage_warn_pct = TRUE_CLV_COVERAGE_WARN_PCT
@@ -829,7 +788,7 @@ def true_clv_preflight(ss: SuffStats, *, views_present: bool, estimators,
     return tuple(ests), report
 
 
-# ───────────────────────── 8c: policy trajectory ─────────────────────────
+# ───────────────────────── Policy trajectory ─────────────────────────
 def _churn(prev: FollowSet, follow: FollowSet) -> float:
     """Turnover charged per step = the POSITIVE-PART L1 weight movement
     ``Σ max(weight_followᵢ − weight_prevᵢ, 0)`` over the union of wallets (a wallet absent on a side
@@ -837,12 +796,9 @@ def _churn(prev: FollowSet, follow: FollowSet) -> float:
     that incurs an entry cost under hold-to-resolution; a weight DECREASE / eviction halts new copies
     but is not itself charged.
 
-    D3 (#436): for the three hard-set policies (every followed wallet at weight 1.0) this reduces
-    EXACTLY to the old count of newly-admitted wallets — each admission contributes ``+1.0``,
-    incumbents ``0``, evictions clamp to ``0`` — so their per-admission semantics are unchanged. For
-    ``policy_online_weighting``, whose continuous weights are normalized to sum to the set size (the
-    same total mass as a hard top-k of ``k`` — ``selectors.py``), it ALSO charges a wallet ramping
-    its weight UP, which the old admission count missed (the wallet was already in the set). So
+    For hard sets with weight 1.0, turnover counts admissions. Incumbents and evictions
+    contribute zero. ``policy_online_weighting`` normalizes total weight to the set size,
+    matching hard-set mass. Increasing an incumbent's weight also deploys capital, so
     ``churn_cost`` is USD per unit of weight increase = USD per newly admitted/enlarged unit ($25)
     position, scale-consistent across both policy families."""
     p = prev.set_index("wallet")["weight"] if len(prev) else pd.Series(dtype=float)
@@ -852,34 +808,32 @@ def _churn(prev: FollowSet, follow: FollowSet) -> float:
 
 @dataclass
 class TrajectoryResult:
-    """A1 (#436): one config's trajectory output. ``returns`` is the per-period forward copy P&L net
-    of churn; ``final_follow`` / ``final_scores`` are the LAST real (non-empty) followed set and its
-    per-wallet scores — the deliverable substrate. Three of four policies are stateful, so this set
-    is captured DURING the run: it cannot be reproduced by a cold re-application of the policy at the
-    latest ``as_of`` (an empty ``prev`` degenerates knockout/hybrid/online into a memoryless top-k).
+    """One configuration's per-period forward copy P&L net of churn and its final-cutoff
+    followed set and scores. A final no-signal period clears both. Capture state during
+    the trajectory because reapplying a stateful policy with empty history can change the set.
     """
 
     returns: pd.Series
-    # #445 defect 1: ``final_follow`` / ``final_scores`` reflect the LATEST cutoff — the set the
+    # ``final_follow`` and ``final_scores`` reflect the latest cutoff — the set the
     # config held entering the final period. They are the last non-empty real set ONLY while the run
     # ends on a live period; a no-signal FINAL cutoff leaves them EMPTY ("held nothing"), never a
     # fall-back to an earlier non-empty set. Captured during the run (a stateful policy's set cannot
     # be reproduced by a cold re-application at the latest ``as_of``).
     final_follow: FollowSet
     final_scores: WalletScores
-    # E3 (#436): per-period CLOB forward-MTM coverage over the followed set — index =
+    # Per-period CLOB forward-MTM coverage over the followed set — index =
     # as_of, columns = [open_at_horizon, marked_at_horizon, positions_in_window,
     # censored]. Empty when no MTM window is run. The harness surfaces coverage =
-    # marked / open and (Phase F / F3a) the open-at-horizon fraction
+    # marked / open and the open-at-horizon fraction
     # open / positions_in_window per (config, period) beside the winner.
     coverage: pd.DataFrame = field(
         default_factory=lambda: pd.DataFrame(
             columns=["open_at_horizon", "marked_at_horizon", "positions_in_window", "censored"]))
-    # Phase F / F3a: per-period resolved lags `resolved_at − as_of` (seconds, ≥ 0; the
+    # Per-period resolved lags `resolved_at − as_of` (seconds, ≥ 0, with the
     # censored -1s are tallied in coverage["censored"], not here) for open-at-horizon
     # positions — the resolution-lag distribution. ADVISORY reporting only.
     lags_by_period: dict = field(default_factory=dict)
-    # #466: the final-step followed set's proxy/true CLV t-stat + per-source coverage — a DIAGNOSTIC
+    # The final-step followed set's proxy/true CLV t-stat and per-source coverage form a diagnostic
     # carried alongside the realized-$ + MTM verdict (never an input to it). Computed in-trajectory
     # AFTER the P&L loop over the last-as_of in_sample split (the positional-weights contract frame);
     # honest sentinels (NaN t-stat / 0.0 coverage) for a never-live or no-signal-final config.
@@ -899,17 +853,15 @@ def run_trajectory(grid_point: GridPoint, ss: SuffStats, runner, *, as_of_points
                    forward_criteria_filter: bool = False,
                    pre_sliced: bool = False) -> "TrajectoryResult":
     """Run one config as a full walk-forward trajectory; return its per-period forward copy P&L net
-    of churn (indexed by ``as_of``) PLUS the final-step followed set (A1). Sequential by
-    construction: ``set_t -> pe-backtest(set_t) -> live_pnl_t -> policy.step -> set_{t+1}``
-    (issue #421 8c).
+    of churn (indexed by ``as_of``) and the final-step followed set. The dependency
+    ``set_t -> pe-backtest(set_t) -> live_pnl_t -> policy.step -> set_{t+1}`` requires sequential execution.
 
-    A2 (2026-07-01 decision record, #417; reverses #436 A9): a period with no eligible set /
-    no surviving signal / an empty followed set yields ``0.0`` — an economic $0 outcome, not
-    missing data — so the evaluation panel is no longer a function of which challenger configs
-    are in the grid. A9's dead-config concern is enforced at the SELECTION layer instead
-    (``select_winner_or_nogo`` never crowns a never-live all-zero config).
+    A period with no eligible wallets, surviving signal or followed set earns ``0.0``.
+    Recording this economic outcome keeps the evaluation panel independent of which
+    challengers are included. ``select_winner_or_nogo`` excludes all-zero configurations
+    from winning.
 
-    #445 defect 1: "held nothing" also RESETS carry — ``prev`` returns to an empty set and the policy
+    Holding nothing also resets carry. ``prev`` returns to an empty set and the policy
     is rebuilt via ``build_policy`` (clearing online weights / incumbency) so a later re-entry pays
     full churn rather than inheriting the pre-gap set, and the final deliverable is cleared so a
     no-signal FINAL cutoff reports an empty set rather than stale history. ``live_pnl`` (realized-only
@@ -928,23 +880,17 @@ def run_trajectory(grid_point: GridPoint, ss: SuffStats, runner, *, as_of_points
     returns = []
     final_follow: FollowSet = pd.DataFrame({"wallet": [], "weight": []})
     final_scores: WalletScores = pd.DataFrame(columns=["score", "rank"])
-    coverage_rows: dict = {}                                          # E3: as_of -> (open, marked, ...)
-    lags_by_period: dict = {}                                         # F3a: as_of -> resolved lags
-    # #466 / P2-B1: `weights` is bound only INSIDE a live period (below, after the candidates.empty
-    # guard), so a config never live in any period would leave it unbound at the post-loop CLV call →
-    # UnboundLocalError. Init it here so the diagnostic short-circuits cleanly on the never-live case.
+    coverage_rows: dict = {}                                          # as_of -> (open, marked, ...)
+    lags_by_period: dict = {}                                         # as_of -> resolved lags
+    # A run with no nonempty candidate slice never computes weights; initialize
+    # here so post-loop CLV diagnostics short-circuit cleanly without UnboundLocalError.
     weights = None
 
     def _no_signal() -> None:
-        # #445 defect 1 + A2 (2026-07-01 decision record, #417): the config held nothing this
-        # period. Record 0.0 — a no-signal period is an ECONOMIC OUTCOME worth $0 net of churn,
-        # not missing data. (Recording NaN made the rectangular cleaning drop the period for the
-        # WHOLE grid, so the evaluation panel — and the baseline's cum return — was a function of
-        # which challenger configs were in the grid; run24's 8-of-24-period WINNER was that
-        # artifact.) State still resets: `prev` to empty and the policy REBUILT via the
-        # build_policy seam (clears OnlineWeighting's online state; with an empty `prev` the
-        # knockout/hybrid incumbency also resets), and the final deliverable cleared so a
-        # no-signal FINAL cutoff is reported empty — never a fall-back to the most recent real set.
+        # No holdings earn zero. NaN would discard the period across the entire grid and
+        # make baseline returns depend on challenger membership. Reset online state and
+        # incumbency so re-entry pays full churn, and clear the final deliverable so a
+        # no-signal cutoff cannot expose a stale followed set.
         nonlocal prev, policy, final_follow, final_scores
         returns.append(0.0)
         prev = pd.DataFrame({"wallet": [], "weight": []})
@@ -959,15 +905,15 @@ def run_trajectory(grid_point: GridPoint, ss: SuffStats, runner, *, as_of_points
         eligible = eligible_wallets(in_sample, grid_point.criteria, as_of=as_of)
         candidates = in_sample[in_sample["wallet"].isin(eligible)]   # label-preserving slice
         if candidates.empty:
-            _no_signal()                                             # A9 + #445: no eligible set
+            _no_signal()                                             # no eligible set
             continue
         weights = _uniqueness_cached(                                # full-frame, aligned index
-            in_sample, key=(grid_point.criteria, as_of), cache=uniqueness_cache)  # #451 memo
+            in_sample, key=(grid_point.criteria, as_of), cache=uniqueness_cache)
         scores = _score_cached(                                      # memo across deflator/policy/churn
             estimator, candidates, as_of=as_of, weights=weights,
             key=(grid_point.estimator, grid_point.criteria, as_of), cache=score_cache)
         # Per-wallet deflation: n_trials = the CANDIDATE count being selected among (deflation.py
-        # contract), NOT N_GRID — the grid trial count is the grid-level Validators' bar (8c).
+        # contract). The grid trial count belongs to grid-level validation.
         scores = _deflation_cached(                                  # memo across policy/churn (8x)
             scores, in_sample, grid_point.deflator, n_trials=len(scores), weights=weights,
             # n_trials in the key: the DSR null bar is O(log n_trials), so a cache entry must never be
@@ -976,19 +922,18 @@ def run_trajectory(grid_point: GridPoint, ss: SuffStats, runner, *, as_of_points
             key=(grid_point.estimator, grid_point.criteria, as_of, grid_point.deflator, len(scores)),
             cache=deflation_cache)
         if scores.empty:
-            _no_signal()                                             # A9 + #445: no surviving signal
+            _no_signal()                                             # no surviving signal
             continue
         follow = policy.step(prev, scores, live_pnl, as_of=as_of)
         if follow.empty:
-            _no_signal()                                             # A9 + #445: policy holds nothing
+            _no_signal()                                             # policy holds nothing
             continue
-        turnover = _churn(prev, follow)          # D3 (#436): positive-part L1 weight movement
+        turnover = _churn(prev, follow)          # positive-part L1 weight movement
 
-        # E (#436): pass the forward-MTM window so the binary marks still-open positions at
+        # Pass the forward-MTM window so the binary marks still-open positions at
         # the horizon. The objective sums realized + unrealized (the MTM flow) over the window.
-        # #466 follow-up: when forward_criteria_filter is set, confine the forward copy to THIS
-        # config's criteria TTR + price band (so selection and deployment use the same filter — a
-        # wallet picked on its <ttr_hours, in-band first-buys is then copied only on such trades).
+        # With forward_criteria_filter, pass this configuration's price band and TTR horizon.
+        # Selection includes the upper TTR boundary. The subprocess receives whole hours.
         # Default off -> the legacy broad-copy eval (no TTR ceiling; pe-backtest's 0.85 cap; no floor).
         _crit = grid_point.criteria
         pnl = runner.run(
@@ -999,12 +944,12 @@ def run_trajectory(grid_point: GridPoint, ss: SuffStats, runner, *, as_of_points
             max_signal_price=(_crit.price_max if forward_criteria_filter else None))
         window = pnl[(pnl["period_end"] > as_of) & (pnl["period_end"] <= as_of + horizon_secs)]
         is_mtm = window["is_horizon_mtm"].astype(bool)
-        gross = _weighted_window_pnl(window, follow)                 # realized + unrealized (E2b)
+        gross = _weighted_window_pnl(window, follow)                 # realized + unrealized
         returns.append(gross - grid_point.churn_cost * turnover)
-        # E2b: the demoter / live_pnl accumulation stays REALIZED-only (the Maurer-Pontil bound
+        # The demoter's live_pnl accumulation stays realized-only (the Maurer-Pontil bound
         # assumes settled per-period P&L, and counts each row as a period) — drop the MTM rows.
         live_pnl = pd.concat([live_pnl, window[~is_mtm]], ignore_index=True)
-        # E3 / F3a: per-period MTM coverage + resolution-lag diagnostics over the followed set (the
+        # Per-period MTM coverage and resolution-lag diagnostics cover the followed set (the
         # backtest ran exactly these wallets). `resolution_lags_secs` is a per-row list; flatten it
         # across the period's MTM rows, then split resolved (≥0) from censored (-1) lags.
         mtm_rows = window[is_mtm]
@@ -1020,17 +965,13 @@ def run_trajectory(grid_point: GridPoint, ss: SuffStats, runner, *, as_of_points
         }
         lags_by_period[as_of] = resolved
         prev = follow
-        final_follow, final_scores = follow, scores                 # A1: most recent real set
+        final_follow, final_scores = follow, scores                 # a later no-signal cutoff clears both
     coverage = pd.DataFrame.from_dict(coverage_rows, orient="index") if coverage_rows else \
         pd.DataFrame(columns=["open_at_horizon", "marked_at_horizon", "positions_in_window", "censored"])
-    # #466: CLV diagnostic over the final-step followed set, computed AFTER the P&L loop (so `returns`
-    # is already frozen — the call cannot perturb `return_matrix`) and NON-mutating, hence provably
-    # inert to the verdict. `in_sample` + `weights` are the LAST-as_of split + its uniqueness weights
-    # — the exact frame `_weighted_clv_tstat`'s positional-weight contract requires. Guarded by
-    # `weights is not None`: a never-live config (weights still None) skips the call entirely (no
-    # `in_sample` reference), and a no-signal-FINAL config (final_follow empty, but weights from a
-    # prior live period) short-circuits inside `clv_diagnostic` on the empty follow — so the rare
-    # in_sample/weights misalignment of that case is never exercised.
+    # Compute CLV after returns are frozen so diagnostics cannot affect the verdict.
+    # Weights exist after any nonempty candidate slice, even if no policy held wallets.
+    # An empty final follow short-circuits before indexing potentially older weights.
+    # A live final follow uses weights aligned to the final in-sample frame.
     clv = (clv_diagnostic(in_sample, final_follow, weights) if weights is not None
            else {"proxy_clv_tstat": float("nan"), "proxy_clv_cov": 0.0,
                  "true_clv_tstat": float("nan"), "true_clv_cov": 0.0})
@@ -1045,11 +986,11 @@ def run_trajectory(grid_point: GridPoint, ss: SuffStats, runner, *, as_of_points
 def _weighted_window_pnl(window: pd.DataFrame, follow: FollowSet) -> float:
     """Followed-set forward copy P&L over a window = sum_w weight_w x (realized + unrealized)_w.
 
-    E2b (#436): include ``unrealized_pnl`` — the CLOB forward mark-to-market *flow* the binary
+    Include ``unrealized_pnl``, the CLOB forward mark-to-market *flow* the binary
     emits on the per-wallet horizon row (``is_horizon_mtm``). Day rows carry ``unrealized_pnl=0``
     and the horizon row carries ``realized_pnl=0``, so summing BOTH columns per wallet adds the
     marked open-position edge to the realized closes without double-counting. Without the MTM
-    window the horizon rows are absent and ``unrealized_pnl`` is all-zero (realized-only, as before).
+    window the horizon rows are absent and ``unrealized_pnl`` is zero, leaving realized P&L only.
     """
     if window.empty or follow.empty:
         return 0.0
@@ -1198,7 +1139,7 @@ def _load_criteria_slice(snapshot_path: str, criteria: Criteria, worker_id: int)
     snapshot). Without this, concurrent fork workers all spill to DuckDB's default ``.tmp/`` in the cwd
     and race on the shared temp-block files — one worker deleting another's block raises an uncaught
     ``duckdb::IOException`` ("Could not remove file ... No such file or directory") that aborts the
-    whole process pool (full-universe run23 died this way ~4 min into the grid, 2026-06-30)."""
+    whole process pool."""
     import duckdb
 
     base = os.path.dirname(os.path.abspath(str(snapshot_path))) or "."
@@ -1227,8 +1168,8 @@ def _run_trajectory_chunk_ooc(chunk, snapshot_path, runner_factory, worker_id, k
     """OOC process worker: load THIS chunk's criteria slice from the parquet snapshot (a chunk is one
     criteria by ``_partition_by_criteria``) and run its configs — mirrors ``_run_trajectory_chunk`` but
     reads the slice from disk instead of the fork-inherited ``_PROCESS_SS``, so the full frame is never
-    duplicated per worker. ``run_trajectory``'s internal ``slice_by_criteria`` re-applies the same
-    criteria idempotently on the already-filtered slice."""
+    duplicated per worker. ``pre_sliced=True`` skips a redundant filter and frame copy
+    inside ``run_trajectory``."""
     if not chunk:
         return {}, 0, 0
     ss_slice = _load_criteria_slice(snapshot_path, chunk[0].criteria, worker_id)
@@ -1278,10 +1219,10 @@ def _run_trajectories_process_ooc(grid, snapshot_path, runner, max_workers, runn
 def run_trajectories(grid: list, ss: SuffStats, runner, *, max_workers: int = 1,
                      executor: str = "thread", runner_factory=None,
                      **kwargs) -> "tuple[pd.DataFrame, dict]":
-    """8c — run every grid point's trajectory. Returns ``(return_matrix, results)`` where
+    """Run every grid point's trajectory. Returns ``(return_matrix, results)`` where
     ``return_matrix`` is the per-period return matrix (index = ``as_of``, columns = config keys) for
-    the grid-level Validators and ``results`` maps each config key -> its ``TrajectoryResult`` (A1:
-    so the winning config's frozen final-step followed set is selected directly, not re-derived).
+    grid-level validators. ``results`` maps configuration keys to ``TrajectoryResult`` values
+    so the winner's frozen final-step followed set can be selected directly.
 
     ``max_workers > 1`` runs the (mutually independent) trajectories concurrently. Each
     ``run_trajectory`` stays sequential WITHIN itself (``set_t -> pe-backtest -> live_pnl -> policy ->
@@ -1340,7 +1281,7 @@ def _config_moments(return_matrix: pd.DataFrame) -> pd.DataFrame:
         series = return_matrix[cfg].to_numpy(dtype=float)
         n = series.size
         sd = series.std(ddof=1) if n > 1 else 0.0
-        # D2 (#436): `sd > _SD_FLOOR`, not `sd > 0` — a near-constant config (sub-1e-9 float-noise
+        # Require `sd > _SD_FLOOR` because a near-constant config (sub-1e-9 float-noise
         # dispersion) would otherwise emit a spurious huge SR / tiny finite SE into the deflators and
         # the winner_uncertainty AKM CI. Treat sub-floor dispersion as undefined (se=inf, sr=0).
         se = sd / np.sqrt(n) if (n > 0 and sd > _SD_FLOOR) else np.inf
@@ -1354,20 +1295,18 @@ def _config_moments(return_matrix: pd.DataFrame) -> pd.DataFrame:
 
 def grid_deflate(return_matrix: pd.DataFrame, *, benchmark: str, n_grid: int,
                  n_trials_dsr: "int | None" = None, seed: int = 0) -> dict:
-    """Apply the grid-level honesty layer (LANDMINE-1): Deflated-Sharpe per config, PBO, Romano-Wolf,
+    """Apply grid-level multiple-testing corrections using Deflated Sharpe per config, PBO, Romano-Wolf,
     Hansen-SPA. Returns the assembled results.
 
-    A2/A8 (#436) — the two trial counts are kept SEPARATE by construction (do not force them equal):
+    The two trial counts have separate meanings.
       * the scalar Deflated-Sharpe ``expected_max_sharpe`` bar takes the FULL pre-screen
         ``n_trials_dsr`` (every config the menu could have produced) — the honest multiplicity;
       * ``PBO`` / ``RomanoWolf`` / ``HansenSPA`` are bootstrap Validators over the matrix COLUMNS and
         structurally cannot reflect screened-out / unrun configs, so they take ``n_grid`` (the
         run-set columns, incl. the benchmark).
-    #445 defect 4: with the 8a estimator screen no longer PRUNING, the run-set IS the full pre-screen
-    grid, so the two counts now COINCIDE in the current driver (the ``true_clv`` preflight applies
-    UPSTREAM, before ``N_GRID`` is frozen, so ``n_grid_full`` already reflects any exclusion). The
-    parameter split is retained so a future horizon-consistent screen that drops configs keeps the
-    honest DSR multiplicity (docs/31)."""
+    The advisory screen leaves the full axes intact. Counts coincide for a full sweep,
+    but confirmatory overrides score a subset while DSR retains full multiplicity.
+    The true-CLV preflight applies before either count is frozen."""
     n_trials_dsr = n_grid if n_trials_dsr is None else n_trials_dsr
     moments = _config_moments(return_matrix)
     deflated = DeflatedSharpe().deflate(
@@ -1383,7 +1322,7 @@ def wallet_persistence_cpr(ss: SuffStats, *, split_at: int) -> dict:
     """``brown_goetzmann_cpr`` premise check — do WALLETS persist? Each wallet's mean net edge
     ``(payoff - _eff)/_eff`` in the early period (``entry_ts < split_at``) vs the late period
     (``entry_ts >= split_at``); CPR > 1 at p < 0.05 => skilled wallets stay skilled => following is
-    a viable premise (issue #421: the upstream/meta "is wallet-following viable at all?" go-gate).
+    a viable premise for the persistence gate.
     Cross-sectional over the wallet universe — NOT a single config's time series."""
     early, late = ss[ss["entry_ts"] < split_at], ss[ss["entry_ts"] >= split_at]
     p1 = ((early["payoff"] - early["_eff"]) / early["_eff"]).groupby(early["wallet"]).mean()
@@ -1400,7 +1339,7 @@ def winner_uncertainty(moments: pd.DataFrame, *, winner_config: "str | None" = N
     median-unbiased estimate + CI for the winning config, the top-1 rank confidence set, and
     FCR-adjusted CIs for the selected (positive-mean) configs.
 
-    A5 (#436): ``winner_config`` points the AKM block at the config the bake-off actually AWARDED
+    ``winner_config`` points AKM inference at the configuration the bake-off awarded
     (highest cum-return among RW-superior), which need not be the mean-argmax (default). The caller
     passes the leaderboard WITH THE BASELINE DROPPED. A config with non-finite SE (zero/degenerate
     dispersion) cannot carry a conditional CI — handled explicitly rather than crashing."""
@@ -1429,11 +1368,9 @@ def winner_uncertainty(moments: pd.DataFrame, *, winner_config: "str | None" = N
 
 def _clean_return_matrix(return_matrix: pd.DataFrame, *,
                          baseline_key: str) -> "tuple[pd.DataFrame | None, dict]":
-    """A9 (#436) as amended by A2 (2026-07-01, #417): drop all-``NaN`` configs and make the panel
-    rectangular by dropping periods any surviving config missed, so the bootstrap Validators
-    (PBO/RW/SPA) get a dense matrix. Post-A2, no-signal periods record ``0.0`` (an economic $0),
-    so this cleaning only bites on genuinely-missing data — never-live configs are all-ZERO
-    columns (kept here, visible) and are barred from the crown in ``select_winner_or_nogo``.
+    """Drop all-NaN configurations and periods missing from any remaining configuration
+    so PBO, RW and SPA receive a dense matrix. No-signal periods earn zero and remain
+    in the panel. ``select_winner_or_nogo`` prevents all-zero configurations from winning.
     Returns ``(clean, info)``, or ``(None, info)`` with a ``reason`` when no verdict is
     supportable."""
     non_dead = return_matrix.dropna(axis=1, how="all")
@@ -1456,29 +1393,26 @@ def select_winner_or_nogo(return_matrix: pd.DataFrame, *, baseline_key: str, n_g
                           n_grid_full: "int | None" = None, cpr: dict,
                           alpha: float = RANKER_FDR_Q, seed: int = 0,
                           min_periods: int = RANKER_MIN_PERIODS) -> dict:
-    """The §Acceptance bar (issue #421): a config is the recommended winner only if it beats
+    """A configuration is the recommended winner only if it beats
     ``t_stat_baseline`` on cumulative forward copy P&L net of churn, AND that margin survives
     grid-deflated significance (Romano-Wolf superior / Hansen-SPA at ``alpha`` / ``PBO`` below
     ``ranker_pbo_max``), AND the ``brown_goetzmann_cpr`` go-check passes. Otherwise the deliverable
     is an explicit NO-GO.
 
-    A5/A6/A9/A11 (#436): the verdict iterates challengers by descending cum-return and awards the
-    FIRST that is RW-superior and beats the baseline (not the cum-argmax, which may be an uncertified
-    high-variance config); ``ranker_pbo_max`` / ``ranker_fdr_q`` are wired (were hardcoded); the
-    no-signal panel is cleaned first; and the winner's grid-DSR is reported as an advisory.
+    After cleaning the panel, consider challengers in descending cumulative-return order.
+    Award the first RW-superior challenger that beats the baseline. This excludes uncertified
+    high-variance leaders. ``ranker_pbo_max`` and ``ranker_fdr_q`` govern the tests.
+    The winner's grid-DSR is advisory.
 
-    B4 (#436) + #445 defect 2: a verdict needs ``>= min_periods`` CLEANED walk-forward cutoffs
+    A verdict needs ``>= min_periods`` cleaned walk-forward cutoffs
     (``ranker_min_periods``) or it is an explicit insufficient-periods NO-GO — below that the
     bootstrap gates degenerate silently. The floor applies to the dense matrix AFTER no-signal
     cleaning (not the raw row count); the payload reports raw/clean/dropped period counts."""
     n_grid_full = n_grid if n_grid_full is None else n_grid_full
-    # B4 (#436) + #445 defect 2: the CSCV / Romano-Wolf / Hansen-SPA / DSR panel needs
-    # >= min_periods walk-forward periods to be trustworthy; below it those gates degenerate to a
-    # SILENT always-NO-GO. The floor applies to the CLEANED DENSE matrix (`_clean_return_matrix`
-    # drops all-NaN configs + genuinely-missing periods; post-A2 no-signal records 0.0 and is NOT
-    # dropped), NOT the raw row count: a panel with enough
-    # RAW rows that cleans down below the floor must still be an EXPLICIT insufficient-periods NO-GO,
-    # not reach leaderboard evaluation on a too-short dense matrix (the #445 raw-24/clean-2 leak).
+    # Apply the min_periods floor to the cleaned dense matrix (`_clean_return_matrix`
+    # drops all-NaN configs and genuinely missing periods, while zero-return no-signal
+    # rows remain) so too-short cleaned panels return an explicit insufficient-periods
+    # NO-GO rather than degenerating downstream gates.
     raw_periods = int(return_matrix.shape[0])
     clean, info = _clean_return_matrix(return_matrix, baseline_key=baseline_key)
     dropped_periods = int(info.get("dropped_periods", 0))
@@ -1487,7 +1421,7 @@ def select_winner_or_nogo(return_matrix: pd.DataFrame, *, baseline_key: str, n_g
             "dropped_configs": info.get("dropped_configs", []),
             "dropped_periods": dropped_periods, "raw_periods": raw_periods,
             # clean_periods = raw - dropped on the paths where cleaning counted periods; None only when
-            # cleaning bailed before counting (e.g. baseline produced no signal at all).
+            # cleaning stopped before counting because the baseline was absent or entirely NaN.
             "clean_periods": (raw_periods - dropped_periods if "dropped_periods" in info else None)}
     if clean is None:
         # Always carry a (here empty) leaderboard so the operator-run output writer is uniform.
@@ -1521,14 +1455,11 @@ def select_winner_or_nogo(return_matrix: pd.DataFrame, *, baseline_key: str, n_g
         deflation["romano_wolf"]["beats_benchmark"], "config"])
     spa_ok = spa_val < alpha
     pbo_ok = pbo_val < RANKER_PBO_MAX            # NaN < x is False -> degenerate PBO fails safe
-    # A5 (#436): award the highest-cum-return RW-superior config that beats the baseline.
+    # Award the highest-return RW-superior configuration that beats the baseline.
     winner = None
     for cfg in challengers.sort_values("cum_return", ascending=False).index:
-        # A2 follow-through (2026-07-01, #417): a never-live config is an all-zero column post-A2
-        # (it "held nothing" every period). Against a money-LOSING baseline its constant positive
-        # paired diff can clear RW/SPA — but "never trade" is not a crownable ranking method; the
-        # honest verdict there is NO-GO. This restores #436 A9's protection at the SELECTION layer
-        # (the panel keeps the economic $0s; the crown just never goes to a dead config).
+        # An all-zero column can beat a losing baseline under RW/SPA without ever trading.
+        # Keep zero returns in the panel but exclude such configurations from winning.
         if (clean[cfg] == 0.0).all():
             continue
         if float(moments.loc[cfg, "cum_return"]) > baseline_cum and cfg in superior:
@@ -1540,9 +1471,9 @@ def select_winner_or_nogo(return_matrix: pd.DataFrame, *, baseline_key: str, n_g
         baseline_estimator_win = est_name == BASELINE_ESTIMATOR
         return {**decision, "winner": winner, "status": "WINNER",
                 "winner_estimator": est_name,
-                # A11 (#436): a baseline-ESTIMATOR config can only win on its policy/criteria/churn.
+                # The baseline estimator can win with different deflation, policy, criteria or churn.
                 "baseline_estimator_win": bool(baseline_estimator_win),
-                # A6 (#436): grid-DSR is advisory — surfaced + flagged, not gated (see RANKER_*).
+                # Grid-DSR is reported and flagged for review without gating the verdict.
                 "winner_grid_dsr": winner_dsr,
                 "grid_dsr_advisory_low": bool(not np.isnan(winner_dsr)
                                               and winner_dsr < RANKER_GRID_DSR_MIN),
@@ -1600,10 +1531,10 @@ def fetch_paper_fills_realized_pnl(*, url_env: str = "SUPABASE_URL",
 
 
 def _followed_frame(follow: FollowSet, scores: WalletScores) -> pd.DataFrame:
-    """Build the cross-check frame from the followed set's wallets (#445 defect 5), left-joining
+    """Build the cross-check frame from the followed set's wallets, left-joining
     rank/score metadata from ``scores`` when present. Identity is ``follow.wallet`` — a stateful
     policy can hold an incumbent that is ABSENT from the fresh ``scores``, and intersecting on
-    ``scores`` (the pre-#445 behaviour) would silently drop it from the live-loser check. One row per
+    ``scores`` would silently drop it from the live-loser check. One row per
     followed wallet; wallets absent from ``scores`` keep NaN rank/score but remain in the frame."""
     base = follow[["wallet"]].copy() if "wallet" in follow.columns else pd.DataFrame({"wallet": []})
     if scores is not None and not scores.empty:
@@ -1614,8 +1545,8 @@ def _followed_frame(follow: FollowSet, scores: WalletScores) -> pd.DataFrame:
 
 def crosscheck_deliverable(follow: FollowSet, scores: WalletScores,
                            realized_pnl: pd.DataFrame) -> "tuple[pd.DataFrame, dict]":
-    """Cross-check the deliverable's followed set against the live cohort's realized P&L (#445
-    defect 5). Identity follows ``follow``: the frame is built from ``follow.wallet`` with ``scores``
+    """Cross-check the deliverable's followed set against the live cohort's realized P&L.
+    Wallet identity comes from ``follow.wallet`` with ``scores``
     metadata left-joined, so a held incumbent missing from the fresh scores still appears in the
     check. Returns ``(crosscheck, summary)`` with ``overlap_count`` / ``overlap_fraction`` (vs
     ``len(follow)``) / ``n_follow`` / ``live_loser_flags``.
@@ -1654,12 +1585,12 @@ class BakeoffParams:
     displacement_margin: int = 5
     flat_usd: float = 25.0
     demoter_kwargs: dict = field(default_factory=dict)
-    min_periods: int = RANKER_MIN_PERIODS    # B4: verdict floor passed to select_winner_or_nogo
-    max_backtests: int = RANKER_BAKEOFF_MAX_BACKTESTS  # D2: n_grid_full × steps compute ceiling
+    min_periods: int = RANKER_MIN_PERIODS    # minimum cleaned periods for a verdict
+    max_backtests: int = RANKER_BAKEOFF_MAX_BACKTESTS  # n_grid_full × steps compute ceiling
 
     def __post_init__(self) -> None:
-        # B3 (#436): forward windows ``[as_of, as_of + horizon_secs)`` must not overlap across steps,
-        # or the trajectory double-counts P&L and (with B2) over-counts an incumbent's proven periods.
+        # Forward P&L windows ``(as_of, as_of + horizon_secs]`` must not overlap across steps,
+        # or the trajectory double-counts P&L and an incumbent's evidence periods.
         # Enforce that consecutive cutoffs are spaced by >= horizon_secs — the non-overlap invariant.
         # ``main`` spaces ``as_of_points`` by ``step_days``, so this rejects --step-days < --horizon-days.
         pts = sorted(self.as_of_points)
@@ -1676,7 +1607,7 @@ def _log_progress(progress_dir, event: str, **fields) -> None:
     ``progress.jsonl``; pass ``_file=`` for a per-worker stream so concurrent process-pool workers don't
     interleave). No-op when ``progress_dir`` is falsy. A long run MUST be a ``tail -f`` — phase
     boundaries + per-config heartbeats with counts/elapsed — never a black box (the 'robust JSONL
-    progress logging' rule). Best-effort: logging can never raise into the run."""
+    progress logging' rule). File-system errors are ignored. Other exceptions can propagate."""
     if not progress_dir:
         return
     fname = fields.pop("_file", "progress.jsonl")
@@ -1693,19 +1624,14 @@ def run_bakeoff(ss: SuffStats, runner, axes: BakeoffAxes, params: BakeoffParams,
                 executor: str = "thread", runner_factory=None,
                 progress_dir: "str | None" = None, grid_override: "list | None" = None,
                 forward_criteria_filter: bool = False, out_of_core: bool = False) -> dict:
-    """Full staged sweep (8a -> 8b -> 8c -> leaderboard -> winner/NO-GO). #445 defect 4: 8a no longer
-    PRUNES the estimator axis (its cheap forward-payoff proxy mismatches the realized + CLOB-MTM
-    horizon objective the trajectories optimize, so it could drop an estimator the true objective
-    would rank the winner). ALL registered estimators are carried into the pre-registered grid, so
-    ``n_grid`` == the full pre-screen trial count; the 8a screen is retained as advisory diagnostics
-    only. (Subject to the #445 defect-10 true-CLV preflight, which excludes `true_clv` UPSTREAM in
-    `main` when CLOB coverage is absent/low — see `true_clv_preflight`.)"""
-    n_grid_full = len(axes.enumerate_grid())     # A2: FULL pre-screen trial count for the DSR bar
-    # D2 (#436): cap the deliberate search surface BEFORE any expensive work. n_grid_full × steps is
-    # the NAIVE injected-set backtest count (a conservative upper bound — the memo below collapses the
-    # churn axis + repeated followed sets, and screened-out estimators never run a trajectory), so a
-    # grid that would blow past the committed ceiling is refused loudly: "keep N bounded" is an
-    # enforced number, not a hope. Tunable per run via params.max_backtests / ranker_bakeoff_max_backtests.
+    """Screen estimators, register the grid, evaluate trajectories and select a winner or NO-GO.
+    The screen is advisory because its payoff proxy differs from realized plus CLOB-MTM P&L.
+    The true-CLV preflight can exclude an estimator before registration. A grid override can
+    reduce the scored set while preserving the full DSR multiplicity."""
+    n_grid_full = len(axes.enumerate_grid())     # full trial count for DSR
+    # Bound the full search before expensive work. Full grid size times cutoff count is
+    # conservative because repeated backtests can share a memo and overrides can reduce
+    # the scored set. The advisory screen never removes estimators.
     naive_backtests = n_grid_full * len(params.as_of_points)
     if naive_backtests > params.max_backtests:
         raise ValueError(
@@ -1713,16 +1639,13 @@ def run_bakeoff(ss: SuffStats, runner, axes: BakeoffAxes, params: BakeoffParams,
             f"({len(params.as_of_points)}) = {naive_backtests} naive backtests > "
             f"ranker_bakeoff_max_backtests={params.max_backtests}; narrow the criteria/churn sweep "
             "(fewer --ttr-hours/--bands/--min-trl levels) or raise the ceiling")
-    # #451: one per-run AFML-uniqueness memo shared by the 8a screen AND every config's trajectory.
-    # The uniqueness of an in-sample is fixed by (criteria, as_of), so this collapses up to
-    # n_grid × steps recomputations to once per distinct in-sample (bit-identical, see
-    # `_uniqueness_cached`) — the dominant Python cost on a large candidate universe. Thread-safe
-    # single-flight so the parallel `run_trajectories` seam computes each cold pass exactly once.
+    # Criteria and cutoff determine the in-sample uniqueness weights. Serial and threaded
+    # runs share a single-flight memo between screening and trajectories. Process workers
+    # compute and cache their own weights.
     uniqueness_cache = _SingleFlightCache()
-    score_cache = _SingleFlightCache()           # #451-style memo of estimator scores across the grid
-    deflation_cache = _SingleFlightCache()       # same, for the per-(estimator,criteria,as_of,deflator) DSR gate
-    # #445 defect 4: the 8a screen runs for its ADVISORY ranking only — it no longer prunes the
-    # estimator axis (its forward-payoff proxy mismatches the realized + CLOB-MTM horizon objective).
+    score_cache = _SingleFlightCache()           # share scores across deflator, policy and churn levels
+    deflation_cache = _SingleFlightCache()       # DSR keys also include deflator and candidate count
+    # The screen is advisory because forward payoff differs from realized plus CLOB-MTM P&L.
     _log_progress(progress_dir, "screen_start", n_estimators=len(axes.estimators),
                   n_configs=n_grid_full, n_as_of=len(params.as_of_points),
                   executor=executor, workers=max_workers)
@@ -1730,19 +1653,17 @@ def run_bakeoff(ss: SuffStats, runner, axes: BakeoffAxes, params: BakeoffParams,
     screen_advisory = screen_estimators(
         ss, list(axes.estimators), as_of_points=params.as_of_points,
         train_secs=params.train_secs, horizon_secs=params.horizon_secs,
-        k=params.k, keep=params.screen_keep, criteria=axes.criteria[0],   # A3: canonical criteria
+        k=params.k, keep=params.screen_keep, criteria=axes.criteria[0],   # canonical criteria
         uniqueness_cache=uniqueness_cache, max_workers=max_workers, executor=executor)
     _log_progress(progress_dir, "screen_done", secs=round(time.time() - _t_phase, 1),
                   survivors=screen_advisory)
-    run_axes = axes                              # no pruning: the run-set IS the full pre-screen grid
+    run_axes = axes                              # the screen preserves full axes even for a scored subset
     manifest = pre_register_grid(run_axes, created_at=created_at, grid_override=grid_override)
     baseline_key = _baseline_key(run_axes)        # validates the baseline ∈ the full pre-registered axes
     if grid_override is not None:
-        # #466 (confirmatory mode): validate the hand-picked SCORED grid against the full
-        # pre-registered axes. Every override config MUST be a member (else the leaderboard scores a
-        # config the honest DSR bar never counted), the §Acceptance baseline must be present, and keys
-        # must be unique — raise loudly otherwise, never a silent empty-leaderboard NO-GO. The
-        # `n_grid_full` local (above) and the compute ceiling stay on the full 960 axes by design.
+        # Override keys must be unique, include the baseline and belong to the full axes.
+        # Otherwise the leaderboard could score configurations outside the DSR multiplicity.
+        # DSR and the compute ceiling use the full post-preflight grid even when scoring a subset.
         full_keys = {g.key for g in run_axes.enumerate_grid()}
         ov_keys = [g.key for g in grid_override]
         missing = [k for k in ov_keys if k not in full_keys]
@@ -1756,8 +1677,8 @@ def run_bakeoff(ss: SuffStats, runner, axes: BakeoffAxes, params: BakeoffParams,
         grid = list(grid_override)
     else:
         grid = run_axes.enumerate_grid()
-    grid_by_key = {g.key: g for g in grid}        # A1: thread GridPoints, never re-parse a key
-    memo_runner = MemoizingBacktestRunner(runner)   # D2: in-run dedup of repeated followed sets
+    grid_by_key = {g.key: g for g in grid}        # retain GridPoints so keys need no parsing
+    memo_runner = MemoizingBacktestRunner(runner)   # reuse identical backtests within this run
     # For the process executor each worker needs its OWN runner (private memo + isolated output dir,
     # un-shareable across processes); derive a picklable factory from the SubprocessBacktestRunner.
     # Explicit `runner_factory` wins (tests inject a fake). `memo_runner` then only sinks the summed
@@ -1806,7 +1727,7 @@ def run_bakeoff(ss: SuffStats, runner, axes: BakeoffAxes, params: BakeoffParams,
     decision = select_winner_or_nogo(
         return_matrix, baseline_key=baseline_key, n_grid=manifest["n_grid"],
         n_grid_full=n_grid_full, cpr=cpr, seed=seed, min_periods=params.min_periods)
-    # #466: attach the CLV diagnostic AFTER the verdict — structurally inert, since
+    # Attach the CLV diagnostic after the verdict so it cannot influence selection, since
     # select_winner_or_nogo received only `return_matrix` + scalars, never these per-config CLV
     # fields. Index-preserving DataFrame.join (NOT pd.merge: merge would drop the config-key index
     # and can reorder rows). The leaderboard is empty on the clean-is-None / insufficient-periods
@@ -1822,7 +1743,7 @@ def run_bakeoff(ss: SuffStats, runner, axes: BakeoffAxes, params: BakeoffParams,
                                   if winner_cfg is not None and winner_cfg in clv_cols.index else None)
     _log_progress(progress_dir, "honesty_done", secs=round(time.time() - _t_phase, 1),
                   status=decision.get("status"), winner=decision.get("winner"))
-    # A1 (#436): the deliverable is the WINNING trajectory's frozen final-step followed set (the set
+    # The deliverable is the winning trajectory's frozen final-step followed set (the set
     # the winner actually rode), selected directly from the captured results — never a cold re-score
     # at the latest as_of (which degenerates stateful policies). Falls back to the baseline on NO-GO.
     winner_key = decision["winner"] or baseline_key
@@ -1835,17 +1756,15 @@ def run_bakeoff(ss: SuffStats, runner, axes: BakeoffAxes, params: BakeoffParams,
         "scores": winner_res.final_scores if winner_res is not None
         else pd.DataFrame(columns=["score", "rank"]),
     }
-    # E3 (#436): CLOB forward-MTM coverage so the resolution-speed residual is reported beside the
-    # winner. Per config: total open-at-horizon vs marked (covered) positions across its trajectory;
-    # plus the WINNER's per-(config, period) detail (coverage thins at older as_of, the depth-coverage
-    # interaction B4 surfaces). A position open at the horizon with no CLOB series contributes 0 to the
-    # MTM and is uncovered here — coverage = marked / open is the fraction of forward edge actually valued.
+    # MTM coverage counts marked positions divided by open positions. Uncovered positions
+    # contribute zero to MTM. Report totals for every configuration and period detail for
+    # the selected trajectory, using the baseline on NO-GO.
     def _cov_total(res, col):
         return (int(res.coverage[col].sum())
                 if (not res.coverage.empty and col in res.coverage.columns) else 0)
 
     def _config_overall(res):
-        # F3a: + open-at-horizon fraction (open / positions_in_window) and the resolution-lag
+        # Include the open-at-horizon fraction (open / positions_in_window) and resolution-lag
         # distribution over the config's whole trajectory.
         open_n = _cov_total(res, "open_at_horizon")
         positions = _cov_total(res, "positions_in_window")
@@ -1879,8 +1798,7 @@ def run_bakeoff(ss: SuffStats, runner, axes: BakeoffAxes, params: BakeoffParams,
     return {"manifest": manifest, "survivors": screen_advisory, "return_matrix": return_matrix,
             "cpr": cpr, "decision": decision, "deliverable": deliverable,
             "mtm_coverage": mtm_coverage,
-            # D2 (#436): the realized memo speedup — distinct injected-set backtests actually run vs
-            # the naive per-(config, step) request count. Lets the operator size the real run.
+            # Compare successful backtest computations with memo lookups to measure actual reuse.
             "backtest_calls": {"distinct": memo_runner.calls, "total": memo_runner.lookups,
                                "naive_ceiling": naive_backtests}}
 
@@ -1898,7 +1816,7 @@ def _baseline_key(axes: BakeoffAxes) -> str:
 
 
 def _git_sha() -> str:
-    """#466: the repo HEAD SHA for the confirmatory run's audit trail (the committed
+    """Record the repository HEAD SHA for the confirmatory run's audit trail (the committed
     ``confirmatory_grid.py`` is the pre-registration; the SHA ties the run to it). Degrades
     gracefully to ``"unknown"`` (or a ``-dirty`` suffix on an uncommitted tree) rather than aborting
     the run if ``git`` is unavailable or the call fails — the audit field stays honest either way."""
@@ -1913,7 +1831,7 @@ def _git_sha() -> str:
 
 
 def _parse_band(s: str) -> "tuple[float, float]":
-    """Parse a ``lo:hi`` entry-band CLI level into a ``(price_min, price_max)`` pair (D1, #436)."""
+    """Parse a ``lo:hi`` entry-band CLI level into a ``(price_min, price_max)`` pair."""
     lo, sep, hi = s.partition(":")
     if not sep:
         raise argparse.ArgumentTypeError(f"band {s!r} must be 'lo:hi' (e.g. 0.15:0.85)")
@@ -1930,13 +1848,10 @@ def _positive_workers(s: str) -> int:
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
-    """The operator-run CLI, extracted from ``main`` so a drift guard can assert the engine
-    wiring (issue #421 PR6 follow-up). ``--engine`` is the ``ranker_duck`` engine MODE and
-    defaults to ``duck``: the bake-off requires the Parquet engine because
-    ``suff_stats.materialize`` needs a live DuckDB connection — there is no SQLite fallback for it.
-    ``--cache`` is the ``wallet_cache.db`` path forwarded to ``pe-backtest`` as the trade cache,
-    NOT the engine selector (the original ``main`` passed ``--cache`` into ``get_engine``'s
-    ``force`` argument, which fell back to SQLite and crashed ``materialize(None)``)."""
+    """Parse the operator CLI. ``--engine`` selects the ranker_duck engine mode and
+    defaults to ``duck`` because ``suff_stats.materialize`` requires a DuckDB connection.
+    ``--cache`` supplies the trade-cache path to ``pe-backtest``. Passing it as an
+    engine selector could yield a missing connection at materialization."""
     ap = argparse.ArgumentParser(description="issue #421 ranker bake-off (operator run)")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--pe-backtest", required=True, help="path to the pe-backtest binary")
@@ -1957,9 +1872,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                          "PBO/RW/SPA/DSR verdict (issue #436 B4)")
     ap.add_argument("--step-days", type=int, default=30)
     ap.add_argument("--start-unix", type=int, required=True)
-    # D1 (#436): the criteria sweep. Each level list is ordered operator-default-first so criteria[0]
-    # stays the canonical 8a-screen / baseline level (build_criteria_grid). Narrow these to bound the
-    # compute ceiling (ranker_bakeoff_max_backtests). half_life is held (carried-but-inert in v1).
+    # Put defaults first so criteria[0] supplies the screen and baseline. Narrowing the levels
+    # bounds the search cost. The v1 estimators do not consume half_life.
     ap.add_argument("--ttr-hours", type=float, nargs="+", default=list(TTR_HOURS_LEVELS),
                     help="criteria sweep: TTR horizons (hours); default '72 24 48' (72h canonical)")
     ap.add_argument("--bands", type=_parse_band, nargs="+", default=list(PRICE_BANDS),
@@ -1969,7 +1883,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--churn-cost", type=float, default=RANKER_CHURN_COST_USD,
                     help="D3: per-admission copy cost USD, swept as {0, this}; "
                          "default ranker_churn_cost_usd (0.75)")
-    # #451: bound the candidate universe + the policy sweep so the run is tractable on a constrained
+    # Bound the candidate universe and policy sweep so the run is tractable on a constrained
     # box. All default to the committed full-universe / all-4-policy behaviour.
     ap.add_argument("--max-wallets", type=int, default=None,
                     help="cap the candidate universe to the top-N most-active wallets within the "
@@ -2000,7 +1914,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                          "cold passes (the dominant Python cost on a large universe) — the fastest path "
                          "for the full grid. BIT-IDENTICAL to serial either way; needs the real "
                          "pe-backtest (each trajectory worker gets an isolated output dir).")
-    # #466: confirmatory small-grid mode + its companion knobs.
+    # Confirmatory small-grid mode and related options.
     ap.add_argument("--confirmatory", action="store_true",
                     help="#466: run the pre-registered 13-config MinTRL-20 confirmatory grid "
                          "(scripts/ranker/confirmatory_grid.py) instead of the full cartesian sweep. "
@@ -2047,12 +1961,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def _open_engine(args: argparse.Namespace):
     """Open the DuckDB/Parquet engine the bake-off requires (``--engine`` is ``ranker_duck``'s
     ``force`` mode, default ``duck``; ``--parquet-dir`` optional). Passes the engine MODE to
-    ``ranker_duck.get_engine`` — never the ``--cache`` path (issue #421 regression guard).
+    ``ranker_duck.get_engine``. The ``--cache`` path belongs to the backtest subprocess.
 
     ``get_engine`` returns ``None`` for ``--engine sqlite`` (always) or ``--engine auto`` with a
     stale/absent snapshot; the bake-off has no SQLite path (``suff_stats.materialize`` needs a live
     connection), so fail loudly here rather than crash later in ``materialize(None)``."""
-    import ranker_duck  # lazy: duckdb is not on every dev box (issue #421 runtime note)
+    import ranker_duck  # lazy import keeps DuckDB optional for callers that only use the helpers
 
     con = ranker_duck.get_engine(args.engine, args.parquet_dir)
     if con is None:
@@ -2066,13 +1980,10 @@ def _open_engine(args: argparse.Namespace):
 
 def bounded_universe(con, *, pos_min: "int | None" = None, pos_max: "int | None" = None,
                      max_wallets: "int | None" = None) -> "list | None":
-    """Candidate-wallet shortlist bounded by first-buy position count, or ``None`` for the full
-    universe (#451). The committed full-universe ``materialize(con)`` extracts every wallet's
-    first-buy positions (~411k wallets / ~71M rows in the production parquet) — a pandas frame that
-    OOMs a memory-constrained box. When any bound is set, restrict the materialize input to wallets
-    with ``pos_min <= distinct (market, outcome) first-buys <= pos_max`` — a copyable shortlist that
-    drops hyperactive position-hoarding bots (``> pos_max``, uncopyable) and the thin noise tail
-    (``< pos_min``), optionally the top-``max_wallets`` by activity. Queries the engine's ``trades``
+    """Return a bounded candidate shortlist or ``None`` for the full universe.
+    To limit materialization memory, count distinct (market, outcome) pairs across all
+    trades for each wallet. Apply the inclusive position bounds and optionally retain
+    the top ``max_wallets`` by that count. Queries the engine's ``trades``
     view; returns ``wallet_hex`` strings (the materialize universe contract)."""
     if pos_min is None and pos_max is None and max_wallets is None:
         return None
@@ -2103,8 +2014,8 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
     if args.duckdb_memory_limit:        # bound the DuckDB working set before the engine opens
         os.environ["PE_RANKER_DUCKDB_MEMORY_LIMIT"] = args.duckdb_memory_limit
     con = _open_engine(args)
-    # #451: optionally bound the candidate universe so the full-universe materialize does not OOM a
-    # constrained box; None -> the full universe (committed behaviour).
+    # Bound the candidate universe when full materialization would exceed memory.
+    # None retains the full universe.
     universe = bounded_universe(con, pos_min=args.universe_pos_min,
                                 pos_max=args.universe_pos_max, max_wallets=args.max_wallets)
     if universe is not None:
@@ -2123,7 +2034,7 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
     params = BakeoffParams(as_of_points=as_of_points, train_secs=args.train_days * day,
                            horizon_secs=args.horizon_days * day,
                            min_periods=args.min_periods, max_backtests=args.max_backtests)
-    # #445 defect 10: true-CLV preflight BEFORE the grid is frozen. Exclude `true_clv` from the
+    # Run the true-CLV preflight before freezing the grid. Exclude `true_clv` from the
     # estimator axis when the CLOB views are absent or position-level `true_clv_close` coverage is
     # below `true_clv_coverage_warn_pct`, so it cannot contribute a silent all-NaN arm; abort if the
     # exclusion leaves no estimator. The exclusion is visible in true_clv_preflight.json + decision.
@@ -2131,11 +2042,11 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
                  and suff_stats_mod._relation_exists(con, "token_conditions"))
     estimators, clv_preflight = true_clv_preflight(
         ss, views_present=clv_views, estimators=tuple(ESTIMATOR_REGISTRY))
-    # The canonical full axes (D1 #436 sweep) — the honest pre-screen DSR multiplicity. A normal run
+    # The full axes determine pre-screen DSR multiplicity. A normal run
     # honours the operator's CLI sweep levels; the confirmatory path forces the committed full default.
     axes = build_default_axes(args, estimators=estimators)
-    # #466: confirmatory small-grid mode. The full `axes` stay the honest pre-screen multiplicity (its
-    # n_grid_full drives the DSR bar); the run SCORES only the pre-registered 13-config grid.
+    # Confirmatory mode retains full post-preflight multiplicity for DSR and scores the
+    # registered subset that survives the coverage preflight.
     grid_override = None
     if args.confirmatory:
         from .confirmatory_grid import (build_confirmatory_axes, build_confirmatory_grid,
@@ -2159,7 +2070,7 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
                          progress_dir=str(out_dir), grid_override=grid_override,
                          forward_criteria_filter=args.forward_criteria_filter,
                          out_of_core=args.out_of_core)
-    # #466 follow-up: record whether the forward copy was criteria-filtered, so a run's verdict is
+    # Record whether forward copying used the selection criteria so the verdict is
     # interpretable (broad-copy vs band-confined) straight from manifest.json.
     result["manifest"]["forward_criteria_filter"] = args.forward_criteria_filter
     if args.confirmatory:
@@ -2169,7 +2080,7 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
         result["manifest"]["confirmatory_grid_source"] = "scripts/ranker/confirmatory_grid.py"
         result["manifest"]["min_periods_used"] = args.min_periods
 
-    # #445 defect 10: surface the true-CLV preflight in the decision payload + a dedicated file so the
+    # Include the true-CLV preflight in the decision payload and a dedicated file so the
     # `true_clv` exclusion is VISIBLE in operator output, never a silent all-NaN ranking.
     result["decision"]["true_clv_preflight"] = clv_preflight
     (out_dir / "true_clv_preflight.json").write_text(json.dumps(clv_preflight, indent=2))
@@ -2182,18 +2093,18 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
     result["decision"]["leaderboard"].to_csv(out_dir / "leaderboard.csv")
     status = {k: v for k, v in result["decision"].items() if k != "leaderboard"}
     (out_dir / "decision.json").write_text(json.dumps(status, indent=2, default=str))
-    # #466: the winner's CLV diagnostic (proxy/true t-stat + per-source coverage), or null on a
+    # The winner's CLV diagnostic contains proxy/true t-stat and per-source coverage, or null on a
     # NO-GO — a one-file-per-diagnostic sidecar mirroring true_clv_preflight.json / mtm_coverage.json.
     (out_dir / "clv_diagnostic.json").write_text(
         json.dumps(result["decision"].get("clv_diagnostic"), indent=2, default=str))
     print(f"bake-off {result['decision']['status']}: {result['decision']['reason']}")
-    bc = result["backtest_calls"]                          # D2 (#436): realized memo speedup
+    bc = result["backtest_calls"]                          # realized memo reuse
     print(f"compute: {len(axes.criteria)} criteria × {result['manifest']['n_grid']} run-set configs; "
           f"{bc['distinct']} distinct backtests of {bc['total']} requested "
           f"({bc['naive_ceiling']} naive ceiling)")
 
-    # F1 (#436): survivorship exposure. The bake-off universe is the CURRENT wallet_cache.db snapshot
-    # sliced per-as_of; #385 HARD-DELETES purged wallets (proven losers + dead-weight), so historical
+    # Survivorship exposure arises when a current cache snapshot is sliced by cutoff.
+    # If purges physically removed losing or inactive wallets, historical
     # as_of slices are missing them and a point-in-time roster is unreconstructable. The directional
     # bias is OPTIMISTIC (the losers a copy strategy would have followed-and-bled-on are absent). A
     # precise purge count is NOT cheaply available from the DuckDB positions view (the purge leaves no
@@ -2209,9 +2120,8 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
           f"positions (current snapshot; #385-purged wallets absent at historical as_of → optimistic "
           f"bias; survivorship.json)")
 
-    # E3 (#436): forward-MTM coverage beside the winner — what fraction of the winner's
-    # open-at-horizon forward edge the CLOB series actually valued (the resolution-speed residual;
-    # an uncovered open position contributes 0 to the MTM). Per-(config, period) detail on disk.
+    # Marked/open measures the fraction of positions with a CLOB mark. Uncovered positions
+    # contribute zero MTM. Store per-config totals and period detail for the selected trajectory.
     (out_dir / "mtm_coverage.json").write_text(json.dumps(result["mtm_coverage"], indent=2))
     wbp = result["mtm_coverage"]["winner_by_period"]
     w_open = sum(p["open_at_horizon"] for p in wbp)
@@ -2220,7 +2130,7 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
     print(f"MTM coverage (winner): {w_marked}/{w_open} open-at-horizon positions marked "
           f"({cov_pct}); per-(config, period) detail in mtm_coverage.json")
 
-    # F3a (#436): the winner's resolution-lag distribution — how slowly its still-open forward edge
+    # The selected trajectory's resolution-lag distribution shows how slowly its still-open forward edge
     # eventually settled (advisory; quantifies the resolution-speed residual coverage alone misses).
     wco = result["mtm_coverage"]["by_config_overall"].get(result["deliverable"]["winner_key"], {})
     rl = wco.get("resolution_lag", {})
@@ -2233,18 +2143,13 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
     print(f"resolution lag (winner, open-at-horizon): open frac {of_str}; "
           f"median {p50_str}, p90 {p90_str}, censored {cens_str} — advisory, in mtm_coverage.json")
 
-    # Cross-check the deliverable — the WINNING config's frozen final-step followed set (A1, #436;
-    # the set the winner actually rode, applying its criteria/eligibility/deflation/policy), NOT a
-    # cold re-score on the un-sliced in-sample — against the live cohort's realized P&L from Supabase
-    # (issue #421 §Deliverable). Falls back to the baseline config's set on a NO-GO.
-    # #445 defect 5: the LIVE FETCH is the only advisory-skippable step (missing creds / network on a
-    # local/dev run). A SUCCESSFUL fetch then runs the cross-check, whose hard-fail — zero overlap of a
-    # non-empty followed set after a successful fetch — PROPAGATES and fails the operator run; it is
-    # NOT swallowed as advisory. Identity follows `final_follow` (crosscheck_deliverable), so a held
-    # incumbent absent from the fresh scores still appears in the live-loser check.
+    # Cross-check the frozen final followed set against live realized P&L, using the baseline
+    # on NO-GO. This retains incumbents missing from fresh scores. Any fetch or conversion
+    # exception skips the check. After a successful fetch, zero overlap with a nonempty
+    # followed set propagates as a verification failure.
     try:
         realized = fetch_paper_fills_realized_pnl()
-    except Exception as exc:        # missing creds / network: advisory skip for local/dev runs only
+    except Exception as exc:        # fetch and conversion failures skip this check in every run mode
         print(f"paper_fills cross-check skipped (live fetch unavailable): {exc}")
     else:
         deliverable = result["deliverable"]

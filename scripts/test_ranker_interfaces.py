@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drift guard for the ranker harness plugin contracts (issue #421, PR1).
+"""Drift guard for the ranker harness plugin contracts.
 
 Verifies the typed ``Protocol`` skeleton in ``scripts/ranker/__init__.py``: each Protocol is
 ``runtime_checkable`` and matches on member presence, the reference ``EBShrinkageSkill``

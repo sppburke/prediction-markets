@@ -41,9 +41,9 @@ pub enum KellyError {
 
 #[derive(Debug, Clone)]
 pub struct KellyInput {
-    /// Estimated win probability (0..1).
+    /// Estimated win probability in `[0, 1]`.
     pub p: Probability,
-    /// Net price after fees + slippage + adverse-selection buffer (0..1). Caller computes.
+    /// Caller-computed net price in `(0, 1)` after fees, slippage and adverse-selection buffer.
     pub c: Price,
     /// Kelly fraction to apply (configured per mode).
     pub kelly_fraction: KellyFraction,
@@ -55,9 +55,8 @@ pub struct KellyInput {
 
 /// Compute the number of whole contracts to buy given the Kelly inputs.
 ///
-/// Returns `ContractQty(0)` when the edge is zero or negative — that is *not*
-/// an error; it simply means "don't trade".  An `Err` is returned only for
-/// invalid inputs.
+/// A nonpositive edge returns `ContractQty(0)`, meaning no trade.
+/// Invalid inputs and contract counts outside `u64` return an error.
 pub fn size_contracts(input: &KellyInput) -> Result<ContractQty, KellyError> {
     let p = input.p.0;
     let c = input.c.0;

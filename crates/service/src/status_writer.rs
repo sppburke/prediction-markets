@@ -26,14 +26,12 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-/// #530/#546: split trade-source health for the observability surface. Ages
-/// are in seconds; `None` = never. Emitted ONLY when the websocket is enabled —
-/// with the flag off, `status.json` stays byte-identical to pre-#530 (review F8;
-/// the disabled posture IS the rollback contract). The `ws_*` aggregates keep
-/// their pre-#546 names and are derived from the per-reader records: any
-/// connected reader, the newest wire/normalized timestamps, the largest
-/// reconnect count. `ws_last_valid_frame_age_secs` now means the newest
-/// normalizer-accepted activity row, not an empty successful parse.
+/// Trade-source health is omitted when websocket ingestion is disabled, preserving
+/// the disabled-mode JSON shape. Ages are in seconds and `None` means never.
+/// The compatibility `ws_*` fields report whether any reader is connected, the
+/// newest wire and normalized timestamps, and the largest reconnect count.
+/// `ws_last_valid_frame_age_secs` measures the newest accepted activity row.
+/// An empty successful parse cannot refresh it.
 #[derive(Debug, Clone, Serialize)]
 pub struct SourceHealthStatus {
     pub activity_ws_enabled: bool,
@@ -42,7 +40,7 @@ pub struct SourceHealthStatus {
     pub ws_last_valid_frame_age_secs: Option<i64>,
     pub ws_consecutive_reconnects: u32,
     pub ws_sink_poisoned: bool,
-    /// Readers that are connected AND normalized a row within the timeout (#546).
+    /// Readers that are connected and normalized a row within the timeout.
     pub ws_live_reader_count: usize,
     /// One record per reader slot, fixed length `activity_ws_reader_count`.
     pub ws_readers: Vec<ReaderStatus>,
@@ -53,7 +51,7 @@ pub struct SourceHealthStatus {
     pub copy_admission_blocked: bool,
 }
 
-/// One reader slot in `status.json` (#546).
+/// One reader slot in `status.json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReaderStatus {
     pub slot: usize,
@@ -120,7 +118,7 @@ impl SourceHealthStatus {
 /// One snapshot of pe-service health, serialized to `status.json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
-    /// Checked-out Git object embedded by the clean-build identity boundary (#544).
+    /// Checked-out Git object embedded by the clean-build identity boundary.
     pub revision: String,
     /// Canonical identity of the complete runtime configuration actually applied.
     pub applied_config_hash: String,
@@ -131,7 +129,7 @@ pub struct StatusSnapshot {
     pub status_error: Option<StatusWriterIssue>,
     /// RFC-3339 UTC instant this snapshot was written.
     pub updated_at: String,
-    /// #530: split websocket / REST-poll source health (enabled mode only).
+    /// Separate websocket and REST-poll health, present only with websocket ingestion enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_health: Option<SourceHealthStatus>,
     /// Free space on a durable filesystem is under the disk warning level. An alarm only:
@@ -141,7 +139,7 @@ pub struct StatusSnapshot {
     pub uptime_secs: u64,
     /// Execution mode string (`shadow` | `paper` | `live_tiny` | `promoted`).
     pub mode: String,
-    /// Whether Supabase is the authoritative system of record (issue #397).
+    /// Whether Supabase is the authoritative system of record.
     pub authoritative: bool,
     /// Exact bankroll as a decimal string; `None` if uninitialised.
     pub bankroll: Option<String>,
@@ -163,16 +161,16 @@ pub struct StatusSnapshot {
     /// when the ranking bench cannot fill every requested slot or maintenance is between fills.
     pub watchlist_target_size: usize,
     /// One canonical hash of the complete configuration actually applied, plus any separately
-    /// typed rejected raw proposal (#544).
+    /// typed rejected raw proposal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_config: Option<RuntimeConfigStatusSnapshot>,
-    /// Pending/applied serialized watchlist projection and last typed analytics error (#544).
+    /// Pending/applied serialized watchlist projection and last typed analytics error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watchlist_projection: Option<WatchlistProjectionStatusSnapshot>,
-    /// Cumulative authoritative RPC calls (`commit_fill_v2` + `apply_resolution_v2`) since boot;
-    /// `0` when not in authoritative mode. Diff two snapshots for the Supabase write rate.
+    /// Cumulative authoritative RPC attempts since boot, including financial Start seeding.
+    /// Zero outside authoritative mode. Changes between snapshots measure the RPC attempt rate.
     pub supabase_rpc_calls: u64,
-    /// Per-account live execution block (#508) — additive shape; `None` until the live
+    /// The optional per-account live execution block is `None` until the live
     /// accounts poll is configured. Present-but-empty when configured with no accounts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<LiveStatusBlock>,
@@ -221,25 +219,25 @@ fn read_financial_values(
     })
 }
 
-/// Additive live-execution status (#508): dispatch-aggregate depth + one row per account.
+/// Live-execution status includes dispatch-aggregate depth and one row per account.
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveStatusBlock {
     /// Staged aggregates awaiting their paper outcome.
     pub pending_dispatch_seeds: usize,
     /// Ready, not-yet-finalized aggregates awaiting the live fan-out.
     pub ready_dispatch_seeds: usize,
-    /// Unix time of the last SUCCESSFUL accounts poll; `null` before one succeeds (#514).
+    /// Unix time of the last successful accounts poll, or `null` before one succeeds.
     /// A strictly advancing value across two snapshots proves the poll is decoding.
     pub fetched_at_unix: Option<i64>,
     pub control_available: bool,
     pub control_age_secs: Option<i64>,
-    /// Whether the accounts snapshot is stale (never-successful, too old, or
-    /// future-dated); while `true` the service stages no new live work (#514).
+    /// Unavailable control, no successful fetch, excessive age or a future timestamp
+    /// makes the snapshot stale and prevents staging new live work.
     pub stale: bool,
     pub accounts: Vec<LiveAccountStatus>,
 }
 
-/// One account's live posture in `status.json` (#508).
+/// One account's live posture in `status.json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveAccountStatus {
     pub account_id: String,
@@ -251,8 +249,8 @@ pub struct LiveAccountStatus {
     pub credential_binding_ready: bool,
 }
 
-/// Build a snapshot from the (cheap) live counters. Deterministic given its scalar inputs —
-/// the time/uptime/size values are injected by the caller so this is unit-testable.
+/// Combine caller-supplied time, uptime and membership values with SQLite counters
+/// and the optional live-account snapshot.
 #[allow(clippy::too_many_arguments)]
 pub fn build_snapshot(
     paper_state: &PaperStateDb,
@@ -351,7 +349,7 @@ pub fn write_snapshot(path: &Path, snapshot: &StatusSnapshot) -> std::io::Result
 }
 
 /// Periodic status-writer task. A write error is a typed owner failure; financial read errors
-/// remain visible while retaining the most recent complete financial sample (#544).
+/// remain visible while retaining the most recent complete financial sample.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_status_writer(
     path: PathBuf,

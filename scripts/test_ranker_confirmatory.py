@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""#466: the confirmatory small-grid bake-off mode — pre-registered 13-config MinTRL-20 family.
+"""Confirmatory small-grid bake-off mode with a pre-registered 13-config MinTRL-20 family.
 
 T1 the grid is a 13-member subset of the full axes + the baseline key matches `_baseline_key`.
 T2 a `grid_override` run scores exactly 13 with manifest `n_grid=13` / `n_grid_full=960`, and the
    honest Deflated-Sharpe bar receives `n_trials_dsr=960` (the full pre-screen multiplicity).
-T3 the verdict is byte-identical with vs without the CLV computation (the inertness proof).
+T3 replacing the CLV diagnostic leaves the verdict status, winner, reason and return matrix unchanged.
 T4 membership / baseline-present / uniqueness validation raises `ValueError`.
 T5 `build_default_axes(estimators)` ≡ `build_confirmatory_axes(estimators)` (the drift guard).
 T6 `clv_diagnostic` returns the four keys with independent `0 ≤ cov ≤ 1`, finite t-stats given ≥2
    valid wallets, and `(nan, 0.0)` on an empty follow set.
 T7 a never-live trajectory yields `(nan, 0.0)` without an `UnboundLocalError` (the crash guard).
 
-Reuses the `_axes` / `_population` / `_FakeRunner` fixtures from `test_ranker_bakeoff.py`.
+Reuses `_population` and `_FakeRunner` from `test_ranker_bakeoff.py`.
 """
 import os
 import sys
@@ -62,7 +62,7 @@ class T1_GridMembershipTest(unittest.TestCase):
         self.assertEqual(len({g.key for g in grid}), 13)              # unique keys
         full = {g.key for g in axes.enumerate_grid()}
         for g in grid:
-            self.assertIn(g.key, full)                               # every config is a member
+            self.assertIn(g.key, full)
         self.assertEqual(cg._BASELINE_GP.key, bo._baseline_key(axes))  # baseline reconstruction agrees
         cg.validate_confirmatory_grid(axes)                          # the full integrity check passes
         # The family: 1 MinTRL-0 baseline + 12 MinTRL-20 challengers, all deflator "none".
@@ -188,14 +188,13 @@ class T7_NeverLiveCrashGuardTest(unittest.TestCase):
         points = [3_000_000 + i * 1_000_000 for i in range(4)]
         runner = _FakeRunner({}, points, 1_000_000)
         # A price band excluding EVERY position (price 0.50 ∉ [0.99, 1.0]) -> the criteria slice is
-        # empty in every period -> candidates empty -> `weights` never bound, final_follow empty.
+        # empty in every period, so `weights` stays None and final_follow stays empty.
         never_live = bo.GridPoint("t_stat_baseline", bo.NO_DEFLATION, "policy_full_rerank",
                                   Criteria(0, 72.0, 0.99, 1.0, 0.0, 0), 0.0)
         res = bo.run_trajectory(never_live, ss, runner, as_of_points=points, train_secs=3_000_000,
                                 horizon_secs=1_000_000, k=5, displacement_margin=5)
         self.assertTrue(res.final_follow.empty)
-        # A2 (2026-07-01 decision record, #417; #475): a no-signal period records an economic
-        # $0, so a never-live trajectory is all-ZERO returns (not all-NaN as pre-A2).
+        # A no-signal period records an economic $0, so a never-live trajectory has all-zero returns.
         self.assertTrue((res.returns == 0.0).all())
         self.assertTrue(np.isnan(res.proxy_clv_tstat))
         self.assertEqual(res.proxy_clv_cov, 0.0)

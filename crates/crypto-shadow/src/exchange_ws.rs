@@ -75,9 +75,10 @@ fn iso_to_ms(s: &str) -> Result<i64, DecodeError> {
 /// Decode one exchange WS text frame into the latest [`ExchangeTick`] it carries.
 ///
 /// Returns `Ok(None)` for non-trade frames (subscribe acks, heartbeats) — these
-/// are normal and not decode errors. For a frame that *is* a trade frame but is
-/// malformed, returns `Err`. When a frame carries several trades, the **last**
-/// (most recent) is taken, so one frame yields at most one median update. Pure.
+/// are normal and not decode errors. Bybit and OKX use the last `data` entry
+/// carrying a price field, or return `Ok(None)` when none does. Invalid fields
+/// on the selected entry or a Coinbase ticker return `Err`. Each frame yields
+/// at most one median update.
 pub fn parse_trade_frame(
     venue: ExchangeVenue,
     raw: &str,
@@ -130,7 +131,7 @@ fn last_array_tick(
 /// Spawn one exchange WS task. Same backpressure (drop-newest on full) and
 /// stop-on-closed semantics as the other feed tasks. `frames_dropped` counts
 /// frames lost to a full channel (counted, not logged per-frame — the runner
-/// surfaces the tally periodically + in `meta`, issue #311).
+/// surfaces the tally periodically and in `meta`).
 pub fn spawn(
     venue: ExchangeVenue,
     ws_url: String,

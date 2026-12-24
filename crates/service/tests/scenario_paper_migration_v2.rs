@@ -331,7 +331,7 @@ fn canonical(path: &std::path::Path) -> std::path::PathBuf {
 /// PASS: a copied installed generation is refused by the boot pre-check until its recorded log
 /// paths are updated; the update rewrites only the three activation-tail paths, is idempotent,
 /// works on a schema-two copy before the writable upgrade, and leaves the original generation
-/// byte-identical and bootable (#570).
+/// byte-identical and bootable.
 #[test]
 fn copied_installed_generation_boots_after_updating_its_recorded_log_paths() {
     let (_dir, paths) = migration_fixture();
@@ -395,7 +395,7 @@ fn copied_installed_generation_boots_after_updating_its_recorded_log_paths() {
 /// PASS: the update refuses to rebind the original main to alternate logs, refuses a copy whose
 /// recorded prefix is mutated, truncated, or whose live journal carries invalid native content,
 /// and refuses an unknown schema version; a valid suffix appended after the recorded prefix is
-/// accepted (#570).
+/// accepted.
 #[test]
 fn updating_recorded_log_paths_refuses_the_origin_main_and_every_prefix_mismatch() {
     let (_dir, paths) = migration_fixture();
@@ -483,7 +483,7 @@ fn updating_recorded_log_paths_refuses_the_origin_main_and_every_prefix_mismatch
 
 /// PASS: the `--update-paper-migration-paths` command loads the configuration from the file plus
 /// the copied-generation overrides under a cleared environment, reports `updated` then
-/// `unchanged`, exits 0, and the copy boots afterwards (#570).
+/// `unchanged`, exits 0, and the copy boots afterwards.
 #[test]
 fn update_paper_migration_paths_command_rebinds_a_copied_generation() {
     let (dir, paths) = migration_fixture();

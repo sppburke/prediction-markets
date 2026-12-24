@@ -1,4 +1,4 @@
-//! Scenario tests for the flat-USD backtest sizing mode (issue #134).
+//! Scenario tests for the flat-USD backtest sizing mode.
 //!
 //! Exercises the short-circuit in `simulation.rs` that bypasses Kelly, the
 //! per-trade cap, mode clamping, `risk-engine`, and the liquidity clamp when
@@ -24,10 +24,8 @@
 //! 6. `flat_mode_below_fill_price_is_rejected` — `flat = $0.10`, `fill_price ≈
 //!    $0.355`; a zero contract result produces no BUY fill.
 //!
-//! Note: the sweep-collapse branch in `main.rs:150` (suppress
-//! `kelly_sweep_fractions` when `flat_usd.is_some()`) is exercised by an
-//! integration check on the binary rather than a unit test — `main.rs` is not
-//! exposed as a library function. Manual verification in the PR body.
+//! The binary suppresses `kelly_sweep_fractions` when `flat_usd.is_some()`.
+//! These library scenarios do not exercise that CLI branch.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -250,8 +248,8 @@ async fn flat_mode_bypasses_kelly_counters() {
 
 // ── Scenario 3 ────────────────────────────────────────────────────────────────
 
-/// PASS: `flat_usd = None` keeps the existing Kelly path — at least one signal
-///       reaches `strategy.evaluate()` and `total_signals_evaluated > 0`.
+/// PASS: `flat_usd = None` sends at least one signal through the Kelly
+///       win-rate calculation, so `total_signals_evaluated > 0`.
 /// FAIL: counter is zero, meaning the flat-mode branch is misrouted or the
 ///       Kelly path was accidentally removed.
 #[tokio::test]
@@ -311,7 +309,7 @@ async fn flat_mode_sell_path_unchanged() {
 
 /// PASS: `flat = $0.10`, `fill_price ≈ $0.3535` has no executable contract and produces no
 ///       BUY fill; the simulator never spends above the configured budget.
-/// FAIL: any BUY fill is emitted through the retired one-contract fallback.
+/// FAIL: a BUY fills despite insufficient budget for one contract.
 #[tokio::test]
 async fn flat_mode_below_fill_price_is_rejected() {
     let (_report, fills) = run(Some(dec!(0.10)), dec!(1000));

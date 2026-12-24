@@ -1,4 +1,4 @@
-//! Portfolio-snapshot and trade-view types for the paper-trader JSON endpoints.
+//! Paper portfolio report and per-trade JSON view types.
 
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -7,17 +7,15 @@ use crate::valuation::ValuationOutput;
 
 /// Point-in-time portfolio summary.
 ///
-/// `total_pnl` keeps its original meaning (`current_bankroll − initial_bankroll`,
-/// the realized bankroll delta) for `/paper/pnl` JSON backward-compatibility; the
-/// `realized_pnl`/`unrealized_pnl`/`open_market_value` fields are additive and carry
-/// the mark-to-market decomposition. The displayed headline is
+/// `total_pnl` is the cash bankroll delta (`current_bankroll − initial_bankroll`).
+/// The mark-to-market total includes open positions and is available through
 /// [`displayed_total`](Self::displayed_total) = `realized_pnl + unrealized_pnl`.
 #[derive(Debug, Clone, Serialize)]
 pub struct PortfolioSnapshot {
     pub current_bankroll: Decimal,
     pub initial_bankroll: Decimal,
     pub total_pnl: Decimal,
-    /// P&L from settled markets (`T + open_cost`).
+    /// Realized P&L (`T + open_cost`), including fully closed positions on unsettled markets.
     pub realized_pnl: Decimal,
     /// Mark-to-market of open positions (`open_market_value − open_cost`).
     pub unrealized_pnl: Decimal,
@@ -30,9 +28,7 @@ pub struct PortfolioSnapshot {
 }
 
 impl PortfolioSnapshot {
-    /// Project a [`ValuationOutput`] (+ store-derived counts) into a snapshot. The
-    /// single projection used by both the pure ledger and the service helper, so
-    /// the summary card cannot drift from the per-trade table.
+    /// Project a [`ValuationOutput`] and store-derived counts into the portfolio report.
     pub fn from_valuation(
         valuation: &ValuationOutput,
         current_bankroll: Decimal,
@@ -65,9 +61,8 @@ impl PortfolioSnapshot {
         pct_of(self.displayed_total(), self.initial_bankroll)
     }
 
-    /// Realized bankroll delta (`total_pnl`) as a percentage of initial bankroll.
-    /// Retained for `/paper/pnl` backward-compatibility; the headline P&L uses
-    /// [`displayed_total_pct`](Self::displayed_total_pct).
+    /// Cash bankroll delta (`total_pnl`) as a percentage of initial bankroll.
+    /// [`displayed_total_pct`](Self::displayed_total_pct) includes the current open-position value.
     pub fn pnl_pct(&self) -> Decimal {
         pct_of(self.total_pnl, self.initial_bankroll)
     }
@@ -81,10 +76,8 @@ fn pct_of(value: Decimal, basis: Decimal) -> Decimal {
     (value / basis * Decimal::ONE_HUNDRED).round_dp(2)
 }
 
-/// One entered paper trade (a recorded fill), enriched with the leader, entry
-/// time and market expiration parsed/resolved by the service tier. Raw Unix
-/// timestamps are carried here; [`to_json`](Self::to_json) derives the
-/// UTC/Central-time strings.
+/// One recorded paper fill with leader, entry and market-resolution details.
+/// [`to_json`](Self::to_json) derives UTC and US Central strings from Unix timestamps.
 #[derive(Debug, Clone)]
 pub struct TradeView {
     pub market_id: String,
@@ -123,8 +116,7 @@ impl TradeView {
     }
 
     /// Full per-trade detail as a JSON object, including derived notional and
-    /// UTC + US-Central timestamp strings. Backs the `/paper/fills` endpoint, so
-    /// time formatting lives in one place.
+    /// UTC and US Central timestamp strings.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "market_id": self.market_id,
@@ -266,7 +258,6 @@ mod tests {
 
     #[test]
     fn to_json_exposes_trade_detail_and_derived_fields() {
-        // `TradeView::to_json` is the per-trade payload the `/paper/fills` endpoint serves.
         let json = trade(Some(1_705_320_000), Some(1_730_700_000)).to_json();
         let obj = json
             .as_object()

@@ -1,5 +1,5 @@
-// Scenario tests for the flat-sizing path (issue #161).
-// Run with: cargo nextest run -p pe-strategy-winner-follow --features scenario scenario_flat_sizing
+// Scenario tests for fixed and fractional sizing.
+// Run with: cargo nextest run -p pe-strategy-winner-follow --features scenario --test scenario_flat_sizing
 #![cfg(feature = "scenario")]
 #![allow(
     clippy::unwrap_used,
@@ -21,8 +21,6 @@ use pe_strategy_winner_follow::{
 };
 use rust_decimal_macros::dec;
 use time::macros::datetime;
-
-// ─── helpers ─────────────────────────────────────────────────────────────────
 
 const NOW: time::OffsetDateTime = datetime!(2024-07-01 00:00:00 UTC);
 
@@ -90,7 +88,7 @@ fn clean_snapshot() -> RiskSnapshot {
 fn flat_config(flat_usd: rust_decimal::Decimal) -> WinnerFollowConfig {
     WinnerFollowConfig {
         sizing_mode: SizingMode::Dollar { usd: flat_usd },
-        per_trade_cap: PerTradeCap::Unlimited, // remove cap so flat count comes through
+        per_trade_cap: PerTradeCap::Unlimited, // Risk still checks the supplied snapshot's cap.
         ..WinnerFollowConfig::default()
     }
 }
@@ -122,7 +120,7 @@ fn scenario_flat_sizing_correct_contract_count() {
     );
 }
 
-// ─── scenario F1b: current-price sizing basis (#339) ──────────────────────────
+// ─── scenario F1b: current-price sizing basis ──────────────────────────
 
 /// `evaluate_at_price` sizes at the CURRENT price, not the leader's, while the emitted
 /// `limit_price` stays at the leader's price (don't-chase). The leader-price wrapper
@@ -348,9 +346,8 @@ fn scenario_flat_sizing_flip_gate_still_fires() {
 
 // ─── scenario F7 ─────────────────────────────────────────────────────────────
 
-/// `sizing_mode = Kelly` → Kelly path is used (existing behaviour unchanged).
-///
-/// p=0.40 == price=0.40, fee raises c_net above p → NoEdge (same as before #161).
+/// Kelly sizing through `evaluate` uses the leader price directly.
+/// With `p = c = 0.40`, the Kelly numerator is zero and evaluation returns `NoEdge`.
 ///
 /// PASS: `Err(NoEdge)`.
 #[test]
@@ -464,10 +461,9 @@ fn scenario_flat_sizing_does_not_duplicate_affordability_cap() {
     assert_eq!(intent.contracts.0, 200);
 }
 
-// ─── scenario F8: contract sizing mode (#398 WS2) ─────────────────────────────
+// ─── Contract sizing mode ─────────────────────────────
 
-/// `sizing_mode = Contract { contracts: 5 }` with the per-trade cap removed → exactly 5
-/// contracts (the uncapped case).
+/// Fixed-contract sizing emits five contracts unchanged when the supplied risk snapshot passes.
 ///
 /// PASS: `intent.contracts.0 == 5`.
 #[test]

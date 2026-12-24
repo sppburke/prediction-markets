@@ -1,22 +1,21 @@
 //! Permanent wallet trade-history cache — SQLite (WAL mode), no TTL.
 //!
 //! Key tables:
-//! - `trades` — append-only per-trade rows, indexed by `(wallet_hex, timestamp_unix)`.
-//! - `leaderboard_snapshots` — `(snapshot_at_unix, wallet_hex)` rows, one row-set per
-//!   `pe-bootstrap` run, written from the post-filtered watchlist. Read by
-//!   `pe-backtest` to constrain the candidate pool at each simulated week boundary.
-//! - `market_resolutions` — one row per resolved market from the Gamma API.
-//!   `winning_outcome_id NULL` means voided/non-binary — the backtest skips these.
-//! - `market_schedules` — one row per market whose scheduled `endDate` has been
-//!   fetched from Gamma. `end_date_unix NULL` means Gamma had no `endDate` for this
-//!   market (it is still in the skip-set to avoid re-fetching).
-//! - `wallets` — canonical wallet pile (issue #166). One row per known wallet across
-//!   every discovery source (`wallet_set.json`, `trades`, Polymarket leaderboard,
-//!   502-gap, datadash). `is_active` is sticky (0→1 only) and controls which wallets
-//!   the `backfill` subcommand processes.
+//! - `trades` — per-trade rows indexed by `(wallet_hex, timestamp_unix)`. Purging
+//!   a wallet removes its trades.
+//! - `leaderboard_snapshots` — `(snapshot_at_unix, wallet_hex)` rows written from
+//!   the post-filtered watchlist when `write_snapshot` is enabled. The backtest
+//!   uses the latest applicable snapshot to constrain each simulated day's pool.
+//! - `market_resolutions` — source-tagged resolutions. The backtest skips rows
+//!   without an explicit winner, including voided markets.
+//! - `market_schedules` — source-tagged schedules. A NULL end date enters the
+//!   ordinary skip-set but remains eligible for the closed-market repair pass.
+//! - `wallets` — one row per known wallet across discovery sources, including
+//!   market participants. Activation is sticky (0→1), and the tradeable view
+//!   excludes infrastructure wallets.
 //!
-//! WAL mode provides per-commit durability — no atomic-rename or checkpoint batching
-//! is needed. Per-wallet streaming reads keep peak memory bounded.
+//! WAL with `synchronous = NORMAL` does not sync every commit to durable storage.
+//! Per-wallet streaming reads keep peak memory bounded.
 
 /// Default density threshold for the operator-only retroactive classifier.
 pub const DEFAULT_INFRA_SPAN_SECS: i64 = 3600;
@@ -44,16 +43,16 @@ use crate::{
     error::BootstrapError,
 };
 
-/// Legacy wallet-cache generation understood by the pre-#544 trade readers.
+/// Legacy wallet-cache generation understood by the trade readers.
 pub const CACHE_SCHEMA_VERSION_V1: i64 = 1;
-/// Trustworthy activity/payout wallet-cache generation introduced by #544.
+/// Wallet-cache generation for verified activity and payout data.
 pub const CACHE_SCHEMA_VERSION_V2: i64 = 2;
 
 // Negative versions are reserved for private, unfinished layouts, never public
 // migrations. Current WalletCache and migration openers (including archive
 // attachments) enforce this fence; the bulk collector alone may resume it.
-// At d4ac7ef, normal writable opens rejected -2, but read-only coverage and
-// existing-candidate staging did not. Operators must exclude older binaries.
+// Operators must exclude older binaries whose read-only coverage or
+// existing-candidate staging can bypass the reserved-version check.
 pub(crate) const CACHE_SCHEMA_VERSION_BULK_ROOT: i64 = -2;
 
 pub(crate) fn reject_bulk_root(connection: &Connection) -> Result<(), BootstrapError> {
@@ -76,10 +75,9 @@ fn reject_bulk_root_database(
 /// Row tuple for [`WalletCache::upsert_wallets_bulk`].
 ///
 /// Fields (in order): `wallet_hex`, `source_bits`, `is_infra`, `dune_first_seen_unix`,
-/// `dune_closed_markets`, `dune_win_rate_bps`, `polymarket_contracts_seen` (issue #186 —
-/// a V1/V2 CTF-exchange attribution bitmask: bit0 = V1, bit1 = V2). The 7th field is
-/// `0` for every caller now that on-chain enumeration was removed (#326); Dune
-/// enumeration leaves it unset.
+/// `dune_closed_markets`, `dune_win_rate_bps`, `polymarket_contracts_seen`.
+/// The last field is a V1/V2 CTF-exchange attribution bitmask (bit 0 = V1,
+/// bit 1 = V2). Current discovery callers pass `0` for unknown attribution.
 pub type WalletUpsertRow = (
     String,
     i64,
@@ -90,15 +88,15 @@ pub type WalletUpsertRow = (
     i64,
 );
 
-/// Wallets deleted per transaction in [`WalletCache::purge_wallets`] (issue #385).
+/// Wallets deleted per transaction in [`WalletCache::purge_wallets`].
 /// Bounds WAL growth + lock-hold time per commit; a chunk-boundary crash leaves a
 /// consistent partial state a re-run completes idempotently.
 const PURGE_CHUNK: usize = 1_000;
 
 /// DDL for the two non-lookup `trades` secondary indexes that an armed
 /// `pe-bootstrap purge` drops before its bulk delete and rebuilds after
-/// free-page reclamation (#401; conversion `VACUUM` or `incremental_vacuum`
-/// per #538). Shared by `SCHEMA` (assembled via `concatcp!` below) and
+/// free-page reclamation (conversion `VACUUM` or `incremental_vacuum`).
+/// Shared by `SCHEMA` (assembled via `concatcp!` below) and
 /// [`WalletCache::create_trades_bulk_delete_indexes`] so the on-open definition
 /// and the rebuild physically cannot diverge — the `CREATE INDEX IF NOT EXISTS`
 /// SCHEMA-on-open backstop heals an *absent* index, never a *divergent* one.
@@ -108,7 +106,7 @@ const IDX_TRADES_BUY_MARKET_OUTCOME_WALLET_TS_DDL: &str =
     "CREATE INDEX IF NOT EXISTS idx_trades_buy_market_outcome_wallet_ts
     ON trades(side, market_id, outcome_id, wallet_hex, timestamp_unix);";
 
-/// Explicit indexes required before Forge cache activation (#544). The trades
+/// Explicit indexes required before Forge cache activation. The trades
 /// primary-key auto-index is additionally reported in the complete inventory.
 pub const REQUIRED_TRADES_INDEXES: [&str; 3] = [
     "idx_trades_wallet_ts",
@@ -479,10 +477,10 @@ CREATE INDEX IF NOT EXISTS idx_activation_batch_wallet
 "
 );
 
-/// Result of `classify_infra_retroactive` (issue #197).
+/// Result of `classify_infra_retroactive`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ClassifyInfraReport {
-    /// Eligibility set: wallets with ≥500 trades in cache (the denominator).
+    /// Wallets with at least 500 cached trades and no partial-backfill marker.
     pub scanned: usize,
     /// Wallets meeting the infra threshold. Equal in dry-run and apply mode
     /// — `dry_run` only controls whether the `mark_infra` UPDATE ran.
@@ -491,7 +489,7 @@ pub struct ClassifyInfraReport {
     pub dry_run: bool,
 }
 
-/// Backtest-readiness coverage counts (issue #208).
+/// Backtest-readiness coverage counts.
 ///
 /// Every field is a *gap* count: `0` everywhere means the cache is ready for a
 /// backtest. Produced by [`WalletCache::coverage_counts`].
@@ -529,7 +527,7 @@ impl CoverageReport {
     }
 }
 
-/// Why a wallet was selected for deletion by `pe-bootstrap purge` (issue #385).
+/// Why a wallet was selected for deletion by a purge command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PurgeReason {
     /// Eligible per the ranker CSV but a proven money-loser (rule A). Deleted
@@ -561,17 +559,16 @@ impl PurgeReason {
     }
 }
 
-/// One wallet selected for deletion by [`WalletCache::purge_wallets`] (issue #385).
+/// One wallet selected for deletion by [`WalletCache::purge_wallets`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeRow {
     pub wallet_hex: String,
     pub reason: PurgeReason,
 }
 
-/// Outcome of [`WalletCache::archive_wallets`] (archive-before-DELETE, item 3.7 of
-/// the 2026-07-01 decision record on issue #417). Counts are rows copied into the
-/// attached archive database this run (re-archiving a wallet replaces its prior
-/// archive rows, so re-runs after a crash are idempotent, not additive).
+/// Outcome of [`WalletCache::archive_wallets`] before deletion. Counts reflect
+/// rows copied this run. Re-archiving preserves existing rows and adds only new
+/// identities, so retrying the same archive after a crash is idempotent.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ArchiveReport {
     /// `trades` rows copied into the archive.
@@ -584,7 +581,7 @@ pub struct ArchiveReport {
     pub manifest_written: usize,
 }
 
-/// Which maintenance statement [`WalletCache::reclaim_free_pages`] ran (#538).
+/// Which maintenance statement [`WalletCache::reclaim_free_pages`] ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReclamationPath {
     /// `PRAGMA incremental_vacuum` on an already-incremental db — work
@@ -595,7 +592,7 @@ pub enum ReclamationPath {
     ConversionVacuum,
 }
 
-/// Measurements from one [`WalletCache::reclaim_free_pages`] run (#538). The
+/// Measurements from one [`WalletCache::reclaim_free_pages`] run. The
 /// purge orchestrator logs this; the cache exposes no sibling pragma getters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReclamationReport {
@@ -609,7 +606,7 @@ pub struct ReclamationReport {
     pub page_count_after: i64,
 }
 
-/// Read-only cache evidence captured before Forge activation (#544).
+/// Read-only cache evidence captured before Forge activation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheReclamationEvidence {
     pub reclamation_pending: bool,
@@ -618,7 +615,7 @@ pub struct CacheReclamationEvidence {
     pub missing_required_trades_indexes: Vec<String>,
 }
 
-/// Outcome of [`WalletCache::purge_wallets`] (issue #385). In `dry_run` mode the
+/// Outcome of [`WalletCache::purge_wallets`]. In `dry_run` mode the
 /// `*_deleted` counts are estimates (trades via `wallets.trade_count`, snapshots
 /// via `COUNT`) of what an armed run *would* remove; nothing is written.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -652,9 +649,8 @@ pub struct ActivationBatch {
     pub reused: bool,
 }
 
-/// Permanent wallet trade-history cache backed by SQLite.
-/// One `(market, token)` work item for the `prices-history` CLOB backfill (issue #421 PR4), with the
-/// per-market close reference the pre-resolution window is anchored on.
+/// One `(market, token)` work item for the `prices-history` CLOB backfill,
+/// with the per-market close reference anchoring the pre-resolution window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PriceBackfillTarget {
     /// `0x` condition id (= `trades.market_id`).
@@ -667,20 +663,20 @@ pub struct PriceBackfillTarget {
 }
 
 /// Minimum points in a `(market, token)` series for it to count as "usable" in
-/// [`WalletCache::price_series_coverage_report`] (issue #429 PR3). Matches the ≥3-point bar PR2's
-/// `clv_source_comparison` memo measured, so the reported coverage is comparable to that memo's
-/// ~63.6% CLOB usable-series ceiling. Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
+/// [`WalletCache::price_series_coverage_report`]. The ≥3-point threshold matches
+/// `clv_source_comparison`, keeping coverage comparable to its measured ~63.6% CLOB
+/// usable-series ceiling. Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
 const MIN_USABLE_SERIES_POINTS: i64 = 3;
 
-/// CLOB price-series coverage over the resolved-with-winner universe (issue #429 PR3), returned by
+/// CLOB price-series coverage over the resolved-with-winner universe, returned by
 /// [`WalletCache::price_series_coverage_report`] and logged after a `prices-history` backfill.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PriceSeriesCoverage {
     /// Resolved-with-winner markets — the coverage denominator.
     pub total: i64,
-    /// Of `total`, markets with ≥1 `market_price_history` row (any series, even below the usable bar).
+    /// Of `total`, markets with ≥1 CLOB price-history row, even below the usable threshold.
     pub with_series: i64,
-    /// Of `total`, markets with ≥1 token carrying ≥ `MIN_USABLE_SERIES_POINTS` points (a usable series).
+    /// Of `total`, markets with ≥1 token carrying ≥ `MIN_USABLE_SERIES_POINTS` CLOB points.
     pub usable: i64,
 }
 
@@ -688,7 +684,7 @@ pub struct WalletCache {
     conn: Connection,
 }
 
-/// Independent resume state for the version-two CLOB payout walk (#544).
+/// Independent resume state for the version-two CLOB payout walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClobPayoutWalkStateV2 {
     pub generation: u64,
@@ -714,7 +710,7 @@ pub struct StoredClobPayoutEvidenceV2 {
     pub origin: String,
 }
 
-/// Exact version-two activity aggregate stored in the cache (#544).
+/// Exact version-two activity aggregate stored in the cache.
 ///
 /// The API has no version-one variant: sealed transaction-hash rows are read
 /// only through the frozen-payload verifier in `cache_migration`, so a caller
@@ -790,7 +786,7 @@ impl WalletCache {
             Self::apply_connection_tuning(&conn, tuning)?;
             // `cache-populate-payout-v2` opens a schema-two candidate straight
             // through here, so its additive columns cannot wait for the legacy
-            // migrations below (#672).
+            // migrations below.
             ensure_clob_payout_counts(&conn)?;
             return Ok(Self { conn });
         }
@@ -802,7 +798,7 @@ impl WalletCache {
                 ),
             });
         }
-        // #538: request incremental auto-vacuum BEFORE any DDL. Three db states:
+        // Request incremental auto-vacuum before any DDL. Three db states:
         // a FRESH db is created in incremental mode by this pragma alone; an
         // EXISTING mode-0 db is unaffected until a `VACUUM` on a connection
         // holding this pragma converts it (reclaim_free_pages' mode-0 path); an
@@ -819,15 +815,11 @@ impl WalletCache {
         )?;
         add_column_if_missing(&conn, "wallets", "forward_frontier_unix", "INTEGER")?;
         add_column_if_missing(&conn, "wallets", "backward_floor_unix", "INTEGER")?;
-        // Migration (#326 PR4): drop the operator/funder/delta tables. They fed
-        // only the deleted operator-graph machinery; dropping reclaims the bulk of
-        // the cache (`counterparty_edges` alone was ~275M rows). Idempotent — a
-        // no-op once dropped, and the tables are no longer in SCHEMA so fresh DBs
-        // never recreate them. `token_conditions` is kept for the surviving
-        // `events` sweep. #521 adds the orphan
-        // `idx_wallets_weekly` drop: its selector went with the `weekly`
-        // subcommand, and the `last_funder_fetch_at` column it covered stays in
-        // SCHEMA only so a rolled-back binary can recreate the index.
+        // Dropping unused operator-graph tables reclaims substantial space
+        // (`counterparty_edges` alone held ~275M rows). The drops are idempotent
+        // and fresh schemas omit these tables. `events` still needs `token_conditions`.
+        // The unused `idx_wallets_weekly` can be dropped, but retain
+        // `last_funder_fetch_at` so a rolled-back binary can recreate the index.
         conn.execute_batch(
             "DROP TABLE IF EXISTS counterparty_edges; \
              DROP TABLE IF EXISTS funder_edges; \
@@ -850,20 +842,20 @@ impl WalletCache {
             "source",
             "TEXT NOT NULL DEFAULT 'gamma'",
         )?;
-        // Migration (issue #421 PR4): add `start_date_unix` (Gamma `createdAt`) to market_schedules
+        // Add `start_date_unix` (Gamma `createdAt`) to market_schedules
         // for the entry-timing CLV feature. Existing rows stay NULL until the `prices-history`
         // subcommand backfills them; an unfetched market remaining NULL is the honest "unknown
         // creation time" sentinel (no downstream gate treats NULL as eligible).
         add_column_if_missing(&conn, "market_schedules", "start_date_unix", "INTEGER NULL")?;
         ensure_clob_payout_counts(&conn)?;
-        // Migration (issue #429): add `outcome_index` (0-based positional outcome
+        // Add `outcome_index` (0-based positional outcome
         // ordinal: 0=YES,1=NO for binary) to `token_conditions` so the trades /
         // price-series join can map `trades.outcome_id` → token. Existing rows
         // (events-sourced before this change) stay NULL until a re-run; the
         // downstream true_clv join skips NULL. Mirrors the `start_date_unix`
         // nullable-migration precedent above.
         add_column_if_missing(&conn, "token_conditions", "outcome_index", "INTEGER NULL")?;
-        // Migration (issue #429 PR3): add `source` provenance to market_price_history so the CLV
+        // Add `source` provenance to market_price_history so the CLV
         // bake-off can distinguish CLOB-derived points from a future trades-derived series. DBs
         // created before this change keep `DEFAULT 'clob'` — correct since every pre-migration row
         // was written by the CLOB `/prices-history` backfill (the only writer). Mirrors the
@@ -874,15 +866,10 @@ impl WalletCache {
             "source",
             "TEXT NOT NULL DEFAULT 'clob'",
         )?;
-        // Migration (issue #615): add `end_date_unix` to both CLOB payout evidence tables. The
-        // column joined their `CREATE TABLE` in #566, after #548 shipped the tables, so a cache
-        // whose tables predate #566 keeps the original shape — `CREATE TABLE IF NOT EXISTS` cannot
-        // widen an existing table. `commit_clob_payout_generation` then fails with "table
-        // clob_payout_evidence_v2 has no column named end_date_unix", and because the `resolutions`
-        // stage treats that as fatal it aborts the whole ranking cycle (production, 2026-09-12).
-        // `ensure_lane_a_v2_schema` already adds the same pair, but only on the v1→v2 migration
-        // lane; a v1 cache opens through here and never reached it. Existing rows stay NULL, the
-        // honest "end date not recorded" sentinel — mirrors the `start_date_unix` precedent above.
+        // `CREATE TABLE IF NOT EXISTS` cannot widen existing CLOB payout evidence tables.
+        // Both need `end_date_unix` or committing payout evidence can fail fatally during
+        // resolution collection. A v1 open bypasses the v1→v2 schema migration, so it must
+        // add both columns here. Existing NULLs mean the end date was not recorded.
         add_column_if_missing(
             &conn,
             "clob_payout_evidence_v2",
@@ -895,11 +882,8 @@ impl WalletCache {
             "end_date_unix",
             "INTEGER NULL",
         )?;
-        // Migration (issue #186): add `polymarket_contracts_seen` bitmask if
-        // absent. Pre-migration rows default to 0 ("no V1/V2 attribution
-        // available"); enumeration populates via UPSERT OR-merge on each
-        // (wallet, topic) discovery. Live-execution callers must treat 0 as
-        // "unknown, route by liquidity" rather than "neither V1 nor V2."
+        // A zero `polymarket_contracts_seen` mask means unknown V1/V2 attribution.
+        // Bulk upserts OR-merge any supplied bits with the stored mask.
         let polymarket_contracts_seen_exists: bool = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('wallets') WHERE name='polymarket_contracts_seen'",
@@ -1058,16 +1042,12 @@ impl WalletCache {
 
     /// Open the cache **read-only**, skipping schema creation and migrations.
     ///
-    /// Used by the read-only `coverage` probe (issue #208): it must not create
-    /// the file, must not run DDL (a `SQLITE_OPEN_READ_ONLY` connection cannot),
-    /// and must not take the `CacheMutationLock`. The mutating subcommands
-    /// create and migrate the database via [`Self::open`]; this opener only
-    /// reads existing tables and views.
+    /// The `coverage` probe must neither create the file, run DDL, nor take
+    /// the `CacheMutationLock`. This opener reads existing tables and views
     ///
     /// # Precondition
-    /// The database at `path` must already exist and have been migrated (opened
-    /// at least once via [`Self::open`]). A nonexistent path errors rather than
-    /// being created.
+    /// The database at `path` must already exist. Read-only coverage also
+    /// supports schema-one caches without the partial-backfill column.
     pub fn open_read_only(path: &Path) -> Result<Self, BootstrapError> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         reject_bulk_root(&conn)?;
@@ -1148,7 +1128,7 @@ impl WalletCache {
             .collect()
     }
 
-    /// Return the hex addresses of every wallet present in the cache, lexicographically sorted.
+    /// Return distinct wallet addresses from `trades`, lexicographically sorted.
     pub fn all_wallet_addresses(&self) -> Vec<String> {
         let mut stmt = match self
             .conn
@@ -1213,7 +1193,7 @@ impl WalletCache {
             .unwrap_or(0)
     }
 
-    /// Number of distinct wallets present in the cache.
+    /// Number of distinct wallets represented in `trades`.
     #[cfg(any(test, feature = "scenario"))]
     pub fn wallet_count(&self) -> usize {
         self.conn
@@ -1237,9 +1217,8 @@ impl WalletCache {
     ///
     /// When `wallets` is empty, a sentinel row with `wallet_hex = ""` is written so the
     /// date is still recorded as "seeded but empty" — distinct from "never seeded". This
-    /// prevents the historical-seed driver from re-querying Dune for empty weeks on every
-    /// re-run, and lets the backtest distinguish "no wallets qualified that week" (apply
-    /// empty-pool semantics) from "no snapshot for this week" (fall back to prior).
+    /// lets the backtest distinguish an empty candidate pool from an absent snapshot,
+    /// which would otherwise fall back to the prior pool.
     pub fn insert_snapshot(
         &mut self,
         snapshot_at_unix: i64,
@@ -1272,7 +1251,6 @@ impl WalletCache {
         &self,
         sim_date_unix: i64,
     ) -> Result<Option<(i64, Vec<WalletAddress>)>, BootstrapError> {
-        // Resolve to the most-recent snapshot timestamp ≤ sim_date_unix.
         let snapshot_at: Option<i64> = self
             .conn
             .query_row(
@@ -1295,8 +1273,8 @@ impl WalletCache {
         let rows = stmt.query_map(params![at], |r| r.get::<_, String>(0))?;
         for row in rows {
             let hex = row?;
-            // Skip unparseable rows defensively; insertion path validates, so this is
-            // only reachable through external DB tampering.
+            // The empty-week sentinel deliberately fails address parsing.
+            // Ignore it and any malformed addresses without losing the snapshot date.
             if let Ok(addr) = WalletAddress::from_hex(&hex) {
                 wallets.push(addr);
             }
@@ -1305,7 +1283,7 @@ impl WalletCache {
     }
 
     /// Return every snapshot timestamp present in the cache, ascending.
-    /// Useful for diagnostics and for the historical seed driver to detect already-seeded dates.
+    /// Includes seeded dates whose snapshot contains no qualifying wallets.
     pub fn all_snapshot_dates(&self) -> Result<Vec<i64>, BootstrapError> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT snapshot_at_unix FROM leaderboard_snapshots \
@@ -1358,13 +1336,13 @@ impl WalletCache {
     // ── market_resolutions ────────────────────────────────────────────────────
 
     /// Insert a single market resolution. Idempotent with one deliberate
-    /// exception (issue #519 review): an existing row keeps its values (first
+    /// exception: an existing row keeps its values (first
     /// fetch wins) UNLESS the stored `winning_outcome_id` is NULL and the new
     /// insert carries an explicit winner — then the row upgrades in place, so a
     /// row recorded while the venue's winner flag lagged can still heal.
     ///
-    /// `winning_outcome_id = None` means voided/non-binary — backtest will not
-    /// attempt to close positions on this market.
+    /// Without an explicit winner, the market is excluded from the backtest
+    /// resolution index. Multi-outcome markets can have explicit winners.
     pub fn insert_resolution(
         &mut self,
         market_id: &str,
@@ -1391,13 +1369,10 @@ impl WalletCache {
     /// Insert a single market resolution, explicitly tagged with `source`.
     ///
     /// Same idempotency contract as [`Self::insert_resolution`] (first value wins,
-    /// with the NULL-winner upgrade exception). The `source` column was added in the multi-source pipeline migration
-    /// (issue #149) and lets the cache distinguish rows by their origin:
-    /// `"polygon"` (on-chain `eth_getLogs`) and `"clob"` (Polymarket CLOB).
-    /// (`"dune"` rows written before #335 may still exist in deployed caches; the
-    /// source is no longer produced.) Gamma-sourced rows continue to flow through the
-    /// existing [`Self::insert_resolution`] method, which omits `source` from the
-    /// INSERT and lets the schema-level `DEFAULT 'gamma'` tag the row.
+    /// with the NULL-winner upgrade exception). `source` distinguishes CLOB
+    /// resolutions from legacy `polygon`, `dune` and `gamma` rows.
+    /// [`Self::insert_resolution`] omits `source` and uses the schema default
+    /// of `'gamma'`. An explicit winner upgrade here also updates the source.
     pub fn insert_resolution_with_source(
         &mut self,
         market_id: &str,
@@ -1432,15 +1407,11 @@ impl WalletCache {
     /// Delete every `market_resolutions` row whose `source` matches one of
     /// the supplied tags. Returns the count of deleted rows.
     ///
-    /// Designed for the `PE_BOOTSTRAP_REBUILD_RESOLUTIONS` rebuild flow: the
-    /// pre-issue-#149 Gamma path wrote rows with `closedTime`
-    /// (oracle-settlement-time approximation), and the CLOB path writes rows
-    /// with `end_date_iso` (scheduled-close-time approximation). Deleting these
-    /// imprecise rows lets the CLOB stage re-populate the `'clob'` rows on the
-    /// next stage-6 pass. The rebuild caller passes only `['gamma', 'clob']`
-    /// (`lib.rs`), so retained `source='polygon'` rows — which keep their exact
-    /// block-timestamp `resolved_at_unix` — are never deleted (#369: the on-chain
-    /// scan is gone, so polygon rows are the only exact-timestamp corpus left).
+    /// `PE_BOOTSTRAP_REBUILD_RESOLUTIONS` selects only `gamma` and `clob`.
+    /// Gamma `closedTime` approximates settlement and CLOB `end_date_iso`
+    /// approximates scheduled close. The next CLOB walk repopulates resolutions.
+    /// Retain `polygon` rows because their exact block timestamps cannot be
+    /// reconstructed by the CLOB walk.
     ///
     /// # Precondition
     /// Returns `Ok(0)` when `sources` is empty — caller-provided empty input
@@ -1468,7 +1439,7 @@ impl WalletCache {
 
     /// Return the set of market IDs already present in `market_resolutions`.
     ///
-    /// Used by [`GammaFetcher`] to skip markets that have already been fetched.
+    /// The resolution pipeline excludes these markets from Gamma's open-market pass.
     pub fn resolved_market_ids(&self) -> HashSet<String> {
         let mut stmt = match self
             .conn
@@ -1485,7 +1456,7 @@ impl WalletCache {
     }
 
     /// Resolved markets with a **decided** outcome (`winning_outcome_id IS NOT NULL`) — i.e.
-    /// excluding voided/non-binary markets (issue #421 PR4). This is the universe the createdAt
+    /// excluding rows without an explicit winner. This is the universe the createdAt
     /// backfill (pass 1) scopes to, so it matches the price-series backfill (pass 2, which filters
     /// the same way in [`Self::price_history_backfill_targets`]): a voided market yields no
     /// qualifying first-buy positions, so its `start_date_unix` would never be consumed.
@@ -1511,8 +1482,8 @@ impl WalletCache {
     /// Insert a scheduled endDate for a market. Idempotent: `INSERT OR IGNORE` silently
     /// skips if `market_id` is already present (first fetch wins).
     ///
-    /// `end_date_unix = None` means Gamma returned no `endDate` for this market — the
-    /// market still enters the skip-set so it is not re-fetched on subsequent runs.
+    /// A missing `endDate` enters the ordinary skip-set. The closed-market
+    /// repair pass can still retry a NULL schedule.
     pub fn insert_schedule(
         &mut self,
         market_id: &str,
@@ -1531,8 +1502,7 @@ impl WalletCache {
     /// Insert a scheduled endDate for a market, explicitly tagged with `source`.
     ///
     /// Same idempotency contract as [`Self::insert_schedule`] (`INSERT OR IGNORE` on
-    /// `market_id`). The `source` column was added in the multi-source pipeline migration
-    /// (issue #149) and lets the cache distinguish rows by their origin:
+    /// `market_id`). The `source` column distinguishes rows by origin:
     /// `"clob"` (Polymarket CLOB closed-market listing) is the only non-Gamma writer
     /// today; future sources slot in here. Gamma-sourced rows continue to flow through
     /// the existing [`Self::insert_schedule`] method, which omits `source` from the
@@ -1555,8 +1525,8 @@ impl WalletCache {
 
     /// Return the set of market IDs already present in `market_schedules`.
     ///
-    /// Includes markets where `end_date_unix IS NULL` — a NULL row means "we checked
-    /// Gamma and it had no endDate" and should not be re-fetched.
+    /// Includes NULL end dates from Gamma or CLOB. The ordinary schedule pass
+    /// skips these rows, but the NULL-repair pass can retry them.
     ///
     /// # Precondition
     /// Returns an empty set when no schedules have been fetched.
@@ -1574,10 +1544,9 @@ impl WalletCache {
 
     /// Return market IDs in `market_schedules` whose `end_date_unix` is NULL.
     ///
-    /// These are the candidate set for the null-rewrite pass (issue #137 Sub-PR 2):
-    /// rows where the initial Gamma fetch returned no `endDate`. Empirically, pre-PR
-    /// this was 98% of `source='gamma'` rows because the plain `?condition_ids=` URL
-    /// returns an empty list for closed markets; the `&closed=true` URL surfaces them.
+    /// These are candidates for the NULL-repair pass regardless of source.
+    /// Gamma's plain `?condition_ids=` query can omit closed markets that
+    /// `&closed=true` returns with an end date.
     ///
     /// Caller is responsible for filtering this set to the trade-set scope before
     /// issuing network requests.
@@ -1622,8 +1591,8 @@ impl WalletCache {
         Ok(changes > 0)
     }
 
-    /// Set `start_date_unix` (Gamma `createdAt`) on an existing schedule row, only if it was NULL
-    /// (issue #421 PR4). The `WHERE start_date_unix IS NULL` guard makes the createdAt backfill
+    /// Set `start_date_unix` (Gamma `createdAt`) on an existing schedule row only if it was NULL.
+    /// The `WHERE start_date_unix IS NULL` guard makes the createdAt backfill
     /// idempotent and never overwrites a populated value — the same hard guard as
     /// [`Self::update_schedule_end_date`]. Returns `Ok(true)` when a row was updated, `Ok(false)`
     /// when none matched (market absent from `market_schedules`, or its `start_date_unix` already
@@ -1643,7 +1612,7 @@ impl WalletCache {
     }
 
     /// Market IDs in `market_schedules` whose `start_date_unix` is NULL — the candidate set for the
-    /// Gamma `createdAt` backfill (issue #421 PR4). The caller scopes this to the decided-outcome
+    /// Gamma `createdAt` backfill. The caller scopes this to the decided-outcome
     /// universe (∩ [`Self::resolved_market_ids_with_winner`]) before issuing network requests,
     /// mirroring how the null-endDate rewrite scopes [`Self::null_schedule_market_ids`] to the
     /// trade-set. Markets with no schedule row at all are not covered (they also lack
@@ -1668,9 +1637,9 @@ impl WalletCache {
 
     /// Load all schedule rows into a [`ScheduleIndex`] keyed by [`MarketId`].
     ///
-    /// Includes rows where `end_date_unix IS NULL` (Gamma had no `endDate`). The
-    /// backtest uses presence in the index to distinguish "checked, no date → allow"
-    /// from "never fetched → fall back to `resolved_at_unix`".
+    /// Includes rows where `end_date_unix IS NULL`. The backtest falls back to
+    /// `resolved_at_unix` for both NULL and absent schedules. If neither date is
+    /// available, `require_known_expiry` determines suppression.
     ///
     /// # Precondition
     /// Returns an empty index when no schedules have been fetched.
@@ -1696,7 +1665,7 @@ impl WalletCache {
 
     /// Load schedules for only `markets` into a `ScheduleIndex` via per-market
     /// primary-key lookups (mirrors [`Self::load_resolutions_for_markets`] / the
-    /// bounded [`Self::load_clob_marks`]). The injected-set bake-off path (#453) uses
+    /// bounded [`Self::load_clob_marks`]). The injected-set bake-off path uses
     /// this to avoid the full-table scan in [`Self::load_all_schedules`].
     ///
     /// Mirrors [`Self::load_all_schedules`] exactly for the requested markets: a row
@@ -1727,10 +1696,10 @@ impl WalletCache {
         Ok(index)
     }
 
-    // ── market_price_history (issue #421 PR4 — CLV bake-off) ─────────────────────
+    // ── market_price_history (CLV bake-off) ─────────────────────────────────────
 
     /// Insert a batch of coarse pre-resolution price points into `market_price_history` in one
-    /// transaction, all tagged with the same `source` provenance (issue #429 PR3: `'clob'` for the
+    /// transaction, all tagged with the same `source` provenance (`'clob'` for the
     /// CLOB `/prices-history` backfill — the only writer today). Rows are
     /// `(market_id, token_id, t, price_str)` where `price_str` is the decimal mid as produced by
     /// [`Decimal::to_string`] (TEXT — no `f64` round-trip). `INSERT OR IGNORE` on the
@@ -1763,7 +1732,7 @@ impl WalletCache {
         Ok(())
     }
 
-    /// The `(market, token)` price-history backfill targets (issue #421 PR4): every resolved
+    /// The `(market, token)` price-history backfill targets are each decided, non-Polygon
     /// market's mapped CLOB tokens that have no `market_price_history` row yet, paired with the
     /// per-market close reference (`end_date_unix` when known, else `resolved_at_unix`). The
     /// `NOT EXISTS` guard keys on the `(market_id, token_id)` PK prefix, so a re-run after a partial
@@ -1772,13 +1741,13 @@ impl WalletCache {
     ///
     /// Only markets present in `token_conditions` (the token→condition map written by the CLOB
     /// closed-markets sweep over the full resolved universe, and the Gamma `events` sweep over its
-    /// curated slice — issue #429) are returned — a token id is required to query CLOB
+    /// curated slice) are returned — a token id is required to query CLOB
     /// `/prices-history`.
     ///
     /// Legacy `source = 'polygon'` resolutions are **excluded**: those markets predate the CLOB and
-    /// never list on `/prices-history` (verified — every probe returns an empty series; issue #429's
-    /// "do not re-chase the legacy polygon tail"), so fetching them is pure waste (they are the bulk
-    /// of the resolved universe). Targets are ordered by `resolved_at_unix DESC` (most-recently-
+    /// never list on `/prices-history`. Probes returned empty series for these markets,
+    /// so fetching the large legacy population would waste requests.
+    /// Targets are ordered by `resolved_at_unix DESC` (most-recently-
     /// resolved first) so a bounded or interrupted run covers the recent markets — the ones the
     /// bake-off candidate wallets actually trade — first, and `market_price_history` grows from the
     /// start of the run rather than after the long non-listing tail.
@@ -1891,7 +1860,7 @@ impl WalletCache {
         Ok(index)
     }
 
-    // ── market_events (issue #206) ────────────────────────────────────────────
+    // ── market_events ─────────────────────────────────────────────────────────
 
     /// Upsert a `conditionId → event` mapping.
     ///
@@ -1916,8 +1885,7 @@ impl WalletCache {
     }
 
     /// Upsert a batch of `(token_id, condition_id, outcome_index)` rows into
-    /// `token_conditions` in one transaction (issue #207, Slice 0; `outcome_index`
-    /// added in issue #429).
+    /// `token_conditions` in one transaction.
     ///
     /// `token_id` is the decimal-string uint256 form from Gamma `clobTokenIds` (or
     /// CLOB `/markets` `tokens[].token_id` — the same on-chain CTF positionId);
@@ -1925,7 +1893,7 @@ impl WalletCache {
     /// is the 0-based positional outcome ordinal (0=YES,1=NO for binary).
     /// Conflicts update only when the immutable mapping differs. This preserves
     /// the legacy-NULL `outcome_index` upgrade and a genuine remap while making
-    /// an identical full-universe re-walk a write no-op (issue #519).
+    /// an identical full-universe re-walk a write no-op.
     pub fn upsert_token_conditions_batch(
         &mut self,
         rows: &[(String, String, u16)],
@@ -1969,9 +1937,9 @@ impl WalletCache {
 
     /// Resolve a token id to its stored `(condition_id, outcome_index)` row.
     ///
-    /// `outcome_index` is `None` for legacy/events-sourced rows written before the
-    /// issue #429 migration and never repopulated. The CLOB closed-markets
-    /// ingestion cross-check (issue #429) uses this to detect a CLOB `tokens[]`
+    /// `outcome_index` is `None` for legacy event rows that have never been
+    /// repopulated with an ordinal. The CLOB closed-markets ingestion
+    /// cross-check uses this to detect a CLOB `tokens[]`
     /// array order that diverges from the authoritative Gamma `clob_token_ids`
     /// order before `upsert_token_conditions_batch`'s conditional upsert examines
     /// the prior row.
@@ -1989,10 +1957,10 @@ impl WalletCache {
     }
 
     /// Coverage of the CLOB token→condition map over resolved-with-winner markets
-    /// (issue #429): `(resolved_with_winner, mapped)` where `mapped` counts those
+    /// as `(resolved_with_winner, mapped)` where `mapped` counts those
     /// markets carrying at least one `token_conditions` row. The downstream
     /// `price_history_backfill_targets` join requires a winner and a token map, and
-    /// now also excludes legacy `source='polygon'` markets, so `mapped` is an *upper*
+    /// excludes legacy `source='polygon'` markets, so `mapped` is an *upper*
     /// bound on that backfill's reach — the realistic ceiling is its non-`polygon`
     /// subset.
     ///
@@ -2023,13 +1991,13 @@ impl WalletCache {
     }
 
     /// Find traded markets whose known schedule ended before `past_end_before`
-    /// and which still have no `market_resolutions` row (issue #519).
+    /// and which still have no `market_resolutions` row.
     ///
     /// NULL schedules are excluded because production ranking is
     /// `--scheduled-only`. The `EXISTS` probe is forced through
     /// `idx_trades_market_id`, avoiding a heap scan of the trades table. The
-    /// returned repair set is bounded by the SQL `LIMIT`; `clipped` reports the
-    /// exact remaining population so a cap can never silently pass.
+    /// caller's limit bounds the IDs retained in memory. The scan counts all
+    /// remaining matches in `clipped` so a cap can never silently pass.
     pub fn missing_resolution_audit(
         &self,
         past_end_before: i64,
@@ -2044,7 +2012,7 @@ impl WalletCache {
                  SELECT 1 FROM trades t INDEXED BY idx_trades_market_id \
                  WHERE t.market_id = ms.market_id \
              )";
-        // ONE pass (issue #519 review): iterate every matching row, keep the
+        // In one pass, iterate every matching row, keep the
         // first `limit` ids and count the remainder as `clipped` — no separate
         // COUNT traversal of the 1.6M-row schedules table.
         let rows_sql = format!(
@@ -2069,12 +2037,12 @@ impl WalletCache {
         })
     }
 
-    /// Coverage of the CLOB price series over the resolved-with-winner universe (issue #429 PR3) —
+    /// Coverage of the CLOB price series over the resolved-with-winner universe —
     /// the operator health metric logged after a `prices-history` backfill, analogous to
     /// [`token_coverage_report`](Self::token_coverage_report). `total` = resolved-with-winner
     /// markets; `with_series` = those with ≥1 `source='clob'` row; `usable` = those with ≥1 token
-    /// carrying ≥ `MIN_USABLE_SERIES_POINTS` `source='clob'` points (the bar PR2's source-comparison
-    /// memo measured, so `usable / total` is comparable to that memo's ~63.6% CLOB ceiling). Both
+    /// carrying ≥ `MIN_USABLE_SERIES_POINTS` `source='clob'` points. This threshold keeps
+    /// `usable / total` comparable to the measured ~63.6% CLOB ceiling. Both
     /// counts filter `source = 'clob'` so the metric stays CLOB-specific even if a second source is
     /// ever added. A market in the legacy-`polygon` gap (no CLOB token mapped → no series)
     /// contributes 0, by design.
@@ -2183,8 +2151,7 @@ impl WalletCache {
 
     /// Resolve a single ERC-1155 `token_id` (decimal string) to its `condition_id`.
     ///
-    /// The on-chain `OrderFilled` consumer (issue #207, Slice 1) normalises each
-    /// leg's token id to decimal and calls this to attribute the leg to a market.
+    /// Supply the ERC-1155 token id in decimal form to look up its market.
     ///
     /// # Precondition
     /// Returns `None` when the token has not been mapped (unswept, or a token
@@ -2200,7 +2167,7 @@ impl WalletCache {
     }
 
     /// Stream per-trade `(market_id, price_str, contracts)` from the `trades`
-    /// table, skipping rows with empty `market_id` (issue #207 Slice 1c).
+    /// table, skipping rows with empty `market_id`.
     ///
     /// Read-only. The callback aggregates per market in caller-provided state
     /// to avoid materialising ~269M rows.
@@ -2257,9 +2224,8 @@ impl WalletCache {
 
     /// Load the full `market_events` table as `condition_id → event_id`.
     ///
-    /// The downstream skill engine calls this once at startup to group trades by
-    /// event; a `condition_id` absent from the map falls back to itself (matching
-    /// the orphan self-map).
+    /// The orphan pass stores a condition's own ID as its event ID when no
+    /// Gamma event is available. Absent keys have no stored mapping.
     ///
     /// # Precondition
     /// Returns an empty map when no events have been swept.
@@ -2276,14 +2242,13 @@ impl WalletCache {
         Ok(map)
     }
 
-    /// Build the cross-wallet first-buy rank index used by
-    /// `first_mover_percentile_bps` (sub-task #3 of #248).
+    /// Build a cross-wallet first-buy rank index for percentile calculations.
     ///
     /// For each `(market_id, outcome_id)` group across every wallet, returns
     /// the sorted vector of *first-buy* timestamps — one per wallet that has at
     /// least one buy on that outcome at or before `cutoff_unix`. A wallet's
     /// per-position percentile is the fraction of group members whose first
-    /// entry is strictly earlier (computed downstream via `slice::partition_point`).
+    /// entry is strictly earlier. Callers can count these via `slice::partition_point`.
     ///
     /// # Look-ahead invariant
     /// The `WHERE timestamp_unix <= ?` clause is mandatory: including post-cutoff
@@ -2328,8 +2293,8 @@ impl WalletCache {
 
     /// Return `true` if a cached rank index exists for `cutoff_unix`.
     ///
-    /// Used by the extract pipeline to skip the expensive `load_first_mover_rank_index`
-    /// scan on re-extracts at an already-seen cutoff.
+    /// A cached group lets callers skip the expensive `load_first_mover_rank_index`
+    /// scan for that cutoff.
     pub fn rank_index_cache_exists(&self, cutoff_unix: i64) -> Result<bool, BootstrapError> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM first_mover_rank_cache WHERE cutoff_unix = ?1 LIMIT 1",
@@ -2343,13 +2308,9 @@ impl WalletCache {
     ///
     /// Returns the same structure as `load_first_mover_rank_index`: a map from
     /// `(market_id, outcome_id)` to a sorted ascending list of first-buy timestamps
-    /// (one per wallet). Returns an empty map if no cache rows exist (callers should
-    /// check `rank_index_cache_exists` first to distinguish "cached empty result"
-    /// from "no cache entry").
-    ///
-    /// # Precondition
-    /// `rank_index_cache_exists(cutoff_unix)` should return `true`; otherwise the
-    /// result is indistinguishable from a cutoff with no buy-side trades.
+    /// (one per wallet). An empty result writes no group rows, so neither this
+    /// method nor `rank_index_cache_exists` can distinguish a cached empty
+    /// result from an uncached cutoff.
     pub fn load_rank_index_cache(
         &self,
         cutoff_unix: i64,
@@ -2415,7 +2376,7 @@ impl WalletCache {
 
     /// Return all distinct `market_id` values present in the `trades` table, sorted.
     ///
-    /// Used by the Gamma fetch step to enumerate the full set of markets to resolve.
+    /// The resolution pipeline uses these traded markets to scope schedule and liquidity work.
     pub fn all_market_ids(&self) -> Vec<String> {
         let mut stmt = match self
             .conn
@@ -2431,7 +2392,7 @@ impl WalletCache {
         }
     }
 
-    /// Compute the four backtest-readiness gap counts (issue #208) in one read pass.
+    /// Compute the three backtest-readiness gap counts in one read transaction.
     ///
     /// Each count is a dedicated `COUNT(*)` or set-difference — never a `.len()`
     /// over a list-materialising helper. `fetch_incomplete` counts marked or never-completed wallets, matching the incomplete
@@ -2502,8 +2463,7 @@ impl WalletCache {
     }
 
     /// Maximum `resolved_at_unix` across all rows in `market_resolutions`.
-    /// Returns 0 when the table is empty — the first run then queries the full
-    /// on-chain history by passing 0 to `FROM_UNIXTIME`.
+    /// Returns 0 when the table is empty.
     pub fn max_resolved_at_unix(&self) -> Result<i64, BootstrapError> {
         let ts: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(resolved_at_unix), 0) FROM market_resolutions",
@@ -2515,7 +2475,7 @@ impl WalletCache {
 
     /// Load all resolved markets into a `ResolutionIndex` keyed by `MarketId`.
     ///
-    /// Excludes rows where `winning_outcome_id IS NULL` (voided/non-binary markets).
+    /// Excludes rows without an explicit winner, including voided markets.
     /// Used by `pe-backtest` at startup for the per-day resolution sweep.
     pub fn load_all_resolutions(&self) -> Result<ResolutionIndex, BootstrapError> {
         let mut stmt = self.conn.prepare(
@@ -2549,7 +2509,7 @@ impl WalletCache {
 
     /// Load resolutions for only `markets` into a `ResolutionIndex` via per-market
     /// primary-key lookups (one prepared statement reused across markets, mirroring
-    /// [`Self::load_clob_marks`]). The injected-set bake-off path (#453) uses this to
+    /// [`Self::load_clob_marks`]). The injected-set bake-off path uses this to
     /// avoid the full-table scan in [`Self::load_all_resolutions`] on the 155 GB cache.
     ///
     /// The `winning_outcome_id IS NOT NULL` predicate is preserved verbatim, so voided
@@ -2635,7 +2595,7 @@ impl WalletCache {
     // ── version-two CLOB payout evidence ────────────────────────────────────
 
     /// Return the independent v2 CLOB walk state. This never reads the legacy
-    /// `source_cursor` table, so a v1 cursor cannot seed v2 coverage (#544).
+    /// `source_cursor` table, so a v1 cursor cannot seed v2 coverage.
     pub fn clob_payout_walk_state_v2(
         &self,
     ) -> Result<Option<ClobPayoutWalkStateV2>, BootstrapError> {
@@ -2734,7 +2694,7 @@ impl WalletCache {
         let generation_i64 = checked_i64(generation, "clob payout generation")?;
         let page_ordinal_i64 = checked_i64(page.ordinal, "clob payout page ordinal")?;
         // The page proof counts what the response carried, so a short slice would
-        // otherwise stage fewer markets than the manifest later claims (#672).
+        // otherwise stage fewer markets than the manifest later claims.
         if u64::try_from(evidence.len()).unwrap_or(u64::MAX) != page.market_count {
             return Err(BootstrapError::Cache {
                 message: format!(
@@ -3054,7 +3014,7 @@ impl WalletCache {
         )?;
         tx.execute("DELETE FROM clob_payout_evidence_v2", [])?;
         // Staging collapses a market the venue returned on more than one page, so the
-        // rows copied here are the distinct markets this walk covered (#672). Coverage
+        // rows copied here are the distinct markets this walk covered. Coverage
         // records that count, because the manifest's per-page sum counts repeats twice.
         let evidence_count = tx.execute(CLOB_PAYOUT_INSTALL_SQL, params![generation])?;
         let evidence_count = checked_i64(
@@ -3064,7 +3024,7 @@ impl WalletCache {
             "clob payout evidence count",
         )?;
         // Every distinct market the walk staged must survive into the evidence
-        // table; anything lost between staging and this copy fails the walk (#672).
+        // table. Anything lost between staging and this copy fails the walk.
         if evidence_count != staged_markets {
             return Err(BootstrapError::Cache {
                 message: format!(
@@ -3186,10 +3146,8 @@ impl WalletCache {
     /// Read a checkpoint value previously written by [`Self::set_source_cursor`].
     ///
     /// Returns `None` when the key has never been written. The `source_cursor`
-    /// table holds opaque string values keyed by `key` so different daily-run
-    /// resumes (CLOB pagination, Polygon block-scan checkpoint, …) can share
-    /// a single table without colliding. Callers parse the returned string as
-    /// needed (e.g. `s.parse::<u64>().ok()` for a block number).
+    /// table holds opaque strings under independent keys for CLOB pagination
+    /// and legacy migration markers. Callers interpret each key's value.
     ///
     /// # Precondition
     /// Returns `None` if no row exists for `key` or if the underlying query
@@ -3222,14 +3180,14 @@ impl WalletCache {
     /// Delete the checkpoint row for `key`.
     ///
     /// Used before a CLOB rebuild or emergency reset so a failure before page 1
-    /// leaves no forged completion marker (issue #519).
+    /// leaves no forged completion marker.
     pub fn delete_source_cursor(&mut self, key: &str) -> Result<(), BootstrapError> {
         self.conn
             .execute("DELETE FROM source_cursor WHERE key = ?1", params![key])?;
         Ok(())
     }
 
-    // ── wallets pile (issue #166) ─────────────────────────────────────────────
+    // ── wallets pile ─────────────────────────────────────────────────────────
 
     /// UPSERT a wallet row by `wallet_hex`, OR-ing `source_bits` into any existing row.
     ///
@@ -3237,7 +3195,7 @@ impl WalletCache {
     /// inserted with the provided fields; conflicting rows update `source_bits`,
     /// `is_infra` (sticky 0→1), and Dune fields only when the new value is non-NULL.
     ///
-    /// Issue #186: this 6-arg API passes `polymarket_contracts_seen = 0`
+    /// This API passes `polymarket_contracts_seen = 0`
     /// internally (no V1/V2 attribution available). Callers that need to set
     /// the bit use [`Self::upsert_wallets_bulk`] with the 7-tuple shape.
     pub fn upsert_wallet(
@@ -3276,13 +3234,12 @@ impl WalletCache {
 
     /// UPSERT many wallets in a single transaction. See [`Self::upsert_wallet`].
     ///
-    /// Issue #186: the 7th tuple field (`polymarket_contracts_seen`) is OR-merged
-    /// with any existing value, matching the `source_bits` semantics. Callers
-    /// pass `0` when V1/V2 attribution is unavailable; the enumeration path
-    /// passes the bit from `topic_to_contract_version_bit`.
+    /// The seventh tuple field (`polymarket_contracts_seen`) is OR-merged
+    /// with any existing value, matching `source_bits`. Pass `0` when V1/V2
+    /// attribution is unavailable.
     pub fn upsert_wallets_bulk(&mut self, rows: &[WalletUpsertRow]) -> Result<(), BootstrapError> {
         // Participants lift proven-loser exclusions; infra tombstones and flags
-        // are permanent (#826).
+        // are permanent.
         let mut purged = self.load_purged_reasons()?;
         let tx = self.conn.transaction()?;
         let mut skipped_infra = HashSet::new();
@@ -3318,16 +3275,16 @@ impl WalletCache {
                     continue;
                 }
                 if let Some(reason) = purged.get(wallet) {
-                    // Infrastructure exclusions are permanent (#826).
+                    // Infrastructure exclusions are permanent.
                     if reason != "infra"
                         && ((bits & crate::pile::TOMBSTONE_OVERRIDE_SOURCES) != 0
                             || (participant && reason == "proven_loser"))
                     {
-                        // Override source (leaderboard) → lift + re-admit.
+                        // Participants can also lift proven-loser tombstones.
                         lift.execute(params![wallet])?;
                         purged.remove(wallet);
                     } else {
-                        // Non-override source → keep the tombstone, skip the row.
+                        // Infrastructure tombstones also block override sources.
                         continue;
                     }
                 }
@@ -3356,7 +3313,7 @@ impl WalletCache {
         Ok(())
     }
 
-    /// Load the tombstone set (`purged_wallets.wallet_hex`) into memory (issue #385).
+    /// Load the tombstone set (`purged_wallets.wallet_hex`) into memory.
     pub fn load_purged_set(&self) -> Result<std::collections::HashSet<String>, BootstrapError> {
         let mut stmt = self.conn.prepare("SELECT wallet_hex FROM purged_wallets")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -3374,7 +3331,7 @@ impl WalletCache {
         Ok(rows.collect::<Result<std::collections::HashMap<_, _>, _>>()?)
     }
 
-    /// Whether a wallet is currently tombstoned (issue #385).
+    /// Whether a wallet is currently tombstoned.
     pub fn is_purged(&self, wallet_hex: &str) -> Result<bool, BootstrapError> {
         let exists: i64 = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM purged_wallets WHERE wallet_hex = ?1)",
@@ -3385,7 +3342,7 @@ impl WalletCache {
     }
 
     /// Global `MAX(timestamp_unix)` over the whole `trades` table — the cache
-    /// freshness probe (issue #385). `None` when the cache holds no trades.
+    /// freshness probe. `None` when the cache holds no trades.
     pub fn newest_trade_unix(&self) -> Result<Option<i64>, BootstrapError> {
         let ts: Option<i64> =
             self.conn
@@ -3393,10 +3350,10 @@ impl WalletCache {
         Ok(ts)
     }
 
-    /// Rule-B dead-weight candidates (issue #385): `is_active = 1`, non-infra
-    /// wallets that were **refreshed this run** (`last_polymarket_fetch_at` within
-    /// `staleness_secs` — so a soft-failed backfill's stale recency cannot trigger
-    /// a delete) whose newest trade is older than `inactivity_secs`. A wallet with
+    /// Rule-B candidates are active, non-infrastructure wallets with
+    /// `backfill_partial = 0`, a fetch within `staleness_secs`, and a newest
+    /// trade older than `inactivity_secs`. The freshness and completeness guards
+    /// prevent stale or partial histories from triggering deletion. A wallet with
     /// no trades (`MAX(timestamp_unix) IS NULL`) is NOT matched (`NULL < x` is
     /// NULL) — zero trades means zero disk to reclaim. Eligibility filtering is the
     /// caller's job (the eligible set comes from the ranker CSV, not the cache).
@@ -3421,8 +3378,8 @@ impl WalletCache {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Hard-delete `rows` from `trades` + `leaderboard_snapshots` + `wallets`
-    /// (issue #385). Rule-A (`ProvenLoser`) rows additionally get a `purged_wallets`
+    /// Hard-delete `rows` from `trades`, `leaderboard_snapshots` and `wallets`.
+    /// Rule-A (`ProvenLoser`) rows additionally get a `purged_wallets`
     /// tombstone written **in the same chunk transaction** as their row deletions,
     /// so a mid-purge crash can never leave a proven loser deleted-but-untombstoned
     /// (which a non-override source would then silently re-ingest). Rule-B
@@ -3563,12 +3520,10 @@ impl WalletCache {
     }
 
     /// Archive every doomed wallet's rows into a separate SQLite database at
-    /// `archive_path` BEFORE any destructive purge step (archive-before-DELETE,
-    /// item 3.7 of the 2026-07-01 decision record on issue #417). The #385 purge
-    /// hard-deleted 85k wallets and made a point-in-time roster unreconstructable
-    /// — an optimistic survivorship bias no later analysis could quantify. This
-    /// ends that: when archiving is enabled (the default), the purge orchestrator
-    /// calls this first and ABORTS the purge on any archive failure (fail-closed
+    /// `archive_path` before any destructive purge step. Unarchived deletion
+    /// makes point-in-time rosters unreconstructable and introduces survivorship
+    /// bias. When archiving is enabled (the default), the purge orchestrator
+    /// calls this first and aborts the purge on any archive failure (fail-closed
     /// — never delete what was not archived; disabling the knob is an explicit
     /// operator opt-out of that guarantee).
     ///
@@ -3584,14 +3539,13 @@ impl WalletCache {
     /// `wallets.wallet_hex`), so the archive is a **union across purges**: a
     /// crash-rerun is idempotent, and a wallet re-discovered and re-purged later
     /// ADDS its new rows without touching the originally archived ones. The
-    /// `purge_manifest` census row (both rules, unlike the rule-A-only live
-    /// tombstone) is upserted with the wallet's TOTAL archived trade count. The
+    /// `purge_manifest` census covers every purge reason and stores the wallet's
+    /// total archived trade count. Only dead weight lacks a live tombstone. The
     /// `DETACH` always runs; the first archive error wins.
     ///
     /// # Precondition
-    /// Call while the `trades` lookup index (`idx_trades_wallet_ts`) is still
-    /// present — i.e. before `drop_trades_bulk_delete_indexes` — or the per-wallet
-    /// `SELECT` degrades to a full scan of a ~269M-row table.
+    /// Keep `idx_trades_wallet_ts` available to avoid a full trade-table scan
+    /// per wallet. The bulk-delete index drop preserves this lookup index.
     pub fn archive_wallets(
         &mut self,
         rows: &[PurgeRow],
@@ -3723,8 +3677,8 @@ impl WalletCache {
         Ok(main_cols.into_iter().map(|(n, _)| n).collect())
     }
 
-    /// Reclaim freed pages (#538) — the single maintenance owner (replaces the
-    /// former unconditional `vacuum()`). Must run OUTSIDE any transaction — the
+    /// Reclaim freed pages through the shared maintenance path.
+    /// This must run outside any transaction — the
     /// purge orchestrator calls this after the chunked deletes commit.
     ///
     /// Path selection by the db's PERSISTED auto-vacuum mode:
@@ -3764,7 +3718,7 @@ impl WalletCache {
         })
     }
 
-    /// Set the fail-closed `reclamation_pending` marker (#538). Committed BEFORE
+    /// Set the fail-closed `reclamation_pending` marker. Committed BEFORE
     /// a bulk purge's index drop so a failed/interrupted reclamation is retried
     /// by the next purge invocation instead of silently persisting bloat.
     pub fn set_reclamation_pending(&mut self) -> Result<(), BootstrapError> {
@@ -3819,7 +3773,7 @@ impl WalletCache {
     }
 
     /// Capture the marker, freelist, and complete trades-index inventory using
-    /// the current read-only-compatible connection (#544).
+    /// the current read-only-compatible connection.
     pub fn reclamation_evidence(&self) -> Result<CacheReclamationEvidence, BootstrapError> {
         let freelist_pages = self
             .conn
@@ -3852,7 +3806,7 @@ impl WalletCache {
         Ok(())
     }
 
-    /// Test-only (#538): mutable raw connection for in-crate tests (interrupt
+    /// Test-only mutable raw connection for in-crate tests (interrupt
     /// handle acquisition, fixture DDL). Mirrors `raw_conn_for_test`, including
     /// its gate — scenario tests need it for rusqlite's `trace` hook, which
     /// takes `&mut Connection`.
@@ -3861,7 +3815,7 @@ impl WalletCache {
         &mut self.conn
     }
 
-    /// Test-only (#538): install/remove a SQL trace so in-crate tests can prove
+    /// Install or remove a test-only SQL trace so in-crate tests can prove
     /// which maintenance statement ran (`incremental_vacuum` vs bare `VACUUM`,
     /// and the absence of `DROP INDEX` on the recovery path).
     #[cfg(test)]
@@ -3872,7 +3826,7 @@ impl WalletCache {
 
     /// Drop the two non-lookup `trades` secondary indexes (`idx_trades_market_id`
     /// and `idx_trades_buy_market_outcome_wallet_ts`) before an armed bulk delete
-    /// (issue #401). The per-wallet `DELETE FROM trades WHERE wallet_hex = ?`
+    /// operation. The per-wallet `DELETE FROM trades WHERE wallet_hex = ?`
     /// then maintains only `idx_trades_wallet_ts` (the lookup index it needs) and
     /// the `source_trade_id` PK — turning ~5 random B-tree writes per row into 3,
     /// so the dropped indexes are rebuilt once on the compacted table afterward
@@ -3892,7 +3846,7 @@ impl WalletCache {
     }
 
     /// Rebuild the two indexes dropped by [`Self::drop_trades_bulk_delete_indexes`]
-    /// from the SAME shared `const` DDL that `SCHEMA` uses (issue #401), so the
+    /// from the same shared `const` DDL that `SCHEMA` uses, so the
     /// on-open definition and this rebuild cannot diverge. Idempotent
     /// (`CREATE INDEX IF NOT EXISTS`); each build is a single sequential scan +
     /// external sort over the post-delete `trades` table.
@@ -3905,8 +3859,8 @@ impl WalletCache {
 
     /// Backfill `trade_count` for every wallet from the `trades` table.
     ///
-    /// Idempotent. Run after migrate ingests trades and after each cache collection
-    /// pass so the activation rule sees up-to-date counts.
+    /// Migration refreshes counts before activation so the rule sees the
+    /// cached trade population. Repeating the refresh is idempotent.
     pub fn refresh_trade_counts(&mut self) -> Result<usize, BootstrapError> {
         let affected = self.conn.execute(
             "UPDATE wallets SET trade_count = COALESCE((\
@@ -3917,7 +3871,7 @@ impl WalletCache {
         Ok(affected)
     }
 
-    /// Refresh `trade_count` for a single wallet — used after a per-wallet backfill.
+    /// Refresh one wallet's `trade_count` from its cached trades.
     pub fn refresh_trade_count_for(&mut self, wallet_hex: &str) -> Result<(), BootstrapError> {
         self.conn.execute(
             "UPDATE wallets SET trade_count = COALESCE((\
@@ -3988,18 +3942,18 @@ impl WalletCache {
         Ok(())
     }
 
-    /// Retroactively classify already-cached wallets as infra (issue #197).
+    /// Retroactively classify already-cached wallets as infrastructure.
     ///
-    /// Mirrors the cold-start probe semantics over completed cached histories:
-    /// for each unmarked wallet with ≥500 trades, compute the timestamp span over the
+    /// For each wallet with ≥500 trades and no partial-backfill marker, including
+    /// wallets already marked as infrastructure, compute the timestamp span over the
     /// OLDEST 500. If `(newest - oldest) < threshold_secs`, the wallet is
     /// infra. The window-function SQL uses the `idx_trades_wallet_ts` index
     /// for a direct partition+order scan.
     ///
     /// A SINGLE pass over the index produces both counts: every row
     /// contributes to `scanned`, rows where the span is below threshold
-    /// also contribute to `flagged`. (Earlier two-pass version doubled the
-    /// I/O cost — ~40 GB read per pass on a 100 GB DB.)
+    /// also contribute to `flagged`. A second pass would duplicate substantial
+    /// I/O (~40 GB per pass on a 100 GB database).
     ///
     /// When `dry_run` is `true`, the report is computed but no `UPDATE`
     /// runs — use this to preview before applying.
@@ -4008,7 +3962,7 @@ impl WalletCache {
         threshold_secs: i64,
         dry_run: bool,
     ) -> Result<ClassifyInfraReport, BootstrapError> {
-        // Single scan: every unmarked wallet with ≥500 trades contributes one row;
+        // Each wallet with ≥500 trades and no partial marker contributes one row.
         // `is_infra` = 1 when the OLDEST 500 span is below threshold.
         let (scanned, candidates): (usize, Vec<String>) = {
             let mut stmt = self.conn.prepare(
@@ -4097,7 +4051,7 @@ impl WalletCache {
     /// and a curation list (leaderboard/502-gap/datadash/market participants)
     /// stays inactive.
     ///
-    /// Issue #385 defense-in-depth: a tombstoned wallet (`purged_wallets`) is
+    /// As defense in depth, a tombstoned wallet (`purged_wallets`) is
     /// never activated even if a stray row exists. The primary guard is the
     /// `upsert_wallets_bulk` gate (a tombstoned wallet has no row to activate
     /// unless re-admitted by an override source, which deletes the tombstone
@@ -4304,10 +4258,9 @@ impl WalletCache {
         Ok(out?)
     }
 
-    /// Return every `wallet_hex` whose `source_bits` has at least one bit in
-    /// common with `bit_mask`. Issue #181: used by `run()` to scope per-wallet
-    /// trade fetch to the discovered-wallet subset (typically `SRC_WALLET_SET_JSON`),
-    /// avoiding the ~2.7M-row blowup of [`Self::all_pile_wallet_hexes`].
+    /// Return non-infrastructure wallets whose `source_bits` overlap `bit_mask`.
+    /// The watchlist command selects `SRC_WALLET_SET_JSON` this way to avoid
+    /// materializing the full pile via [`Self::all_pile_wallet_hexes`].
     pub fn wallets_with_source_bit(&self, bit_mask: i64) -> Result<Vec<String>, BootstrapError> {
         let mut stmt = self.conn.prepare(
             "SELECT wallet_hex FROM wallets \
@@ -4318,7 +4271,7 @@ impl WalletCache {
         Ok(out?)
     }
 
-    // ── test-only escape hatches (issue #166 pile tests) ─────────────────────
+    // ── test-only escape hatches for pile tests ──────────────────────────────
     //
     // Gated on `cfg(test)` for unit tests and `feature = "scenario"` for
     // integration tests under `tests/scenario_*.rs`. `expect` is allowed here
@@ -4326,7 +4279,7 @@ impl WalletCache {
     // inputs; a failure indicates a bug in the test itself.
 
     /// Test/scenario-only raw `Connection` accessor for ad-hoc queries
-    /// against the cache (e.g. delta-audit assertions). Hidden behind the
+    /// against the cache, including schema assertions. Hidden behind the
     /// same feature gate as the other test helpers.
     #[cfg(any(test, feature = "scenario"))]
     pub fn raw_conn_for_test(&self) -> &Connection {
@@ -4381,7 +4334,7 @@ impl WalletCache {
         n != 0
     }
 
-    /// Test-only accessor for `polymarket_contracts_seen` (issue #186 V1/V2 bitmask).
+    /// Test-only accessor for the `polymarket_contracts_seen` V1/V2 bitmask.
     ///
     /// Returns 0 for a wallet that has not yet been observed via on-chain
     /// enumeration (e.g. ingested via Dune-only or trade-fetch paths).
@@ -4397,7 +4350,7 @@ impl WalletCache {
             .expect("test-only direct SQL must succeed")
     }
 
-    /// Insert one minimal `trades` row (issue #385 scenarios) so a wallet has a
+    /// Insert one minimal `trades` row so a wallet has a
     /// controllable newest-trade timestamp without going through the fetch path.
     #[cfg(any(test, feature = "scenario"))]
     #[allow(clippy::expect_used)]
@@ -4417,7 +4370,7 @@ impl WalletCache {
             .expect("test-only direct SQL must succeed");
     }
 
-    /// Insert one `leaderboard_snapshots` row (issue #385 scenarios).
+    /// Insert one `leaderboard_snapshots` row for a scenario.
     #[cfg(any(test, feature = "scenario"))]
     #[allow(clippy::expect_used)]
     pub fn conn_for_test_insert_snapshot(&mut self, wallet_hex: &str, snapshot_at_unix: i64) {
@@ -4430,7 +4383,7 @@ impl WalletCache {
             .expect("test-only direct SQL must succeed");
     }
 
-    /// Whether a `wallets` row exists for `wallet_hex` (issue #385 scenarios).
+    /// Whether a `wallets` row exists for `wallet_hex`.
     #[cfg(any(test, feature = "scenario"))]
     #[allow(clippy::expect_used)]
     pub fn conn_for_test_wallet_exists(&self, wallet_hex: &str) -> bool {
@@ -4474,9 +4427,10 @@ fn parse_decimal(value: &str, field: &str) -> Result<Decimal, BootstrapError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketResolution {
     /// 0-based index of the winning outcome (e.g. `OutcomeId(0)` = YES, `OutcomeId(1)` = NO).
-    /// Promoted from raw `u8` to `OutcomeId` (issue #159) to eliminate the `.0` deref footgun.
+    /// Keep the typed `OutcomeId` intact to avoid narrowing multi-outcome indexes.
     pub winning_outcome_id: OutcomeId,
-    /// Unix seconds when the market was closed (from Gamma `closedTime`).
+    /// Source-dependent resolution timestamp in Unix seconds. CLOB uses
+    /// `end_date_iso`, while legacy Polygon rows retain the block timestamp.
     pub resolved_at_unix: i64,
 }
 
@@ -4487,20 +4441,19 @@ pub type ResolutionIndex = HashMap<MarketId, MarketResolution>;
 
 /// Scheduled-endDate record loaded from the `market_schedules` table.
 ///
-/// `end_date_unix = None` means Gamma had no `endDate` for this market — the backtest
-/// treats this as "allow through" (no suppression) rather than falling back to
-/// `resolved_at_unix`, which would leak future state.
+/// A missing scheduled end date falls back to `resolved_at_unix` in the backtest.
+/// If neither date is available, `require_known_expiry` determines suppression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketSchedule {
-    /// Unix seconds of the market's scheduled `endDate`, or `None` if Gamma had none.
+    /// Scheduled end in Unix seconds, or `None` if the source supplied no usable date.
     pub end_date_unix: Option<i64>,
 }
 
 /// In-memory map from [`MarketId`] to [`MarketSchedule`].
 ///
 /// Built once at backtest startup via [`WalletCache::load_all_schedules`].
-/// Presence in this index means the market has been queried; absence means it has
-/// not yet been fetched and the buy-filter falls back to [`ResolutionIndex`].
+/// A stored NULL date remains distinguishable from an absent schedule, though
+/// the buy filter falls back to [`ResolutionIndex`] in either case.
 pub type ScheduleIndex = HashMap<MarketId, MarketSchedule>;
 
 /// In-memory map from [`MarketId`] to its Gamma `liquidity` USD value (current
@@ -4514,7 +4467,7 @@ pub type ScheduleIndex = HashMap<MarketId, MarketSchedule>;
 pub type LiquidityIndex = HashMap<MarketId, Decimal>;
 
 /// CLOB mid-price marks for a bounded set of markets, used by the injected-set
-/// backtest's forward mark-to-market (issue #436 Phase E). Built once from
+/// backtest's forward mark-to-market. Built once from
 /// `market_price_history ⋈ token_conditions` (`source = 'clob'`) for ONLY the
 /// markets the injected wallets traded (mirrors [`WalletCache::load_clob_marks`],
 /// itself bounded like the injected-set trade load), then queried by binary
@@ -4529,11 +4482,11 @@ impl ClobMarkIndex {
     /// Most-recent CLOB mid at-or-before `t_unix` for the `(market, outcome)`
     /// token, or `None` when no `source = 'clob'` sample exists at-or-before
     /// `t_unix` — the position is then *uncovered* (it contributes `0` to the
-    /// mark and counts against MTM coverage, issue #436 E3).
+    /// mark and counts against MTM coverage).
     ///
     /// Matches the true-CLV close semantics (`suff_stats.py` `_TRUE_CLV_SQL`'s
     /// `arg_max(price, t WHERE t <= close)`): the latest sample is used however
-    /// old it is — there is no staleness cap (operator decision, issue #436 E).
+    /// old it is — there is no staleness cap.
     pub fn mark_at_or_before(
         &self,
         market: &MarketId,
@@ -4624,7 +4577,7 @@ impl LeaderboardSnapshots {
     ///
     /// O(S) linear scan from the start, capped at the inclusive upper bound via
     /// `partition_point`. At realistic snapshot counts (≤ 200) this is
-    /// negligible — see issue #129 for the amortisation analysis.
+    /// negligible.
     ///
     /// # Precondition
     /// Returns 0 when `sim_date_unix` precedes the first snapshot.
@@ -4691,7 +4644,7 @@ fn row_to_trade(
     })
 }
 
-/// Schema-one row insertion shared by standalone and coverage transactions.
+/// Insert schema-one trade rows within the caller's transaction.
 fn insert_rows(
     tx: &Transaction<'_>,
     wallet_hex: &str,
@@ -4729,9 +4682,9 @@ fn insert_rows(
 ///
 /// SQLite has no `ADD COLUMN IF NOT EXISTS`, so existence is probed via `pragma_table_info`;
 /// `ALTER TABLE … ADD COLUMN` with a constant DEFAULT back-fills existing rows. Used for the additive
-/// migrations: the issue #149 `source` column on `market_resolutions`/`market_schedules` (every
-/// pre-migration row was Gamma-written, so `'gamma'` is the correct retroactive tag), and the issue
-/// #421 PR4 `start_date_unix` column on `market_schedules`.
+/// migrations, including `source` on `market_resolutions` and `market_schedules`
+/// (legacy rows were Gamma-written, so `'gamma'` is the correct default) and
+/// `start_date_unix` on `market_schedules`.
 fn add_column_if_missing(
     conn: &Connection,
     table: &str,
@@ -4780,7 +4733,7 @@ pub(crate) fn decode_participant_discovery_coverage(
 
 /// The payout walk's own additive columns, applied by every opener that can
 /// reach the walk: the schema-one opener, the schema-two early return that
-/// `cache-populate-payout-v2` uses, and the schema-two schema owner (#672).
+/// `cache-populate-payout-v2` uses, and the schema-two schema owner.
 ///
 /// A walk interrupted before the counter or group columns existed cannot prove
 /// its prefix complete. Discard it and restart from page one; installed evidence
@@ -4910,10 +4863,9 @@ mod tests {
 
     #[test]
     fn pre_bulk_root_binary_coverage_and_staging_do_not_enforce_reserved_version() {
-        // Frozen compatibility regression for d4ac7ef. Its read-only opener was
-        // exactly open_with_flags + Self { conn }, with no version check. The
-        // coverage helpers remain unchanged: missing legacy tables become empty
-        // sets. Do not mistake the current opener's refusal for old-binary safety.
+        // Model the legacy read-only opener without a version check. Missing
+        // legacy tables become empty coverage sets, so the current opener's
+        // refusal cannot establish safety for older binaries.
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bulk.db");
         let conn = Connection::open(&path).unwrap();
@@ -4941,17 +4893,16 @@ mod tests {
             (0, 0, 0)
         );
 
-        // d4ac7ef's existing-candidate stage_report propagated candidate_user_version
-        // unchanged. Its migration opener used these flags/timeout, not WalletCache.
-        // This is the historical branch's version-reporting behavior, not a call
-        // to an old executable: the current staging entry point must refuse it.
+        // Model legacy existing-candidate staging with its migration flags and
+        // timeout. It reports candidate_user_version unchanged. This fixture
+        // simulates that behavior without running an old binary. Current staging
+        // must refuse the reserved version.
         let fixed = dir.path().join("fixed.db");
         let prior = dir.path().join("prior.db");
         drop(WalletCache::open(&fixed).unwrap());
         std::fs::copy(&fixed, &prior).unwrap();
         let old_stage = (|| -> Result<crate::cache_migration::CacheStageReport, BootstrapError> {
-            // The previous existing-candidate branch checked that both files
-            // existed, then returned this report without requiring schema two.
+            // Legacy staging requires both files but does not enforce schema two.
             assert!(path.is_file() && prior.is_file());
             let conn = Connection::open_with_flags(
                 std::fs::canonicalize(&path)?,
@@ -5046,7 +4997,7 @@ mod tests {
         );
     }
 
-    // ── market_events (issue #206) ────────────────────────────────────────────
+    // ── market_events ─────────────────────────────────────────────────────────
 
     #[test]
     fn market_events_round_trip() {
@@ -5093,7 +5044,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cache.token_condition_count(), 3);
-        // outcome_index round-trips (issue #429): 222 is the NO leg (index 1).
+        // Token 222 is the NO leg (outcome index 1).
         assert_eq!(
             cache.token_condition_outcome("222"),
             Some(("0xaa".to_string(), Some(1)))
@@ -5118,7 +5069,7 @@ mod tests {
 
     #[test]
     fn null_winner_resolution_upgrades_but_real_values_are_first_write_wins() {
-        // Issue #519 review: a row recorded while the venue's winner flag lagged
+        // A row recorded while the venue's winner flag lagged
         // (NULL winner) must upgrade in place when the explicit winner arrives;
         // a row that already carries a winner must never be overwritten.
         let dir = TempDir::new().unwrap();
@@ -5179,7 +5130,7 @@ mod tests {
         assert_eq!(cache.token_condition_count(), 0);
     }
 
-    // ── bounded resolution/schedule loaders (issue #453) ─────────────────────────
+    // ── bounded resolution/schedule loaders ─────────────────────────────────────
     //
     // The bake-off injected path loads resolutions/schedules for only the traded
     // markets. These prove the bounded loaders return exactly `load_all_*()`
@@ -5287,7 +5238,7 @@ mod tests {
 
     #[test]
     fn token_condition_outcome_surfaces_null_index() {
-        // A legacy/events-sourced row written before the issue #429 migration has
+        // A legacy events-sourced row without a populated outcome ordinal has
         // a NULL outcome_index. The accessor must surface it as `Some((cond, None))`
         // so the CLOB cross-check's `stored_idx.is_some_and(..)` skips it (no
         // divergence verdict) and overwrites it with the CLOB position on re-walk.
@@ -5350,11 +5301,9 @@ mod tests {
         cache.insert_resolution("0xm1", Some(0), 2000, 9).unwrap();
         cache.insert_resolution("0xm2", Some(1), 2000, 9).unwrap();
         cache.insert_resolution("0xvoid", None, 2000, 9).unwrap();
-        // Only 0xm1 has a token map.
         cache
             .upsert_token_conditions_batch(&[("t1".to_string(), "0xm1".to_string(), 0)], 9)
             .unwrap();
-        // total = 2 winner markets; mapped = 1.
         assert_eq!(cache.token_coverage_report(), (2, 1));
     }
 
@@ -5467,7 +5416,6 @@ mod tests {
     fn price_history_write_once_across_sources() {
         let dir = TempDir::new().unwrap();
         let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();
-        // A clob point is written first.
         cache
             .insert_price_history_batch(
                 &[("0xm".to_owned(), "t".to_owned(), 100, "0.40".to_owned())],
@@ -5475,7 +5423,7 @@ mod tests {
             )
             .unwrap();
         // A later trades-sourced write at the SAME PK must be IGNORED (write-once): neither the price
-        // nor the source changes. Guards the purge-durability invariant (#429 PR3 step 6).
+        // nor the source changes. This preserves captured prices across purges.
         cache
             .insert_price_history_batch(
                 &[("0xm".to_owned(), "t".to_owned(), 100, "0.99".to_owned())],
@@ -5501,7 +5449,6 @@ mod tests {
         let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();
         cache.self_map_orphan("0xorphan", 100).unwrap();
         let map = cache.load_market_event_map().unwrap();
-        // Orphan maps to itself.
         assert_eq!(map.get("0xorphan").map(String::as_str), Some("0xorphan"));
     }
 
@@ -5881,9 +5828,8 @@ mod tests {
 
     #[test]
     fn empty_snapshot_insert_records_anchor_with_no_wallets() {
-        // Distinguishing "no qualifying wallets that week" from "never seeded" is
-        // load-bearing for the historical-seed driver and the backtest filter — see
-        // EMPTY_SNAPSHOT_SENTINEL doc above. An empty insert must persist the date.
+        // An empty insert must persist the date so the backtest distinguishes
+        // a week with no qualifying wallets from a week that was never seeded.
         let dir = TempDir::new().unwrap();
         let mut cache = tmp_cache(&dir);
         cache.insert_snapshot(1_700_000_000, &[]).unwrap();
@@ -5902,8 +5848,8 @@ mod tests {
 
     #[test]
     fn empty_snapshot_anchor_blocks_fallthrough_to_prior_week() {
-        // Without the empty-anchor design, a Dune-empty week W2 would silently let
-        // for_date(W2) fall through to W1's pool. The sentinel row prevents that.
+        // The sentinel prevents an empty week W2 from silently falling through
+        // to W1's pool in for_date(W2).
         let dir = TempDir::new().unwrap();
         let mut cache = tmp_cache(&dir);
         let w1 = addr("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
@@ -5997,7 +5943,7 @@ mod tests {
         cache
             .insert_resolution("0xcond", Some(1), 1_700_000_000, 1_700_000_001)
             .unwrap();
-        // Second insert with different data — INSERT OR IGNORE should keep first.
+        // The conditional upsert must preserve an existing explicit winner.
         cache
             .insert_resolution("0xcond", Some(0), 1_700_000_999, 1_700_001_000)
             .unwrap();
@@ -6009,9 +5955,8 @@ mod tests {
         assert_eq!(m.winning_outcome_id, OutcomeId(1), "first insert must win");
     }
 
-    // Issue #159: ensure a multi-outcome market with winner index > 255
-    // round-trips intact through SQLite, the OutcomeId::try_from path, and the
-    // ResolutionIndex. Pre-#159 this would have lost data at the load_all step.
+    // A multi-outcome winner index above 255 must round-trip intact through
+    // SQLite, OutcomeId conversion and ResolutionIndex without narrowing.
     #[test]
     fn resolution_round_trips_large_outcome_id() {
         let dir = TempDir::new().unwrap();
@@ -6094,7 +6039,7 @@ mod tests {
 
     #[test]
     fn all_market_ids_query_uses_market_id_index() {
-        // Regression guard for the #197-follow-up index: the DISTINCT market_id
+        // The DISTINCT market_id
         // enumeration must be served by idx_trades_market_id, not a full heap
         // scan of the (production: ~100 GB) trades table.
         let dir = TempDir::new().unwrap();
@@ -6501,7 +6446,6 @@ mod tests {
     fn insert_with_source_is_idempotent_first_writer_wins() {
         let dir = TempDir::new().unwrap();
         let mut cache = tmp_cache(&dir);
-        // First write: polygon claims the row.
         cache
             .insert_resolution_with_source(
                 "0xcond",
@@ -6511,7 +6455,7 @@ mod tests {
                 "polygon",
             )
             .unwrap();
-        // Second write: clob tries to overwrite — INSERT OR IGNORE swallows it.
+        // The conditional upsert must preserve Polygon's explicit winner.
         cache
             .insert_resolution_with_source("0xcond", Some(1), 1_700_000_010, 1_700_000_011, "clob")
             .unwrap();
@@ -6535,8 +6479,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("cache.db");
         {
-            // Step 1: open normally, then DROP the source columns we just added
-            // to mimic a DB that pre-dates this migration.
             let cache = WalletCache::open(&path).unwrap();
             cache
                 .conn
@@ -6568,7 +6510,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        // Step 2: re-open — migration must add `source` columns with DEFAULT 'gamma'.
+        // Reopening must restore `source` columns with DEFAULT 'gamma'.
         let cache = WalletCache::open(&path).unwrap();
         let res_source: String = cache
             .conn
@@ -6615,7 +6557,7 @@ mod tests {
 
     /// PASS: a schema-two candidate that predates the payout count columns has
     /// them restored when the payout command opens it, although that opener
-    /// returns before the schema-one migrations (#672).
+    /// returns before the schema-one migrations.
     /// FAIL: the columns stay absent and the walk cannot record its counts.
     #[test]
     fn clob_payout_count_migration_reaches_a_schema_two_candidate() {
@@ -6924,7 +6866,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("cache.db");
         {
-            // Narrow the tables back to their pre-#566 shape. `end_date_unix` carries no index,
+            // Recreate the legacy table shape. `end_date_unix` carries no index,
             // CHECK, or key membership, so SQLite can drop it in place.
             let cache = WalletCache::open(&path).unwrap();
             cache
@@ -7164,11 +7106,9 @@ mod tests {
         assert_eq!(cache.resolved_market_ids().len(), 1);
     }
 
-    /// PASS (issue #369, Resolved Q2 — "CLOB primary-for-new"): a `source='clob'`
-    /// insert for a market polygon already resolved is dropped by `INSERT OR
-    /// IGNORE`, so the original polygon row (source tag, winner, exact block
-    /// timestamp) survives untouched. This is why retaining the ~1.19M legacy
-    /// polygon rows keeps the historical corpus exact while CLOB owns new markets.
+    /// PASS: a CLOB insert cannot replace a Polygon row with an explicit winner.
+    /// The guarded upsert preserves the original source, winner and exact block
+    /// timestamp while allowing CLOB to populate new markets.
     /// FAIL: the CLOB insert overwrites any field of the existing polygon row.
     #[test]
     fn existing_polygon_rows_survive_clob_insert() {
@@ -7181,8 +7121,8 @@ mod tests {
             .insert_resolution_with_source("0xmkt", Some(0), polygon_resolved_at, 10, "polygon")
             .unwrap();
 
-        // CLOB later attempts the same market with a DIFFERENT winner and a
-        // coarser `end_date_iso` timestamp — INSERT OR IGNORE must drop it.
+        // A conflicting CLOB winner and coarser `end_date_iso` must not
+        // replace the explicit Polygon winner or its exact timestamp.
         cache
             .insert_resolution_with_source(
                 "0xmkt",
@@ -7258,7 +7198,6 @@ mod tests {
     fn snapshot_appearances_partial_subset() {
         let snaps = snap_fixture();
         let bob = addr("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-        // Bob's first appearance is t=200. At t=100 → 0; at t=200 → 1; at t=300 → 2.
         assert_eq!(snaps.snapshot_appearances_up_to(bob, 100), 0);
         assert_eq!(snaps.snapshot_appearances_up_to(bob, 199), 0);
         assert_eq!(snaps.snapshot_appearances_up_to(bob, 200), 1);
@@ -7358,7 +7297,7 @@ mod tests {
         assert_eq!(lb[&("m".to_owned(), 0u16)], vec![2_i64]);
     }
 
-    // ── #538: reclamation path selection (trace-proven) ───────────────────────
+    // ── reclamation path selection (trace-proven) ─────────────────────────────
 
     static RECLAIM_TRACE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     fn reclaim_trace_collect(event: rusqlite::trace::TraceEvent<'_>) {
@@ -7370,7 +7309,7 @@ mod tests {
     #[test]
     fn reclaim_incremental_path_trace_proven() {
         // A fresh db is born incremental (open pragma), so reclamation must issue
-        // `PRAGMA incremental_vacuum` and never a bare `VACUUM` (#538).
+        // `PRAGMA incremental_vacuum` and never a bare `VACUUM`.
         let dir = TempDir::new().unwrap();
         let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();
         // Build then drain a freelist: insert junk rows, delete them.

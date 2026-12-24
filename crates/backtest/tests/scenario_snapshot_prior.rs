@@ -1,4 +1,4 @@
-//! Scenario tests for the snapshot-aware Beta prior (issue #129).
+//! Scenario tests for the snapshot-aware Beta prior.
 //!
 //! Exercises the end-to-end activation path: build a fixture with leaderboard
 //! snapshots, run `run_simulation`, and assert the three new report counters
@@ -20,9 +20,9 @@
 //!    increments on every call to the win-rate path; partition closure
 //!    `snapshot_prior_signals ≤ total_signals_evaluated` always holds.
 //! 5. `empty_snapshots_skip_prior_path` — with `LeaderboardSnapshots::default()`
-//!    (empty), `snapshot_counts` is built as an empty map and every leader
-//!    falls into the `unwrap_or(0)` defensive fallback. Verifies the simulation
-//!    runs to completion without panicking and produces consistent counters.
+//!    (empty), the simulation uses `min_snapshots` as the appearance count
+//!    so missing visibility adds no pseudo-observations. The simulation must
+//!    complete without panicking and report zero strengthening events.
 //!
 //! Pure-function unit tests for `leader_win_rate_p_shrunk` (math correctness
 //! across α/β/k/extra combinations) live in `simulation.rs::tests` —
@@ -185,10 +185,8 @@ fn run_scenario(
     .unwrap()
 }
 
-/// Build a `LeaderboardSnapshots` where `leader` appears in `n` snapshots,
-/// each placed at unix `(BASE_UNIX + offset_days × DAY)`. The first snapshot is
-/// pre-BASE_UNIX (day −1) so qualifying-day trades are inside the snapshot
-/// window.
+/// Place the leader in `n` snapshots at Unix seconds 1 through `n`,
+/// ensuring all fixture snapshots precede the qualifying trades.
 fn snapshots_with_leader_appearances(n: u32) -> LeaderboardSnapshots {
     let leader = wallet(LEADER_HEX);
     let mut pairs: Vec<(i64, Vec<WalletAddress>)> = Vec::new();

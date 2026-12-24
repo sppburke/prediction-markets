@@ -1,7 +1,7 @@
-//! Durable pre-publication admission checks for runtime watchlist additions (#544).
+//! Durable pre-publication admission checks for runtime watchlist additions.
 //!
-//! Lane C owns the history/fence boundary here. Lane D extends the marked seam
-//! with the causal positions bracket; no sidecar or positions overlay is accepted.
+//! Admission combines durable history and fence checks with the causal positions
+//! bracket. Sidecars and positions overlays cannot satisfy these checks.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -670,7 +670,8 @@ impl RefreshHandoff {
     }
 }
 
-/// The runtime predicate shared by periodic refresh and ordinary boot reuse.
+/// Periodic refresh is due for missing, aged, or explicitly flagged anchors.
+/// Ordinary boot may reuse an aged anchor when its durable evidence remains valid.
 #[must_use]
 pub fn anchor_refresh_due(coverage: &WalletCoverage, now_unix: i64, refresh_secs: u64) -> bool {
     let refresh_secs = i64::try_from(refresh_secs).unwrap_or(i64::MAX);
@@ -874,7 +875,8 @@ impl AdmissionPreparer {
 
     /// Seed the ranking's last-trade cursor before the causal bracket captures its ledger hash.
     /// The validator needs the seeded cursor to stay unchanged through anchor installation.
-    /// The validator-free branch first passes the durable history gate.
+    /// Validator-free admission requires durable history before acceptance. A deadline
+    /// can leave a cursor seeded for a wallet whose admission has not started.
     fn seed_ranked_cursors(
         &self,
         wallets: &[WalletAddress],
@@ -952,9 +954,9 @@ impl AdmissionPreparer {
         .await
     }
 
-    /// Reject fences before validation and require complete history after the accepted
-    /// anchor installation is acknowledged. Validator-free callers require complete
-    /// history before handing preparation to the orchestrator.
+    /// Reject nonrecoverable fences before validation. After anchor installation is
+    /// acknowledged, require complete history and no remaining fence. Validator-free
+    /// callers require complete history before handing preparation to the orchestrator.
     pub async fn prepare(
         &self,
         additions: &[WalletAddress],
@@ -1656,9 +1658,9 @@ impl AdmissionPreparer {
             installs,
             acknowledged,
         });
-        // The orchestrator installs whatever it receives and then replies (or drops the sender on
-        // exit), so the outcome is always known: a deadline here would discard an install that
-        // lands (#765).
+        // Once sent, wait for acceptance, rejection, or acknowledgement-channel closure.
+        // A local timeout could discard an install that subsequently commits. Channel
+        // closure is an error and does not establish whether the install landed.
         acknowledgement
             .await
             .map_err(|_| AdmissionError::AcknowledgementClosed)?

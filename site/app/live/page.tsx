@@ -1,4 +1,4 @@
-// Account-scoped live execution view (#508 Phase C). Authorization and all reads are resolved on
+// Account-scoped live execution view. Authorization and all reads are resolved on
 // this request through the service-role boundary; no credential columns are queried or rendered.
 import Link from "next/link";
 import { notFound } from "next/navigation";

@@ -5,23 +5,20 @@
 //! (<https://docs.polymarket.com/trading/fees>): the per-share taker fee is
 //!
 //! ```text
-//! fee = shares * rate * p * (p * (1 - p))^exponent
+//! fee_per_share = rate * (p * (1 - p))^exponent
 //! ```
 //!
 //! which for the Crypto category (`rate = 0.07`, `exponent = 1`) collapses to a
 //! per-share fee of `rate * p * (1 - p)`. This reproduces Polymarket's published
 //! fee table to the cent (100 shares @ p = 0.50 -> $1.75).
 //!
-//! The three candidate formulas the design phase proposed (`rate*p`,
-//! `rate*(1-p)`, `rate*min(p,1-p)`) were **all wrong** — measuring first
-//! resolved the ambiguity before any execution work.
-//!
 //! Caveats encoded in [`CRYPTO_FEES_V2_PROVENANCE`]:
 //! - `rate = 0.07` is the per-market `feeSchedule.rate`; the maker-rebates page
 //!   lists 0.072 (pooled/stale) — the per-market value governs.
 //! - Taker-only: makers pay nothing. The sell-side taker fee is ambiguous
-//!   between two official Polymarket sources, so this models the **entry**
-//!   (taker buy) fee only; round-trip cost is flagged in the report provenance.
+//!   between two official Polymarket sources. Signal and buy-hold scoring
+//!   charge the entry fee only. Scalp scoring also charges a conservative
+//!   exit fee and records that assumption in the sweep provenance.
 
 use rust_decimal::Decimal;
 
@@ -32,7 +29,7 @@ pub fn crypto_fees_v2_rate() -> Decimal {
     Decimal::new(7, 2)
 }
 
-/// Per-share Crypto taker fee at YES transaction price `price`:
+/// Per-share Crypto taker fee at the traded outcome token's price `price`:
 /// `rate * p * (1 - p)` (exponent = 1). Returns `0` outside the open interval
 /// `(0, 1)` where no taker fee applies.
 pub fn taker_fee_per_share(price: Decimal) -> Decimal {
@@ -60,7 +57,7 @@ pub fn maker_rebate_rate() -> Decimal {
 /// Per-share maker rebate at fill price `price`:
 /// `maker_rebate_rate() * taker_fee_per_share(price)`.
 ///
-/// An **upper-bound idealization** of the real rebate (issue #310): the live
+/// An **upper-bound idealization** of the real rebate. The live
 /// pool is daily pro-rata and liquidity-weighted across all makers, so a
 /// per-fill credit of the full 20% of the fill's taker-fee equivalent is a
 /// ceiling, never an expectation. Stamped as such in the sweep output.

@@ -15,14 +15,13 @@ pub enum TradingMode {
 }
 
 /// Concentration caps in basis points of bankroll, applied to `existing exposure +
-/// proposed trade` per dimension (#508 Phase A).
+/// proposed trade` per dimension.
 ///
 /// Carried on [`RiskSnapshot`] as an `Option`: `Some(caps)` enforces the ladder (backtest
 /// and tests keep the canonical `docs/19-` values via [`ConcentrationCaps::CANONICAL`]);
-/// `None` = concentration is **not enforced by owner decision** — the production copy path
-/// passes `None`, recorded in `docs/19-WINNER-FOLLOW-STRATEGY.md`. This is the
-/// `PerTradeCap` → `per_trade_cap_bps` precedent: the policy value moves onto the snapshot
-/// so the engine stays pure and the enforcement posture is explicit in the type system.
+/// `None` disables enforcement on the production copy path, as documented in
+/// `docs/19-WINNER-FOLLOW-STRATEGY.md`. Carrying this policy in the snapshot, like
+/// `per_trade_cap_bps`, keeps the engine pure and makes enforcement explicit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConcentrationCaps {
     /// Max per-leader exposure (docs/19 canonical: 300 bps).
@@ -70,7 +69,8 @@ impl DrawdownPolicy {
 
 /// Point-in-time snapshot of all risk inputs for a single proposed trade.
 ///
-/// All exposure values are in basis points of current bankroll.
+/// Exposure values are in basis points of the owning risk calculation's bankroll basis.
+/// Ordinary live risk uses the account's baseline equity.
 /// Positive values = open exposure. Negative PnL values = losses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskSnapshot {
@@ -114,9 +114,8 @@ pub struct RiskSnapshot {
     /// Historical stops are omitted to preserve the bytes of existing snapshots.
     #[serde(default, skip_serializing_if = "DrawdownPolicy::is_stops")]
     pub drawdown_policy: DrawdownPolicy,
-    /// Concentration-cap enforcement (#508 Phase A): `Some` enforces, `None` = un-enforced
-    /// by owner decision (the production copy path). No serde default — every snapshot is
-    /// code-constructed (none is persisted anywhere), so the posture is always explicit.
+    /// `Some` enforces the supplied concentration caps. Production copy uses `None`
+    /// to disable them. The risk audit retains this snapshot for replay.
     pub concentration_caps: Option<ConcentrationCaps>,
 }
 

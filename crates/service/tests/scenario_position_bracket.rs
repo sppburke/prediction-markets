@@ -4143,7 +4143,7 @@ fn deferred_position_predicate_is_exact() {
                 offset: 3_000,
             },
         },
-        // Issue #594: the observed venue row (price 3.1968021978) defers only that wallet.
+        // The observed venue row (price 3.1968021978) defers only that wallet.
         CausalPositionError::Activity {
             wallet,
             source: ActivityReadError::Parse(ActivityParseError::InvalidRow {
@@ -5022,7 +5022,7 @@ async fn routine_refresh_preflights_every_group_after_known_activity() {
     }
 }
 
-/// PASS (#763): a routine refresh meets the venue's restamp of a redemption recorded after the
+/// PASS: a routine refresh meets the venue's restamp of a redemption recorded after the
 /// cutoff. The twin is not intervening activity: the bracket anchors, the twin records
 /// `raw_only`, and nothing re-anchors or fences. FAIL: every refresh defers as intervening.
 #[tokio::test]
@@ -8511,7 +8511,7 @@ async fn reentry_union_mapping_rejects_baseline_tail_classification_conflict() {
     actor.await.unwrap();
 }
 
-/// AC6: both real bracket entry points reacquire cold evidence through the existing
+/// Both real bracket entry points reacquire cold evidence through the existing
 /// membership read; the direct form replays its rolled-back activity batch.
 #[tokio::test]
 async fn membership_cold_and_warm_bracket_acknowledgements_classify_identically() {

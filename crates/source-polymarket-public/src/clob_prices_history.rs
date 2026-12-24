@@ -1,4 +1,4 @@
-//! Polymarket CLOB price-history client (issue #421 PR4 — the CLV data pipeline).
+//! Polymarket CLOB price-history client for the CLV data pipeline.
 //!
 //! Fetches the historical price series for one CLOB token (asset id) via
 //! `GET {base}/prices-history?market={token}&startTs=&endTs=&fidelity=`. The
@@ -19,10 +19,9 @@
 //!
 //! ## Scope note
 //! Only the singular `GET /prices-history` is implemented here. The batch
-//! `POST /batch-prices-history` (`maxItems:20`) is deferred to #418 (its consumer —
-//! the order-flow pipeline that builds on `market_price_history`): adding it would
-//! mean a POST extension to the GET-only [`PageFetcher`] trait, and PR4's CLV need
-//! is fully served by per-token GET over each market's distinct pre-resolution
+//! `POST /batch-prices-history` (`maxItems:20`) would require extending the
+//! GET-only [`PageFetcher`] trait. The CLV pipeline uses a per-token GET
+//! because each market has a distinct pre-resolution
 //! window (a single batch window cannot match per-market close times).
 
 use pe_source_core::SourceError;
@@ -55,10 +54,9 @@ pub struct PricePoint {
 
 /// Errors from [`ClobPricesHistoryClient::fetch_prices_history`].
 ///
-/// A per-token HTTP `4xx` ([`SourceError::Fatal`]) is **not** an error: an unknown/closed token or a
-/// market with no series yields an empty `Vec` so a single bad token never aborts a million-token
-/// backfill. Only non-fatal fetch failures (transient/5xx after retries, or rate-limited) and gross
-/// response corruption surface here.
+/// The bulk reader maps [`SourceError::Fatal`] to an empty series so one bad
+/// token cannot abort a backfill. HTTP 408 and 429 follow transient and rate-limit
+/// handling respectively. Non-fatal fetch failures and malformed responses surface here.
 #[derive(Debug, thiserror::Error)]
 pub enum ClobPricesHistoryError {
     /// A non-fatal fetch failure (transient/5xx after retries, or rate-limited after the gate). The
@@ -98,7 +96,7 @@ impl<F: PageFetcher + Send + Sync> ClobPricesHistoryClient<F> {
     ///
     /// Returns the points in the order Gamma/CLOB returns them (ascending `t` in practice; the caller
     /// must not assume sortedness). An empty `Vec` means either the market had no series in the window
-    /// or the token 4xx-ed (unknown/closed) — both are the empty case, not an error.
+    /// or the fetch returned [`SourceError::Fatal`], as for an unknown token.
     ///
     /// # Errors
     /// [`ClobPricesHistoryError::Fetch`] on a non-fatal source error (transient/rate-limited);
@@ -119,8 +117,8 @@ impl<F: PageFetcher + Send + Sync> ClobPricesHistoryClient<F> {
         let bytes = match self.fetcher.fetch_page(&url).await {
             Ok(b) => b,
             Err(SourceError::Fatal { message }) => {
-                // 4xx: unknown/closed token or no series — empty, not a hard failure (so the backfill
-                // never aborts on one bad token). Distinct from a non-fatal error, which is surfaced.
+                // Treat a fatal token lookup as empty so one bad token cannot
+                // abort the backfill. Transient and rate-limit failures surface.
                 tracing::debug!(token_id, error = %message, "clob_prices_history: fatal → empty series");
                 return Ok(Vec::new());
             }
@@ -133,8 +131,8 @@ impl<F: PageFetcher + Send + Sync> ClobPricesHistoryClient<F> {
     }
 
     /// Targeted-path twin of [`Self::fetch_prices_history`] with exhaustive response
-    /// classification (#536): valid points, valid empty (durable no-series truth), or a 4xx
-    /// rejection (invalid request — the caller's bug, surfaced instead of collapsed to empty).
+    /// classification into points, a valid empty series, or a rejected fatal
+    /// request. Only a valid empty series establishes durable no-series evidence.
     /// Transient/rate-limited failures and malformed bodies still error. The raw body is
     /// returned for provenance hashing.
     ///
@@ -167,7 +165,7 @@ impl<F: PageFetcher + Send + Sync> ClobPricesHistoryClient<F> {
             }
             Err(e) => return Err(ClobPricesHistoryError::Fetch(e.to_string())),
         };
-        // Strict shape for the targeted path (#536 review): a valid empty series is a
+        // On the targeted path, a valid empty series requires a
         // PRESENT empty `history` array; a body with no `history` key (schema drift, a
         // proxy error page) must never become durable no-series truth.
         #[derive(Deserialize)]
@@ -210,7 +208,7 @@ pub(crate) fn build_prices_history_url(
 }
 
 /// Serde DTO for the `/prices-history` response: `{"history":[{"t","p"}]}`. `history` defaults to empty
-/// so a `{}` or `{"history":null}`-style body degrades to no points rather than erroring.
+/// when omitted, so `{}` yields no points. Explicit `null` fails array deserialization.
 #[derive(Deserialize)]
 struct PricesHistoryResponseRaw<'a> {
     #[serde(default, borrow)]
@@ -218,9 +216,8 @@ struct PricesHistoryResponseRaw<'a> {
 }
 
 /// One `{"t":<unix>,"p":<number>}` point. `p` is captured as the raw JSON lexeme and parsed
-/// exactly into [`Decimal`] by [`parse_price_lexeme`] — no `f64` intermediary ever touches the
-/// price domain (#536; the prior path routed floats through `Decimal::from_f64`, against the
-/// no-raw-float rule).
+/// directly into [`Decimal`] by [`parse_price_lexeme`] without an `f64` intermediary.
+/// Decimal parsing can round input beyond its supported precision.
 #[derive(Deserialize)]
 struct MarketPriceRaw<'a> {
     t: i64,
@@ -229,7 +226,7 @@ struct MarketPriceRaw<'a> {
 }
 
 /// Parse the CLOB `p` lexeme — a JSON number in practice; a quoted string or integer is also
-/// accepted — exactly into [`Decimal`]. Scientific notation falls back to
+/// accepted — directly into [`Decimal`]. Scientific notation falls back to
 /// [`Decimal::from_scientific`]. A price point with no parseable price is a malformed body, so it
 /// errors rather than dropping silently.
 fn parse_price_lexeme(raw: &RawValue) -> Result<Decimal, String> {
@@ -259,18 +256,18 @@ fn points_from_response(
         .collect()
 }
 
-/// Exhaustive classification of one targeted `/prices-history` page fetch (#536).
+/// Exhaustive classification of one targeted `/prices-history` page fetch.
 ///
 /// The targeted ranker-oracle path must never conflate "the venue says there is no series"
-/// with "our request was invalid" — the official error contract defines 4xx as invalid
-/// filters, i.e. the caller's bug, never "no history".
+/// with a rejected request. A fatal lookup failure supplies no evidence that
+/// a valid query would return an empty history.
 #[derive(Debug)]
 pub enum ClassifiedPricesHistory {
     /// Valid HTTP 200 with at least one point.
     Points(Vec<PricePoint>),
     /// Valid HTTP 200 with an empty history — durable no-series truth.
     Empty,
-    /// A 4xx rejection: an invalid request. The targeted caller treats this as fatal.
+    /// A fatal fetch rejection. The targeted caller must not record an empty series.
     Rejected { message: String },
 }
 
@@ -311,7 +308,7 @@ mod tests {
     #[test]
     fn price_lexeme_parses_float_string_int_exactly() {
         // CLOB sends `p` as a JSON number; a string or int is tolerated. All parse from the
-        // raw lexeme into Decimal — no f64 intermediary (#536).
+        // raw lexeme into Decimal — no f64 intermediary.
         assert_eq!(one_price(r#"{"t":1,"p":0.62}"#), Decimal::new(62, 2));
         assert_eq!(one_price(r#"{"t":2,"p":"0.38"}"#), Decimal::new(38, 2));
         assert_eq!(one_price(r#"{"t":3,"p":1}"#), Decimal::ONE);
@@ -415,7 +412,7 @@ mod tests {
         assert!(matches!(page.outcome, ClassifiedPricesHistory::Empty));
 
         // A body with no `history` key must never become durable no-series truth on
-        // the targeted path (#536 review): strict shape, parse error.
+        // the targeted path. A missing array must produce a parse error.
         let mut map = HashMap::new();
         map.insert(
             build_prices_history_url(BASE, "tok", 1_000, 2_000, 60),
@@ -426,7 +423,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ClobPricesHistoryError::Parse(_)));
 
-        // A 4xx surfaces as Rejected — never collapsed to empty on the targeted path.
+        // A fatal lookup surfaces as Rejected on the targeted path.
         let page = rt()
             .block_on(client(HashMap::new()).fetch_prices_history_classified("missing", 0, 1))
             .unwrap();

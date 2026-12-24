@@ -1,4 +1,4 @@
-//! AC12 release measurements for #808. Every generated order is production's wire-two shape (its
+//! Release measurements for live-state reads and restart. Every generated order uses the production wire-two shape (its
 //! admission also verifies the copy deadline) and passes strict replay. Fixture generation,
 //! retained evidence, source indexes and ancillary restart dependencies are outside the measured
 //! windows. The gate window is six summary reads, two token reads, two risk compositions and the
