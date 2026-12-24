@@ -948,10 +948,11 @@ failing references and evidence errors. Use only records at or before S for AC-B
 including any earlier exclusion record selected by `<membership-from-paper-seq>`. This check
 establishes receipt completeness; the Rust verifier remains the authority for policy semantics.
 
-S is the value of `live_wallets_at_unix_ms` in the last copy of `status.json` at or before the window's end. So copy
-`status.json` and read `SELECT max(batch_id) FROM ranking_batches`, with the times before and after each read, every ten
-seconds from two minutes before the end until the first copy after it. The closing batch is the one that the last read
-completed by S and the first read started after S agree on; if they differ, the evidence is incomplete.
+S is the last `live_wallets_at_unix_ms` that `status.json` shows at or before the window's end. So copy `status.json`
+of the deployed revision and read `SELECT max(batch_id) FROM ranking_batches`, with the times before and after each
+read, every ten seconds from two minutes before the end until a copy shows a later value. Keep all copies and reads. The
+closing batch is the one that the last read completed by S and the first read started after S agree on; if they differ,
+the closing-batch SQL below says which commit evidence settles it.
 In the audit directory link `paper_state.db` to the captured database: the commands below open that name.
 
 ```bash

@@ -30,7 +30,7 @@ def skill_problems(folder):
     header = re.match(r"---\n(.*?)\n---\n", skill.read_text(encoding="utf-8") if skill.is_file() else "", re.S)
     fields = dict(re.findall(r"^(\w+):((?:.*)(?:\n[ \t]+.*)*)", header[1], re.M)) if header else {}
     description = " ".join(fields.get("description", "").split())
-    if fields.get("name", "").strip() != folder.name or len(re.findall(r"\w", description)) < 20 or len(description) > 1000:
+    if fields.get("name", "").strip() != folder.name or not 20 <= len(description) <= 1000:
         yield f"{skill.relative_to(ROOT)} needs a header with its folder's name and a description of 20 to 1,000 characters"
 
 

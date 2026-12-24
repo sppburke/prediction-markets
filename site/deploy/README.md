@@ -14,11 +14,11 @@ bash site/deploy/release.sh <merge commit>
 
 It builds that commit on the server in a folder of its own (about a minute), switches the launcher, restarts
 `pe-site` (about a second without the site) and waits until this release answers. The last line is
-`serving ... (before: ...)`. If the release does not answer, the one that answered last
-(`/home/sean/pe-site-last-good`) is started again, as it was built, and the script fails. After an interruption run it
-again; a release that already serves is not restarted. If the last line says `THE WEBSITE IS DOWN`, neither release
-answers: tell the owner at once. It refuses a commit that does not contain the installed one: to
-go back, name the older commit and add `--back`.
+`serving ... (before: ...)`. If the release does not answer, the script goes back to the one that answered last
+(`/home/sean/pe-site-last-good`), as it was built, and fails. Its last line then names the release that serves, or says
+`THE WEBSITE IS DOWN`: tell the owner at once. After an interruption run it again; a release that already serves is not
+restarted. It refuses a commit that does not contain the installed one: to go back, name the older commit and add
+`--back`.
 
 Then open the site, sign in and look at what you changed.
 

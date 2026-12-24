@@ -53,6 +53,8 @@ E
 
 `paper_fill_committed` are our copies. `not_an_entry` and `not_first_entry` are later trades in a market the wallet is
 already in, `series_recurrence:5m` a market of another length: all normal. Look into any other reason that is frequent.
+The block reads the newest 20,000 and 5,000 records, more than ten normal days. A trade the service never saw is in
+neither list; only the daily check finds that, by comparing with Polymarket's own list.
 
 ## Deploy a merged change
 

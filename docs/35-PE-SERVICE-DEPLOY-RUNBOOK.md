@@ -103,9 +103,9 @@ cargo build --release -p pe-service &&
 The launcher reads the revision from the build and requires it on main. It refuses a build that does not contain
 the installed one, unless you add `--back`. It makes a folder on the server, `~/pe-deploy/<UTC time>-<revision>/`,
 puts the build and the scripts there, starts `deploy_pe_service.sh` detached and follows its `log`, whose path it
-prints. Expect `DEPLOY_DONE` and `EXIT=0`. With `--check` instead, for any build, it ends at `CHECK_DONE`, before the
-checkpoint preparation, and leaves the service alone. The preparation and everything after it can still refuse the
-build.
+prints. Expect `DEPLOY_DONE` and `EXIT=0`. With `--check` instead, also for an older build but not for the installed
+one, it ends at `CHECK_DONE`, before the checkpoint preparation, and leaves the service alone. The preparation and
+everything after it can still refuse the build.
 
 After a disconnect read that log on the server. Wait for `EXIT`, or prove that the script ended.
 ```bash

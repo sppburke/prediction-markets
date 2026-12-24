@@ -22,7 +22,8 @@ bash scripts/check_polymarket_sdk_vendor.sh  # Expect OK.
 cargo build --locked --release -p pe-service --bin pe-service-live-canary  # Expect a release build.
 b3sum "${CARGO_TARGET_DIR:-target}/release/pe-service-live-canary"
 ```
-Stage the binary with `deploy/systemd/pe-service-live-canary.service` in a root-only directory.
+Stage the binary with `deploy/systemd/pe-service-live-canary.service` in a root-only directory on the server, which
+needs `b3sum` too.
 Use root Bash there, one line at a time. Replace `<placeholders>`. Restore both variable lines on reconnect.
 ```bash
 unit=pe-service-live-canary user=prediction-edge-canary conf=/etc/prediction-edge-canary
