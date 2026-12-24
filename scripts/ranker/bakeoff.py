@@ -1547,9 +1547,8 @@ def crosscheck_deliverable(follow: FollowSet, scores: WalletScores,
                            realized_pnl: pd.DataFrame) -> "tuple[pd.DataFrame, dict]":
     """Cross-check the deliverable's followed set against deployed paper realized P&L.
     By default ``realized_pnl`` comes from Supabase ``wallet_live_stats``, which full-outer-joins
-    aggregated all-paper-fill statistics with ``latest_ranking`` (only realized P&L filters for
-    settled fills, so unranked wallets with exclusively open fills and rank-only zero-fill wallets
-    both appear). Wallet identity comes
+    aggregated all-paper-fill statistics with ``latest_ranking`` (realized P&L uses only settled
+    fills, while unranked open-only and rank-only zero-fill wallets also appear). Wallet identity comes
     from ``follow.wallet`` with ``scores`` metadata left-joined, so a held incumbent missing
     from the fresh scores still appears in the check. Returns ``(crosscheck, summary)`` with
     ``overlap_count`` / ``overlap_fraction`` (vs ``len(follow)``) / ``n_follow`` / ``live_loser_flags``.
