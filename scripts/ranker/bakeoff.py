@@ -1546,8 +1546,10 @@ def _followed_frame(follow: FollowSet, scores: WalletScores) -> pd.DataFrame:
 def crosscheck_deliverable(follow: FollowSet, scores: WalletScores,
                            realized_pnl: pd.DataFrame) -> "tuple[pd.DataFrame, dict]":
     """Cross-check the deliverable's followed set against deployed paper realized P&L.
-    By default ``realized_pnl`` comes from Supabase ``wallet_live_stats`` (settled paper fills,
-    full-outer-joined with rank-only wallets that may have zero fills). Wallet identity comes
+    By default ``realized_pnl`` comes from Supabase ``wallet_live_stats``, which full-outer-joins
+    aggregated all-paper-fill statistics with ``latest_ranking`` (only realized P&L filters for
+    settled fills, so unranked wallets with exclusively open fills and rank-only zero-fill wallets
+    both appear). Wallet identity comes
     from ``follow.wallet`` with ``scores`` metadata left-joined, so a held incumbent missing
     from the fresh scores still appears in the check. Returns ``(crosscheck, summary)`` with
     ``overlap_count`` / ``overlap_fraction`` (vs ``len(follow)``) / ``n_follow`` / ``live_loser_flags``.
@@ -2145,7 +2147,8 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
           f"median {p50_str}, p90 {p90_str}, censored {cens_str} — advisory, in mtm_coverage.json")
 
     # Cross-check the frozen final followed set against deployed paper realized P&L
-    # (`wallet_live_stats`, which includes rank-only zero-fill wallets), using the baseline
+    # (`wallet_live_stats`, which joins all-paper-fill stats with `latest_ranking`, so
+    # open-only and rank-only zero-fill wallets also appear), using the baseline
     # on NO-GO. This retains incumbents missing from fresh scores. Any fetch or conversion
     # exception skips the check. After a successful fetch, zero overlap with a nonempty
     # followed set propagates as a verification failure.

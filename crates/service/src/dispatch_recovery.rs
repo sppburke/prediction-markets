@@ -70,8 +70,10 @@ pub struct DispatchResume {
 /// Typed outcome recorded on a stuck seed finalized at boot.
 pub const STUCK_SEED_OUTCOME: &str = "no_fill:stuck_seed_boot_finalized";
 
-/// Resume `pending_paper` seeds after [`crate::paper_recovery::reconcile_paper_state`]
-/// (or financial-frame reconciliation for active financial eras) has healed fill accounting.
+/// Resume `pending_paper` seeds after boot fill-accounting recovery
+/// ([`crate::paper_recovery::reconcile_paper_state`], authoritative pre-`Start`
+/// reconciliation via `supabase_authoritative_boot` / `supabase_authoritative_boot_observed`,
+/// or financial-frame reconciliation for active financial eras).
 pub fn resume_dispatch_seeds(
     event_log_path: &Path,
     paper_state: &PaperStateDb,

@@ -227,10 +227,11 @@ pub struct ServiceConfig {
     pub snapshot_channel_capacity: usize,
 
     // ── Watchlist maintenance ─────────────────────────────────
-    /// Maximum seconds between maintenance ticks (inactivity/underperformance knockout,
-    /// capacity transitions, and incremental admission; early wakeups can also trigger a
-    /// pass). `0` disables the periodic tick (skipped, not a zero-duration loop).
-    /// Default: 600. See `docs/_GLOSSARY.md`: `maintenance_interval_secs`.
+    /// Maximum seconds slept after each maintenance tick (inactivity/underperformance
+    /// knockout, batch transitions, and incremental admission; early wakeups can shorten
+    /// the sleep, while capacity transitions run in a separate worker). `0` disables the
+    /// periodic tick (skipped, not a zero-duration loop). Default: 600. See
+    /// `docs/_GLOSSARY.md`: `maintenance_interval_secs`.
     #[serde(default = "default_maintenance_interval_secs")]
     pub maintenance_interval_secs: u64,
 

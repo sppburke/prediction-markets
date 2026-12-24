@@ -85,7 +85,8 @@ def winner_index(tokens: list[dict]) -> int | None:
 
     CLOB tokens are in positional outcome order. This comparison counts truthy flags
     even when other flags are missing. Rust treats incomplete vectors as pending,
-    except that multiple ``winner=true`` flags still return ``Invalid``.
+    except that multiple ``winner=true`` flags or a sole winner index beyond ``u16``
+    range still return ``Invalid``.
     """
     winners = [i for i, t in enumerate(tokens) if t.get("winner")]
     return winners[0] if len(winners) == 1 else None

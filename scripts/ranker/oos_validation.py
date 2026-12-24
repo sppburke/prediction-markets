@@ -389,8 +389,9 @@ def paper_fills_crosscheck(leaderboard: pd.DataFrame, realized_pnl: pd.DataFrame
     For each overlapping leaderboard wallet in ``realized_pnl``, report its paper realized P&L
     and flag a disagreement when it is negative (a candidate winner's-curse the harness should
     have caught). By default ``realized_pnl`` is fetched from Supabase ``wallet_live_stats``,
-    which derives realized P&L from settled paper fills and includes rank-only zero-fill
-    wallets via a full outer join. Returns one row per overlapping wallet.
+    which full-outer-joins aggregated all-paper-fill statistics with ``latest_ranking``
+    (filtering to settled fills only for realized P&L, so open-only and rank-only zero-fill
+    wallets also appear). Returns one row per overlapping wallet.
     """
     lb = leaderboard.set_index(wallet_col) if wallet_col in leaderboard.columns else leaderboard
     live = realized_pnl.set_index(wallet_col)[pnl_col]
