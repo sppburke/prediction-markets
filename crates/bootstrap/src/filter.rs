@@ -3,22 +3,16 @@
 //!
 //! The four conditions apply a win-rate/recency/timing quality gate on local
 //! ledger data, independent of how the wallet first entered the pile.
-//!
-//! Canonical thresholds in `docs/_GLOSSARY.md` "Bootstrap defaults" section.
 
 use pe_trader_index::TraderLedger;
 use rust_decimal::Decimal;
 
-// Canonical defaults in `docs/_GLOSSARY.md` "Bootstrap defaults" section.
 pub const DEFAULT_MIN_CLOSED_TRADES: usize = 15;
 pub const DEFAULT_MIN_WIN_RATE_PCT: u8 = 95;
 pub const DEFAULT_ACTIVE_WINDOW_DAYS: u32 = 30;
 pub const DEFAULT_MAX_AVG_HOURS_TO_RESOLUTION: u32 = 72;
 
 /// Configuration for the bootstrap post-filter.
-///
-/// All fields correspond to canonical defaults in `docs/_GLOSSARY.md`
-/// "Bootstrap defaults" section.
 pub struct FilterConfig {
     /// Minimum closed trades (exclusive: must have > this many).
     pub min_closed_trades: usize,

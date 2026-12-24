@@ -45,8 +45,7 @@ const LIVE_ACCOUNTS_MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
 const LIVE_ACCOUNTS_REQUESTS_PER_ATTEMPT: u32 = 1;
 
 /// The snapshot staleness bound is 4 × the 30 s accounts poll cadence
-/// ([`crate::config_poller::CONFIG_POLL_INTERVAL_SECS`]), the `_GLOSSARY.md` polled-source
-/// block threshold. Canonical: `docs/_GLOSSARY.md` `live_accounts_stale_after_secs`.
+/// ([`crate::config_poller::CONFIG_POLL_INTERVAL_SECS`]).
 pub const LIVE_ACCOUNTS_STALE_AFTER_SECS: i64 = 120;
 
 /// One `accounts` row as returned by PostgREST (service-role read), joined client-side

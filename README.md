@@ -1,41 +1,63 @@
 # prediction-markets
 
-Rust-only, resolver-first, cross-venue trading/research stack for Polymarket and Kalshi. The first deployable strategy is **Winner-Follow** (Strategy 0).
+We look for Polymarket wallets that win on 15-minute markets and copy their first buys, on paper and, for
+accounts the owner has armed, with real money.
 
-See [`docs/`](docs/) for the full specification:
+1. A loop on a small computer called Forge reads the trading history of the wallets it knows, simulates
+   copying them a moment later, and publishes a ranking.
+2. `pe-service`, a Rust program on a trading server, follows the wallets that passed every test, copies their
+   first buys and holds each one until its market settles.
+3. A website shows the results and holds the settings and accounts. A small program on a third machine warns
+   the owner when any of this stops working.
 
-- [`docs/README.md`](docs/README.md) — package index and v5 overview
-- [`docs/_BASELINE.md`](docs/_BASELINE.md) — Rust toolchain, lints, common acceptance gate
-- [`docs/_GLOSSARY.md`](docs/_GLOSSARY.md) — vocabulary, type aliases, latency budget, rate limits, configuration defaults
-- [`docs/19-WINNER-FOLLOW-STRATEGY.md`](docs/19-WINNER-FOLLOW-STRATEGY.md) — canonical risk caps, Kelly fractions, eligibility thresholds, promotion ladders
-- [`docs/AGENTS.md`](docs/AGENTS.md) — coding-agent operating instructions
-- [`docs/SKILLS.md`](docs/SKILLS.md) — project skill definitions and quality gates
+## Read next
 
-## Quick start
+| For | Read |
+|---|---|
+| Rules for working here, for people and coding agents | [AGENTS.md](AGENTS.md) |
+| Programs, hosts, data and crates | [docs/16](docs/16-RUST-WORKSPACE-ARCHITECTURE.md) |
+| Whom we follow, what we copy, what stops us | [docs/19](docs/19-WINNER-FOLLOW-STRATEGY.md) |
+| Running the ranking loop | [docs/26](docs/26-DATA-REFRESH-AND-REOPTIMIZATION-RUNBOOK.md) |
+| Running the trading service, the watchdog and live accounts | [docs/35](docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md) |
+| The website | [site/README.md](site/README.md), [deploying it](site/deploy/README.md) |
+| Polymarket and the other services we call | [docs/15](docs/15-SOURCES.md) |
+| The separate live test program | [docs/36](docs/36-POLYMARKET-V2-CANARY-RUNBOOK.md) |
+| A word you don't know | [the glossary](docs/_GLOSSARY.md) |
+
+## Set up a development machine
+
+You need Linux, a clone with the full history (one test reads an old commit), Docker, `rustup`, `psql`,
+`sqlite3`, `jq`, Python 3.11, `gh` for pull requests and, for the website, Node 24. Then:
 
 ```bash
-# 1. Install toolchain and cargo tools
-rustup toolchain install 1.95.0
+rustup toolchain install 1.95.0 --component rustfmt,clippy
 cargo install cargo-nextest cargo-deny cargo-audit
-
-# 2. Configure environment
-cp .env.example .env
-# Fill in the env-driven inputs; ordinary live credentials use the sealed #508 custody path, not .env
-
-# 3. Provision a seeded schema-two cache using docs/26 (linked below).
-#    Requires a verified finalized format-three drops source and a complete seed-wallet file.
-
-# 4. Run the Rust tests
-cargo nextest run --workspace --all-features
+cargo install cross b3sum     # only to build for Forge, and for the live test program
+python3.11 -m venv .venv-analysis
+.venv-analysis/bin/pip install -r scripts/requirements.txt
+.venv-analysis/bin/python -c "import duckdb; duckdb.connect().execute('INSTALL sqlite_scanner')"
 ```
 
-Follow the [15/5-minute loop: seeded cache procedure](docs/26-DATA-REFRESH-AND-REOPTIMIZATION-RUNBOOK.md#155-minute-loop-seeded-cache-switch-and-revert),
-including its seed, carried-drop and capacity prerequisites. Legacy `fetch`, `backfill`, `all`,
-no-argument and positional-TOML bootstrap invocations refuse before cache creation (#842).
-`cache-init` retains its seed and finalized format-three drops-source requirements.
+Run the tests of one crate, or every check that GitHub would run for what your branch has changed and committed:
 
-See [`docs/22-ONBOARDING.md`](docs/22-ONBOARDING.md) for the environment-variable catalogue.
+```bash
+cargo nextest run -p pe-risk-engine
+.venv-analysis/bin/python scripts/run_ci_suites.py local
+```
 
-## Toolchain
+The tests need no accounts or keys. [.env.example](.env.example) lists what the programs themselves need. There
+is no way to try the whole system on a laptop: `pe-service` refuses to start without a complete set of settings
+and rankings in Supabase.
 
-Rust 2024 Edition pinned to stable Rust 1.95.0. See `_BASELINE.md`.
+## Folders
+
+| Folder | Content |
+|---|---|
+| `crates/` | the Rust programs and libraries |
+| `scripts/` | ranking, operations, database schema, and the test runner |
+| `scripts/deploy/`, `scripts/paper_reset/` | putting releases into production; resetting the paper results |
+| `site/` | the website |
+| `deploy/` | system units and lists the hosts need |
+| `smoke-test/` | the settings file `pe-service` starts with |
+| `third_party/` | Polymarket's order-signing library, with our reviewed changes |
+| `data/` | small archived research results; large data never goes into git |

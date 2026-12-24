@@ -5,8 +5,7 @@
 #
 # THERE IS EXACTLY ONE RANKER: scripts/rank_72hr_buyandhold.py (buy-and-hold,
 # decay-aware, memory-safe inline scan over the full trade universe; the "72hr" in
-# the filename does not set the production TTR ceiling of 24h, documented in
-# docs/_GLOSSARY under `ranker_ttr_hours`). Pass 2
+# the filename does not set the production TTR ceiling of 24h). Pass 2
 # (latency_shift_rerank.py) reranks and adds hit_rate; push_ranking_to_supabase.py
 # publishes ranking batches and entries exposed through the `latest_ranking` view.
 # The ranker's filters determine the production cohort without a curated-universe pre-gate.
@@ -112,7 +111,7 @@ PRICE_MIN="0.15"
 PRICE_MAX="0.65"
 FLOOR_TSTAT="3.0"
 # Production requires at least 20 repriced positions for pass-two eligibility and zeroes
-# both pass-one monthly activity gates. See docs/_GLOSSARY `ranker_prod_min_trl`.
+# both pass-one monthly activity gates.
 MIN_TRL="20"
 MIN_AVG_PER_MONTH="0"
 MIN_ACTIVE_MONTHS="0"
@@ -135,8 +134,8 @@ ENGINE=""
 PARQUET_DIR=""
 PARQUET_MAX_AGE_HOURS=""
 SKIP_EXPORT="0"
-# Active-only upload filter. Empty => use push_ranking_to_supabase.py's
-# canonical defaults (72 / 24, docs/_GLOSSARY), so the thresholds live in exactly one place.
+# Leave these empty so push_ranking_to_supabase.py sets both active-only
+# upload thresholds in one place.
 ACTIVE_WINDOW_HOURS=""
 MAX_CACHE_STALENESS_HOURS=""
 NOTES=""

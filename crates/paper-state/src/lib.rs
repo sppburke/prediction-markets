@@ -4763,8 +4763,8 @@ impl PaperStateDb {
         })
     }
 
-    /// Delete terminal aggregates finalized more than `retention_secs` ago (see
-    /// `dispatch_seed_retention_days`, `_GLOSSARY.md`). Returns the pruned seed count.
+    /// Delete terminal aggregates finalized more than `retention_secs` ago.
+    /// Returns the pruned seed count.
     pub fn prune_terminal_dispatch(
         &self,
         now_unix: i64,

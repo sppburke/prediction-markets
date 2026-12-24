@@ -31,13 +31,12 @@ from datetime import datetime, timezone
 
 import numpy as np
 
-# Canonical defaults (docs/_GLOSSARY.md: ranker_half_life_days, ranker_window_days).
 # Both passes use the half-life default. The entry-window helper uses the window default.
 DEFAULT_HALF_LIFE_DAYS = 30.0
 DEFAULT_WINDOW_DAYS = 180
 SECS_PER_DAY = 86_400
 
-# Per-position net-edge / CLV dispersion floor (ranker_sd_floor, glossary). A
+# Per-position net-edge / CLV dispersion floor. A
 # mathematically-constant series can have sd ~1e-16 from mean-rounding float noise,
 # so a bare `sd > 0` admits a spurious t-stat ~1e16. At or below the existing floor,
 # t-statistics are undefined; preserve the reported moments for estimator consumers

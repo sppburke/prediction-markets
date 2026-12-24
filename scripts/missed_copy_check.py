@@ -25,7 +25,6 @@ import urllib.request
 import zlib
 from zoneinfo import ZoneInfo
 
-# docs/_GLOSSARY.md watchdog_missed_copies
 CT = ZoneInfo("America/Chicago")
 AUDIT_SLOT = time(8, 7)
 FIRST_EXPECTED_DAY = date(2026, 12, 10)

@@ -46,8 +46,7 @@ FEE_CUTOVER_UNIX = 1795219379
 PRE_CUTOVER_FEE_RATE = 0.07
 FEE_RATES = {"crypto_btc_5m_15m_fees": Decimal("0.05"), "crypto_fees_v2": Decimal("0.01")}
 MAKER_SHARE_CAP = 0.5
-# Survival needs repriced entries on this many distinct UTC days, the clusters of its t
-# (docs/_GLOSSARY.md, ranker_min_active_days).
+# The t-statistic groups repriced entries by UTC day, so survival requires distinct days.
 MIN_ACTIVE_DAYS = 10
 
 
@@ -78,8 +77,7 @@ def parse_args():
                    help="pass-1 candidate floor AND pass-2 survival floor on net t-stat")
     p.add_argument("--min-trl", type=int, default=0,
                    help="minimum track-record length: survival requires >= this many REPRICED "
-                        "positions (docs/_GLOSSARY ranker_prod_min_trl). 0 = off. Mirrors pass-1; "
-                        "production uses 20.")
+                        "positions. 0 = off. Mirrors pass-1; production uses 20.")
     p.add_argument("--min-ttr-secs", type=int, default=60,
                    help="schema-two minimum scheduled horizon at entry+shift")
     p.add_argument("--ttr-max-secs", type=int, default=86400,

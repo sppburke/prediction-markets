@@ -76,7 +76,7 @@ pub const ACTIVITY_POLL_V2_PAGE_SCHEMA_VERSION: u32 = 7;
 /// Best-effort cadence for refreshing venue-authoritative position anchors.
 pub const ANCHOR_REFRESH_SECS: u64 = 3_600;
 /// How far before a feed observation's own second its complete read starts: the venue's history
-/// can stamp the same trade seconds earlier than the feed did (`_GLOSSARY.md`).
+/// can stamp the same trade seconds earlier than the feed did.
 const FEED_HISTORY_SKEW_SECS: i64 = 60;
 /// Compiled bound: one urgent, one backstop/boundary, and one refresh operation.
 pub const TRADE_RECONCILIATION_CONCURRENCY: usize = 3;

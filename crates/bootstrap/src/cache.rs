@@ -662,8 +662,7 @@ pub struct PriceBackfillTarget {
 }
 
 /// Minimum points in a `(market, token)` series for it to count as "usable" in
-/// [`WalletCache::price_series_coverage_report`]. Canonical default in
-/// `docs/_GLOSSARY.md` "Bootstrap defaults".
+/// [`WalletCache::price_series_coverage_report`].
 const MIN_USABLE_SERIES_POINTS: i64 = 3;
 
 /// CLOB price-series coverage over the resolved-with-winner universe, returned by

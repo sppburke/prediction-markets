@@ -4042,7 +4042,7 @@ impl BracketFinancialHarness {
 /// `staged_recovery_records_admission_before_observation_producers_start`; released-target
 /// consumption by `live_fanout::tests::ordered_execution_is_primary_first_and_next_waits_for_terminal`.
 /// Operator acceptance still requires a naturally eligible production opportunity and
-/// the identifier-bound check in `docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md`.
+/// a check for duplicate copies across readers using `source_trade_id`.
 ///
 /// Terminal clocks are fixed and asserted for fills and expiry. Equality is same-run replay:
 /// `AdmissionPreparer::record_artifact` still stamps membership source envelopes with wall time,

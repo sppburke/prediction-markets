@@ -11,8 +11,8 @@ use std::time::Duration;
 use rusqlite::Connection;
 use rustix::fs::{Advice, fadvise};
 
-// Canonical defaults: docs/_GLOSSARY.md. The kernel reads at most max(io_pages, ra_pages)
-// of one WILLNEED call, so a chunk stays within the default 128 KiB read-ahead window.
+// The kernel reads at most max(io_pages, ra_pages) per WILLNEED call, so a chunk
+// stays within the default 128 KiB read-ahead window.
 const LEAD_BYTES: u64 = 1 << 30;
 const PROGRESS_STEP_PAGES: u16 = 256;
 const ADVICE_CHUNK_BYTES: u64 = 128 << 10;

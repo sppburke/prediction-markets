@@ -1,6 +1,4 @@
 //! JSONL tracing to stderr (→ journald), with WARN+ERROR always enabled.
-//!
-//! See `docs/_GLOSSARY.md` "JSONL observability sidecar schema" for the per-kind field tables.
 
 use std::io::{self, Write};
 

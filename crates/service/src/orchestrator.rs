@@ -77,7 +77,6 @@ fn runtime_source_evidence(
 
 /// Hot-path `/book` fetch timeout for the mandatory price-impact gate. A timeout makes
 /// the book unusable and closes copy admission without stalling the trade.
-/// Canonical default in `docs/_GLOSSARY.md`: `clob_book_hot_path_timeout_secs`.
 const CLOB_BOOK_HOT_PATH_TIMEOUT_SECS: u64 = 2;
 
 /// Failed local paper-outcome commits surface and receive bounded in-process retries.
@@ -266,8 +265,9 @@ pub struct OrchestratorConfig {
     /// Reject when the next UTC midnight after the scheduled end is at least
     /// this many seconds away. Zero disables the upper bound.
     pub max_resolution_horizon_secs: u64,
-    /// Reject when the next UTC midnight after the scheduled end is fewer than this many seconds away.
-    /// 0 disables the lower bound. Default: 60 s (docs/29 copy floor).
+    /// Reject when fewer than this many seconds remain until the next UTC midnight
+    /// after the scheduled end. Zero disables the lower bound. The 60 s default leaves
+    /// time to fill a copy when the public activity feed reports a trade seconds late.
     pub min_resolution_horizon_secs: u64,
     /// Exclusive upper bound on the BUY fill price.
     /// `Decimal::ZERO` disables the cap.

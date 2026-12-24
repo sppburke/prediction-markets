@@ -4,8 +4,7 @@
 
 Stdlib-only (`unittest` + `sqlite3` + `tempfile`); builds a throwaway cache and
 asserts the trade/resolution/completed-sweep freshness gates and recency filter
-behave as specified. Also pins the argparse defaults to the
-`docs/_GLOSSARY.md` values so a silent drift fails CI.
+behave as specified. Also pins the argparse defaults so a silent drift fails CI.
 
 This test runs in CI as part of `.github/workflows/ci.yml` (Python drift-guard step).
 
@@ -366,10 +365,9 @@ class ActiveFilterTest(unittest.TestCase):
 
 
 class DefaultsDriftTest(unittest.TestCase):
-    """Pin argparse defaults to docs/_GLOSSARY.md. On an intentional change, co-update
-    docs/_GLOSSARY.md AND these literals together."""
+    """Pin argparse defaults. On an intentional change, update these literals."""
 
-    def test_defaults_match_glossary(self) -> None:
+    def test_defaults_are_pinned(self) -> None:
         a = pr.build_parser().parse_args(["--ranked-csv", "x.csv"])
         self.assertEqual(a.active_window_hours, 72)       # upload_active_window_hours
         self.assertEqual(a.max_cache_staleness_hours, 24)  # upload_max_cache_staleness_hours

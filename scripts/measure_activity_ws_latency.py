@@ -27,7 +27,7 @@ async def main():
                 raw_ts = p.get("timestamp")
                 if sample is None and p.get("proxyWallet"):
                     sample = {k: str(v)[:70] for k, v in p.items()}
-                # The feed sends timestamps as STRING seconds (docs/15) — parse both.
+                # The feed can send Unix seconds as a string.
                 try:
                     ts = float(raw_ts)
                 except (TypeError, ValueError):

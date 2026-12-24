@@ -18,7 +18,6 @@ use crate::{
     },
 };
 
-// Canonical defaults in `docs/_GLOSSARY.md` "Bootstrap defaults" section.
 const DEFAULT_POLYMARKET_BASE_URL: &str = "https://data-api.polymarket.com";
 const DEFAULT_POLYMARKET_CONCURRENCY: usize = 16;
 const DEFAULT_POLYMARKET_WALLET_TIMEOUT_SECS: u64 = 300;
@@ -151,7 +150,6 @@ pub struct BootstrapConfig {
     /// Zero disables the deadline. Windowed acquisition checks the deadline
     /// between windows and retries, allowing an in-flight window to finish.
     /// An exhausted budget can exclude the wallet for the generation.
-    /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults" section.
     /// `PE_BOOTSTRAP_POLYMARKET_WALLET_TIMEOUT_SECS` overrides.
     #[serde(
         default = "default_polymarket_wallet_timeout_secs",
@@ -208,8 +206,7 @@ pub struct BootstrapConfig {
     /// markets falls below this percent after a `resolutions` run.
     /// Default 90: a full CLOB closed-markets re-walk maps ~94%+ of winner
     /// markets, so a value below 90 flags genuine token-map starvation; coverage
-    /// self-heals on the next cycle's full walk. `0` disables the warn. Canonical
-    /// default in `docs/_GLOSSARY.md` "Bootstrap defaults".
+    /// self-heals on the next cycle's full walk. `0` disables the warn.
     /// `PE_BOOTSTRAP_CLOB_TOKEN_COVERAGE_WARN_PCT` overrides.
     #[serde(
         default = "default_clob_token_coverage_warn_pct",
@@ -244,8 +241,8 @@ pub struct BootstrapConfig {
     /// this percent after a `prices-history` run. "Usable" = ≥1 token with
     /// ≥`MIN_USABLE_SERIES_POINTS` CLOB points. The default of 60 is just below the
     /// measured ~63.6% ceiling, so a complete CLOB-only backfill clears it and a
-    /// starved/partial one flags. `0` disables the warn. Canonical default in `docs/_GLOSSARY.md`
-    /// "Bootstrap defaults". Env `PE_BOOTSTRAP_PRICES_HISTORY_COVERAGE_WARN_PCT`.
+    /// starved/partial one flags. `0` disables the warn.
+    /// Env `PE_BOOTSTRAP_PRICES_HISTORY_COVERAGE_WARN_PCT`.
     #[serde(
         default = "default_prices_history_coverage_warn_pct",
         alias = "bootstrap_prices_history_coverage_warn_pct"
@@ -292,8 +289,7 @@ pub struct BootstrapConfig {
     /// Inactive wallets admitted by one `pe-bootstrap activate-next` batch (one
     /// per full cycle). `0` admits none. A resumed cycle must use the value its
     /// first `activate-next` recorded: the recorded batch is reloaded only when
-    /// its requested count matches. Canonical default in `docs/_GLOSSARY.md`
-    /// "Bootstrap defaults". `PE_BOOTSTRAP_ACTIVATION_BATCH_WALLETS` overrides.
+    /// its requested count matches. `PE_BOOTSTRAP_ACTIVATION_BATCH_WALLETS` overrides.
     #[serde(
         default = "default_activation_batch_wallets",
         alias = "bootstrap_activation_batch_wallets"
@@ -307,7 +303,6 @@ pub struct BootstrapConfig {
     pub leaderboard_base_url: Option<String>,
 
     /// Retained for spool and configuration compatibility. Leaderboard HTTP acquisition is disabled.
-    /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
     /// `PE_BOOTSTRAP_LEADERBOARD_REQUEST_INTERVAL_MS` overrides.
     #[serde(
         default = "default_leaderboard_request_interval_ms",
@@ -316,7 +311,6 @@ pub struct BootstrapConfig {
     pub leaderboard_request_interval_ms: u64,
 
     /// A leaderboard depth of 0 disables the source. Any positive value refuses acquisition.
-    /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
     /// `PE_BOOTSTRAP_LEADERBOARD_TOP_N` overrides.
     #[serde(
         default = "default_leaderboard_top_n",
@@ -344,7 +338,6 @@ pub struct BootstrapConfig {
     // ── datadash.xyz cohort discovery ────────────────────────────────────────
     /// datadash cohort API base URL. Defaults to `https://api.datadash.xyz`
     /// (the source is **on by default**). Set to `""` (or null) to disable it.
-    /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
     /// `PE_BOOTSTRAP_DATADASH_API_URL` overrides.
     #[serde(
         default = "default_datadash_api_url",
@@ -354,7 +347,6 @@ pub struct BootstrapConfig {
     pub datadash_api_url: Option<String>,
 
     /// Minimum interval (ms) between datadash HTTP requests. Default 500.
-    /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
     /// `PE_BOOTSTRAP_DATADASH_REQUEST_INTERVAL_MS` overrides.
     #[serde(
         default = "default_datadash_request_interval_ms",
@@ -364,7 +356,6 @@ pub struct BootstrapConfig {
 
     /// Cohort ids excluded from ingest (exact match, never substring). Default
     /// drops the ~103k-wallet `Polymarket Twitter/X Linked Traders` cohort.
-    /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
     /// `PE_BOOTSTRAP_DATADASH_EXCLUDE_IDS` overrides (a TOML array of ids).
     #[serde(
         default = "default_datadash_exclude_ids",
@@ -374,7 +365,7 @@ pub struct BootstrapConfig {
 
     /// Cohort titles excluded from ingest (exact match, never substring). Default
     /// drops `Polymarket Twitter/X Linked Traders` while keeping the distinct
-    /// `… with PnL >$100k` cohort. Canonical default in `docs/_GLOSSARY.md`.
+    /// `… with PnL >$100k` cohort.
     /// `PE_BOOTSTRAP_DATADASH_EXCLUDE_TITLES` overrides (a TOML array of titles).
     #[serde(
         default = "default_datadash_exclude_titles",
@@ -384,8 +375,8 @@ pub struct BootstrapConfig {
 
     /// Skip any cohort whose advertised `numWallets` exceeds this cap — a
     /// magnitude safety net so a recreated/misnamed mega-cohort cannot flood the
-    /// pile even if the id/title guards drift. Default 10_000. Canonical default
-    /// in `docs/_GLOSSARY.md`. `PE_BOOTSTRAP_DATADASH_MAX_COHORT_WALLETS` overrides.
+    /// pile even if the id/title guards drift. Default 10_000.
+    /// `PE_BOOTSTRAP_DATADASH_MAX_COHORT_WALLETS` overrides.
     #[serde(
         default = "default_datadash_max_cohort_wallets",
         alias = "bootstrap_datadash_max_cohort_wallets"
@@ -394,7 +385,7 @@ pub struct BootstrapConfig {
 
     /// Participant discovery overlap in seconds, subtracted from matching persisted
     /// coverage's end, otherwise from now. Zero disables the source without
-    /// HTTP or coverage change. Canonical default in `docs/_GLOSSARY.md`.
+    /// HTTP or coverage change.
     /// `PE_BOOTSTRAP_PARTICIPANT_LOOKBACK_SECS` overrides.
     #[serde(
         default = "default_participant_lookback_secs",
@@ -405,8 +396,7 @@ pub struct BootstrapConfig {
     // ── pe-bootstrap purge ───────────────────────────────────────────────────
     /// Arm deletion for explicit `purge` and `purge-infra` commands. Both are
     /// report-only by default, and `--dry-run` always prevents deletion.
-    /// Set `PE_BOOTSTRAP_PURGE_ENABLED=1` to arm. Canonical
-    /// default in `docs/_GLOSSARY.md` "Bootstrap defaults".
+    /// Set `PE_BOOTSTRAP_PURGE_ENABLED=1` to arm.
     #[serde(
         default,
         alias = "bootstrap_purge_enabled",
@@ -416,7 +406,7 @@ pub struct BootstrapConfig {
 
     /// Rule-B dormancy threshold (seconds): a not-eligible active wallet is dead
     /// weight when its newest trade is older than this. Default 1_209_600 (14 d).
-    /// Canonical default in `docs/_GLOSSARY.md`. `PE_BOOTSTRAP_PURGE_INACTIVITY_SECS`.
+    /// `PE_BOOTSTRAP_PURGE_INACTIVITY_SECS`.
     #[serde(
         default = "default_purge_inactivity_secs",
         alias = "bootstrap_purge_inactivity_secs"
@@ -427,8 +417,7 @@ pub struct BootstrapConfig {
     /// `tstat_net <= this` (with `mean_net < 0` and `n_eff >= purge_loser_neff_min`).
     /// Default -2.0. A t-statistic is outside the money, price and probability
     /// restrictions on `f64`, which matches the CSV's floating-point `tstat_net`.
-    /// Canonical default in
-    /// `docs/_GLOSSARY.md`. `PE_BOOTSTRAP_PURGE_LOSER_TSTAT_MAX`.
+    /// `PE_BOOTSTRAP_PURGE_LOSER_TSTAT_MAX`.
     #[serde(
         default = "default_purge_loser_tstat_max",
         alias = "bootstrap_purge_loser_tstat_max"
@@ -436,8 +425,8 @@ pub struct BootstrapConfig {
     pub purge_loser_tstat_max: f64,
 
     /// Rule-A minimum effective sample size (`n_eff`) for a proven-loser verdict —
-    /// guards against tombstoning on a tiny sample. Default 20. Canonical default in
-    /// `docs/_GLOSSARY.md`. `PE_BOOTSTRAP_PURGE_LOSER_NEFF_MIN`.
+    /// guards against tombstoning on a tiny sample. Default 20.
+    /// `PE_BOOTSTRAP_PURGE_LOSER_NEFF_MIN`.
     #[serde(
         default = "default_purge_loser_neff_min",
         alias = "bootstrap_purge_loser_neff_min"
@@ -451,7 +440,7 @@ pub struct BootstrapConfig {
     /// mode-0 db). Below it, an armed purge runs **subthreshold**: indexes stay
     /// live and no reclamation runs (unless `reclamation_pending` forces the
     /// drop-free recovery), so cheap daily purges plateau the
-    /// file. Default 5_000. Canonical default in `docs/_GLOSSARY.md`.
+    /// file. Default 5_000.
     /// `PE_BOOTSTRAP_PURGE_BULK_MIN_WALLETS`.
     #[serde(
         default = "default_purge_bulk_min_wallets",
@@ -475,7 +464,7 @@ pub struct BootstrapConfig {
     /// copied into a sibling SQLite archive BEFORE any destructive step, and an
     /// archive failure ABORTS the purge (fail-closed). Default `true`; disable only
     /// on a disk-constrained box (the archive grows by the deleted volume).
-    /// Canonical default in `docs/_GLOSSARY.md`. `PE_BOOTSTRAP_PURGE_ARCHIVE_ENABLED`.
+    /// `PE_BOOTSTRAP_PURGE_ARCHIVE_ENABLED`.
     #[serde(
         default = "default_purge_archive_enabled",
         alias = "bootstrap_purge_archive_enabled",
@@ -546,12 +535,11 @@ fn default_gamma_base_url() -> String {
 
 // ── Wallet pile ──────────────────────────────────────────────────────────────
 
-/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults". `0` = unlimited.
+/// The legacy backfill setting uses `0` for unlimited.
 const fn default_backfill_limit() -> usize {
     0
 }
 
-/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
 const fn default_activation_batch_wallets() -> usize {
     crate::pile::PIPELINE_ACTIVATION_BATCH_WALLETS
 }
@@ -564,12 +552,11 @@ const fn default_clob_concurrency() -> usize {
     DEFAULT_CLOB_CONCURRENCY
 }
 
-/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
 const fn default_clob_token_coverage_warn_pct() -> u8 {
     DEFAULT_CLOB_TOKEN_COVERAGE_WARN_PCT
 }
 
-/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults": 72h pre-resolution CLV window.
+/// 72h pre-resolution CLV window.
 const fn default_prices_history_window_secs() -> i64 {
     72 * 60 * 60
 }
@@ -584,13 +571,12 @@ fn default_prices_history_min_interval_ms() -> u64 {
     pe_source_polymarket_public::CLOB_PRICES_HISTORY_MIN_INTERVAL_MS
 }
 
-/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults": `0` = unbounded per-run targets.
+/// `0` = unbounded per-run targets.
 const fn default_prices_history_token_limit() -> usize {
     0
 }
 
-/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults". The usable
-/// price-series warning floor sits just below the measured ~63.6% CLOB ceiling.
+/// The usable price-series warning floor sits just below the measured ~63.6% CLOB ceiling.
 const fn default_prices_history_coverage_warn_pct() -> u8 {
     DEFAULT_PRICES_HISTORY_COVERAGE_WARN_PCT
 }
@@ -1038,8 +1024,7 @@ mod tests {
         }
     }
 
-    /// datadash defaults: the source is on by default (`Some(url)`), the magnitude
-    /// cap and exclusions match the canonical `_GLOSSARY.md` values.
+    /// Datadash is on by default (`Some(url)`) with a cohort size cap and exclusions.
     #[test]
     fn datadash_defaults() {
         let cfg = BootstrapConfig::default();

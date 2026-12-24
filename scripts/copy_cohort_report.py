@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 COHORT_SIZE = 30
 COHORT_SECONDS = 72 * 3600
 FRESHNESS_SECONDS = 90
-CLOCK_RETRY_SECONDS = 7 * 86400  # Glossary troubleshooting buffer.
+CLOCK_RETRY_SECONDS = 7 * 86400  # Match the service's source retention buffer.
 ANCHOR_SECONDS = 90 * 60
 GAMMA_BATCH_SIZE = 50
 GAMMA_BATCH_LIMIT = 500

@@ -79,9 +79,9 @@ use crate::runtime_config::{AppliedWatchlistCapacity, WatchlistCapacityEpoch};
 use crate::supabase_reader;
 use crate::watchlist_admission::AdmissionPreparer;
 
-/// Who owns watchlist MEMBERSHIP between ranking batches. See the module docs; canonical
-/// default in `docs/_GLOSSARY.md` (`watchlist_membership_mode`). Boot-frozen (env/TOML) —
-/// the maintenance loop is built once at startup, so changing the mode needs a restart.
+/// Who owns watchlist MEMBERSHIP between ranking batches. See the module docs.
+/// Changing the mode in env/TOML requires a restart because the service builds the
+/// maintenance loop once at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MembershipMode {
     /// Ranking pushes preserve structural membership. Knockout, backfill and capacity
@@ -105,9 +105,9 @@ impl MembershipMode {
     }
 }
 
-/// Tuning for the maintenance tick. Every field is sourced from [`crate::config::ServiceConfig`]
-/// (defaults registered in `docs/_GLOSSARY.md`). The working-set cap is read from the last
-/// successfully [`AppliedWatchlistCapacity`] epoch at the start of every tick.
+/// Tuning for the maintenance tick. Every field is sourced from [`crate::config::ServiceConfig`].
+/// At the start of each tick, the loop reads the working-set cap from the latest
+/// [`AppliedWatchlistCapacity`] epoch.
 #[derive(Debug, Clone)]
 pub struct MaintenanceConfig {
     /// Maximum post-tick sleep in seconds. Unstarted work or a new batch can wake

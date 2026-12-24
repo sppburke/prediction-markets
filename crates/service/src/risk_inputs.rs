@@ -32,7 +32,6 @@ use crate::paper_recovery::{
 const SECONDS_PER_HOUR: i64 = 3_600;
 const SECONDS_PER_DAY: i64 = 86_400;
 pub(crate) const MAX_HISTORICAL_MARK_AGE_SECS: i64 = 120;
-/// Canonical `closed_mark_lookback_secs` in `docs/_GLOSSARY.md`.
 pub(crate) const CLOSED_MARK_LOOKBACK_SECS: i64 = 1_123_200;
 
 /// Apply the strategy-wide halt overlay reconstructed from the durable paper prefix,

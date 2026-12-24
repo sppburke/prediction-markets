@@ -254,7 +254,7 @@ def main() -> int:
           f"→ {'cap > 50 (>=100 safe); keep 50 per issue unless adopting higher' if cap_row and cap_row['n'] and cap_row['n'] > 60 else 'cap ~50'}")
     print(f"  comma-separated batch: returned={comma_row['n'] if comma_row else '?'} (repeat-key REQUIRED — comma fails)")
 
-    print("\n## Candidate _GLOSSARY defaults (confirmed from rows above)")
+    print("\n## Candidate defaults (confirmed from rows above)")
     print(f"  gamma_batch_size = {args.batch_size}")
     print(f"  gamma_batch_limit_param = {args.limit}")
     print(f"  gamma_browser_ua = {BROWSER_UA!r}")

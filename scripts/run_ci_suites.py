@@ -48,9 +48,9 @@ DRIFT_SHARDS = {"test_rank_and_push.py": 4}
 CONTRACTS = {
     "skill projections": "bash scripts/check_skill_parity.sh && bash scripts/check_skill_parity.sh --sync"
                          " && git diff --exit-code -- .claude CLAUDE.md",
-    "agent workflow contracts": "python3 scripts/check_agent_workflow_contract.py",
+    "documents": "python3 scripts/check_documents.py",
     # `bash -n a.sh b.sh` checks only the first file, so each script gets its own call.
-    "shell syntax": "for script in scripts/deploy/*.sh scripts/paper_reset/*.sh; do bash -n \"$script\" || exit 1; done",
+    "shell syntax": "for script in scripts/*.sh scripts/*/*.sh site/deploy/*.sh; do bash -n \"$script\" || exit 1; done",
 }
 LINT = {
     "toolchain": "rustc --version | grep -F 1.95.0",
@@ -78,13 +78,11 @@ CANNOT_READ = {
             r"|scripts/(test_)?(pe_watchdog|missed_copy_check|copy_cohort_report)\.py$",
     "drift": NO_SUITE_READS + r"|docs/.*\.md$",
 }
-# The activation suites read only these files. The first financial-era shard also checks the runbook and
-# the glossary. The workflow is listed because it defines their jobs.
+# The activation suites read only these files. The workflow is listed because it defines their jobs.
 READS = {
     "generation": r"scripts/(deploy|paper_reset)/|\.github/workflows/ci\.yml$",
     "financial": r"scripts/(deploy|paper_reset)/|scripts/(supabase_\w+|migrate_service_config_545)\.sql$"
                  r"|crates/service/src/disk_monitor\.rs$|\.github/workflows/ci\.yml$",
-    "financial-first": r"docs/(35-PE-SERVICE-DEPLOY-RUNBOOK|_GLOSSARY)\.md$",
 }
 
 
@@ -117,8 +115,7 @@ def select(changed):
         "nextest": SHARDS["nextest"] if rust else [],
         "drift": affects("drift"),
         "generation": SHARDS["generation"] if reads("generation") else [],
-        "financial": SHARDS["financial"] if reads("financial")
-        else SHARDS["financial"][:1] if reads("financial-first") else [],
+        "financial": SHARDS["financial"] if reads("financial") else [],
     }
 
 

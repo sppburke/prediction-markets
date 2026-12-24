@@ -32,12 +32,12 @@ use time::format_description::well_known::Rfc3339;
 
 /// t-stat → basis-points scale for `leader_score_bps`. The score only orders entries
 /// within the live set (`watchlist.rs`: entries sorted descending by `leader_score_bps`);
-/// it is not a gate. A t-stat of 2.5 maps to 2500 bps. See `docs/_GLOSSARY.md`.
+/// it is not a gate. A t-stat of 2.5 maps to 2500 bps.
 const LS_TSTAT_BPS_SCALE: i64 = 1_000;
 
 /// Strict-canary ranked-trade freshness window in hours. Ordinary bench admission and
 /// re-entry trust ranked survivors regardless of age; inactivity belongs to the knockout
-/// (`knockout` membership mode only). See `docs/_GLOSSARY.md`.
+/// (`knockout` membership mode only).
 pub const ACTIVE_WINDOW_HOURS: i64 = 72;
 pub const CANARY_RANKING_MAX_AGE_SECS: i64 = 21_600;
 

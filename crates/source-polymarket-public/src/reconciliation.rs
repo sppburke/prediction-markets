@@ -561,9 +561,7 @@ async fn fetch_activity_segment(
                 limit: RECONCILIATION_PAGE_LIMIT,
             });
         }
-        // The live API `start` parameter is inclusive (a row at exactly the
-        // requested second is returned; verified live 2026-09-01, docs/15), so
-        // the exclusive lower window bound goes on the wire as `start + 1`.
+        // The API includes rows at `start`, so send `start + 1` to exclude the lower bound.
         let url = PolymarketEndpoint::UserPositionActivityPage {
             user: requested_wallet.to_string(),
             end: bounds.end,

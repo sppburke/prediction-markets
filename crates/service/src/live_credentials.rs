@@ -19,7 +19,7 @@ use age::x25519::Identity;
 use serde::Deserialize;
 
 /// File name of the age identity inside `$CREDENTIALS_DIRECTORY` (the systemd
-/// `LoadCredential=` drop-in maps it; docs/35 deploy runbook).
+/// `LoadCredential=` drop-in maps it).
 pub const AGE_IDENTITY_CREDENTIAL: &str = "pe-age-identity";
 
 /// Every decryption failure prevents use of the account's credentials.

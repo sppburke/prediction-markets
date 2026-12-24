@@ -37,7 +37,6 @@ pub const ACTIVITY_WS_PARSER_VERSION: u32 = 1;
 
 /// Independent reader connections per service process. Three keeps two
 /// live readers after the measured connection-local silent failure.
-/// Canonical home: `docs/_GLOSSARY.md` (`activity_ws_reader_count`).
 pub const ACTIVITY_WS_READER_COUNT: usize = 3;
 /// A reader with no normalized activity row for this long is not live. While
 /// reading, it drops its socket at the deadline and re-dials after its own
@@ -45,7 +44,6 @@ pub const ACTIVITY_WS_READER_COUNT: usize = 3;
 /// retained row even if health reports it non-live. Successful delivery renews
 /// the deadline on the same socket. The timeout is about six times the largest
 /// measured healthy activity gap (4.775s).
-/// Canonical home: `docs/_GLOSSARY.md` (`activity_ws_normalized_activity_timeout_secs`).
 pub const ACTIVITY_WS_NORMALIZED_ACTIVITY_TIMEOUT_SECS: u64 = 30;
 /// Reconnect backoff doubles from 1s and is capped here.
 pub const ACTIVITY_WS_BACKOFF_CAP_SECS: u64 = 60;

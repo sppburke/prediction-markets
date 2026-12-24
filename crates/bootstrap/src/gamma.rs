@@ -9,8 +9,7 @@
 //!
 //! Rate limit: the global 20 req/s gate (`GAMMA_MIN_INTERVAL_MS` = 50 ms) is still enforced by
 //! [`ReqwestFetcher`](pe_source_polymarket_public::ReqwestFetcher)'s shared mutex; batching cuts the
-//! request *count* 50× at the same req/s. See `bootstrap_gamma_min_interval_ms`, `gamma_batch_size`,
-//! and `gamma_browser_ua` in `docs/_GLOSSARY.md`.
+//! request *count* 50× at the same req/s.
 //!
 //! Each loop reads its skip-set once, fetches the remainder in batches, then writes the cache serially
 //! as the demuxed map is iterated. An id omitted by Gamma under the selected filter
@@ -28,7 +27,6 @@ use tracing::info;
 use crate::cache::WalletCache;
 use crate::error::BootstrapError;
 
-// Canonical defaults in `docs/_GLOSSARY.md` "Bootstrap defaults" section.
 pub(crate) const DEFAULT_GAMMA_BASE_URL: &str = "https://gamma-api.polymarket.com";
 pub(crate) const GAMMA_MIN_INTERVAL_MS: u64 = 50; // 20 req/s; live-tested limit ≥27 req/s
 

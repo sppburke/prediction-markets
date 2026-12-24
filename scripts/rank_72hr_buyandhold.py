@@ -9,7 +9,7 @@ edge-qualified arrays for group selection. Schema two streams the certified
 projection in wallet order and skips group selection. Both paths write
 qualifying_positions_72hr.csv with the outcome_id required by pass two.
 
-Pipeline (see docs/26 and docs/_GLOSSARY.md):
+Pipeline (see docs/26):
 
   Universe  : EITHER `--universe <file>` (one 0x-wallet per line) OR
               `--universe-from-trades` (distinct trade wallets for schema one,
@@ -26,10 +26,10 @@ Pipeline (see docs/26 and docs/_GLOSSARY.md):
   Stage 3   : eligibility = avg >= MIN_AVG_PER_MONTH qualifying entries per ACTIVE
               month AND active in >= MIN_ACTIVE_MONTHS of the window AND n >= MIN_TRL
               qualifying positions. Setting the monthly gates to zero leaves the
-              track-record requirement (docs/_GLOSSARY.md, ranker_prod_min_trl). Rank
-              eligible wallets by recency-weighted net t-stat. A trade one
-              `--half-life-days` old weighs 0.5. A nonpositive half-life disables decay
-              and preserves legacy parity through the weighted_stats uniform-weight path.
+              track-record requirement. Rank eligible wallets by recency-weighted
+              net t-stat. A trade one `--half-life-days` old weighs 0.5. A nonpositive
+              half-life disables decay and preserves legacy parity through the
+              weighted_stats uniform-weight path.
               -> ranked_72hr_buyandhold
   Stage 4   : from the edge-floored eligible pool, greedily select TARGET_N wallets
               that MAXIMISE the equal-weight copy-portfolio's group Sharpe over a
@@ -129,7 +129,7 @@ def parse_args() -> Params:
                    help="lower TTR bound: drop first-buys entered < this many hours before "
                         "resolution. Default 30s = physical-feasibility floor: end-to-end "
                         "copy latency is ~10-20s (/activity indexes in ~1-4s + ~5s poll + "
-                        "~5s fill; measured 2026-06-14, docs/29). Inclusion below ~1min is "
+                        "~5s fill; measured 2026-06-14). Inclusion below ~1min is "
                         "only honest when paired with latency-shifted fill pricing "
                         "(scripts/latency_shift_rerank.py) which scores each copy at the "
                         "price we'd actually get, not the leader's.")
@@ -137,8 +137,8 @@ def parse_args() -> Params:
     p.add_argument("--min-active-months", type=int, default=3)
     p.add_argument("--min-trl", type=int, default=0,
                    help="minimum track-record length: eligibility requires >= this many "
-                        "qualifying positions in-window (docs/_GLOSSARY ranker_prod_min_trl). "
-                        "0 = off. The run28 production shape uses 20 and ZEROES the "
+                        "qualifying positions in-window. 0 = off. The run28 "
+                        "production shape uses 20 and ZEROES the "
                         "per-month gates (--min-avg-per-month 0 --min-active-months 0) — "
                         "MinTRL replaces them, it does not stack on top.")
     p.add_argument("--target-n", type=int, default=250)

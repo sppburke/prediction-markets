@@ -1436,11 +1436,10 @@ fn aggregate_group(
     })
 }
 
-/// The venue sometimes lists a transaction's fills a second time, every row
-/// repeated 1-8 s later (docs/08). When each later time repeats the
-/// earliest time's rows exactly, the group is that earliest listing; any other
-/// mix of times stays causally ambiguous. Rows sharing a time are never
-/// compared, so equal real fills in one transaction still sum.
+/// The venue sometimes lists a transaction's fills again 1-8 s later.
+/// Use the earliest listing only if each later one repeats the same rows
+/// with the same counts. Other mixed timestamps leave the order ambiguous.
+/// Equal fills within one second still count separately.
 fn earliest_listing<'a>(
     group_id: &SourceActivityGroupId,
     members: &[&'a NormalizedActivity],

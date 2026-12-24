@@ -21,7 +21,7 @@ target
 #.idea/
 
 # Per-developer Claude Code project state (credentials, settings, plugins, MCP cache).
-# Track ONLY the shared, version-controlled agent skills (dev-cycle, feature-dev, plan-review).
+# Track ONLY the shared, version-controlled agent skills.
 .claude/*
 !.claude/skills/
 
@@ -34,6 +34,7 @@ paper.jsonl
 
 # Smoke-test runtime data and secrets — never commit
 .env
+.env.bak*
 smoke-test/*.log
 smoke-test/*.jsonl
 smoke-test/polygon_checkpoint.json

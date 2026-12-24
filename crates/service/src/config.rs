@@ -41,13 +41,11 @@ pub struct ServiceConfig {
     pub polymarket_base_url: String,
 
     /// Bounded channel capacity for Polymarket trade events.
-    /// See `docs/_GLOSSARY.md`: `polymarket_channel_capacity`.
     #[serde(default = "default_channel_capacity")]
     pub polymarket_channel_capacity: usize,
 
     // ── Wallet polling & position seeding ─────────────────────────────────────
     /// Seconds between Polymarket trade poll rounds.
-    /// See `docs/_GLOSSARY.md`: `trade_poll_interval_secs`.
     #[serde(default = "default_trade_poll_interval_secs")]
     pub trade_poll_interval_secs: u64,
 
@@ -88,19 +86,17 @@ pub struct ServiceConfig {
 
     /// Path to the atomically-rewritten `status.json` health snapshot (current bankroll,
     /// positions/fills/settled counts, watchlist size, Supabase RPC count, uptime). The
-    /// agent-friendly "how is it doing?" file. See `docs/_GLOSSARY.md`: `status_path`.
+    /// agent-friendly "how is it doing?" file.
     #[serde(default = "default_status_path")]
     pub status_path: PathBuf,
 
     /// Seconds between `status.json` snapshots. `0` disables periodic writes but retains
     /// the final shutdown snapshot. Default: 30.
-    /// See `docs/_GLOSSARY.md`: `status_interval_secs`.
     #[serde(default = "default_status_interval_secs")]
     pub status_interval_secs: u64,
 
     // ── Paper trading state ──────────────────────────────────────────────────
     /// Path to the crash-safe paper-state SQLite database.
-    /// See `docs/_GLOSSARY.md`: `paper_state_db_path`.
     #[serde(default = "default_paper_state_db_path")]
     pub paper_state_db_path: PathBuf,
 
@@ -110,7 +106,7 @@ pub struct ServiceConfig {
     pub legacy_wallet_history_path: PathBuf,
 
     // ── Gamma / resolution polling ───────────────────────────────────────────
-    /// Gamma API base URL (no trailing slash). See `docs/_GLOSSARY.md`.
+    /// Gamma API base URL (no trailing slash).
     #[serde(default = "default_gamma_base_url")]
     pub gamma_base_url: String,
 
@@ -120,27 +116,26 @@ pub struct ServiceConfig {
     pub gamma_resolution_poll_interval_secs: u64,
 
     /// Exclusive upper bound on seconds until the next UTC midnight after the scheduled marker.
-    /// Zero disables it. See `docs/_GLOSSARY.md`: `max_resolution_horizon_secs`.
+    /// Zero disables it.
     #[serde(default = "default_max_resolution_horizon_secs")]
     pub max_resolution_horizon_secs: u64,
 
     /// Minimum seconds until the next UTC midnight after the scheduled resolution marker.
     /// A shorter horizon leaves too little time to fill and hold a copy. Set to 0 to disable.
-    /// Default: 60. See `docs/_GLOSSARY.md`: `min_resolution_horizon_secs`.
+    /// Default: 60.
     #[serde(default = "default_min_resolution_horizon_secs")]
     pub min_resolution_horizon_secs: u64,
 
     // ── Copy-entry gate (first-ever-entry) ─────────────────
     /// Exclusive BUY fill-price ceiling as a decimal string. A fill basis at or above
     /// the ceiling is rejected to avoid catastrophic payoff geometry near $1. Set to
-    /// `"0"` to disable. See `docs/_GLOSSARY.md`: `max_fill_price`.
+    /// `"0"` to disable.
     #[serde(default = "default_max_fill_price")]
     pub max_fill_price: String,
 
     /// Inclusive BUY fill-price floor as a decimal string (0.15 entry-band lower bound,
     /// enforced at copy time so selection and deployment share the filter). A fill basis
     /// below the floor is rejected; equality passes this gate. Set to `"0"` to disable.
-    /// See `docs/_GLOSSARY.md`: `min_fill_price`.
     #[serde(default = "default_min_fill_price")]
     pub min_fill_price: String,
 
@@ -151,7 +146,7 @@ pub struct ServiceConfig {
     /// transition). Boot-frozen: the maintenance loop is built once at startup, so a mode
     /// change needs a restart — deliberately NOT in `service_config` (that table carries
     /// runtime-mutable knobs only). Parsed fail-fast by `MembershipMode::parse` in
-    /// `main.rs`. See `docs/_GLOSSARY.md`: `watchlist_membership_mode`.
+    /// `main.rs`.
     #[serde(default = "default_watchlist_membership_mode")]
     pub watchlist_membership_mode: String,
 
@@ -160,7 +155,6 @@ pub struct ServiceConfig {
     /// the sole ranking source, with no leaderboard or seed fallback. Boot requires a
     /// reachable configuration source and nonempty initial membership unless a synchronized
     /// post-Start record establishes an empty generation. Set via `PE_SUPABASE_URL`.
-    /// See `docs/_GLOSSARY.md`: `supabase_url`.
     #[serde(default)]
     pub supabase_url: String,
 
@@ -178,7 +172,6 @@ pub struct ServiceConfig {
 
     /// Seconds between Supabase watchlist score refreshes. Zero disables score refreshes
     /// while the projection worker continues to process updates and retries. Default: 300.
-    /// See `docs/_GLOSSARY.md`: `supabase_refresh_interval_secs`.
     #[serde(default = "default_supabase_refresh_interval_secs")]
     pub supabase_refresh_interval_secs: u64,
 
@@ -188,19 +181,17 @@ pub struct ServiceConfig {
     /// `supabase_authoritative` is false.
     /// Requires the service-role `supabase_secret_key` — under RLS the anon key can only
     /// read, so anon-only writes 403 (the sink would never persist anything).
-    /// `PE_SUPABASE_SINK_ENABLED`. See `docs/_GLOSSARY.md`: `supabase_sink_enabled`.
+    /// `PE_SUPABASE_SINK_ENABLED`.
     #[serde(default)]
     pub supabase_sink_enabled: bool,
 
     /// Bounded capacity of the sink event channel. Sends drop on full and periodic
-    /// reconciliation catches up from SQLite. Default: 256. See `docs/_GLOSSARY.md`:
-    /// `supabase_sink_channel_capacity`.
+    /// reconciliation catches up from SQLite. Default: 256.
     #[serde(default = "default_supabase_sink_channel_capacity")]
     pub supabase_sink_channel_capacity: usize,
 
     /// Seconds between periodic sink reconciles (fill HWM catch-up + full settled re-upsert,
-    /// healing any dropped/failed live writes). Default: 300. See `docs/_GLOSSARY.md`:
-    /// `supabase_sink_reconcile_interval_secs`.
+    /// healing any dropped/failed live writes). Default: 300.
     #[serde(default = "default_supabase_sink_reconcile_interval_secs")]
     pub supabase_sink_reconcile_interval_secs: u64,
 
@@ -211,7 +202,7 @@ pub struct ServiceConfig {
     /// Before Start, financial entry and resolution fail closed. The best-effort analytics sink
     /// is never an active-era financial writer.
     /// Requires the service-role `supabase_secret_key`. Off by default; set explicitly in
-    /// `.env`. `PE_SUPABASE_AUTHORITATIVE`. See `docs/_GLOSSARY.md`: `supabase_authoritative`.
+    /// `.env`. `PE_SUPABASE_AUTHORITATIVE`.
     #[serde(default)]
     pub supabase_authoritative: bool,
 
@@ -220,7 +211,7 @@ pub struct ServiceConfig {
     /// a full channel drops the snapshot request so the BUY fill path never blocks (capture
     /// is best-effort analytics). The worker requires `supabase_sink_enabled` and a nonempty
     /// `supabase_url`, including in authoritative mode. Configure its capacity in TOML.
-    /// Default: 256. See `docs/_GLOSSARY.md`: `snapshot_channel_capacity`.
+    /// Default: 256.
     #[serde(default = "default_snapshot_channel_capacity")]
     pub snapshot_channel_capacity: usize,
 
@@ -228,8 +219,7 @@ pub struct ServiceConfig {
     /// Maximum seconds slept after each maintenance tick (inactivity/underperformance
     /// knockout, batch transitions, and incremental admission; early wakeups can shorten
     /// the sleep, while capacity transitions run in a separate worker). `0` disables the
-    /// periodic tick (skipped, not a zero-duration loop). Default: 600. See
-    /// `docs/_GLOSSARY.md`: `maintenance_interval_secs`.
+    /// periodic tick (skipped, not a zero-duration loop). Default: 600.
     #[serde(default = "default_maintenance_interval_secs")]
     pub maintenance_interval_secs: u64,
 
@@ -238,42 +228,40 @@ pub struct ServiceConfig {
     /// Applies only under `watchlist_membership_mode = knockout`; under `full_rerank` the
     /// knockout removes only underperformers.
     /// Inactivity uses the activity clock, falling back to the delivery cursor. Ranking
-    /// timestamps seed the activity clock without an admission grace period. Default: 259_200
-    /// (72 h). See
-    /// `docs/_GLOSSARY.md`: `inactivity_threshold_secs`.
+    /// timestamps seed the activity clock without an admission grace period.
+    /// Default: 259_200 (72 h).
     #[serde(default = "default_inactivity_threshold_secs")]
     pub inactivity_threshold_secs: u64,
 
     /// Hard ceiling on sparing a proven winner from inactivity eviction: past this idle
     /// span the wallet is evicted unconditionally (a winner silent for a week is more
     /// likely abandoned than patient). Applies only under `watchlist_membership_mode =
-    /// knockout`. Default: 604_800 (7 d). See `docs/_GLOSSARY.md`:
-    /// `inactivity_hard_cap_secs`.
+    /// knockout`. Default: 604_800 (7 d).
     #[serde(default = "default_inactivity_hard_cap_secs")]
     pub inactivity_hard_cap_secs: u64,
 
     /// Accepted for configuration compatibility only. It has no runtime effect because
-    /// membership maintenance reads the complete pinned ranking batch instead of over-fetching freed slots. Default: 10. See
-    /// `docs/_GLOSSARY.md`: `bench_overfetch`.
+    /// membership maintenance reads the complete pinned ranking batch instead of
+    /// over-fetching freed slots. Default: 10.
     #[serde(default = "default_bench_overfetch")]
     pub bench_overfetch: usize,
 
     /// Minimum settled fills before either the underperformance demotion or the
     /// proven-winner inactivity exception applies (no judgement on small samples).
-    /// Default: 10. See `docs/_GLOSSARY.md`: `demotion_min_trades`.
+    /// Default: 10.
     #[serde(default = "default_demotion_min_trades")]
     pub demotion_min_trades: usize,
 
     /// Empirical-Bernstein confidence level α for the demotion upper-CB and the
     /// proven-winner lower-CB, as a decimal string (parsed to `Decimal` at startup; never
-    /// `f64`). Default: `"0.10"`. See `docs/_GLOSSARY.md`: `demotion_cb_alpha`.
+    /// `f64`). Default: `"0.10"`.
     #[serde(default = "default_demotion_cb_alpha")]
     pub demotion_cb_alpha: String,
 
     /// Trailing window (seconds) for the demotion realized-P&L conjunct: a wallet is
     /// only demotable when its realized P&L over fills settled within this window is
     /// negative, so a big historical winner carries no unbounded bleed allowance.
-    /// Default: 2_592_000 (30 d). See `docs/_GLOSSARY.md`: `demotion_pnl_window_secs`.
+    /// Default: 2_592_000 (30 d).
     #[serde(default = "default_demotion_pnl_window_secs")]
     pub demotion_pnl_window_secs: u64,
 
@@ -325,7 +313,7 @@ const fn default_max_resolution_horizon_secs() -> u64 {
 }
 
 const fn default_min_resolution_horizon_secs() -> u64 {
-    60 // docs/29: the 1-minute copy floor; sub-minute "breaks down"
+    60 // The public activity feed can take seconds to show a trade, leaving less time to fill.
 }
 
 fn default_max_fill_price() -> String {
@@ -440,7 +428,6 @@ const fn default_gamma_resolution_poll_interval_secs() -> u64 {
     // The two-minute delay separates resolution polls for open unsettled positions.
     // The CLOB fetcher enforces a 200 ms minimum interval. Request time and failed
     // polls can extend the delay between resolution and discovery.
-    // Canonical default lives in `docs/_GLOSSARY.md`.
     120
 }
 

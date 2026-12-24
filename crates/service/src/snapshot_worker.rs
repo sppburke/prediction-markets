@@ -27,7 +27,6 @@ use crate::supabase_sink::SinkWriter;
 /// Ask-depth band for `absorbable_usd_100bps`: ask levels priced within this many basis
 /// points of the best (lowest) ask are summed (Σ price·size). 100 bps = 1 %. Baked into the
 /// column name `absorbable_usd_100bps`, so it is a fixed constant, not an operator knob.
-/// Registered in `docs/_GLOSSARY.md` (`absorbable_depth_bps`).
 pub const ABSORBABLE_DEPTH_BPS: u64 = 100;
 
 /// Basis-point denominator (`10_000` bps = 100 %).

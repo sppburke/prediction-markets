@@ -22,9 +22,8 @@
 //!
 //! This remains a FIXED-n Maurer-Pontil bound queried on a growing `n` each tick,
 //! so the nominal `α` is not a time-uniform ("anytime-valid") guarantee over the
-//! trajectory. Accepted here as in the harness: demotion stays AND-gated by the
-//! trailing-window realized-P&L conjunct and `min_trades`, and the docs/19 hard
-//! stop-losses bound damage independently.
+//! trajectory. Demotion also requires negative trailing realized P&L and at least
+//! `min_trades` settled fills. The absolute loss limit stops new buys independently.
 
 use std::collections::HashMap;
 
@@ -246,7 +245,7 @@ mod tests {
 
     const ALPHA: Decimal = dec!(0.10);
     const NOW: i64 = 1_900_000_000;
-    const WINDOW: u64 = 2_592_000; // 30 d — glossary `demotion_pnl_window_secs`
+    const WINDOW: u64 = 2_592_000; // 30 d
 
     fn mid(s: &str) -> MarketId {
         MarketId(VenueMarketId(s.to_string()))

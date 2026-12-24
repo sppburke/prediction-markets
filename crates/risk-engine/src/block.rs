@@ -24,8 +24,7 @@ pub enum RiskBlock {
     /// The service-owned copy-latency kill switch is active.
     CopyLatencyKillSwitch,
     /// The proposal exceeds the snapshot's resolved `per_trade_cap_bps` or a canary
-    /// proportional or absolute debit limit. Production cap policy is defined in
-    /// `docs/19-WINNER-FOLLOW-STRATEGY.md`.
+    /// proportional or absolute debit limit.
     PerTradeSizeExceeded,
     /// Resolver evidence is absent, stale, ambiguous, deferred, or mismatched.
     ResolverNotTradable,

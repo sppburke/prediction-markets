@@ -248,10 +248,9 @@ class ParseAsOfTest(unittest.TestCase):
 
 
 class DefaultsDriftTest(unittest.TestCase):
-    """Pin the canonical defaults to docs/_GLOSSARY.md. On an intentional change, co-update
-    docs/_GLOSSARY.md (ranker_half_life_days / ranker_window_days) AND these literals together."""
+    """Pin the canonical defaults. On an intentional change, update these literals."""
 
-    def test_constants_match_glossary(self) -> None:
+    def test_constants_are_pinned(self) -> None:
         self.assertEqual(rd.DEFAULT_HALF_LIFE_DAYS, 30.0)  # ranker_half_life_days
         self.assertEqual(rd.DEFAULT_WINDOW_DAYS, 180)      # ranker_window_days
         self.assertEqual(rd.SECS_PER_DAY, 86_400)

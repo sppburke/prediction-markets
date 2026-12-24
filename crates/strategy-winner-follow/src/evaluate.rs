@@ -315,8 +315,8 @@ fn kelly_fraction(
     }
 }
 
-/// Build the idempotency key per `_GLOSSARY.md`. This is public so the dispatch aggregate
-/// can derive its `dispatch_id` from the same canonical identity the order intent carries.
+/// Build the idempotency key. This is public so the dispatch aggregate can derive
+/// its `dispatch_id` from the same canonical identity the order intent carries.
 ///
 /// Format: `wf|{leader}|{source_trade_id}|{market}|{outcome}|{side}|{bucket}`
 /// where `bucket = floor(observed_at_ms / 1_000) = observed_at.unix_timestamp()`.

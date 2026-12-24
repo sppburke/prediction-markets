@@ -6,11 +6,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TradingMode {
-    /// First live stage; `PerTradeCap::ModeDefault` resolves 25 bps here. The production cap
-    /// policy (reviewed `unlimited`, valid post-activation rows) is canonical in
-    /// `docs/19-WINNER-FOLLOW-STRATEGY.md`.
+    /// First live stage. `PerTradeCap::ModeDefault` resolves to 25 bps here.
     LiveTiny,
-    /// After passing promotion gates; `ModeDefault` resolves 100 bps here (same canonical policy).
+    /// After passing promotion gates, `ModeDefault` resolves to 100 bps here.
     Promoted,
 }
 
@@ -18,25 +16,24 @@ pub enum TradingMode {
 /// proposed trade` per dimension.
 ///
 /// Carried on [`RiskSnapshot`] as an `Option`: `Some(caps)` enforces the ladder (tests
-/// keep the canonical `docs/19-` values via [`ConcentrationCaps::CANONICAL`]);
+/// use [`ConcentrationCaps::CANONICAL`]).
 /// `None` disables enforcement on the production copy path, as documented in
 /// `docs/19-WINNER-FOLLOW-STRATEGY.md`. Carrying this policy in the snapshot, like
 /// `per_trade_cap_bps`, keeps the engine pure and makes enforcement explicit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConcentrationCaps {
-    /// Max per-leader exposure (docs/19 canonical: 300 bps).
+    /// Max per-leader exposure.
     pub max_leader_bps: i32,
-    /// Max per-market exposure (docs/19 canonical: 200 bps).
+    /// Max per-market exposure.
     pub max_market_bps: i32,
-    /// Max per-family exposure (docs/19 canonical: 800 bps).
+    /// Max per-family exposure.
     pub max_family_bps: i32,
-    /// Max total open copy exposure (docs/19 canonical: 2500 bps).
+    /// Max total open copy exposure.
     pub max_total_copy_bps: i32,
 }
 
 impl ConcentrationCaps {
-    /// The canonical `docs/19-WINNER-FOLLOW-STRATEGY.md` ladder (300/200/800/2500 bps),
-    /// used wherever enforcement is kept (risk tests).
+    /// Concentration limits used by risk tests.
     pub const CANONICAL: Self = Self {
         max_leader_bps: 300,
         max_market_bps: 200,

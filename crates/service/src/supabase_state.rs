@@ -85,13 +85,11 @@ pub enum SupabaseStateError {
     IncompleteFrameWalk { last_watermark: i64 },
 }
 
-/// Requested page size for the boot `paper_positions` pull (the server may return
-/// fewer). Canonical: `docs/_GLOSSARY.md` `supabase_paper_positions_page_limit`.
+/// Requested page size for the boot `paper_positions` pull. The server may return fewer rows.
 const PAPER_POSITIONS_PAGE_LIMIT: usize = 1_000;
 
 /// Inclusive bound on total pulled position rows — the runaway backstop that turns an
 /// ignored/repeating offset into a loud failure instead of an unbounded loop.
-/// Canonical: `docs/_GLOSSARY.md` `supabase_paper_positions_max_rows`.
 const PAPER_POSITIONS_MAX_ROWS: usize = 500_000;
 
 /// Upper bound for one authoritative financial mutation. An elapsed request is deliberately
@@ -468,7 +466,7 @@ impl SupabaseStateClient {
     /// the server cap drops below the requested limit. Offset pagination assumes a
     /// stable ordered set, which every legitimate writer's own sequencing guarantees:
     /// this service's writers spawn only after boot completes, and backfill/reset run
-    /// with the service stopped per their runbooks (docs/34/35).
+    /// with the service stopped (see `docs/35` for the reset procedure).
     pub async fn fetch_positions(&self) -> Result<Vec<PaperPositionRow>, SupabaseStateError> {
         self.fetch_positions_paged(PAPER_POSITIONS_PAGE_LIMIT, PAPER_POSITIONS_MAX_ROWS)
             .await

@@ -6,9 +6,9 @@
 // module exists to prevent: EVERY numeric value the site shows must pass through
 // one of these helpers, so no raw full-precision NUMERIC string reaches the DOM.
 //
-// These precisions are PRESENTATION-ONLY. They are not strategy/risk thresholds
-// (those live canonically in docs/_GLOSSARY.md / docs/19-); the stored columns
-// and the wallet_live_stats view keep full precision so analytics stay exact.
+// These precisions are PRESENTATION-ONLY. They are not strategy/risk thresholds.
+// The stored columns and the wallet_live_stats view keep full precision so
+// analytics stay exact.
 
 /** Declared display precision (decimal places) per value class. */
 export const PRECISION = {

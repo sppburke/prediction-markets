@@ -1,6 +1,4 @@
 //! Configuration for the signal classifier.
-//!
-//! All defaults are canonical values from `docs/_GLOSSARY.md`.
 
 use serde::{Deserialize, Serialize};
 

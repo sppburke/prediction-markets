@@ -1,109 +1,119 @@
-# 16 — Rust Workspace Architecture
+# System map
 
-> See [`_BASELINE.md`](_BASELINE.md) for the Rust-only implementation rule, lints, and common acceptance gate.
-> See [`_GLOSSARY.md`](_GLOSSARY.md) for type aliases.
+What runs where, how data moves between the parts, who owns which data, and what each crate does.
+[The strategy](19-WINNER-FOLLOW-STRATEGY.md) says why; the runbooks for
+[the ranking loop](26-DATA-REFRESH-AND-REOPTIMIZATION-RUNBOOK.md) and
+[the service](35-PE-SERVICE-DEPLOY-RUNBOOK.md) say how to operate them.
 
-## Objective
+## From a wallet's trade to our copy
 
-Define concrete crate boundaries and dependency rules for the Rust implementation.
+1. **Forge ranks wallets.** `scripts/rank_and_push_loop.sh` runs one cycle (`scripts/rank_and_push.sh`) after
+   another. `pe-bootstrap` finds wallets, reads their activity from Polymarket into a SQLite cache and checks
+   that nothing it should have is missing. Two Python scripts work out which wallets were worth copying. The
+   result is published to Supabase as one numbered batch, in one transaction.
+2. **The service follows them.** `pe-service` on the trading server reads the surviving wallets of the
+   newest batch. It starts to follow a wallet once that wallet's history and open positions are proven
+   complete.
+3. **It sees a buy.** The service polls every followed wallet's activity. If
+   `polymarket_activity_ws_enabled` is on, three websocket connections deliver trades sooner; polling
+   continues as the backstop. Every observation is written to the source event log before it is used.
+4. **It decides.** `copy-signal-engine` classifies the trade. The service checks the market against
+   Polymarket's own data and reads the order book. `kelly-sizer`, `risk-engine` and
+   `strategy-winner-follow` turn that into an order intent or a recorded refusal.
+5. **It copies on paper.** The planned trade goes to the paper log first, then to Supabase through one database
+   function, then the log records that it is final. A restart finishes whatever was interrupted.
+6. **It copies live**, from the same signal and the same shared checks, for each account the owner has armed. Paper
+   and every account accept or decline the copy by themselves. `execution-core` writes each step to the live
+   journal, signs one order, sends it once and settles doubts by looking the order up, never by sending again.
+7. **It holds until the market settles.** A paid market credits the paper account or is redeemed on chain
+   for a live one.
 
-## Dependency direction
+## Programs and hosts
 
-```text
-core-types
-  -> config, event-log, resolver-card, source-core, venue-core
-      -> source-* and venue-*
-      -> model-core and model-*
-      -> strategy-core, trader-index, copy-signal-engine, kelly-sizer,
-         strategy-winner-follow, execution-core, risk-engine
-      -> replay, backtest, service, cli
-```
+| Host | Program | What it does |
+|---|---|---|
+| Trading server (VPS) | `pe-service` (system unit) | everything from step 2 on; serves `/health/live`, `/health/ready` and four `/paper/*` pages |
+| | `pe-site` (system unit), behind nginx | the website: results, settings, accounts; code in `site/` |
+| | `pe-service-live-canary` (system unit, switched off) | [a separate test program for live orders](36-POLYMARKET-V2-CANARY-RUNBOOK.md) |
+| Forge (small ARM computer) | `pe-rank-loop-15m5m` (user unit) | runs `scripts/rank_and_push_loop.sh`, step 1 |
+| | `pe-t7-trim` (timer) | weekly upkeep of the cache drive |
+| merlin (small ARM computer) | `scripts/pe_watchdog.py`, every minute | tells the owner when something breaks |
+| | `scripts/missed_copy_check.py`, every morning | compares the first buys of the day before in 15-minute markets with our paper copies and recorded refusals |
+| Supabase | Postgres, with two scheduled jobs | refreshes the wallet statistics; removes old job history |
 
-Forbidden:
+Rust programs are built on a development machine and copied; no production host compiles.
 
-- `venue-kalshi` depends on `venue-polymarket`;
-- venue crates depend on strategy crates;
-- source crates depend on venue crates;
-- model crates submit orders;
-- risk engine calls network APIs.
+## Who owns which data
 
-## Core crates
+| Data | Where | Written by |
+|---|---|---|
+| Wallet activity and payouts used for ranking | SQLite cache on Forge | `pe-bootstrap` |
+| The first buys worked out from them | a file beside the candidate cache while a cycle runs (`.projection-v3.jsonl`); its export is what gets ranked | `pe-bootstrap` |
+| Rankings: `ranking_batches`, `ranking_entries` | Supabase | `scripts/push_ranking_to_supabase.py` |
+| Shared settings that apply while running: `service_config` | Supabase | the website's admin page |
+| Settings read at start: `smoke-test/service.toml`, `.env` | trading server | an operator |
+| Wallets followed, as last published: `service_watchlist` | Supabase | `pe-service` |
+| What we observed: the source event log | trading server | `pe-service` |
+| Every change of paper money, before and after it happens: the paper log | trading server | `pe-service` |
+| Refusals, unfinished decisions and working state: `paper_state.db` | trading server | `pe-service` |
+| Paper results: `paper_fills`, `settled_markets`, `paper_bankroll`, `paper_positions` | Supabase | `pe-service` |
+| Live accounts, their modes and sealed credentials | Supabase | the website; `pe-service` sets the effective mode |
+| Live orders and money of all accounts: the live journal | trading server | `pe-service` |
+| `status.json` | trading server | `pe-service`; a snapshot for people and checks, not a record |
 
-### `core-types`
+The logs are append-only files of compressed records, each holding the hash of the one before it
+(`crates/event-log`). Old source records that nothing needs are removed after a while; a proof of them stays.
+Recovery needs the logs, `paper_state.db` and the tables in Supabase together: never delete one of them because
+the others exist.
 
-Authoritative home for all newtypes listed in `_GLOSSARY.md` ("Type aliases"): IDs, prices, ticks, quantities, probabilities, basis points, timestamps, hashes, source IDs, venue IDs, and market families.
+## What `pe-service` does at start
 
-### `event-log`
+It refuses to start rather than run on doubtful state (`crates/service/src/main.rs`, `run`):
 
-Append/read event envelopes; local framed log; BLAKE3 hash chain; zstd compression; Parquet export.
+1. reads its settings and verifies the paper log, which says which financial era it is in;
+2. walks the source event log, or continues from a checkpoint and checks the older part later;
+3. fetches `service_config` and requires a complete, valid set;
+4. opens `paper_state.db`, restores the followed wallets and completes interrupted changes of money;
+5. starts its tasks and its web server, and finishes interrupted decisions before new trades come in.
 
-### `resolver-card`
+`SIGINT` stops it in order: no new work, then decisions, then storage, within a fixed time
+(`crates/service/src/supervisor.rs`).
 
-Resolver schema, parser/validator, JSON Schema, property tests for timing/rounding/tie/finality. Sub-types defined in `_GLOSSARY.md` ("Resolver-card sub-types"); a fully populated example is in `_GLOSSARY.md` ("Example resolver card").
+## Crates
 
-### `source-core`
+All names start with `pe-`; the folders under `crates/` do not.
 
-Connector trait, source health, source manifests, retry/backoff, source event envelope. Source-freshness defaults are in `_GLOSSARY.md`.
+| Crate | What it does |
+|---|---|
+| `core-types` | money, prices, quantities, market and wallet identifiers, shared by all others |
+| `event-log` | the append-only, hash-chained log files, their checks, retention and checkpoints |
+| `source-core`, `source-polymarket-public` | the contract for a data source; Polymarket's public activity, positions, markets and results |
+| `venue-core`, `venue-polymarket` | order and fill types; order book planning, fees, signed orders, receipts and redemption |
+| `resolver-card` | evidence for how and when a market settles |
+| `trader-index`, `position-ledger` | rebuild a wallet's positions and closed trades from its activity |
+| `copy-signal-engine` | does this trade open a position, add to it, reduce it, or is it unclear |
+| `kelly-sizer`, `risk-engine` | position size; allowed or blocked. Pure functions |
+| `strategy-winner-follow` | combines signal, size and risk into an order intent with its unique key |
+| `execution-core` | live orders: two-phase submission, journal, reconciliation, redemption |
+| `paper-state`, `paper-pnl` | the service's SQLite state; paper settlement and valuation |
+| `bootstrap` | the `pe-bootstrap` program: finding wallets, collecting activity, building and certifying the cache |
+| `service` | the `pe-service` program: connects all of the above |
+| `config` | empty |
 
-### `venue-core`
+## Rules for dependencies
 
-Venue adapter trait, book state, order intent, order lifecycle, venue health.
+`source-*` never depends on `venue-*`, and `venue-*` never on a strategy. `risk-engine`, `kelly-sizer`,
+`copy-signal-engine` and `position-ledger` do no input or output and read no clock. Only `execution-core`
+submits orders, through `crates/service/src/live_venue_adapter.rs` or, for the canary,
+`crates/service/src/live_canary.rs`. `bootstrap` and `service` do not depend on each other; they meet in
+Supabase.
 
-### `execution-core`
+`third_party/polymarket_client_sdk_v2` is Polymarket's order-signing library with a few reviewed changes.
+`scripts/check_polymarket_sdk_vendor.sh` compares it with the original; it runs with the Rust lint checks.
 
-Order journal, idempotency keys (key definition in `_GLOSSARY.md`), order typestate, router abstractions.
+## Tests that need more than Cargo
 
-### `risk-engine`
-
-Pure risk checks with typed inputs and deterministic decisions. The risk-block taxonomy and halt scope is canonical in `19-WINNER-FOLLOW-STRATEGY.md`.
-
-## Internal APIs
-
-`axum` for control endpoints:
-
-- `/health/live`
-- `/health/ready`
-- `/metrics`
-- `/risk/kill-switch`
-- `/sources`
-- `/venues`
-- `/orders`
-- `/replay/status`
-
-## Event log evolution
-
-1. Local framed event log for MVP.
-2. `async-nats` JetStream or Kafka-compatible stream for production durability.
-3. Parquet/Arrow lakehouse queried by DataFusion and Polars.
-
-## Build profile
-
-Authoritative rule and rationale: see `_BASELINE.md` "Build profile". Thin LTO applies to every production-tier profile (`release`, `bench`, `profiling`); dev and test keep Cargo defaults.
-
-```toml
-[profile.release]
-lto = "thin"
-codegen-units = 1
-panic = "abort"
-strip = "symbols"
-
-[profile.bench]
-inherits = "release"
-
-[profile.profiling]
-inherits = "release"
-strip = "none"
-debug = "line-tables-only"
-```
-
-`profiling` is the build used for flamegraphs and latency work — same codegen as `release` so numbers stay representative, but with symbols retained.
-
-## Winner-Follow crate boundaries
-
-- `trader-index` may depend on venue data types and event-log types but not execution. Ranking and concentration accounting are per-wallet.
-- `copy-signal-engine` may classify leader trades but cannot size or route orders.
-- `kelly-sizer` is pure math with deterministic inputs and property tests.
-- `strategy-winner-follow` consumes ranked leader signals and emits `OrderIntent` only.
-- `execution-core` owns submission, cancellation, reconciliation, and idempotency.
-
-This separation prevents a public-data scanner from becoming an unreviewed trading bot.
+`scripts/run_ci_suites.py local` runs every check your change can affect. Besides the Rust tests there are Python
+suites for the ranking scripts, Postgres suites in a throwaway container, and two shell suites for the activation
+and reset scripts. Run it with the Python environment that [README.md](../README.md) sets up. Some Rust tests
+need that too, and the full git history.

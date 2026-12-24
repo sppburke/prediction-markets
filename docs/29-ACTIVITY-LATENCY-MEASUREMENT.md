@@ -1,126 +1,17 @@
-# 29 — Polymarket `/activity` Attribution-Latency Measurement
+# Measuring how fast and how completely we copy
 
-**What & why.** *(2026-08-25, #530: the REST-only premise is superseded — the
-live-data activity websocket carries attributed trades; see the addendum at the end.
-The CLOB market channel remains wallet-anonymous, and this file's REST measurement
-stays authoritative for the fallback path.)* Copy-trading a *named* leader on
-Polymarket historically used the REST `data-api.polymarket.com/activity?user=<wallet>`
-feed — the CLOB WebSocket print is wallet-anonymous (`docs/15-SOURCES.md`, issues
-#282/#300). The binding question for
-copying **near-resolution first-bets** (first buy in a market placed minutes before it
-resolves — a high-conviction signal) is: *how long after a leader's trade can our poller
-actually see it?* That visibility lag sets the lowest reliable time-to-resolution (TTR)
-floor for the Winner-Follow 72h buy-and-hold cohort.
+The daily check (`scripts/missed_copy_check.py`) only says whether first buys were copied or refused. This is for more:
 
-Historical harness: `scripts/measure_activity_latency.py` (stdlib-only; retired in #842).
-
-The v1 `scripts/measure_activity_latency.py` harness was retired in #842. The
-measurements and methodology below are historical evidence; no replacement measurement
-or external source check was performed for that cleanup.
-
-## Method
-
-1. Seed an "active-today" basket from the VOL/PNL `timePeriod=DAY` leaderboard (wallets
-   trading right now).
-2. Fix `baseline = measurement start` (server clock); only count trades with
-   `timestamp > baseline` (fresh during the window, never a backlog).
-3. Round-robin poll `/activity?user=W&type=TRADE&start=<baseline>`. For each new
-   `transactionHash`:
-   - **upper bound** = `first_seen_wallclock − trade.timestamp` (includes our poll jitter);
-   - **proven lower bound** = `prior_poll_wallclock − trade.timestamp`, recorded only when
-     the *previous* poll of that wallet was already after the trade timestamp yet did not
-     contain the trade — i.e. the trade was provably not yet visible then. This is
-     **jitter-independent** and is the clean infra-latency number.
-4. Clock skew (server − local) read from the HTTP `Date` header and smoothed (~0 here;
-   NTP-synced).
-
-`trade.timestamp` is second-granular (±1s rounding noise on individual lags; washes out
-over percentiles).
-
-## Result — run 2026-06-14 (15 min, 60 wallets, 4,655 trades, 0 errors)
-
-| metric | n | p50 | p90 | p95 | p99 | max |
-|---|---|---|---|---|---|---|
-| **Proven indexing lag** (lower bound, jitter-free) | 559 | 1.2s | 3.2s | **3.8s** | 5.2s | 23s |
-| Upper bound (incl. poll jitter) | 4,655 | 16s | 26s | 28s | 40s | 66s |
-
-- 99.9% of trades seen ≤ 60s; 100% ≤ 120s — even with the inflated upper bound.
-- Achieved poll rate was **~2.3 req/s** (not the 10 target — HTTP RTT dominated), so the
-  real wallet-revisit interval was **~26s**, which is what inflates the upper bound. The
-  **proven lower bound (~1–4s) is the true `/activity` indexing latency** and is unaffected
-  by our cadence.
-
-**Conclusion: Polymarket `/activity` indexes trades in ~1–4s (p95 3.8s, p99 5.2s, rare tail
-to ~23s).**
-
-## Implication for the copy-trade TTR floor
-
-The historical REST fallback estimate of **~20–35s typical** combined `/activity` indexing
-(~1–4s, p99 5s), the wallet revisit time at the Rust default wait, and order placement.
-For the installed V2 backstop, revisit time is the serial round duration plus the configured
-[`trade_poll_interval_secs`](_GLOSSARY.md#trade_poll_interval_secs). The glossary records the
-installed wait and Rust default. REST health and frame admission share the boot-resolved
-[`poll_round_stale_secs`](_GLOSSARY.md#poll_round_stale_secs). The websocket path below
-is the primary (#530).
-
-- A **1-minute TTR floor is reliably copyable** (≥ ~40s of margin after worst-case latency).
-- Sub-minute breaks down (a 30s-TTR trade observed at +15–20s leaves too little to fill).
-
-→ Historically, the 72h buy-and-hold ranking used **`--min-ttr-hours 0.0167` (60s)** as
-the REST reliability floor. Classifier 6 (#739) replaces that production floor with the one
-[`MIN_TTR_SECS` value](_GLOSSARY.md#ranking-horizon-floor) used by both pass-two calls and
-recorded from the scoring run in the published batch; the copy gate aligns in pe-service release 2
-on [#588](https://github.com/sppburke/prediction-markets/issues/588). The measured REST fallback
-latency above remains historical evidence, not the current ranking floor. The *capturable* edge
-near resolution is governed separately by latency-shifted fill pricing in the ranking.
-
-## Caveats
-
-- Indexing latency was measured on liquid VOL/DAY-leader markets; the indexing *pipeline* is
-  infra-level and not expected to vary by market, but fill *liquidity* near resolution is a
-  separate question handled in the ranking.
-- Measured concurrently with a running `pe-bootstrap backfill` (~20 req/s from the same IP);
-  the added ~2.3 req/s caused 0 errors. If anything this biases the latency *high*.
-- The measurements remain historical evidence; a new regime requires a new v2 measurement
-  because the v1 harness was retired in #842.
-
-
-## Addendum (2026-08-25, issue #530): attributed websocket measurements
-
-`wss://ws-live-data.polymarket.com`, subscription
-`{"action":"subscribe","subscriptions":[{"topic":"activity","type":"trades"}]}`,
-streams every platform trade with `proxyWallet` (docs/15 entry + re-check policy).
-
-- **Latency** (trade `timestamp` → local receipt, NTP-synced, 120s capture,
-  6,293 trades): p50 0.80s / p90 1.25s / p95 1.32s / p99 1.41s / max 1.52s.
-  Stable across a 14h soak (median minute-p95 1.31s; worst single minute 6.49s).
-- **Continuity**: the stream was live only ~113/840 soak minutes; sockets stay
-  ping-alive while the subscription silently lapses (1,442 thirty-second silences
-  vs 16 hard disconnects). 2026-08-31 (#546): the stall is connection-local — one
-  of several parallel connections freezes while the others deliver every watched
-  row; re-subscribing does not revive it; a fresh connection delivers within ~0.8 s;
-  the largest activity gap on a healthy connection was 4.775 s. Consequence: three
-  independent readers per process with a 30 s normalized-row timeout and direct
-  reconnect (`pe-service::activity_ingest`; constants in `_GLOSSARY.md`) and the
-  always-on REST poll fallback are load-bearing.
-- **Payload**: `proxyWallet`, `conditionId`, `asset`, `outcome`/`outcomeIndex`,
-  `price`, `size`, `side`, `timestamp` (string seconds), `transactionHash`;
-  `fee` optional per trade; schema otherwise stable all night.
-- **End-to-end websocket-primary paper copy** ≈ feed (p95 1.32s) + best-ask fetch
-  (p50 64ms from the VPS) + commit round-trip (p50 163ms) ≈ **1.0s p50 / 1.6s p95**,
-  the basis for `LATENCY_SHIFT_SECS = 2` (conservative rounding; +1-week re-check
-  per `_GLOSSARY.md`).
-
-Harnesses: `scripts/probe_activity_ws.py` (feed discovery/attribution re-check),
-`scripts/measure_activity_ws_latency.py` (latency), `scripts/soak_activity_ws.py`
-(continuity + bench-wallet reaction capture). Re-run the probe before each deploy
-relying on the feed (officially listed endpoint; the first-party client publishes
-the subscription/payload contract; no published continuity guarantee — `docs/15`).
+- a report on a group of paper copies: how long they took from the leader's trade to our fill, and how many records
+  came late (`scripts/copy_cohort_report.py`);
+- the audit made for one acceptance in October 2026: a census of every trade message the service received, timing per
+  stage, and the cases that one source second leaves open. Tests run its SQL and Python as they stand here
+  (`crates/service/tests/scenario_paper_prepared_freshness.rs`). It is a starting point for a new audit, not a complete
+  procedure: read all of it before the window opens, because some evidence exists only while it is open.
 
 ## V2 paper-copy rollout report
 
-Run `vps_v2_first_copies` from the reviewed release checkout. Set `evidence` to an
-off-server rollout evidence directory, `invocation` and `readiness` to the verified
+Work in a checkout of main. Set `evidence` to an off-server evidence directory, `invocation` and `readiness` to the verified
 systemd invocation ID and readiness Unix second, and `vps` and `paper_db` to the SSH
 target and installed serving SQLite path. Use your configured read-only Postgres client
 connection for the candidate query.
@@ -186,8 +77,9 @@ server, with standard output redirected to the evidence directory on your machin
 ```
 
 Save the snapshot, gate report and presence report. Post the presence result on the issue and
-investigate its unmatched keys before closing. Follow the guarded return procedure in the
-[deploy runbook](35-PE-SERVICE-DEPLOY-RUNBOOK.md) when the gate report sets `return_to_30s`.
+investigate its unmatched keys before closing. If the gate report sets `return_to_30s`, tell the owner and say why:
+`late_drops.return_to_30s` means that at least four buys led to a drop because they came late, more than one for
+every twenty groups with a pending decision; otherwise `latency.status` is `fail` or `unproven`.
 
 The block holds a lock on the evidence directory, so a second run started while one is still
 writing stops at once. On resume, rerun the capture block to reuse the completed snapshot and
@@ -271,8 +163,8 @@ permitted in Part 1 (the paper hold is keyed by market and outcome): list their 
 for holding the other outcome is a miss. Trace a suppression to the
 causing groups in `activity_groups` insertion order, not only the recorded trigger id: a mixed
 bucket may name a twin while a genuinely new or late group requires the flag. Covered non-twin
-arrivals, unknown-condition redemptions and unresolved non-combo identities retain their
-[canonical causal rule](_GLOSSARY.md#causal-re-anchor-and-rehearsal-rules-557).
+arrivals, unknown-condition redemptions and unresolved non-combo identities follow the rule in
+`crates/position-ledger` (`RequiresAnchor`).
 All-twin buckets and known-condition redemptions/combos reaching ordinary routing must not
 create re-anchors. Any other miss fails acceptance; an unproved first-entry status is reported
 as unknown rather than silently removed. Conversely, reconcile every new paper fill in the window,
@@ -282,8 +174,7 @@ traded; a fill without that proof, a same-second-order ambiguity included, fails
 Inspect the next daily marks against recorded closure proof and available samples under the
 canonical closed-mark rule. A usable in-lookback sample with valid closure proof must not produce
 an invalid midnight mark; cases lacking that evidence retain their recorded fail-closed cause.
-Post the audit results to #730, then the final results to #588 and #530; issue closure waits for
-AC16. This recipe authorizes no production mutation or live order.
+This recipe authorizes no production mutation or live order.
 
 **Part 2 AC15/AC16.**
 
@@ -295,8 +186,7 @@ pre-deployment frame recovered and admitted after deployment. Keep that frame's 
 receipt as the latency origin. Do not replace a cohort member with a later fill when evidence is missing or a span is invalid.
 A re-measurement the owner orders uses a recorded boundary sequence in place of the deployment sequence, with the same bounds.
 Keep each row's continuation, source authority, applied configuration hash, Start identity and
-source/paper prefix identities. Preserve the Part 1 population and causal audit above, with the
-[continuation-7 authority rules](_GLOSSARY.md#continuation-and-commitment-compatibility-588):
+source/paper prefix identities. Preserve the Part 1 population and causal audit above, with these rules:
 frame fills prove admission-time first-entry knowledge; REST fills prove complete-history first
 entry. Replaced thin-book/VWAP refusals and a cross-leader paper hold cannot excuse Phase 2 misses.
 Frame admission requires the financial Start; before Start a synchronized frame only triggers
@@ -1057,7 +947,13 @@ identities agree; otherwise it emits `incomplete` and the
 failing references and evidence errors. Use only records at or before S for AC-B judgments,
 including any earlier exclusion record selected by `<membership-from-paper-seq>`. This check
 establishes receipt completeness; the Rust verifier remains the authority for policy semantics.
-AC-B's live-wallet accounting and operator status/journal commands are in docs/35.
+
+S is the last `live_wallets_at_unix_ms` that `status.json` shows at or before the window's end. So copy `status.json`
+of the deployed revision and read `SELECT max(batch_id) FROM ranking_batches`, with the times before and after each
+read, every ten seconds from two minutes before the end until a copy shows a later value. Keep all copies and reads. The
+closing batch is the one that the last read completed by S and the first read started after S agree on; if they differ,
+the closing-batch SQL below says which commit evidence settles it.
+In the audit directory link `paper_state.db` to the captured database: the commands below open that name.
 
 ```bash
 sqlite3 -readonly -header -json paper_state.db <<'SQL'
@@ -1386,7 +1282,7 @@ a frame with no justified routing artifact is unexplained, never inferred from c
 Later-discovered earlier entries require `activity_groups` **and** recorded REST page rows, because
 late/raw-only `proof_json` can omit market and side. Read the candidate groups and a multi-leg
 control from the same captured snapshot. The following commands run in the audit directory
-containing `ac16-population.json`; point `paper_state.db` at that captured snapshot.
+containing `ac16-population.json`.
 Each command is an autocommit read scoped to the frozen window or decision receipts.
 
 List **every** continuation-7 complete-read first-entry decision in the window whose read commitment
@@ -1490,8 +1386,7 @@ BUYs whose verified identity differs from the admitted trade and whose REST epoc
 they do not change that frame decision. List homogeneous same-second pieces, mixed
 outcomes, both-outcome exposure and all routing/refusal causes for every first-entry BUY in recorded
 membership, including removed wallets and all prices. Unexplained misses, duplicate history or
-ledger effects or copy-ownership violations fail AC16. Post results to
-#588 and #530 and close #730 only after AC16.
+ledger effects or copy-ownership violations fail AC16.
 
 Admission captures contain only the admitting wallet's preceding unresolved frames, the frame
 market's consumption fact, compact ledger capture and append-only activity row boundary, that
@@ -1506,9 +1401,7 @@ remain admission-time evidence. Resolved frames and unrelated wallets, positions
 markets do not contribute to capture size.
 
 The poller's coalesced unresolved receipts and the bucket owner's ordering barrier must agree after
-admission, ordinary retirement and restart, using the canonical
-[receipt-priority rule](_GLOSSARY.md#continuation-and-commitment-compatibility-588) in
-`_GLOSSARY.md`. Admission removes its own barrier immediately. Ordinary retirement is acknowledged by the owner.
+admission, ordinary retirement and restart (`crates/service/src/bucket_commit.rs`). Admission removes its own barrier immediately. Ordinary retirement is acknowledged by the owner.
 Frontier publication rechecks this barrier for remaining observations with authenticated source
 time at or before the fixed end, including fallbacks without a decision row. An empty read alone
 cannot advance past an unresolved fallback. Qualification authenticates one reconstructed read at a

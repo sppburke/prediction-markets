@@ -42,8 +42,8 @@ use crate::error::BootstrapError;
 /// `source_cursor` key holding the next `/events` page offset to fetch.
 pub(crate) const EVENTS_CURSOR_KEY: &str = "gamma_events_sweep_offset";
 
-/// Events fetched per `/events` page. Gamma serves pages above 50 gzip-compressed only
-/// (HTTP 406 `gzip_required` since 2026-11-12, `docs/15-SOURCES.md`) and our client sends none.
+/// Events fetched per `/events` page. Above 50, Gamma returns HTTP 406 `gzip_required`
+/// because our client does not request gzip.
 const EVENTS_PAGE_LIMIT: u64 = 50;
 
 /// Walk-level retries for one Gamma `/events` page after the shared HTTP
@@ -61,7 +61,6 @@ const EVENTS_RATE_LIMIT_MIN_WAIT_SECS: u64 = 1;
 /// on a full historical cache. Warn only at near-total orphan coverage (99%) to
 /// flag a potential format break. The separate hard failure requires events_seen > 0
 /// and conditions_mapped == 0.
-/// Canonical: `docs/_GLOSSARY.md` "Bootstrap defaults" (`bootstrap_event_orphan_warn_pct`).
 const ORPHAN_WARN_PCT: usize = 99;
 
 /// Outcome of an `/events` sweep and orphan pass.

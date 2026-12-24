@@ -1268,10 +1268,9 @@ async fn still_full_one_second_activity_window_is_typed_incomplete() {
 
 /// Serves the live `/activity` contract from one row store: `start` and `end`
 /// are both INCLUSIVE seconds, rows come back newest-first, and each page
-/// holds at most 500 rows at the requested offset (2026-09-01 live evidence,
-/// docs/15). The map-keyed fixtures above cannot express inclusivity; this
-/// fake reproduces boundary-second duplication when a saturated window is
-/// split without advancing the inclusive lower bound.
+/// holds at most 500 rows at the requested offset. The map-keyed fixtures above
+/// cannot express inclusivity. This fake reproduces boundary-second duplication
+/// when a saturated window is split without advancing the inclusive lower bound.
 struct InclusiveActivityApi {
     rows: Vec<Value>,
 }

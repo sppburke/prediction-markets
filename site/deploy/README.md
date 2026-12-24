@@ -1,83 +1,76 @@
-# Deploying pe-analytics-site to the VPS (#398 WS3, #508 Phase C)
+# Deploying the website
 
-Google-SSO-gated Next.js dashboard, served behind nginx + TLS next to pe-service on the VPS
-(82.22.32.225). The Paper section admits any authenticated session; account-scoped Live data is
-bound per request to `accounts.login_email`. Only the compile-time admin in `site/lib/auth.ts` can
-use account controls.
+It runs on the trading server beside `pe-service`: nginx answers `https://polymarketpe.duckdns.org:3000` and
+passes requests to the unit `pe-site` on `127.0.0.1:3001`. Each release has its own folder,
+`/home/sean/releases/<release>/site`; the launcher `/home/sean/pe-site-run.sh` names the one that runs.
 
-## One-time prerequisites (operator)
+## Deploy a release
 
-1. **GCP OAuth client** — GCP console → APIs & Services → Credentials → Create OAuth client ID,
-   type **Web application**. Authorized redirect URI: `https://<your-domain>/api/auth/callback/google`.
-   Note the client ID + secret.
-2. **`.env.production`** in `site/` on the VPS (`chmod 600`, never committed):
-   ```
-   NEXT_PUBLIC_SUPABASE_URL=...
-   NEXT_PUBLIC_SUPABASE_ANON_KEY=...
-   AUTH_SECRET=$(openssl rand -base64 32)
-   AUTH_GOOGLE_CLIENT_ID=...
-   AUTH_GOOGLE_CLIENT_SECRET=...
-   AUTH_URL=https://<your-domain>
-   SUPABASE_SERVICE_ROLE_KEY=...   # server-only; account authz/reads + admin RPCs
-   PE_AGE_RECIPIENT=age1...        # public recipient only; never the private identity
-   PE_SERVICE_READY_URL=http://127.0.0.1:8080/health/ready  # server-only loopback service readiness URL
-   ```
+From a checkout of this repository, after the merge:
 
-The accounts admin page reads `PE_SERVICE_READY_URL` without caching and times out after 2 seconds.
-It shows the running service contract separately from readiness; Request mode stays available.
-
-## Credential recipient configuration (#508 Decision 9)
-
-- **C0 — provision one service-scoped recipient.** Generate an X25519 age identity outside the
-  site host (for example, `age-keygen -o pe-live-identity.txt`), store the private identity with
-  the execution service's restricted secrets, and put only its `age1...` recipient string in the
-  site's `PE_AGE_RECIPIENT`. The site must not have a decrypt identity. If the env var is absent or
-  invalid, credential rotation fails before any RPC or plaintext write.
-- **C1 — rotate the recipient safely.** While any account has a live Baseline, preserve the loaded
-  service identity, site recipient, sealed bundle and its binding, including while mode is `off`;
-  see the [ordinary-live rollback rule](../../docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md#rollback).
-  The service loads one identity (`load_identity_from_credentials_dir` in
-  `crates/service/src/live_credentials.rs`), so recipient rotation needs its own reviewed
-  transition. Only without live Baselines, provision the new service identity, update
-  `PE_AGE_RECIPIENT` and restart the site, then rotate every account bundle from `/admin/accounts`.
-  Keep the prior private identity available until every account's displayed `key_id` and
-  incremented `bundle_version` confirm rotation. The UI and API expose metadata only; there is no
-  credential readback path.
-
-## Deploy
-
-```sh
-cd site
-npm ci
-npm run build
-# systemd unit (adjust User/WorkingDirectory/domain in the files first):
-sudo cp deploy/pe-site.service /etc/systemd/system/pe-site.service
-sudo systemctl daemon-reload && sudo systemctl enable --now pe-site
-# nginx + TLS:
-sudo cp deploy/nginx-pe-site.conf /etc/nginx/sites-available/pe-site
-sudo ln -sf /etc/nginx/sites-available/pe-site /etc/nginx/sites-enabled/pe-site
-sudo nginx -t && sudo systemctl reload nginx
-sudo certbot --nginx -d <your-domain>
+```bash
+bash site/deploy/release.sh <merge commit>
 ```
 
-## Verify (WS3 AC)
+It builds that commit on the server in a folder of its own (about a minute), switches the launcher, restarts
+`pe-site` (about a second without the site) and waits until this release answers. The last line is
+`serving ... (before: ...)`. If the release does not answer, the script goes back to the one that answered last
+(`/home/sean/pe-site-last-good`), as it was built, and fails. Its last line then names the release that serves, or says
+`THE WEBSITE IS DOWN`: tell the owner at once. After an interruption run it again; a release that already serves is not
+restarted. It refuses a commit that does not contain the installed one: to go back, name the older commit and add
+`--back`.
 
-- Visiting any route while signed out → redirected to Google sign-in.
-- Signing in with an email absent from `accounts.login_email` → AccessDenied.
-- Signing in as an account viewer → Paper pages + only that account's `/live` data; admin routes
-  return 403/404.
-- Signing in as the compile-time admin → Paper, `/live`, `/admin`, and `/admin/accounts` load.
-- Clear a viewer's `accounts.login_email` through `/admin/accounts`; their next Live request is
-  denied while their existing session can still use Paper until expiry.
-- `/admin` edits a `service_config` row → row's `updated_by`/`updated_at` stamped (check via psql);
-  pe-service polls it within ≤30 s and applies it after validation.
-- Every non-admin account/config API request → 403.
-- Credential rotation increments `bundle_version` and displays only `key_id` + fingerprint; no
-  endpoint returns `sealed_bundle` or plaintext.
+Then open the site, sign in and look at what you changed.
 
-## Lockout recovery (risk #9)
+A release takes about 700 MB. Delete old ones, but keep the one that runs, which
+`readlink /proc/$(systemctl show pe-site -p MainPID --value)/cwd` names, and the one before it.
 
-There is no auth or database bypass for admin identity. The sole admin is the compile-time constant
-`ALLOWED_EMAIL` in `site/lib/auth.ts`; no `accounts` row, role-shaped field, or login-email grant can
-confer admin. Loss of that Google account is recovered only by editing `ALLOWED_EMAIL`, rebuilding,
-and redeploying the site. Database edits can grant/revoke viewer access but cannot recover admin.
+## Settings
+
+`.env.production` in the folder of the release, readable only by its owner. A release takes over the settings of
+the one that runs. [.env.example](../.env.example) lists the names. To change a value, edit the file in the folder
+that runs and `sudo -n systemctl restart pe-site`. `NEXT_PUBLIC_*` values are built in, so they need a new release.
+
+`PE_AGE_RECIPIENT` is the public half of the key that seals account credentials; `pe-service` holds the
+private half. Once an account has been armed, never change either
+([live trading](../../docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md)).
+
+## Set up a new server
+
+The address of the server and its name stand in `release.sh`, `nginx-pe-site.conf`, the certificate, `AUTH_URL` and
+Google's settings. Change them together.
+
+1. Install nginx and Node 24 (through nvm, for the user `sean`).
+2. Create a Google OAuth client of type "Web application" with the redirect address
+   `https://<host>:3000/api/auth/callback/google`.
+3. Build a release folder by hand once, named `pe-1-<first 12 digits of its commit>`, with its `.env.production`
+   (mode 600).
+4. Copy [`pe-site-run.sh`](pe-site-run.sh) to `/home/sean/`, executable, with the name of that folder in place of
+   `<release>`. Then copy [`pe-site.service`](pe-site.service) to `/etc/systemd/system/` and run the command in its
+   second line.
+5. Install the units of `pe-service` and of the canary as well ([`deploy/systemd/`](../../deploy/systemd/README.md)),
+   then run `scripts/vps_grant_pe_service_sudo.sh` as its first lines say. It wants to see all three units.
+6. Issue the certificate with acme.sh and install it as below.
+7. Install [`nginx-pe-site.conf`](nginx-pe-site.conf) as its first lines say.
+
+## Certificate
+
+acme.sh renews it every two months from the user's crontab. nginx keeps the old certificate until it is
+reloaded, so the renewal has to do that:
+
+```bash
+~/.acme.sh/acme.sh --install-cert -d polymarketpe.duckdns.org --ecc \
+  --fullchain-file ~/pe-site-tls/fullchain.pem --key-file ~/pe-site-tls/key.pem \
+  --reloadcmd "sudo -n /usr/bin/systemctl reload nginx"
+```
+
+`scripts/vps_grant_pe_service_sudo.sh` allows this reload without a password, besides the control of our own units.
+Check what visitors get:
+
+```bash
+echo | openssl s_client -connect polymarketpe.duckdns.org:3000 2>/dev/null | openssl x509 -noout -enddate
+```
+
+## If the administrator's Google account is lost
+
+There is no other way in. Change `ALLOWED_EMAIL` in `site/lib/auth.ts` and its test, and deploy.

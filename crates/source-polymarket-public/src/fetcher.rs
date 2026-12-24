@@ -11,14 +11,12 @@ use pe_core_types::{RawHttpAttempt, RawHttpResponse, RawTransportFailure, Transp
 use pe_source_core::SourceError;
 use time::OffsetDateTime;
 
-// Defaults — canonical values live in `docs/_GLOSSARY.md` "Polymarket public source" section.
 const REQUEST_TIMEOUT_SECS: u64 = 10;
 const MAX_RETRIES: u32 = 3;
 /// Enforces ≤ 20 req/s per the Polymarket Data API documented limit (200 req/10s on `/trades`).
 const MIN_INTERVAL_MS: u64 = 50;
-/// Longest HTTP 429 `Retry-After` an opted-in reader waits out in-line
-/// (`reconciliation_rate_limit_retry_secs`, `docs/_GLOSSARY.md`): the venue answers
-/// bursts of `/activity` and `/trades` pages with `Retry-After: 1`.
+/// Longest HTTP 429 `Retry-After` an opted-in reader waits out in-line.
+/// The venue answers bursts of `/activity` and `/trades` pages with `Retry-After: 1`.
 /// Passed to [`ReqwestFetcher::with_rate_limit_retry_max_secs`] by the service's
 /// reconciliation fetcher, by `pe-bootstrap cache-populate-activity-v2` and by
 /// winner discovery's participant `/trades` reader.

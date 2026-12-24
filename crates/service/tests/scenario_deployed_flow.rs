@@ -30,7 +30,7 @@ mod golden;
 /// `staged_recovery_records_admission_before_observation_producers_start`; consumption of released
 /// targets in `live_fanout::tests::ordered_execution_is_primary_first_and_next_waits_for_terminal`.
 /// Naturally eligible production opportunities require operator acceptance using the
-/// identifier-bound check in `docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md`.
+/// `source_trade_id` to check for duplicate copies across readers.
 /// Membership source envelopes still use `AdmissionPreparer::record_artifact` wall time, so exact
 /// replay within this run does not assert cross-run byte equality of receipts or sealed digests.
 #[tokio::test]

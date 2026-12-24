@@ -30,15 +30,13 @@ use serde_json::value::RawValue;
 
 use crate::fetcher::PageFetcher;
 
-/// Lowered request gate for the CLOB `/prices-history` endpoint: ~100 req/s, under the documented
-/// 1000 req/10s limit. Pass to [`ReqwestFetcher::with_min_interval_ms`](crate::ReqwestFetcher::with_min_interval_ms)
-/// on the *dedicated* fetcher for this client. Canonical `clob_prices_history_min_interval_ms` in
-/// `docs/_GLOSSARY.md`.
+/// The dedicated `/prices-history` fetcher can make about 100 requests per second
+/// without relaxing the Data API rate limit. Set its interval with
+/// [`with_min_interval_ms`](crate::ReqwestFetcher::with_min_interval_ms).
 pub const CLOB_PRICES_HISTORY_MIN_INTERVAL_MS: u64 = 10;
 
-/// Default series granularity in MINUTES. 60 = hourly — the coarse pre-resolution series the CLV
-/// bake-off needed (testing CLV at 1h/6h/24h-before-close, not the final tick, defuses steam-chasing
-/// noise). Canonical `clob_prices_history_fidelity_minutes` in `docs/_GLOSSARY.md`.
+/// Hourly samples let us measure CLV at 1, 6 and 24 hours before close without
+/// the noise of last-minute price moves. Fidelity is in minutes.
 pub const CLOB_PRICES_HISTORY_FIDELITY_MINUTES: u32 = 60;
 
 /// One sample of a CLOB token's price series.

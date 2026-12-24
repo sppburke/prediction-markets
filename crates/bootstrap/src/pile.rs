@@ -28,8 +28,7 @@ use time::OffsetDateTime;
 use crate::cache::{ActivationBatch, WalletCache};
 use crate::error::BootstrapError;
 
-/// Minimum trade-count threshold for activation. Documented in
-/// `docs/_GLOSSARY.md` "Bootstrap defaults" as `pile_activation_min_trades`.
+/// Minimum trade-count threshold for activation.
 pub const PILE_ACTIVATION_MIN_TRADES: i64 = 100;
 
 /// Default number of inactive wallets admitted by each full rank-and-push cycle;

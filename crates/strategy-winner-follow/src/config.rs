@@ -1,7 +1,6 @@
 //! Strategy-level configuration for Winner-Follow.
 //!
-//! Numeric thresholds live in `_GLOSSARY.md` and `19-WINNER-FOLLOW-STRATEGY.md`;
-//! they are stored in the downstream risk/sizing crates. This config holds the
+//! The risk and sizing crates store their numeric thresholds. This config holds the
 //! approval flags (admin-mutable at runtime via Supabase `service_config`), plus the
 //! slippage input carried into the shared venue-owned economic preparation.
 
@@ -11,8 +10,6 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 /// Per-trade size cap configuration.
-///
-/// Canonical defaults in `docs/_GLOSSARY.md` (`per_trade_cap_default`, `per_trade_cap_unlimited_resolved_bps`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "value")]
 pub enum PerTradeCap {
@@ -43,10 +40,9 @@ impl PerTradeCap {
 
 /// How each BUY copy is sized.
 ///
-/// Canonical default: `Kelly`. See `docs/_GLOSSARY.md` `sizing_mode_default`. The KV layer stores
-/// this as three flat `service_config` keys (`sizing_mode` / `sizing_dollar_usd` /
-/// `sizing_contracts`) reassembled in `runtime_config::parse_config`; the `[strategy]` TOML boot
-/// default uses this enum's `kind`/`value` serde form.
+/// The KV layer stores three flat `service_config` keys (`sizing_mode`, `sizing_dollar_usd`
+/// and `sizing_contracts`). `runtime_config::parse_config` reassembles them into this enum.
+/// The `[strategy]` TOML boot default uses its `kind`/`value` serde form.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "value")]
 pub enum SizingMode {
@@ -81,17 +77,15 @@ pub struct WinnerFollowConfig {
     #[serde(default)]
     pub kelly_fraction_override: Option<KellyFraction>,
     /// Per-trade size cap. Default: `ModeDefault` (25 bps LiveTiny / 100 bps Promoted).
-    /// See `docs/_GLOSSARY.md`.
     #[serde(default)]
     pub per_trade_cap: PerTradeCap,
-    /// Fractional BUY slippage rate. The planner multiplies fee-inclusive unit cost by `1 + slippage_rate`.
-    /// Canonical default: `slippage_rate = 0.01` (100 bps). See `docs/_GLOSSARY.md`.
+    /// Fractional BUY slippage rate, defaulting to 0.01 (100 bps). For Kelly sizing the planner
+    /// multiplies fee-inclusive unit cost by `1 + slippage_rate`.
     #[serde(default = "default_slippage_rate")]
     pub slippage_rate: Decimal,
     /// BUY sizing supports `Kelly`, fixed `Dollar`, fixed `Contract` and `CashFraction`.
     /// The enum defaults to `Kelly`. The orchestrator refreshes the strategy configuration
     /// per event so runtime sizing changes take effect.
-    /// Canonical default: `docs/_GLOSSARY.md` `sizing_mode_default`.
     #[serde(default)]
     pub sizing_mode: SizingMode,
 }

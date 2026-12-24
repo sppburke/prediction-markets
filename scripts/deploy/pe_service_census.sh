@@ -1,5 +1,5 @@
 #!/bin/bash
-# Process census for the release-2 (#744) guarded stop/start (docs/35 Procedure step 4). Read-only.
+# Read-only process census for the guarded stop/start.
 # Matches every process, other than the allowed PIDs, whose executable is one of the known pe-service binaries
 # (installed, .bak-* or staged, given by --binary/--binary-glob) by path, including a deleted or replaced executable
 # or an argv[0] resolved against the process cwd, or byte-identical to one of them (size + sha256), or whose argv

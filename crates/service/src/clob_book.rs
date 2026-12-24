@@ -6,11 +6,9 @@
 //! The snapshot worker derives `absorbable_usd_100bps` by summing price × size
 //! within 1% of the best ask.
 //!
-//! Endpoint: `GET https://clob.polymarket.com/book?token_id=<id>` — re-confirmed
-//! public/no-auth, HTTP 200 with `asks`/`bids` as arrays of `{price, size}`
-//! **string** levels and a bogus token id returning `404` (2026-06-16;
-//! `docs/15-SOURCES.md`). Only the ask side is parsed — the copy path is buy-only
-//! and a BUY consumes the ask side.
+//! `GET https://clob.polymarket.com/book?token_id=<id>` returns HTTP 200 with
+//! `asks` and `bids` arrays. Each level has `price` and `size` as strings.
+//! An unknown token id returns `404`. We parse only asks because copies are buys.
 
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr as _;
@@ -27,12 +25,9 @@ use serde_json::value::RawValue;
 use crate::activity_ingest::{SourceLogHandle, SourceLogHandleError};
 
 const CLOB_BASE_URL: &str = "https://clob.polymarket.com";
-/// Minimum interval between `/book` requests — ≤ 5 req/s sustained, the
-/// canonical Polymarket CLOB REST limit in `docs/_GLOSSARY.md`
-/// (`polymarket_clob_min_interval_ms` = 200; "Venue rate limits" table).
+/// Minimum interval between `/book` requests — ≤ 5 req/s sustained.
 const CLOB_MIN_INTERVAL_MS: u64 = 200;
-/// Per-request timeout for the `/book` call — `clob_book_request_timeout_secs`
-/// in `docs/_GLOSSARY.md`. Shared by decision and snapshot reads. The decision
+/// Decision and snapshot reads share this per-request `/book` timeout. The decision
 /// bounds its entire fetch with `orchestrator::CLOB_BOOK_HOT_PATH_TIMEOUT_SECS`
 /// and fails closed on timeout; the snapshot worker keeps its partial-snapshot policy.
 const CLOB_REQUEST_TIMEOUT_SECS: u64 = 5;

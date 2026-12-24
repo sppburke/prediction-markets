@@ -28,7 +28,6 @@ use crate::runtime_config::{
 use crate::supabase_reader::{SupabaseError, auth_token};
 
 /// Seconds between `service_config` polls. Boot-frozen (the poll cadence cannot govern itself).
-/// Canonical default lives in `docs/_GLOSSARY.md`: `config_poll_interval_secs`.
 pub const CONFIG_POLL_INTERVAL_SECS: u64 = 30;
 
 /// Non-economic incident control separated from one fetched config proposal.

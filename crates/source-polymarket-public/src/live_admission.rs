@@ -476,9 +476,8 @@ fn validate_state(
     if !require_immediate_matching {
         return Ok(());
     }
-    // The long CLOB market is the delay authority. Gamma's `secondsDelay` is nullable and usually
-    // absent (Gamma OpenAPI; docs/15-SOURCES.md 2026-09-15), so it may only corroborate: a
-    // positive delay on either side, or no CLOB delay at all, fails closed.
+    // Gamma often omits `secondsDelay`, so only the long CLOB market can confirm zero delay.
+    // A positive delay from either source blocks immediate matching.
     match (gamma.seconds_delay, clob.seconds_delay) {
         (None | Some(0), Some(0)) => Ok(()),
         (_, None) => Err(LiveMarketError::MissingDelay),

@@ -15,8 +15,6 @@ use tokio::time::Instant;
 use crate::supervisor::{ShutdownPhase, TaskStatus};
 
 /// Maximum seconds between source events before the source is considered stale.
-///
-/// See `docs/_GLOSSARY.md`: `source_freshness_window_seconds`.
 const FRESHNESS_WINDOW_SECS: i64 = 60;
 
 /// One activity-websocket reader slot. Written by that reader's task only;
@@ -111,7 +109,6 @@ pub struct HealthState {
 }
 
 /// Consecutive failed poll rounds at which the REST source counts unhealthy.
-/// Canonical home: `docs/_GLOSSARY.md` (`poll_unhealthy_error_streak`).
 pub const POLL_UNHEALTHY_ERROR_STREAK: u32 = 3;
 
 const POLL_FRESHNESS_FLOOR_SECS: i64 = 90;

@@ -1180,7 +1180,7 @@ class Events(unittest.TestCase):
         for text in READS:
             with self.subTest(text=text):
                 self.assertEqual(source.count(f'"{text}"'), 1)
-        # Kept on purpose: staleness can have other causes than a counted read (docs/_GLOSSARY.md watchdog_config_reads),
+        # Kept on purpose: staleness can have other causes than a counted read,
         # so after one counted control failure either stale warning, or both, still messages.
         stale = ("live accounts snapshot is stale; dispatch staging paused (no new live aggregates)",
                  "live accounts snapshot is stale; pending target paused")

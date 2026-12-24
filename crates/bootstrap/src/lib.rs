@@ -1,7 +1,6 @@
 //! `pe-bootstrap` — wallet discovery, seeded schema-two cache collection and watchlists.
 //!
 //! Provisioning prerequisites: docs/26, "15/5-minute loop: seeded cache".
-//! Canonical defaults: `docs/_GLOSSARY.md`, "Bootstrap defaults".
 
 pub mod cache;
 pub mod cache_migration;
@@ -42,13 +41,11 @@ const RESOLUTION_AUDIT_REPAIR_LIMIT: usize = 5_000;
 const RESOLUTION_AUDIT_END_BUFFER_SECS: i64 = 3_600;
 
 /// Payout-walk CLOB `/markets?closed=true` pages can take 50-107 s at the origin,
-/// exceeding the shared 10 s timeout. Canonical default `clob_payout_request_timeout_secs`
-/// in `docs/_GLOSSARY.md`.
+/// exceeding the shared 10 s timeout.
 const CLOB_PAYOUT_REQUEST_TIMEOUT_SECS: u64 = 120;
 
 /// Fetcher-internal retries for the payout walk: none, because each one re-issues the same
 /// slow query. The walk's own page retries (`clob_page_max_retries`) still apply.
-/// Canonical default `clob_payout_fetch_retries` in `docs/_GLOSSARY.md`.
 const CLOB_PAYOUT_FETCH_RETRIES: u32 = 0;
 
 /// Outcome of [`fetch_resolutions_and_schedules`].
@@ -261,8 +258,8 @@ enum AuditDisposition {
     /// Open (`active=true`), past its venue end date — ordinary venue lag.
     Lagged,
     /// Open (`active=true`), venue end date in the future — our stored schedule
-    /// end is stale (write-once); not actually due. The schedule row is
-    /// deliberately untouched (look-ahead contract, `docs/26`).
+    /// end is stale (write-once) and the market is not due. Keep the original
+    /// schedule to avoid look-ahead bias.
     Extended,
     /// Open, `active=false` — delisted/inactive venue inventory.
     Inactive,
@@ -322,10 +319,10 @@ impl AuditCounts {
 /// Runs after every schedule writer so the query observes same-run Gamma rows.
 ///
 /// Ordered classification reserves blocking for OUR-side
-/// inability to record available venue truth; each blocked market warns
-/// individually with a typed reason (the docs/26 operator escape needs the
-/// identity), while non-blocking classes are summary-counted only. Cache write
-/// errors propagate via `?` as fatal exit 1, unchanged.
+/// inability to record available venue truth. Log each blocked market ID with
+/// a typed reason so operators can verify that market's status. Non-blocking
+/// classes are summary-counted only. Cache write errors propagate via `?` as
+/// fatal exit 1, unchanged.
 async fn run_resolution_audit<F: PageFetcher + Send + Sync + 'static>(
     clob_fetcher: &clob::ClobFetcher<F>,
     cache: &mut WalletCache,

@@ -31,16 +31,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::fetcher::PageFetcher;
 
-/// condition_ids per repeat-key request. Canonical default `gamma_batch_size` in `docs/_GLOSSARY.md`.
+/// condition_ids per repeat-key request.
 pub const GAMMA_BATCH_SIZE: usize = 50;
-/// `&limit=` value appended to batched requests. Canonical `gamma_batch_limit_param` in `_GLOSSARY.md`.
+/// `&limit=` value appended to batched requests.
 pub const GAMMA_BATCH_LIMIT_PARAM: u32 = 500;
 /// In-flight batched requests per fetch. `ReqwestFetcher` separately spaces
 /// requests according to its configured per-instance rate gate.
 pub const GAMMA_CONCURRENCY: usize = 10;
-/// Defensive self-identifying User-Agent. Canonical `gamma_browser_ua` in `_GLOSSARY.md`. NOT a
-/// correctness requirement — the probe showed a UA-less request returns 200; only `Python-urllib/*`
-/// 403s. Setting it guards against a future bot-flagged default.
+/// A self-identifying User-Agent avoids blocked client defaults such as `Python-urllib/*`.
 pub const GAMMA_BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) prediction-edge/1.0";
 /// Stable source identity for recorded Gamma `/markets` metadata pages.
 pub const GAMMA_MARKETS_SOURCE_ID: &str = "polymarket.gamma.markets";

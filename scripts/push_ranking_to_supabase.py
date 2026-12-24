@@ -39,7 +39,7 @@ TEMPFAIL_EXIT = 75
 
 class CacheStaleError(Exception):
     """The trade, resolution-content, or completed-CLOB-sweep freshness contract
-    (docs/26) was not honoured, so publication must fail closed."""
+    was not honoured, so publication must fail closed."""
 
 
 class RankingUnavailableError(ValueError):
@@ -184,7 +184,7 @@ def filter_active_rows(rows, db_path, active_window_hours, max_staleness_hours, 
             error_type = RankingUnavailableError if _cache_schema(con) < 2 else CacheStaleError
             raise error_type(
                 f"cache {db_path!r} newest trade is {age}h old "
-                f"(> {max_staleness_hours}h bound) — backfill before pushing (docs/26)"
+                f"(> {max_staleness_hours}h bound) — backfill before pushing"
             )
         newest_resolution = _newest_resolution_fetch(con)
         if (
@@ -198,27 +198,25 @@ def filter_active_rows(rows, db_path, active_window_hours, max_staleness_hours, 
             )
             raise CacheStaleError(
                 f"cache {db_path!r} newest resolution fetch is {age}h old "
-                f"(> {max_staleness_hours}h bound) — refresh resolutions before pushing "
-                "(docs/26)"
+                f"(> {max_staleness_hours}h bound) — refresh resolutions before pushing"
             )
         sweep = _clob_sweep_completed_at(con)
         if sweep is None:
             raise CacheStaleError(
                 f"cache {db_path!r} has no completed CLOB sweep marker — refresh "
-                "resolutions before pushing (docs/26)"
+                "resolutions before pushing"
             )
         cursor_value, completed_at = sweep
         if cursor_value != "":
             raise CacheStaleError(
                 f"cache {db_path!r} CLOB sweep is incomplete (cursor={cursor_value!r}) — "
-                "refresh resolutions before pushing (docs/26)"
+                "refresh resolutions before pushing"
             )
         if now - completed_at > max_staleness_hours * 3600:
             age = f"{(now - completed_at) / 3600:.1f}"
             raise CacheStaleError(
                 f"cache {db_path!r} completed CLOB sweep is {age}h old "
-                f"(> {max_staleness_hours}h bound) — refresh resolutions before pushing "
-                "(docs/26)"
+                f"(> {max_staleness_hours}h bound) — refresh resolutions before pushing"
             )
         wallets_lower = sorted({r["wallet"].lower() for r in rows})
         if certificates is None:
@@ -589,18 +587,18 @@ def build_parser() -> argparse.ArgumentParser:
     # (CASCADE drops their entries) to bound append-only history; 0 disables it.
     ap.add_argument("--keep-batches", type=int, default=1080,
                     help="keep only the newest N ranking_batches after a successful push "
-                         "(0 disables; docs/_GLOSSARY ranking_batches_retention; default 1080 "
-                         "batches cover a span set by the actual push cadence)")
+                         "(0 disables; default 1080 batches cover a span set by the actual "
+                         "push cadence)")
     # The active-only upload filter requires --db.
     ap.add_argument("--db", default=None,
                     help="wallet_cache.db; when set, drop ranked wallets idle beyond "
                          "--active-window-hours and abort if the cache itself is stale")
     ap.add_argument("--active-window-hours", type=int, default=72,
                     help="drop ranked wallets with no cached trade in the last N hours "
-                         "(docs/_GLOSSARY upload_active_window_hours; default 72)")
+                         "(default 72)")
     ap.add_argument("--max-cache-staleness-hours", type=int, default=24,
                     help="abort the push if the cache's newest trade is older than N hours "
-                         "(docs/_GLOSSARY upload_max_cache_staleness_hours; default 24)")
+                         "(default 24)")
     return ap
 
 

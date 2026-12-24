@@ -791,7 +791,7 @@ pub(crate) fn valid_participant_window(lo: i64, now: i64) -> bool {
     lo >= 0 && lo < now && lo >= now.saturating_sub(PARTICIPANT_WINDOW_SECS)
 }
 
-/// Format version 1 of the participant audit file (`docs/_GLOSSARY.md` `participant_audit`).
+/// Format version 1 of the participant audit file.
 #[derive(Serialize)]
 struct ParticipantAudit<'a> {
     version: u32,

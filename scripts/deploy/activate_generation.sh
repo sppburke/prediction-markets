@@ -591,7 +591,7 @@ if (( $(state_rank "$state") < $(state_rank prechecked) )); then
   now_unix=$(date +%s)
   while IFS= read -r wallet; do
     [[ "$wallet" =~ ^0x[0-9a-f]{40}$ ]] || die "invalid wallet in ranking batch: $wallet"
-    # 3600 is the canonical, non-configurable ANCHOR_REFRESH_SECS in docs/_GLOSSARY.md.
+    # The age cutoff must match the trade poller's ANCHOR_REFRESH_SECS.
     due=$(sqlite3 -readonly "file:$generation_dir/paper_state.db?immutable=1" \
       "select case when exists(select 1 from wallet_fences where wallet_hex='$wallet')
         or not exists(select 1 from wallet_history_status_v2 where wallet_hex='$wallet' and complete=1)

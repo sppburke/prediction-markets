@@ -19,8 +19,7 @@ from partial_backfill_wallets import partial_backfill_wallets
 
 MANIFEST_VERSION = 1
 # Payout, finalize, export, both ranking passes and re-finalize after a completed
-# collection; an initial head that cannot also cover them takes a reserve top-up
-# (`candidate_top_up_reserve_hours` in docs/_GLOSSARY.md).
+# collection; an initial head that cannot also cover them takes a reserve top-up.
 TOP_UP_RESERVE_HOURS = 7
 
 # Exact parser messages identify the permitted unrepresentable-row exceptions.
@@ -958,8 +957,8 @@ def scope_drops(db: Path) -> dict[tuple[str, str, str], dict]:
 
 def uncovered_drops(source: Path, target: Path) -> list[dict]:
     """The drops of `source` that `target` does not keep as early: drops are cumulative per wallet and keep their
-    earliest second (docs/_GLOSSARY.md), so a drop counts as kept only by one of the same wallet and scope starting no
-    later. Sorted by wallet and scope."""
+    earliest second, so a drop counts as kept only by one of the same wallet and scope starting no later.
+    Sorted by wallet and scope."""
     kept = scope_drops(target)
     return [{"wallet_hex": key[0], **drop} for key, drop in sorted(scope_drops(source).items())
             if key not in kept or kept[key]["dropped_at_unix"] > drop["dropped_at_unix"]]

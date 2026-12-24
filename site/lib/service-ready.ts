@@ -1,3 +1,5 @@
+// pe-service runs on the same server as this site.
+const SERVICE_READY_URL = "http://127.0.0.1:8080/health/ready";
 export const SERVICE_READY_TIMEOUT_MS = 2_000;
 
 export type ServiceContractObservation = {
@@ -24,18 +26,9 @@ export function classifyServiceReady(body: unknown): ServiceContractObservation 
   return { contract: "unverified", ready, issues };
 }
 
-export async function readServiceReady(
-  configuredUrl: string | undefined,
-  request: typeof fetch = fetch,
-): Promise<ServiceContractObservation> {
-  let url: URL;
+export async function readServiceReady(request: typeof fetch = fetch): Promise<ServiceContractObservation> {
   try {
-    if (!configuredUrl) throw new Error("service URL absent");
-    url = new URL(configuredUrl);
-    if (url.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) || url.pathname !== "/health/ready") {
-      throw new Error("service readiness URL must be loopback /health/ready");
-    }
-    const response = await request(url.toString(), {
+    const response = await request(SERVICE_READY_URL, {
       cache: "no-store",
       signal: AbortSignal.timeout(SERVICE_READY_TIMEOUT_MS),
     });

@@ -38,7 +38,7 @@ use crate::risk_inputs::RiskInputsUnavailable;
 /// How long a cached mid stays fresh before a refetch.
 const TTL: Duration = Duration::from_secs(60);
 const NANOS_PER_MILLISECOND: i128 = 1_000_000;
-/// Min spacing between requests on this fetcher: 50 ms ⇒ ≤ 20 req/s. See `_GLOSSARY`.
+/// Min spacing between requests on this fetcher: 50 ms ⇒ ≤ 20 req/s.
 /// (Batch concurrency is the client's `GAMMA_CONCURRENCY`; this gate still bounds actual throughput.)
 const GAMMA_MIN_INTERVAL_MS: u64 = 50;
 /// Schema two binds the Gamma response or failure to the exact request that the strict price

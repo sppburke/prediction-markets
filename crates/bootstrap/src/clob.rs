@@ -52,15 +52,13 @@ const CLOB_PAGE_LIMIT: usize = 1000;
 /// aborting the walk. This sits *on top of*
 /// [`pe_source_polymarket_public::ReqwestFetcher`]'s internal fast retries — it
 /// rides through *sustained* flakiness (e.g. a minute of `error decoding
-/// response body`) so one bad page does not abort a ~1,457-page walk. Canonical
-/// default in `docs/_GLOSSARY.md` "Bootstrap defaults".
+/// response body`) so one bad page does not abort a ~1,457-page walk.
 const CLOB_PAGE_MAX_RETRIES: u32 = 5;
 
 /// Base backoff (ms) for the page-level retry; exponential (`base · 2^attempt`),
 /// capped at 30s. With the default 5 retries the inter-attempt backoff sums to
 /// ~31s (1+2+4+8+16) before giving up; total wall-time per page is higher because
-/// each attempt also spends `ReqwestFetcher`'s own retries/timeout. Canonical
-/// default in `docs/_GLOSSARY.md`.
+/// each attempt also spends `ReqwestFetcher`'s own retries/timeout.
 const CLOB_PAGE_RETRY_BASE_MS: u64 = 1_000;
 
 /// Floor (seconds) applied to a `RateLimited` `retry_after` so a `0`/missing

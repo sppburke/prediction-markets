@@ -6,7 +6,7 @@
 //! schema/API error instead of a filter callers can forget.
 
 /// Settled read bound for fresh cache collection: the venue may still be
-/// indexing the newest seconds (`activity_settle_lag_secs` in the glossary).
+/// indexing the newest seconds.
 pub const ACTIVITY_SETTLE_LAG_SECS: i64 = 120;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -92,16 +92,16 @@ const FROZEN_PAYLOAD_REFERENCE_VERSION: u32 = 1;
 const FINAL_STAGE_RECORD_VERSION: u32 = 2;
 const RANKER_CLASSIFIER_VERSION: u32 = 7;
 const FRESH_COLLECTION_VERSION: u32 = 1;
-/// Wallet reads in flight during activity collection (`activity_collection_wallet_fetches`
-/// in `docs/_GLOSSARY.md`). Each wallet pages serially, so this width sets throughput
-/// until the fetcher's shared rate gate binds; it leaves the gate's budget unchanged.
+/// Wallet reads in flight during activity collection. Each wallet pages serially,
+/// so this width sets throughput until the fetcher's shared rate gate binds.
+/// The gate's budget stays the same.
 const MAX_ACTIVITY_WALLET_FETCHES: usize = 32;
-/// Shared proved walk rows held through wallet commit (`docs/_GLOSSARY.md`).
+/// Shared proved walk rows held through wallet commit.
 const ACTIVITY_WALK_HELD_ROWS: u64 = 2_000_000;
 /// Anomalies one walk keeps before stopping as a proved partial. A linked wallet's whole history
 /// can be evidence. Observed anomalies serialize to about 550 bytes, so a receipt at this
 /// limit is about 0.56 GB, below SQLite's 1,000,000,000-byte value limit; the limit counts
-/// anomalies, not bytes (`docs/_GLOSSARY.md`).
+/// anomalies, not bytes.
 pub const ACTIVITY_WALK_MAX_ANOMALIES: usize = 1_000_000;
 /// Wallets whose infra mark no cache still holds. The binary carries the file it was built with.
 const EVER_INFRA_SUPPLEMENT: &str = include_str!("../../../deploy/forge/ever-infra-wallets.txt");
@@ -203,9 +203,9 @@ impl Drop for CompletionSendWait<'_> {
         }
     }
 }
-/// Retained identity field (`activity_quiet_after_secs` in `docs/_GLOSSARY.md`); schedules no reads.
+/// Required to validate saved collection identities even though it schedules no reads.
 const QUIET_AFTER_SECS: i64 = 2_592_000;
-/// Retained identity field (`activity_repoll_period_secs` in `docs/_GLOSSARY.md`); schedules no reads.
+/// Required to validate saved collection identities even though it schedules no reads.
 const REPOLL_PERIOD_SECS: i64 = 604_800;
 const ACTIVITY_ID_INDEX_SQL: &str = "CREATE UNIQUE INDEX idx_activity_groups_v2_source_trade_id
     ON activity_groups_v2(source_trade_id COLLATE BINARY)";
@@ -986,9 +986,8 @@ struct ActivityIdentity {
     wallets: Vec<String>,
 }
 
-/// Exclusive lower bound that reaches a wallet's full history: it goes on the
-/// wire as `start=1`, whereas an omitted `start` returns only the venue's
-/// default recent window (docs/15, checked 2026-09-12).
+/// This exclusive lower bound sends `start=1` for a wallet's full history.
+/// Omitting `start` on `/activity` would return only the venue's recent window.
 const FULL_HISTORY_START_EXCLUSIVE: Option<i64> = Some(0);
 
 /// Staging command output. `prior_sha256` is the recorded source hash for both
@@ -3057,12 +3056,10 @@ fn excluded_completion(
 }
 
 /// Seconds between in-place retries of a recoverable read failure under a
-/// wallet budget when the venue names no `Retry-After`, or names a shorter one
-/// (`activity_recoverable_retry_secs` in `docs/_GLOSSARY.md`).
+/// wallet budget when the venue names no `Retry-After`, or names a shorter one.
 const ACTIVITY_RECOVERABLE_RETRY_SECS: u64 = 30;
 
-/// Total attempts for a wrong-wallet activity window, including the initial read
-/// (`activity_wallet_mismatch_max_attempts` in `docs/_GLOSSARY.md`).
+/// Total attempts for a wrong-wallet activity window, including the initial read.
 const ACTIVITY_WALLET_MISMATCH_MAX_ATTEMPTS: u32 = 3;
 
 /// Retry a venue response bound to the wrong wallet before applying the normal
@@ -4646,7 +4643,7 @@ fn classify_loaded_wallet(
         }
         // Every live anchor, about hourly for a followed wallet, records each bought
         // market (bucket_commit.rs covered_history_effects); sells, splits, merges
-        // and redemptions consume none (docs/_GLOSSARY.md).
+        // and redemptions consume none.
         history.extend(
             decisions
                 .iter()
