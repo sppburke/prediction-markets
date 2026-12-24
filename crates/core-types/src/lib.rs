@@ -1,7 +1,7 @@
 //! Canonical newtypes for the prediction-edge system.
 //!
-//! Every price, quantity, probability, identifier, and timestamp used across
-//! the workspace is defined here. No `f64` for money, prices, or probabilities.
+//! Shared price, quantity, probability, identifier and timestamp types.
+//! No `f64` for money, prices, or probabilities.
 
 pub mod amount;
 pub mod canary;

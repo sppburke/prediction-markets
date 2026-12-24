@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Export the ranker's read tables from SQLite to Parquet (#375, #545).
+"""Export the ranker's read tables from SQLite to Parquet.
 
-FULL ATOMIC REWRITE each run: `trades` + `market_resolutions` + `market_schedules`
-(+ optional `clob_payout_evidence_v2`, issue #544, when present) -> zstd Parquet under
+Schema one rewrites each file atomically. It exports `trades`, `market_resolutions`,
+`market_schedules` and, when present, `clob_payout_evidence_v2` to zstd Parquet under
 `--out-dir` (default data/parquet), via DuckDB's
 `sqlite_scanner`. Each file is
 written to `<name>.parquet.tmp` then `os.replace`-d into place, so a concurrent
@@ -43,8 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ranker_duck  # noqa: E402
 
 # The three schema-one tables the ranker reads. Order is irrelevant (independent files).
-# `market_schedules` now also carries `start_date_unix` (issue #421 PR4); it rides along free via
-# `SELECT *`, so no change is needed here for that column.
+# `SELECT *` includes `market_schedules.start_date_unix` when the column exists.
 TABLES = ("trades", "market_resolutions", "market_schedules")
 # Absent on a pre-migration cache (the export attaches READ_ONLY and does not run schema), so it
 # is skipped with a warning rather than aborting the whole export. `ranker_duck.py` registers the
@@ -102,7 +101,7 @@ def _attached_columns(con, table: str) -> list[tuple[str, str]]:
     """The attached SQLite table's ordered (name, type) list, from DuckDB's catalog.
 
     Binding an attached table, even DESCRIBE or LIMIT 0, reads its smallest index
-    to count rows: minutes per bind on Forge's activity table (#692). The catalog
+    to count rows, costing minutes per bind on Forge's activity table. The catalog
     reports the same names, order and types without reading it.
     """
     columns = con.execute(
@@ -344,7 +343,7 @@ def _write_v2_export_manifest(out_dir: str, counts: dict[str, int], projection: 
 def _compact_projection_rows(con, path: str) -> Iterator[dict]:
     # File order is the spool's (wallet_hex, source_time_unix, source_trade_id) order: the
     # COPY and this scan preserve insertion order, and any reordering fails the digest.
-    # Sorting all 48.6M rows instead ran out of DuckDB memory on Forge (#739, 10/7).
+    # Sorting all 48.6M rows exceeds DuckDB's memory budget on Forge.
     names = list(PROJECTION_TYPES)
     cursor = con.execute(f"SELECT {', '.join(names)} FROM read_parquet('{_q(path)}')")
     while batch := cursor.fetchmany(PROJECTION_BATCH_SIZE):

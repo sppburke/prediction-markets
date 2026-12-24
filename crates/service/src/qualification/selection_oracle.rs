@@ -864,7 +864,7 @@ pub(super) fn expected_selection_oracle_result<'a>(oracle: &'a str, case: &str) 
     remainder[..end].trim_end_matches('\n')
 }
 
-/// Regenerate the pre-refactor selection characterization data for GitHub issue #574.
+/// Regenerate the frozen selection characterization data from its reference implementation.
 /// Run this ignored test only from the base revision named in the fixture header.
 #[test]
 #[ignore = "deliberately regenerates checked-in qualification selection characterization"]

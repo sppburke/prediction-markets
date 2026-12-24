@@ -11,8 +11,8 @@ use std::time::Duration;
 use rusqlite::Connection;
 use rustix::fs::{Advice, fadvise};
 
-// Canonical defaults: docs/_GLOSSARY.md. The kernel reads at most max(io_pages, ra_pages)
-// of one WILLNEED call, so a chunk stays within the default 128 KiB read-ahead window.
+// The kernel reads at most max(io_pages, ra_pages) per WILLNEED call, so a chunk
+// stays within the default 128 KiB read-ahead window.
 const LEAD_BYTES: u64 = 1 << 30;
 const PROGRESS_STEP_PAGES: u16 = 256;
 const ADVICE_CHUNK_BYTES: u64 = 128 << 10;
@@ -531,7 +531,7 @@ fn leaf_depth(setup: &Setup, root: u32, stop: &AtomicBool) -> WorkResult<usize> 
 }
 
 // Pre-order over one b-tree, emitting every page in the order SQLite reads it: right to left in
-// its walk, left to right in its row scan. Only interior pages are read here.
+// its walk, left to right in its row scan. The depth probe also reads the rightmost leaf.
 fn preorder(
     setup: &Setup,
     root: u32,

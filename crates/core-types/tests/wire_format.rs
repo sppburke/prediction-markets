@@ -362,15 +362,11 @@ fn venue_id_rejects_unknown() {
 
 #[test]
 fn observed_at_bucket_floor_division() {
-    // positive: 1500ms → bucket 1
     assert_eq!(ObservedAtBucket::from_observed_at_ms(1_500).0, 1);
-    // boundary: 1000ms → bucket 1
     assert_eq!(ObservedAtBucket::from_observed_at_ms(1_000).0, 1);
-    // 999ms → bucket 0
     assert_eq!(ObservedAtBucket::from_observed_at_ms(999).0, 0);
     // negative: -1ms → bucket -1 (floor, not truncation)
     assert_eq!(ObservedAtBucket::from_observed_at_ms(-1).0, -1);
-    // negative: -1500ms → bucket -2
     assert_eq!(ObservedAtBucket::from_observed_at_ms(-1_500).0, -2);
 }
 

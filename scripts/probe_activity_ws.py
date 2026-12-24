@@ -1,4 +1,4 @@
-"""Read-only probe: do Polymarket real-time feeds carry wallet attribution? (#530 Phase 3)"""
+"""Check whether Polymarket real-time feeds carry wallet attribution without submitting orders."""
 import asyncio, json, sys
 import websockets
 
@@ -9,7 +9,7 @@ ASSETS = [
 WALLETISH = ("wallet", "user", "maker", "taker", "address", "proxy", "owner", "account", "pseudonym", "name", "profile")
 
 def scan(obj, path=""):
-    """Yield (path, key, value-preview) for wallet-ish keys anywhere in a JSON tree."""
+    """Yield (path, key, value-preview) for wallet-like keys, sampling the first three elements of each list."""
     if isinstance(obj, dict):
         for k, v in obj.items():
             if any(w in k.lower() for w in WALLETISH):

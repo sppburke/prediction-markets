@@ -1,4 +1,4 @@
-//! Embedded ordinary-service build identity (#544).
+//! Embedded ordinary-service build identity.
 
 use crate::build_identity::{BuildIdentityError, EmbeddedBuildIdentity};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ pub enum StagedArtifactError {
 }
 
 /// Verify both identities used by deployment staging: the reviewed Git object embedded in the
-/// binary and the BLAKE3 digest of the exact executable bytes (#544).
+/// binary and the BLAKE3 digest of the exact executable bytes.
 pub fn verify_staged_identity(
     expected_revision: &str,
     expected_hash: &str,

@@ -1,4 +1,4 @@
-//! AC9: committed paper outcomes wake the real sequential fanout before its next tick.
+//! Committed paper outcomes wake the real sequential fanout before its next tick.
 //! Orchestrator unit tests separately prove notifications follow successful owner commits.
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

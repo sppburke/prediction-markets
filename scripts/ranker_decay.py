@@ -4,13 +4,12 @@
 Pure math, no I/O and no pandas (numpy + stdlib `math`/`datetime` only) so it imports
 cleanly from BOTH ranking passes:
 
-  * pass-1 `rank_72hr_buyandhold.py` (pandas) passes `g["entry_ts"].to_numpy()`,
-  * pass-2 `latency_shift_rerank.py` (stdlib) passes a plain `list[float]`.
+  * pass one converts entry timestamps to a NumPy array,
+  * pass two supplies entry timestamps from repriced positions.
 
-One source of truth for the non-obvious weighted-t-stat math (reliability-weighted
-mean, unbiased weighted variance, Kish effective-N) and for the `--as-of` parser, so
-the two passes weight every trade identically against the same anchor and can never
-silently drift (issue #366).
+Both passes share decay, weighted moments and `--as-of` parsing. Pass two uses
+a UTC-day-clustered standard error for its eligibility t-statistic. The wrapper
+supplies a common decay anchor.
 
 Recency model: each trade gets `weight = exp(-ln2 · max(0, as_of − entry_ts) /
 (half_life_days · 86400))`. A trade exactly one half-life old weighs 0.5; future
@@ -22,7 +21,7 @@ trades share one timestamp): `weighted_stats` delegates to `np.mean` / `np.std(d
 so ordinary vectors above the dispersion floor remain **bitwise-identical** to the
 legacy unweighted statistic and avoid a candidate flip at a `floor_tstat` boundary.
 Degenerate vectors at or below the shared dispersion floor instead return a NaN
-t-statistic (#588); their reported mean, standard deviation and effective N are
+t-statistic. Their reported mean, standard deviation and effective N are
 unchanged.
 """
 from __future__ import annotations
@@ -32,17 +31,16 @@ from datetime import datetime, timezone
 
 import numpy as np
 
-# Canonical defaults (docs/_GLOSSARY.md: ranker_half_life_days, ranker_window_days).
-# Both passes read their argparse defaults from these constants so they cannot drift.
+# Both passes use the half-life default. The entry-window helper uses the window default.
 DEFAULT_HALF_LIFE_DAYS = 30.0
 DEFAULT_WINDOW_DAYS = 180
 SECS_PER_DAY = 86_400
 
-# Per-position net-edge / CLV dispersion floor (ranker_sd_floor, glossary). A
+# Per-position net-edge / CLV dispersion floor. A
 # mathematically-constant series can have sd ~1e-16 from mean-rounding float noise,
 # so a bare `sd > 0` admits a spurious t-stat ~1e16. At or below the existing floor,
 # t-statistics are undefined; preserve the reported moments for estimator consumers
-# and diagnostics (#436 A10 follow-up, shared by both ranking passes since #588).
+# and diagnostics shared by both ranking passes.
 _SD_FLOOR = 1e-9
 
 
@@ -82,7 +80,7 @@ def weighted_stats(values, weights) -> tuple[float, float, float, float]:
     path, or all trades sharing a timestamp) delegate to `np.mean` / `np.std(ddof=1)`
     so ordinary vectors above the dispersion floor remain bitwise-identical to the
     legacy unweighted statistic. The `W ≤ 0` guard precedes this short-circuit
-    (#445), so an all-zero weight vector — which is also "uniform" — returns NaN
+    so an all-zero weight vector, which is also uniform, returns NaN
     rather than a spurious unweighted statistic.
     """
     v = np.asarray(values, dtype=float)
@@ -90,13 +88,13 @@ def weighted_stats(values, weights) -> tuple[float, float, float, float]:
     n = int(v.size)
     if n == 0:
         return (float("nan"), float("nan"), 0.0, float("nan"))
-    # F3 guard (#436 Phase F): reliability weights are non-negative by contract (uniqueness / recency
+    # Reliability weights are non-negative by contract (uniqueness / recency
     # weights). A negative weight is a caller bug that would corrupt wmean/wvar — fail safe to NaN
     # (the wallet is dropped) rather than emit a silently wrong statistic.
     if bool(np.any(w < 0.0)):
         return (float("nan"), float("nan"), 0.0, float("nan"))
 
-    # #445: the sum-of-weights (W <= 0) guard must PRECEDE the uniform-weight short-circuit. An
+    # The sum-of-weights (W <= 0) guard must precede the uniform-weight short-circuit. An
     # all-zero weight vector is "uniform" (every weight equal), so without checking W first it would
     # wrongly delegate to np.mean/np.std(ddof=1) and return a finite UNWEIGHTED statistic —
     # masquerading as a valid sample when there are effectively no observations. W <= 0 => NaN.
@@ -154,9 +152,8 @@ def parse_as_of(s: str | None) -> int | None:
 
     `None`/empty ⇒ `None` (caller supplies its own fallback anchor). A bare integer
     string is taken as epoch seconds; otherwise `datetime.fromisoformat` parses an
-    ISO date or datetime, treating naive input as UTC. Stdlib-only so pass-2 (which
-    imports neither pandas nor datetime of its own) resolves `--as-of` identically
-    to pass-1.
+    ISO date or datetime, treating naive input as UTC. Both passes use this standard-library
+    parser so the same `--as-of` value resolves identically.
     """
     if s is None:
         return None
@@ -189,7 +186,7 @@ def window_bounds(win_start: str | None, win_end: str | None) -> tuple[int, int]
     """The ranker's entry window [start, end) in unix seconds; both parse like `--as-of`.
 
     End defaults to today's UTC midnight, start to `DEFAULT_WINDOW_DAYS` before the end. The
-    wrapper sizes the 15-minute market scope with this same rule (#784).
+    wrapper sizes the market scope with this same rule.
     """
     end = parse_as_of(win_end)
     end = today_midnight_unix() if end is None else end

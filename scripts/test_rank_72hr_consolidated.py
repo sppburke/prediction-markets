@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Behaviour tests for the consolidated 72hr buy-and-hold ranker (issue #370 PR1).
+"""Behaviour tests for the consolidated 72hr buy-and-hold ranker.
 
 Drives `rank_72hr_buyandhold.main()` end-to-end against a tiny, deterministic, on-disk
 SQLite cache (frozen window + as-of, fixed timestamps — no clock, no RNG, no network) and
-asserts the four properties the consolidation must preserve plus the two it adds:
+checks the following ranking and eligibility contracts.
 
   * flat (half_life=0) per-wallet stats match an INDEPENDENT numpy recomputation of the
-    legacy mean / std(ddof=1) / t-stat (locks the byte-identity proven before the old
-    non-streaming script was deleted), and the ranked CSV is sorted by tstat_net desc;
+    legacy mean / std(ddof=1) / t-stat, and the ranked CSV is sorted by descending tstat_net.
   * the qualifying-positions CSV includes `outcome_id` (pass-2 hard-requires it) and uses
     the FIRST buy per market (window / band / side filters drop the rest);
   * `--universe-from-trades` enumerates exactly the distinct trade wallets, lowercased,
@@ -73,8 +72,9 @@ def legacy_stats(nets: list[float]) -> tuple[float, float, float]:
 
 
 # (wallet, market_id, bought_outcome_id, price, entry_ts, winning_outcome_id) — buys only.
-# A position qualifies iff entry in [WIN_START, WIN_END), 0.15<=price<=0.85, market resolved
-# + scheduled, and 30s <= (end - entry) < 72h. end is entry+3600 for every market below.
+# A qualifying first buy must be in scope, enter in [WIN_START, WIN_END) at 0.15<=price<=0.85,
+# and have a resolved, scheduled market with 30s <= (end - entry) < 72h.
+# Each market's first insertion fixes its end at that entry plus 3600 seconds.
 _QUALIFYING = [
     # WA — 5 qualifying first-buys across Feb + Mar (2 active months); mixed win/loss.
     (WA, "MA1", 1, 0.50, ts(2026, 2, 5), 1),   # WON
@@ -108,7 +108,7 @@ def expected_qualifying() -> dict[str, list[tuple[float, float]]]:
 def build_core_cache(path: str) -> None:
     """Synthetic cache with exactly wallets WA + WB and their markets."""
     conn = sqlite3.connect(path)
-    # source_trade_id mirrors the real cache PK — the #530 tie-order key reads it.
+    # source_trade_id mirrors the cache primary key and breaks equal-timestamp ties.
     conn.execute("CREATE TABLE trades (wallet_hex TEXT, side TEXT, market_id TEXT, "
                  "outcome_id INTEGER, price_str TEXT, contracts INTEGER, timestamp_unix INTEGER, "
                  "source_trade_id TEXT PRIMARY KEY NOT NULL)")
@@ -200,7 +200,7 @@ class PartialBackfillUniverseTest(unittest.TestCase):
 
 
 class EverInfraUniverseTest(unittest.TestCase):
-    """#826: a wallet that ever carried an infra mark is never a pass-one candidate."""
+    """A wallet that ever carried an infra mark is never a pass-one candidate."""
 
     def test_each_mark_kind_leaves_the_candidates_and_is_logged(self):
         from contextlib import redirect_stdout
@@ -471,7 +471,7 @@ class DecayPositiveControlTest(unittest.TestCase):
         n = len(expected_qualifying()[WA])
         self.assertEqual(flat_neff, float(n))                 # flat: n_eff == n
         self.assertLess(decay_neff, float(n) - 1e-9)          # decay: spread weights => n_eff < n
-        self.assertGreater(abs(decay_t - flat_t), 1e-6)       # the score actually moved
+        self.assertGreater(abs(decay_t - flat_t), 1e-6)
 
 
 class EmptyFloorTest(unittest.TestCase):
@@ -489,7 +489,7 @@ class EmptyFloorTest(unittest.TestCase):
 
 
 class MinTRLGateTest(unittest.TestCase):
-    """--min-trl (run28 trl20 shape, #417 cutover): eligibility requires >= N qualifying
+    """With --min-trl N, eligibility requires >= N qualifying
     positions. WA has 5 qualifying first-buys and WB has 4, so a threshold of 5 splits
     them; both stay in the CSV (rows are always written, only `eligible` flips)."""
 
@@ -550,7 +550,7 @@ class PurgeDecisionCsvContractTest(unittest.TestCase):
 
 
 class WalletGroupsStreamingTest(unittest.TestCase):
-    """Streamed schema-two chunks group exactly as the former sort-and-groupby did (#588)."""
+    """Streamed schema-two chunks must match the sorted groupby reference exactly."""
 
     def test_streamed_groups_match_sorted_groupby(self) -> None:
         import duckdb
@@ -587,7 +587,7 @@ class WalletGroupsStreamingTest(unittest.TestCase):
 
 
 class MarketScopeFilterTest(unittest.TestCase):
-    """Only first entries in scope markets reach the positions CSV and every statistic (#784)."""
+    """Only first entries in scope markets reach the positions CSV and every statistic."""
 
     def test_out_of_scope_entries_never_reach_csv_or_statistics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

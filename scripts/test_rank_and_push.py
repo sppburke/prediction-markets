@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Use-case + regression guard for the cron-ready `scripts/rank_and_push.sh` wrapper
-(issue #370 PR2).
+"""Use-case and regression guard for the cron-ready `scripts/rank_and_push.sh` wrapper.
 
 The wrapper orchestrates a long-running pipeline over a large cache and live APIs, so it
 cannot be run for real in CI. This test instead stands up a fully *stubbed* repo root —
@@ -23,7 +22,7 @@ What it locks (the things that would silently break cron if wired wrong):
   - a durable logical-cycle pointer exists before activation and a zero-argument retry
     reuses its exact run directory / activation batch instead of admitting another cohort;
   - successful publication performs no automatic purge, reclamation, index rebuild, or
-    WAL checkpoint (#544), including through the pure re-push path.
+    WAL checkpoint, including through the pure re-push path.
 
 Run: `python3 scripts/test_rank_and_push.py`
   or: `pytest scripts/test_rank_and_push.py -v`
@@ -48,8 +47,7 @@ from unittest import mock
 WRAPPER = Path(__file__).resolve().parent / "rank_and_push.sh"
 
 # Production half-life default baked into the wrapper. Pinned here so an intentional change
-# co-updates the wrapper literal AND this constant in the same commit (issue #370 PR2 lands
-# the 0→30 flip as its own commit).
+# updates the wrapper literal and this constant together.
 EXPECTED_DEFAULT_HALF_LIFE = "30"
 CYCLE_SETTINGS = {
     "market_recurrences": "PE_BOOTSTRAP_MARKET_RECURRENCES",
@@ -116,11 +114,10 @@ class RankAndPushScenario(unittest.TestCase):
             "SUPABASE_URL=http://127.0.0.1:9\nSUPABASE_SECRET_KEY=test-secret\n"
         )
 
-        # Fake pe-bootstrap: log argv to ./pe_bootstrap.log (cwd is the repo root the wrapper
-        # cd's into) and the per-invocation PE_BOOTSTRAP_FETCH_RESOLUTIONS value to a sibling
-        # pe_bootstrap_env.log (same line order as the argv log, so they zip by index — issue
-        # #383 asserts the var is unset for `backfill`, =1 for `resolutions`). Exit code per
-        # subcommand via STUB_EXIT_<sub_with_underscores> (default 0).
+        # The bootstrap stub records argv and PE_BOOTSTRAP_FETCH_RESOLUTIONS in separate
+        # logs under the sandbox root. Concurrent children can interleave their writes,
+        # so line numbers cannot reliably pair the logs. STUB_EXIT_<sub_with_underscores>
+        # controls each subcommand's exit status and defaults to zero.
         _write_exec(
             self.root / "target" / "release" / "pe-bootstrap",
             '#!/usr/bin/env bash\n'
@@ -198,7 +195,7 @@ if mode == 'renamed-fail': raise SystemExit(45)
 Path('stage2_done').write_text('yes')
 """)
 
-        # Fake pass-1 ranker: log argv, emit the two CSVs the wrapper expects in --out-dir.
+        # The export stub supplies the schema-two manifest before the pass-one stub writes its CSVs.
         _write_exec(
             self.root / "scripts" / "export_trades_parquet.py",
             "#!/usr/bin/env python3\n"
@@ -768,7 +765,7 @@ Path('stage2_done').write_text('yes')
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self.assertFalse(transient.exists())
         lines = [json.loads(line) for line in samples.read_text().splitlines()]  # every line complete again
-        self.assertGreater(len(lines), first)  # the resumed run appended
+        self.assertGreater(len(lines), first)
         for line in lines:
             self.assertEqual(sorted(set(line) - {"mark"}), ["dirs", "files", "free_bytes", "interval", "t"])
             self.assertGreater(line["free_bytes"], 0)
@@ -862,7 +859,7 @@ Path('stage2_done').write_text('yes')
 
 
     def test_fresh_run_without_manifest_fails_closed_before_push(self):
-        # #536: a fresh rerank always writes the manifest before success, so exit 0
+        # A fresh rerank always writes the manifest before success, so exit 0
         # with no manifest is corruption -- never a silent config_hash = null publish.
         self._fresh_fixture()
         r = self._run(exit_env={"STUB_NO_MANIFEST": "1"})
@@ -1414,7 +1411,7 @@ Path('stage2_done').write_text('yes')
                                        (phase, identity))
                 counted = rank_cycle_manifest.snapshot(db, "2026-09-15", {}, {"top_n": "200"})
                 self.assertEqual(counted["source_watermark"]["activity"]["count"], 2)
-        # A cache finalized before #588 has no identity column and keeps counting.
+        # A finalized legacy cache without the identity column must still count rows.
         with sqlite3.connect(db) as connection:
             connection.execute("UPDATE cache_v2_migration_state SET phase = 'finalized'")
             connection.execute("ALTER TABLE cache_v2_migration_state DROP COLUMN fresh_collection_json")
@@ -1504,7 +1501,7 @@ Path('stage2_done').write_text('yes')
     def test_next_cycle_staging_receives_the_accepted_request(self):
         """PASS: the first candidate cycle stages without a request; once it is
         published, the next cycle's staging gets that accepted cycle's request, so
-        it can skip re-checking the fixed cache its activation installed (#643).
+        it can skip re-checking the fixed cache its activation installed.
         FAIL: a request before any acceptance, or none afterwards."""
         self._install_candidate_layout(schema=2)
         self._install_candidate_stub()
@@ -1925,7 +1922,7 @@ Path('stage2_done').write_text('yes')
                         "--skip-rank must not prune a positions file it did not generate")
         print("PASS: --skip-rank leaves a reused positions file untouched")
 
-    # ── #544: retired purge stages impose no ionice dependency ──────────────────────
+    # ── Publication requires no ionice dependency ──────────────────────
     def _install_ionice_stub(self):
         """PATH-prepended ionice stub: logs argv to ./ionice.log, then either exits with
         STUB_IONICE_EXIT_<subcommand> (subcommand = first arg after the pe-bootstrap
@@ -2069,7 +2066,7 @@ Path('stage2_done').write_text('yes')
         print("PASS: bash -n syntax check")
 
 
-    # ── #588 schema-two private-candidate lane ───────────────────────────────────────
+    # ── schema-two private-candidate lane ───────────────────────────────────────
     V2_TABLES_SQL = """
         CREATE TABLE IF NOT EXISTS activity_coverage_manifests_v2 (
             generation INTEGER PRIMARY KEY, cursors_json TEXT, completed_at_unix INTEGER,
@@ -2107,7 +2104,7 @@ Path('stage2_done').write_text('yes')
     """
 
     def _install_candidate_layout(self, *, schema):
-        """Physical fixed file with the two repository aliases (docs/26 §588 layout)."""
+        """Physical fixed file with the two repository aliases from the docs/26 private-candidate layout."""
         phys = self.root / "phys"
         phys.mkdir()
         repo_db = self.root / "data" / "wallet_cache.db"
@@ -2478,7 +2475,7 @@ Path('stage2_done').write_text('yes')
         self.assertIsNone(self._log("rank.log"))
 
     def test_fresh_cycles_never_clear_an_infra_mark(self):
-        # #826: infra marks are permanent; an old release's reviewed-clear list is ignored.
+        # Infra marks are permanent. Legacy reviewed-clear lists cannot override them.
         for schema in (1, 2):
             with self.subTest(schema=schema):
                 self.tearDown(); self.setUp()
@@ -2624,7 +2621,7 @@ assert json.loads(ready.read_text())['pid'] == int(Path('stage2_started').read_t
                     body = body.replace('      while true; do', '      wait "$STAGE2_PID"\n      while true; do', 1)
                 else:
                     # Force the first probe to see no marker, then let the real child
-                    # finish before jobs runs. The final step-3 probe must observe it.
+                    # finish before jobs runs. The final readiness probe must observe the marker.
                     os.mkfifo(self.root / 'stage2-start.pipe')
                     stub = self.root / 'scripts/_stub_stage2_ready.py'
                     stub.write_text(stub.read_text().replace("if ready.exists()", "with open('stage2-start.pipe') as start: start.read()\nif ready.exists()", 1))
@@ -3413,7 +3410,7 @@ Path('scope_done').write_text('yes')
                 result = self._run(exit_env=env)
                 self._assert_candidate_held(result, "print tail" if kind == "coverage" else kind + " participant")
                 self.assertNotIn("cache-populate-activity-v2", self._bootstrap_ops())
-        # A flagged participant is excluded and named, never held (#826).
+        # A flagged participant is excluded and named, never held.
         self.tearDown(); self.setUp()
         fixed = self._prepare_incremental_fixture(two_file=True)
         with sqlite3.connect(fixed) as c:
@@ -3487,7 +3484,7 @@ Path('scope_done').write_text('yes')
             for reason in reasons:
                 status = "complete" if proved else "not_attempted"
                 with self.subTest(proved=proved, reason=reason, identity=4):
-                    # #821: an identity-4 (acquisition-3) exclusion is named; identity 5 then re-reads it (#822).
+                    # An identity-4 (acquisition-3) exclusion is named and then re-read under identity 5.
                     self.tearDown(); self.setUp()
                     self._prepare_incremental_fixture(two_file=True)
                     receipt = self._excluded_receipt(reason, version=3, aggregation_status=status)
@@ -3526,7 +3523,7 @@ Path('scope_done').write_text('yes')
         self.assertTrue((self.root / "data/eval-results/rank_and_push.pending").is_file())
 
     def test_identity_four_head_admits_exactly_one_identity_five_successor(self):
-        # #822: a fresh identity-4 head, initial or top-up, gets one identity-5 successor and stops.
+        # A fresh identity-4 head, initial or top-up, gets one identity-5 successor and stops.
         for versions, generations in (({"STUB_IDENTITY_VERSION_1": "4"}, 2),
                                       ({"STUB_IDENTITY_VERSION_1": "4", "STUB_IDENTITY_VERSION_2": "4"}, 3)):
             with self.subTest(versions=versions):
@@ -4239,7 +4236,7 @@ finally:
     def test_payout_retry_skips_discovery_once_the_activation_batch_is_recorded(self):
         """PASS: after a payout tempfail in the schema-two candidate lane, the retry
         reuses the run directory and activation batch, skips winner-discovery
-        because the candidate records the batch, and still runs activate-next (#788).
+        because the candidate records the batch, and still runs activate-next.
         FAIL: discovery runs again, activation is skipped, or the directory or
         batch changes."""
         self._install_candidate_layout(schema=2)
@@ -4266,7 +4263,7 @@ finally:
     def test_payout_retry_runs_discovery_without_a_recorded_batch_and_fails_closed_on_a_probe_error(self):
         """PASS: a retry whose candidate records no batch runs discovery again, and
         a batch probe that cannot read the candidate stops the cycle with exit 2
-        before discovery or activation (#788). FAIL: a silent skip, or the cycle
+        before discovery or activation. FAIL: a silent skip, or the cycle
         continues past an unreadable probe."""
         fixed = self._install_candidate_layout(schema=2)
         self._install_candidate_stub()
@@ -4628,8 +4625,8 @@ if __name__ == "__main__":
 
     def test_explicit_resume_pending_captures_accepted_lane_before_the_next_cycle(self):
         """The fresh lane's explicit --resume-pending entry also records the
-        accepted watermark; before #588 the next same-day run repeated the
-        whole refresh."""
+        accepted watermark so the next same-day run does not repeat the whole
+        refresh."""
         self._fresh_fixture()
         first = self._run(exit_env={"STUB_PUSH_EXIT": "75"})
         self.assertEqual(first.returncode, 75, first.stderr)
@@ -4658,9 +4655,9 @@ if __name__ == "__main__":
 
 
 class QuarantineEntryPointsTest(unittest.TestCase):
-    """Real ranking/publisher entry points behind the real wrapper and supervisor.
+    """Exercise production ranking or publication entry points behind the wrapper and supervisor.
 
-    Only external refresh/publication transport and time are deterministic fakes.
+    Each case selects its real entry point and stubs the other stages, transport and clock.
     The wrapper owns the disposition, pointers and current-state queries.
     """
     setUp = RankAndPushScenario.setUp
@@ -4781,7 +4778,7 @@ raise SystemExit(pub.main())
 ''')
         elif case == "pass2":
             shutil.copy(WRAPPER.parent / "latency_shift_rerank.py", scripts / "latency_shift_rerank.py")
-            # A legitimate empty candidate CSV reaches the real pass-2a owner.
+            # The ranked CSV contains one ineligible wallet, leaving pass two with no candidates.
             ranker = scripts / "rank_72hr_buyandhold.py"
             ranker.write_text(ranker.read_text().replace('wallet\\n0xabc\\n', 'wallet,eligible,tstat_net,mean_net\\n'+WB+',False,0,-1\\n'))
         else:

@@ -828,8 +828,8 @@ fn source_frames(path: &std::path::Path) -> Vec<pe_event_log::EventEnvelope> {
 
 /// PASS: a v2 cursor poll writes schema-7 pages then one commitment and a V7 open row;
 /// restart validates all references and reproduces every committed aggregate/effect. An empty
-/// read appends no commitment; an already-committed repeat read appends its own commitment but
-/// commits no new group and no pending row. FAIL: evidence or idempotency differs.
+/// read appends a proofless frontier commitment with empty bindings. A repeat read appends
+/// its own commitment without creating another group or pending row.
 #[tokio::test]
 async fn poller_multipage_commitment_survives_restart() {
     use pe_service::bucket_commit::{ACTIVITY_READ_COMMITMENT_SOURCE_ID, DecisionContinuationV3};
@@ -3409,7 +3409,7 @@ async fn sent_anchor_install_holds_wallet_until_ack_then_urgent_reconciles() {
         running.requests.try_recv().is_err(),
         "urgent waits for install acknowledgement"
     );
-    // However long the acknowledgement takes, the refresh waits for it (#765).
+    // However long the acknowledgement takes, the refresh waits for it.
     tokio::time::advance(std::time::Duration::from_secs(31)).await;
     assert!(running.requests.try_recv().is_err());
     drop(held);
@@ -5951,7 +5951,7 @@ async fn qualifying_obligation_holds_boundary_until_durable_acknowledgment() {
     running.finish().await;
 }
 
-/// AC4: slow and rate-limited missing reads release the urgent slot to the least recently
+/// Slow and rate-limited missing reads release the urgent slot to the least recently
 /// launched wallet, without a whole-second wake or overlapping same-wallet operations.
 #[tokio::test(start_paused = true)]
 async fn missing_retries_rotate_wallets_in_the_same_second_without_busy_wakes() {
@@ -6031,7 +6031,7 @@ async fn missing_retries_rotate_wallets_in_the_same_second_without_busy_wakes() 
     }
 }
 
-/// AC4: a committed bucket awaiting control acknowledgement retains the urgent slot. The
+/// A committed bucket awaiting control acknowledgement retains the urgent slot. The
 /// periodic slot still starts background work; shutdown cancels its held read without a retry.
 #[tokio::test(start_paused = true)]
 async fn urgent_ack_backpressure_has_no_retry_wake_and_background_still_progresses() {
@@ -6102,7 +6102,7 @@ async fn urgent_ack_backpressure_has_no_retry_wake_and_background_still_progress
     );
 }
 
-/// AC5: the poller proves twins from every member row; the owner records them raw-only before
+/// The poller proves twins from every member row; the owner records them raw-only before
 /// late, covered and partial routing, and a different market's next first entry is decided.
 #[tokio::test]
 async fn restamp_twins_single_multirow_and_recorded_siblings_preserve_later_decisions() {
@@ -6236,7 +6236,7 @@ async fn restamp_twins_single_multirow_and_recorded_siblings_preserve_later_deci
     }
 }
 
-/// AC5 with the activity feed: a restamp read beside its recorded original is one trade. A feed
+/// With the activity feed, a restamp read beside its recorded original is one trade. A feed
 /// observation stamped like neither binds the original instead of fencing the wallet, and so does
 /// a second, differently stamped observation; the twin records `raw_only` with no ledger,
 /// re-anchor or fence effect, covered or not; boot rebuild and the open decisions re-verify from
@@ -6473,7 +6473,7 @@ async fn feed_observation_stamped_after_its_history_row_still_binds() {
     );
 }
 
-/// AC5 boundary: a restamp first seen beside its unrecorded original is not a twin. A feed
+/// A restamp first seen beside its unrecorded original is not a twin. A feed
 /// observation of it, stamped like neither row or exactly like the restamp, keeps the
 /// market drop instead of letting both rows apply; the ledger is unchanged, and the
 /// obligation stays disposed across a rebuild.
@@ -6561,7 +6561,7 @@ async fn feed_observation_of_a_first_seen_restamp_pair_drops_the_market() {
     }
 }
 
-/// AC5: known-condition unexpressible redemptions and combos have no wallet suppression on
+/// Known-condition unexpressible redemptions and combos have no wallet suppression on
 /// ordinary routing. Combo tokens never enter Gamma lookup; a later independent entry decides.
 #[tokio::test]
 async fn ordinary_redemptions_and_trade_redeem_combos_preserve_first_entry_decisions() {
@@ -6858,7 +6858,7 @@ async fn known_redemption_preserves_balance_and_decision_during_deferred_anchor(
     running.finish().await;
 }
 
-/// AC7: the first bucket from the earliest implicated second carries S1 once. Later
+/// The first bucket from the earliest implicated second carries S1 once. Later
 /// candidate seconds use the durable drop without certifying another problem second.
 #[tokio::test(start_paused = true)]
 async fn ambiguity_carriers_use_the_earliest_observation_or_candidate_second() {
@@ -7436,7 +7436,7 @@ async fn ambiguity_keeps_unmatched_ordering_and_publishes_frontier_on_the_next_r
     );
 }
 
-/// AC6: cold membership takes the typed owner acknowledgement, records CLOB evidence,
+/// Cold membership takes the typed owner acknowledgement, records CLOB evidence,
 /// and retries the frozen bucket to the same classifications as recorded membership.
 #[tokio::test]
 async fn membership_cold_and_warm_poller_acknowledgements_classify_identically() {

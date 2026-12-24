@@ -1,4 +1,4 @@
-//! HTTP views over one coherent exact paper financial snapshot (#545).
+//! HTTP views over exact paper financial state, fill history, and market data.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -63,7 +63,7 @@ pub struct FillDto {
     resolution_status: Option<String>,
 }
 
-/// `GET /paper/pnl` — exact decimal strings derived from one SQLite snapshot.
+/// `GET /paper/pnl` — exact decimal strings from a financial snapshot and separately fetched strict mids.
 pub async fn pnl(
     Extension(state): Extension<Arc<PaperApiState>>,
 ) -> Result<Json<PaperPnlDto>, (StatusCode, Json<ErrorBody>)> {
@@ -161,7 +161,7 @@ pub async fn fills(
     })))
 }
 
-/// `GET /paper/status` — exact bankroll strings from the coherent snapshot.
+/// `GET /paper/status` — snapshot cash, configured initial bankroll, and a separately read fill count.
 pub async fn status(
     Extension(state): Extension<Arc<PaperApiState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {

@@ -21,14 +21,13 @@ mode                             = "paper"
 # is enforced by the orchestrator's filled-positions set.
 # Version-two durable reconciled history is mandatory; missing/incomplete wallets are
 # excluded before membership publication (there is no runtime fail-open switch).
-# One-time version-two migration input (see `_GLOSSARY.md`, entry gate): the captured
-# legacy history file the previous service wrote at this path. It must stay present and
-# unchanged until the migration reaches phase `installed`; later boots ignore it.
+# The version-two migration needs the captured legacy history file at this path.
+# Keep it unchanged until the migration reaches phase `installed`. Later boots ignore it.
 legacy_wallet_history_path       = "smoke-test/wallet_market_history.json"
 max_resolution_horizon_secs      = 86400  # exclusive same-day ceiling
 min_fill_price                   = "0.15"  # run28 entry-band floor (current price)
 watchlist_membership_mode        = "full_rerank"  # run28 cutover; knockout = legacy
-min_resolution_horizon_secs      = 60      # docs/29 copy floor; sub-minute breaks down
+min_resolution_horizon_secs      = 60      # Trades can take seconds to appear on the public feed.
 max_fill_price                   = "0.65"  # #142 parity: skip BUYs at/above this current price
 
 # Live wallet source (#339, #370): Supabase ranking handoff — the SOLE wallet source.

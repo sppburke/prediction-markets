@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Scenario regressions for issue #519's rebuild/reset cursor ordering and
+//! Scenario regressions for rebuild/reset cursor ordering and
 //! resolution-audit exit contract.
 
 use std::io::{Read, Write};
@@ -31,7 +31,7 @@ fn start_server(
     let observed = requests.clone();
     let handle = thread::spawn(move || {
         // Serve generously past the declared count: retries and auxiliary stages may add
-        // requests, and a starved accept loop must never wedge a test (issue #519 review).
+        // requests, and a starved accept loop must never wedge a test.
         for _ in 0..connections.max(64) {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0u8; 8_192];
@@ -207,7 +207,7 @@ fn unresolved_audit_exits_75_and_logs_counts() {
     drop(server); // detach: fixture thread dies with the test process; exact request counts must never gate completion
 
     assert_eq!(output.status.code(), Some(75));
-    // Tracing writes to stdout; search both streams so the assert is stream-agnostic.
+    // The CLI sends tracing to stderr. Search both streams to keep the assertion stream-agnostic.
     let logs = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -220,7 +220,7 @@ fn unresolved_audit_exits_75_and_logs_counts() {
 
 #[tokio::test]
 async fn audit_rejects_per_market_identity_mismatch() {
-    // Issue #519 review (#523 update): a per-market response whose condition_id
+    // A per-market response whose condition_id
     // differs from the requested market must repair NOTHING and block the audit.
     let dir = TempDir::new().unwrap();
     let cache_path = dir.path().join("cache.db");
@@ -323,7 +323,7 @@ async fn audit_observes_schedule_inserted_by_gamma_in_the_same_run() {
     );
 }
 
-// ── Issue #523: mixed non-blocking classes pass end to end ───────────────────
+// ── Mixed non-blocking classes pass end to end ──────────────────────────────
 //
 // PASS: one run over lagged + extended + inactive + open_unknown + pending
 //       markets exits Ok, writes no resolution rows, and leaves the seeded
@@ -435,7 +435,7 @@ async fn audit_mixed_non_blocking_classes_pass_without_writes() {
     }
 }
 
-// ── Issue #523: paginated record missing `closed` keeps schedule + tokens ────
+// ── Paginated record missing `closed` keeps schedule + tokens ───────────────
 //
 // PASS: a walk page whose market lacks the `closed` field still inserts the
 //       schedule row and maps its tokens; no resolution row is written.

@@ -1,8 +1,7 @@
-//! Scenario tests for the wallet pile (issue #166).
+//! Scenario tests for the wallet pile.
 //!
-//! Operator-level checks of the migrate → backfill → activation flow against a
-//! synthetic SQLite + direct fixture inserts. No network calls;
-//! deterministic.
+//! Deterministic migration, activation and due-wallet selection checks
+//! against SQLite with direct fixture inserts and no network calls.
 //!
 //! Each scenario has a single PASS/FAIL criterion stated before the test body.
 
@@ -65,7 +64,7 @@ async fn scenario_leaderboard_membership_activates_with_zero_trades() {
 //
 // PASS: a wallet with is_infra=1 stays inactive even with SRC_LEADERBOARD set —
 //       is_infra takes precedence over every activation branch.
-// FAIL: wallet is_active=1, which would copy from an infrastructure address.
+// FAIL: the infrastructure wallet becomes active.
 
 #[tokio::test]
 async fn scenario_is_infra_takes_precedence_over_leaderboard() {
@@ -86,7 +85,7 @@ async fn scenario_is_infra_takes_precedence_over_leaderboard() {
 // PASS: a wallet (SRC_WALLET_SET_JSON — not a leaderboard bypass) with
 //       dune_closed_markets >= PILE_ACTIVATION_MIN_TRADES is activated by
 //       apply_activation_rules with no DB trades.
-// FAIL: wallet stays inactive (chicken-and-egg from an earlier review).
+// FAIL: the wallet stays inactive despite meeting the closed-markets threshold.
 
 #[tokio::test]
 async fn scenario_closed_markets_proxy_activates_wallet() {
@@ -107,13 +106,13 @@ async fn scenario_closed_markets_proxy_activates_wallet() {
     assert_eq!(activated, 1);
 }
 
-// ── Scenario 4: backfill drains the queue and refreshes trade_count ─────────
+// ── Scenario 4: refreshed trade counts enable activation ────────────────────
 //
 // PASS: After direct cache insertion stores N>=PILE_ACTIVATION_MIN_TRADES new
 //       trades for a wallet known only from the set (source_bits =
 //       SRC_WALLET_SET_JSON, no closed-markets proxy), running
 //       refresh_trade_counts + apply_activation_rules promotes it to is_active=1.
-// FAIL: trade_count stays 0 after backfill, or activation never fires.
+// FAIL: trade_count stays zero after refresh, or activation never fires.
 
 #[tokio::test]
 async fn scenario_backfill_refreshes_trade_count_and_activates() {
@@ -131,7 +130,6 @@ async fn scenario_backfill_refreshes_trade_count_and_activates() {
         "no activation source set yet"
     );
 
-    // Build a fixture response with PILE_ACTIVATION_MIN_TRADES trades.
     let mut trades_owned: Vec<(String, String, i64)> = Vec::new();
     let n_trades = usize::try_from(PILE_ACTIVATION_MIN_TRADES).unwrap();
     for i in 0..n_trades {
@@ -163,9 +161,8 @@ async fn scenario_backfill_refreshes_trade_count_and_activates() {
 
 // ── Scenario 5: select_backfill_due ordering by quality ─────────────────────
 //
-// PASS: Two wallets both NULL last_polymarket_fetch_at; ordered first by
-//       dune_win_rate_bps DESC NULLS LAST, then dune_closed_markets DESC NULLS
-//       LAST. Higher quality surfaces first.
+// PASS: three wallets have NULL fetch timestamps. The higher win rate comes
+//       first, followed by the lower win rate and then missing quality data.
 // FAIL: ordering follows insertion order or any non-quality criterion.
 
 #[tokio::test]
@@ -219,7 +216,6 @@ async fn scenario_source_bits_accumulate_across_upserts() {
     let mut cache = WalletCache::open(&dir.path().join("cache.db")).unwrap();
     let target = wallet_hex(0x55);
 
-    // Run 1: wallet_set.json via migrate.
     let wallet_set_path = dir.path().join("wallet_set.json");
     std::fs::write(&wallet_set_path, format!(r#"["{}"]"#, target)).unwrap();
     let _r1 = run_migrate(&mut cache, &wallet_set_path).unwrap();
@@ -228,7 +224,6 @@ async fn scenario_source_bits_accumulate_across_upserts() {
         pile::SRC_WALLET_SET_JSON
     );
 
-    // Run 2: same wallet re-upserted as a leaderboard member.
     cache
         .upsert_wallet(&target, SRC_LEADERBOARD, false, None, None, None)
         .unwrap();
@@ -258,7 +253,6 @@ async fn scenario_migrate_seeds_timestamps_before_activating() {
     let w = wallet(0x77);
     let n_trades = usize::try_from(PILE_ACTIVATION_MIN_TRADES).unwrap();
 
-    // Seed trades directly via the direct cache writes.
     let mut trades_owned: Vec<(String, String, i64)> = Vec::new();
     for i in 0..n_trades {
         let tid = format!("0x{:064x}", 0xa0 + i);

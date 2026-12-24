@@ -7,10 +7,10 @@ use pe_core_types::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-/// A fully matched position: one or more entry fills paired with one or more exit fills.
+/// One matched FIFO lot from an opening fill and a closing fill, possibly partial.
 ///
-/// `realized_pnl_usd = (exit_price − entry_price) × contracts`, where each contract
-/// resolves to $1 USD (standard Polymarket convention).
+/// `realized_pnl_usd = (exit_price − entry_price) × contracts` on a $1 face-value basis.
+/// For shorts, the stored price fields represent the closing buy and opening sell respectively.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClosedTrade {
     pub market_id: MarketId,
@@ -30,14 +30,14 @@ pub struct ClosedTrade {
     pub source_trade_ids: Vec<SourceTradeId>,
 }
 
-/// An entry fill with no matching exit fill yet observed.
+/// Remaining unmatched quantities aggregated by market, outcome and opening side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenPosition {
     pub market_id: MarketId,
     pub outcome_id: OutcomeId,
     /// Side on which the position was opened.
     pub side: Side,
-    /// FIFO-weighted average of all unmatched entry fill prices.
+    /// Entry price weighted by remaining contract quantity after FIFO matching.
     pub avg_entry_price: Price,
     pub contracts: ContractQty,
     pub source_trade_ids: Vec<SourceTradeId>,
@@ -48,8 +48,6 @@ pub struct OpenPosition {
 pub struct TraderLedger {
     pub wallet: WalletAddress,
     /// 0–100: fraction of entry contracts that were matched to exit fills.
-    /// Values below `LedgerConfig.research_only_quality_threshold` (default 60)
-    /// indicate the ledger is suitable for research only, not watchlist eligibility.
     pub reconstruction_quality: ReconstructionQuality,
     pub closed_trades: Vec<ClosedTrade>,
     pub open_positions: Vec<OpenPosition>,

@@ -1,4 +1,4 @@
-//! Scoped drops, complete-second proof reuse, and first-entry history (#739).
+//! Scoped drops, complete-second proof reuse, and first-entry history.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

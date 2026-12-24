@@ -1,4 +1,5 @@
-//! Machine-owned schema-v1-to-v2 migration metadata and log-boundary verification (#544).
+//! Machine-owned migration metadata and log-boundary verification for the
+//! transition from schema v1 to v2 activity identities on the current schema.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -208,7 +209,7 @@ impl MigrationMetadata {
     }
 
     /// Preserve the exact checkpointed v1 generation before migration metadata
-    /// or any version-two input can change the fixed main or its logs (#544).
+    /// or any version-two input can change the fixed main or its logs.
     pub fn preserve_version_one_main(
         fixed_path: &Path,
         backup_path: &Path,
@@ -252,7 +253,7 @@ impl MigrationMetadata {
         // One IMMEDIATE transaction makes read-check-insert atomic across
         // connections: two concurrent first writers serialize on the write
         // lock, and the loser sees the winner's record instead of silently
-        // replacing the supposedly immutable boundary (#544 review).
+        // replacing the immutable boundary.
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing: Option<String> = transaction
@@ -312,7 +313,7 @@ impl MigrationMetadata {
         // The tails edge is data-bearing and must go through
         // `record_activation_tails`, which binds the tails in the same write —
         // the generic edge would otherwise reach `ActivationTailsRecorded`
-        // with `activation_tails == None` (#544 review).
+        // with `activation_tails == None`.
         if next == MigrationPhase::ActivationTailsRecorded {
             return Err(PaperStateError::MigrationPhaseTransition {
                 from: expected.to_string(),
@@ -367,7 +368,7 @@ impl MigrationMetadata {
     }
 
     /// Rebind the installed activation tails of a generation that was moved as a whole (a
-    /// rehearsal's private copy) to their new canonical paths (#570). Only an installed main is
+    /// rehearsal's private copy) to their new canonical paths. Only an installed main is
     /// accepted; the main and all three logs must sit together outside the recorded origin
     /// directory (the parent of the recorded side main), so the production generation is refused
     /// even when its paths already match; and every tail, sequence, and hash must equal the
@@ -454,7 +455,7 @@ impl MigrationMetadata {
         write_record(side_path, connection, &authority)
     }
 
-    /// Require fixed and side metadata to be present and byte-equivalent before resuming.
+    /// Require both metadata records to be present and equal after decoding before resuming.
     pub fn read_mirrored(
         fixed_path: &Path,
         side_path: &Path,
@@ -576,7 +577,7 @@ impl MigrationMetadata {
     /// recorded binary identity is an immutable HISTORICAL fact of the one-time
     /// migration: a later compatible v2 build must boot without matching it, or
     /// every corrected binary would restart-loop and defeat the roll-forward
-    /// lane (#544 review).
+    /// lane.
     pub fn verify_activation_facts(path: &Path) -> Result<String, PaperStateError> {
         let (stored_hash, _historical_binary) = Self::read_activation_facts(path)?;
         Ok(stored_hash)
@@ -605,9 +606,9 @@ impl MigrationMetadata {
         Ok((stored_hash, stored_binary))
     }
 
-    /// Atomically install only the finalized side main. The checkpointed v1
-    /// main is moved to `version_one_backup_path`; WAL/SHM files are removed and
-    /// never installed or restored.
+    /// Verify the existing immutable backup at `version_one_backup_path` against
+    /// the side main's v1 origin, then atomically rename the finalized side main
+    /// over the checkpointed fixed main. WAL/SHM files are never installed or restored.
     pub fn install_side_main_v2(
         fixed_path: &Path,
         side_path: &Path,
@@ -1473,7 +1474,7 @@ mod tests {
     fn advance_phase_rejects_the_data_bearing_tails_edge() {
         // SideStateBuilt -> ActivationTailsRecorded must go through
         // record_activation_tails, or the record reaches that phase with
-        // activation_tails == None (#544 review).
+        // activation_tails == None.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixed.db");
         drop(PaperStateDb::open(&path).unwrap());
@@ -1509,7 +1510,7 @@ mod tests {
     #[test]
     fn concurrent_record_once_writers_cannot_replace_the_boundary() {
         // Two first writers race; exactly one record survives and the loser sees
-        // a typed conflict — never a silent overwrite (#544 review).
+        // a typed conflict — never a silent overwrite.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixed.db");
         drop(PaperStateDb::open(&path).unwrap());

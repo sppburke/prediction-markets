@@ -731,7 +731,8 @@ fn retention_removal_and_drains_delete_exactly_the_one_transaction_set() {
     db.publish_feed_history_frontiers(&serde_json::json!({"version":1,"frontiers":[
         {"wallet":wallet(1)}, {"wallet":wallet(2)}]}))
         .unwrap();
-    // The one-transaction design, applied literally to a copy of the database.
+    // Apply the complete reference deletion set to a database copy for
+    // comparison with the bounded removal and drain transactions.
     let copy = dir.path().join("one-transaction.db");
     sql.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
         .unwrap();

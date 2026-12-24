@@ -1,4 +1,4 @@
-//! Continuation-six freshness through the poller, source coordinator, and paper owner.
+//! Continuation freshness and recovery through the poller, source coordinator and paper owner.
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -605,7 +605,7 @@ impl Harness {
         gamma[0]["conditionId"] = condition.clone().into();
         gamma[0]["clobTokenIds"] = json!([token, other]).to_string().into();
         gamma[0]["outcomePrices"] = "[\"0.50\",\"0.50\"]".into();
-        // Wire shape observed 2026-09-15 (#638): Gamma omits `secondsDelay`, and fee-bearing
+        // In the wire shape observed 2026-09-15, Gamma omits `secondsDelay`, and fee-bearing
         // markets report legacy base fees of 1000 bps in every payload beside the compact fee curve.
         gamma[0].as_object_mut().unwrap().remove("secondsDelay");
         gamma[0]["makerBaseFee"] = 1000.into();
@@ -662,7 +662,7 @@ impl Harness {
             gamma[0]["orderPriceMinTickSize"] = "0.0001".into();
             long["minimum_tick_size"] = "0.0001".into();
             compact["mts"] = json!("0.0001");
-            // The walked book reports the same tick as admission (#881).
+            // The walked book reports the same tick as admission.
             book["tick_size"] = "0.0001".into();
             if economics.fee_free {
                 compact["fd"]["r"] = json!(0);
@@ -1473,7 +1473,7 @@ async fn bound_source_clock_reconstruction_failure_stops_before_admission() {
     assert!(h.authority.inner.lock().unwrap().fills.is_empty());
 }
 
-/// PASS: an earlier bound stream clock expires shared admission after a held price GET,
+/// PASS: an earlier bound stream clock expires shared admission after a held fixture book read,
 /// both immediately after bucket commit and after restarting that open continuation.
 #[tokio::test]
 async fn bound_source_clock_expires_shared_dispatch_on_first_pass_and_restart() {
@@ -1520,7 +1520,7 @@ async fn bound_source_clock_expires_shared_dispatch_on_first_pass_and_restart() 
                 .unwrap()
                 .push_back(recorded.admission.clone());
             gate.blocked.store(true, Ordering::SeqCst);
-            h.start(false); // The committed generation-six policy remains enabled.
+            h.start(false); // The committed generation-seven policy remains enabled.
             tokio::time::timeout(std::time::Duration::from_secs(5), gate.started.notified())
                 .await
                 .unwrap();
@@ -4402,7 +4402,7 @@ async fn reverse_completion_admission_executes_and_qualifies_exactly() {
     );
 }
 
-/// PASS (#881): Gamma and compact report the refined `0.001` tick while long CLOB still reports
+/// PASS: Gamma and compact report the refined `0.001` tick while long CLOB still reports
 /// `0.01`. The real builder admits `0.01`, the walked `0.001` book fills its `0.639` ask on tick
 /// `0.001`, and exact sealed qualification replays the fill; a book tick that contradicts the
 /// admission is the shared book-unusable no-copy.
@@ -5643,7 +5643,7 @@ async fn frame_frontier_bound_stale_wallets_and_empty_poller_restart() {
             h.start_frames();
             h.boot_barrier().await;
             assert_eq!(h.paper.feed_history_frontiers().unwrap(), stored);
-            // Restored unresolved BUY blocks only this wallet/market after the frontier refresh.
+            // The restored unresolved BUY blocks this wallet/market while the frontier stays stale.
             h.deliver_frame(&recorded, |row| {
                 row["transactionHash"] = json!("blocked-later-buy")
             })
@@ -9413,7 +9413,7 @@ fn inspection_run(
     inspection_run_at(h, capture, pe_service, at())
 }
 
-/// AC-B reference checks do not depend on the receive window. A window after every fixture frame keeps a
+/// Reference checks do not depend on the receive window. A window after every fixture frame keeps a
 /// capture that lacks setup frames, which carry wall-clock receive times, inspectable on any date.
 fn after_every_fixture_frame() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(253_402_214_400).unwrap()
@@ -10325,7 +10325,7 @@ async fn ac_c_receipt_census_query() {
     }
 
     // Trade-time precedes listening and initial live membership by 30 seconds. Receipt time
-    // controls AC-C, including when this wallet only became live between trade and receipt.
+    // controls inclusion, including when this wallet became live between trade and receipt.
     {
         let mut h = Harness::new().await;
         h.copy_budget_secs = 120;

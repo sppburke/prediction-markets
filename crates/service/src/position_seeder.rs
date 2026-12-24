@@ -1,4 +1,4 @@
-//! Causal current-position validation for watchlist admission (#544).
+//! Causal current-position validation for watchlist admission.
 //!
 //! Venue positions own absolute balances at each proved anchor; ordered
 //! activity owns exact causal effects after that anchor.
@@ -53,7 +53,6 @@ type AnchorInstallHook = Arc<dyn Fn(&[AnchorInstall]) + Send + Sync>;
 pub const BRACKET_CONCURRENCY: usize = 4;
 pub const REENTRY_HISTORY_OVERLAP_SECS: i64 = 3_600;
 
-/// Routine refresh yields unseen post-anchor activity to ordinary reconciliation.
 /// One runtime attempt's timing, logged as `bracket attempt` when the attempt ends, including
 /// when its future is dropped before returning (outcome `cancelled`).
 struct BracketAttemptLog {
@@ -657,7 +656,7 @@ impl DirectValidationOutcome {
 /// Legacy deferrals in addition to the wallet-scoped failure classifier at boot.
 ///
 /// This narrower predicate retains position/activity races, saturated terminal seconds,
-/// invalid prices (#594), and transient/rate-limited source reads. Boot also defers every
+/// invalid prices, and transient/rate-limited source reads. Boot also defers every
 /// wallet-scoped classifier outcome; shared failures outside this predicate still fail boot.
 /// Runtime refresh keeps its existing error policy and leaves a deferred wallet's anchor intact.
 #[must_use]
@@ -727,8 +726,8 @@ pub struct CausalPositionValidator {
 
 /// What the anchor proof keeps from a complete activity read once its rows have
 /// been committed: the fixed end and the page evidence. The rows themselves are
-/// already recorded per group, and holding three full histories per wallet was
-/// the boot's memory peak (#555 activation).
+/// already recorded per group. Retaining three full histories per wallet would
+/// unnecessarily increase peak boot memory.
 struct ActivityEvidence {
     fixed_end: i64,
     pages: Vec<pe_source_polymarket_public::ReconciliationPageEvidence>,
@@ -818,7 +817,7 @@ impl CausalPositionValidator {
 
     /// Boot-migration form: every fetched activity/positions page is appended
     /// and synchronized through the normal source-log owner before parsing and
-    /// application to the side database (#544).
+    /// application to the side database.
     pub fn new_recording(
         fetcher: Arc<dyn ReconciliationFetcher>,
         base_url: impl Into<Arc<str>>,
@@ -881,8 +880,8 @@ impl CausalPositionValidator {
         result
     }
 
-    /// Boot-time form used before producers start. The same bucket engine is
-    /// moved into the orchestrator after the atomic proof installation.
+    /// Boot-time validation runs before producers start. After atomic proof installation,
+    /// the orchestrator receives the boot ledger and loads its own bucket engine.
     pub async fn validate_direct(
         &self,
         wallets: &[WalletAddress],
@@ -959,10 +958,9 @@ impl CausalPositionValidator {
             hook(&accepted);
         }
         engine.lock().await.install_anchors(&accepted)?;
-        // The accepted bracket IS the plan's history-validating reconciliation:
-        // promote each wallet's SEEDED (conservative) history row to complete.
-        // Unseeded wallets stay incomplete and are filtered fail-closed (#544
-        // activation fix — without this the first v2 boot can never publish).
+        // An accepted bracket validates conservative seeded history and promotes
+        // it to complete. Unseeded wallets stay excluded. Without promotion,
+        // the first v2 boot could never publish any wallet.
         let wallets: Vec<WalletAddress> = accepted.iter().map(|install| install.wallet).collect();
         paper_state.mark_seeded_history_validated(
             &wallets,
@@ -1660,7 +1658,7 @@ impl CausalPositionValidator {
             .map_err(|source| CausalPositionError::Positions { wallet, source })
     }
 
-    /// Returns the read's restamp twins (#763), which are not intervening activity and commit
+    /// Returns the read's restamp twins, which are not intervening activity and commit
     /// under the twin exemption.
     fn preflight_control_read(
         &self,
@@ -2191,7 +2189,7 @@ fn commit_direct(
                 let result = engine.commit(
                     // Bracket catch-up is never copy-eligible (`copy_eligible: false`
                     // above), so no pending decision is created and the frozen basis is
-                    // inert; a zero basis keeps that invariant explicit (#544).
+                    // inert. A zero basis keeps that invariant explicit.
                     bucket,
                     &context,
                     crate::bucket_commit::FrozenDecisionBasis {
@@ -2459,7 +2457,7 @@ mod tests {
                 .unwrap()
         };
         let legacy = finish(None);
-        // The pre-R1 wire document is kept exactly, including key ordering and no new field.
+        // The full-walk v1 proof must preserve its exact key order and omit the baseline field.
         let expected = json!({
             "version": 1, "wallet": wallet, "source_id": ACTIVITY_POLL_SOURCE_ID,
             "positions_semantic_hash": positions.semantic_hash(), "expected_ledger_hash": "unchanged",

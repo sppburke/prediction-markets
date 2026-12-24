@@ -15,11 +15,9 @@ use tokio::time::Instant;
 use crate::supervisor::{ShutdownPhase, TaskStatus};
 
 /// Maximum seconds between source events before the source is considered stale.
-///
-/// See `docs/_GLOSSARY.md`: `source_freshness_window_seconds`.
 const FRESHNESS_WINDOW_SECS: i64 = 60;
 
-/// One activity-websocket reader slot (#546). Written by that reader's task only;
+/// One activity-websocket reader slot. Written by that reader's task only;
 /// read by readiness and `status.json`. Timestamps are monotonic instants — the
 /// same clock the reader's own drop deadline runs on — so liveness cannot flap
 /// on a wall-clock step; `status.json` reports them as elapsed ages.
@@ -76,21 +74,21 @@ pub struct HealthState {
     pub disk_low: bool,
     /// Named owner lifecycle and sticky failures.
     pub task_status: TaskStatus,
-    /// Whether the live Polygon WS source is configured. When `false` (empty
-    /// `polygon_ws_url`, i.e. "etherscan-only mode"), the absence of polygon
+    /// Whether readiness requires live Polygon WS events. Production boot passes
+    /// `false`, so the absence of Polygon
     /// events is intentional and must not flag the source as stale/dead — that
     /// would make `/health/ready` permanently red and hide a genuine feed break.
     pub polygon_enabled: bool,
 
-    // ── #530/#546: activity-websocket vs REST-poll health split ──────────────
-    // `polymarket_last_event_at` (above) is the LEGACY liveness mark — refreshed
-    // by successful poll fetches and by gate-passing trades (pre-#530 semantics,
-    // unchanged). The fields below separate transport health so an always-on
+    // ── Activity-websocket and REST-poll health ──────────────
+    // `polymarket_last_event_at` is the legacy liveness mark, refreshed by
+    // successful poll fetches and gate-passing trades. Separate transport
+    // health ensures an always-on
     // poller can never mask silent websocket readers and vice versa. Mirrors the
     // `polygon_enabled` skip-when-disabled precedent.
     /// Whether the activity websocket is configured (`polymarket_activity_ws_enabled`).
     pub activity_ws_enabled: bool,
-    /// One record per reader slot (#546); the aggregate fields `status.json`
+    /// One record per reader slot. The aggregate fields `status.json`
     /// still publishes are derived from these.
     pub ws_readers: [ReaderHealth; ACTIVITY_WS_READER_COUNT],
     /// Source event log append/sync failed; websocket delivery from EVERY reader
@@ -101,7 +99,7 @@ pub struct HealthState {
     pub poll_last_round_at: Option<OffsetDateTime>,
     /// When the poller started its first round — bounds the never-succeeded case:
     /// `None` last-round is unhealthy once this is older than the stale bound
-    /// (#530 review F2: without it, a poller that never succeeds is healthy forever).
+    /// (without this bound, a poller that never succeeds appears healthy forever).
     pub poll_started_at: Option<OffsetDateTime>,
     /// Consecutive failed poll rounds.
     pub poll_error_streak: u32,
@@ -111,7 +109,6 @@ pub struct HealthState {
 }
 
 /// Consecutive failed poll rounds at which the REST source counts unhealthy.
-/// Canonical home: `docs/_GLOSSARY.md` (`poll_unhealthy_error_streak`).
 pub const POLL_UNHEALTHY_ERROR_STREAK: u32 = 3;
 
 const POLL_FRESHNESS_FLOOR_SECS: i64 = 90;
@@ -133,7 +130,7 @@ impl HealthState {
 
     /// REST poll source unhealthy: error streak at threshold, or the last
     /// successful round is older than the stale bound (never-successful counts
-    /// as unhealthy once the process has been up longer than the bound —
+    /// as unhealthy once the poller has been running longer than the bound —
     /// callers pass `now`; boot seeds `poll_last_round_at = None`).
     pub fn poll_unhealthy(&self, now: OffsetDateTime) -> bool {
         if self.poll_error_streak >= POLL_UNHEALTHY_ERROR_STREAK {
@@ -149,21 +146,20 @@ impl HealthState {
         }
     }
 
-    /// Readers currently live (#546). Only meaningful when enabled.
+    /// Readers currently live. Only meaningful when enabled.
     pub fn ws_live_reader_count(&self, now: Instant) -> usize {
         self.ws_readers.iter().filter(|r| r.is_live(now)).count()
     }
 
-    /// Websocket source unavailable (#546): no live reader, or the shared sink
+    /// The websocket source is unavailable if no reader is live or the shared sink
     /// is poisoned. One live reader is degraded but still available.
     pub fn ws_unavailable(&self, now: Instant) -> bool {
         self.ws_sink_poisoned || self.ws_live_reader_count(now) == 0
     }
 
-    /// Dual-unhealthy admission block (#530): with the websocket enabled, BOTH
-    /// transports unhealthy means no new copy work may stage — queued inputs
-    /// are held (not dropped) until a source recovers, and redelivery (held
-    /// cursor / firehose backstop) admits each trade exactly once. Poll health
+    /// With the websocket enabled, two unhealthy transports block new copy work.
+    /// The orchestrator holds the current trade until a source recovers because
+    /// the poll cursor cannot guarantee redelivery. Poll health
     /// is wall-clock (`now`); reader liveness is monotonic (`now_mono`).
     pub fn copy_admission_blocked(&self, now: OffsetDateTime, now_mono: Instant) -> bool {
         self.activity_ws_enabled && self.ws_unavailable(now_mono) && self.poll_unhealthy(now)
@@ -176,7 +172,7 @@ pub fn new_shared_health(polygon_enabled: bool) -> SharedHealth {
     new_shared_health_with_ws(polygon_enabled, false, POLL_FRESHNESS_FLOOR_SECS)
 }
 
-/// [`new_shared_health`] with the #530 websocket/poll-split posture.
+/// [`new_shared_health`] with separate websocket and poll health.
 pub fn new_shared_health_with_ws(
     polygon_enabled: bool,
     activity_ws_enabled: bool,
@@ -229,7 +225,7 @@ pub fn readiness_issues(
     let mut issues: Vec<&'static str> = Vec::new();
 
     // Skip polygon liveness checks when the WS source is intentionally disabled
-    // (empty polygon_ws_url). Otherwise readiness would be permanently red and a
+    // at boot. Otherwise readiness would be permanently red and a
     // real feed break would be indistinguishable from a deliberate shutoff.
     if h.polygon_enabled {
         if h.polygon_status == SourceStatus::Dead {
@@ -268,7 +264,7 @@ pub fn readiness_issues(
         issues.push("coordinated_shutdown");
     }
 
-    // #530/#546: websocket-source issues (skip-when-disabled, like polygon above)
+    // Websocket-source issues (skip-when-disabled, like Polygon above)
     // and the dual-unhealthy admission block. Polling health never hides a
     // reader condition: redundancy loss is reported even while copying continues.
     if h.activity_ws_enabled {
@@ -326,7 +322,6 @@ mod tests {
         let health = new_shared_health(polygon_enabled);
         {
             let mut h = health.lock().unwrap();
-            // Polymarket fresh; polygon left silent (last_event_at == None).
             h.polymarket_last_event_at = Some(OffsetDateTime::now_utc());
         }
         let (_status, Json(resp)) = ready(State(health)).await;
@@ -335,7 +330,7 @@ mod tests {
 
     #[tokio::test]
     async fn polygon_disabled_does_not_flag_stale() {
-        // Etherscan-only mode: silent polygon feed is intentional, not a fault.
+        // With Polygon disabled, a silent feed is intentional.
         assert!(ready_issues(false).await.is_empty());
     }
 
@@ -490,7 +485,7 @@ mod tests {
 
     #[test]
     fn poll_never_succeeded_becomes_unhealthy_after_stale_bound() {
-        // #530 review F2a: without poll_started_at, a poller that never succeeds
+        // Without poll_started_at, a poller that never succeeds
         // stays healthy forever and dual-unhealthy can never engage.
         let mut h = ws_base();
         h.poll_last_round_at = None;

@@ -11,20 +11,18 @@ use pe_core_types::{RawHttpAttempt, RawHttpResponse, RawTransportFailure, Transp
 use pe_source_core::SourceError;
 use time::OffsetDateTime;
 
-// Defaults — canonical values live in `docs/_GLOSSARY.md` "Polymarket public source" section.
 const REQUEST_TIMEOUT_SECS: u64 = 10;
 const MAX_RETRIES: u32 = 3;
 /// Enforces ≤ 20 req/s per the Polymarket Data API documented limit (200 req/10s on `/trades`).
 const MIN_INTERVAL_MS: u64 = 50;
-/// Longest HTTP 429 `Retry-After` an opted-in reader waits out in-line
-/// (`reconciliation_rate_limit_retry_secs`, `docs/_GLOSSARY.md`): the venue answers
-/// an `/activity` page burst with `Retry-After: 1` (#555), and `/trades` pages too (#800).
+/// Longest HTTP 429 `Retry-After` an opted-in reader waits out in-line.
+/// The venue answers bursts of `/activity` and `/trades` pages with `Retry-After: 1`.
 /// Passed to [`ReqwestFetcher::with_rate_limit_retry_max_secs`] by the service's
-/// reconciliation fetcher, by `pe-bootstrap cache-populate-activity-v2` (#588) and by
-/// winner discovery's participant `/trades` reader (#800).
+/// reconciliation fetcher, by `pe-bootstrap cache-populate-activity-v2` and by
+/// winner discovery's participant `/trades` reader.
 pub const RECONCILIATION_RATE_LIMIT_RETRY_SECS: u32 = 1;
 /// Independent retry budget for opted-in short 429s. Ten one-second waits span
-/// a venue rate window and cost far less than restarting a collection (#588).
+/// a venue rate window and cost far less than restarting a collection.
 /// Exhaustion still returns `SourceError::RateLimited`; pacing is unchanged.
 const RECONCILIATION_RATE_LIMIT_MAX_RETRIES: u32 = 10;
 
@@ -52,9 +50,9 @@ pub trait PageFetcher {
     ///
     /// - Returns [`SourceError::RateLimited`] on HTTP 429 with the `Retry-After` value (an
     ///   opted-in instance first retries short waits within its budget).
-    /// - Returns [`SourceError::Transient`] on 5xx, network errors or a success reply that is
-    ///   not one complete JSON document (retried internally).
-    /// - Returns [`SourceError::Fatal`] on 4xx (non-429) errors.
+    /// - Returns [`SourceError::Transient`] after retries for HTTP 408, 5xx,
+    ///   network errors or a success reply without one complete JSON document.
+    /// - Returns [`SourceError::Fatal`] on other 4xx errors except 429.
     fn fetch_page(
         &self,
         url: &str,
@@ -102,7 +100,7 @@ impl RateGate {
 /// A [`PageFetcher`] backed by a [`reqwest::Client`].
 ///
 /// - Per-request timeout: `polymarket_request_timeout_secs = 10`.
-/// - Retry with exponential backoff for network errors, 5xx responses and success replies
+/// - Retry with exponential backoff for network errors, HTTP 408, 5xx and success replies
 ///   that are not one complete JSON document (`polymarket_max_retries = 3` retries; 4 total
 ///   attempts).
 /// - Rate limiting: enforces ≤ 1 / `min_interval_ms` req/ms (defaults to ≤ 20 req/s
@@ -113,7 +111,7 @@ impl RateGate {
 ///   instance opted in via [`Self::with_rate_limit_retry_max_secs`], in which case a
 ///   `Retry-After` at or below that bound is waited out inside its separate
 ///   short-rate-limit retry budget.
-/// - HTTP 4xx (non-429) → [`SourceError::Fatal`].
+/// - HTTP 4xx other than 408 and 429 → [`SourceError::Fatal`].
 pub struct ReqwestFetcher {
     client: reqwest::Client,
     timeout: Duration,
@@ -123,7 +121,7 @@ pub struct ReqwestFetcher {
     rate_limit_retry_max_secs: Option<u32>,
     min_interval_ms: u64,
     /// Shared rate-limit clock: serializes the gate across concurrent callers
-    /// so the global throughput stays under `min_interval_ms` even when a single
+    /// so reservations stay at least `min_interval_ms` apart even when a single
     /// fetcher is shared by many tasks (e.g. via `Arc<ReqwestFetcher>`).
     rate_gate: RateGate,
 }
@@ -173,7 +171,7 @@ impl ReqwestFetcher {
     /// Opt in to waiting out a short HTTP 429 `Retry-After` (at most `max_secs`) inside the
     /// independent `RECONCILIATION_RATE_LIMIT_MAX_RETRIES` budget. The service's Data-API
     /// reconciliation fetcher, bootstrap complete-activity collector and participant `/trades`
-    /// reader opt in (#555, #588, #800). Hot-path and outer-budgeted clients keep the default.
+    /// reader opt in. Hot-path and outer-budgeted clients keep the default.
     pub fn with_rate_limit_retry_max_secs(mut self, max_secs: u32) -> Self {
         self.rate_limit_retry_max_secs = Some(max_secs);
         self
@@ -360,7 +358,7 @@ impl ReqwestFetcher {
                         }
                         return Err(SourceError::RateLimited { retry_after_secs });
                     }
-                    // A cleanly framed success reply can still hold a cut-off document (#703), so
+                    // A cleanly framed success reply can still hold a cut-off document, so
                     // one that is not complete JSON retries like a transient status.
                     let transient = if is_retryable_status(status) {
                         format!("HTTP {status}")
@@ -446,7 +444,7 @@ fn backoff(initial_ms: u64, attempt: u32) -> Duration {
 }
 
 /// HTTP status codes that should be retried with backoff. `408 Request Timeout`
-/// is added to the 5xx set (issue #159) — empirically transient on Polymarket's
+/// shares the 5xx retry policy because it is empirically transient on Polymarket's
 /// gamma-api edge. `429` is handled separately via [`SourceError::RateLimited`];
 /// `425 Too Early` is deferred until observed in logs.
 fn is_retryable_status(status: u16) -> bool {
@@ -643,7 +641,7 @@ mod tests {
         assert_eq!(RECONCILIATION_RATE_LIMIT_MAX_RETRIES, 10);
         assert_eq!(ordinals, (1..=11).map(|n| (n, 429)).collect::<Vec<_>>());
         // Retry-After: 0 still floors to one second; the gate, idle after that wait,
-        // grants the retry's shared rate slot immediately (#730 item 2).
+        // grants the retry's shared rate slot immediately.
         assert!(
             observed
                 .windows(2)
@@ -854,8 +852,7 @@ mod tests {
                     endpoint_kind: "activity-page",
                 },
                 // Well below the handler's 1 s hang, but wide enough that a loaded runner cannot
-                // expire the deadline before the first attempt is even made (CI flaked at 20 ms:
-                // two of three runs on identical code, 2026-09-04).
+                // expire the deadline before the first attempt is even made.
                 Instant::now() + Duration::from_millis(250),
                 |attempt| {
                     attempts.push(attempt);
@@ -888,7 +885,6 @@ mod tests {
 
     #[test]
     fn retryable_status_includes_408_and_5xx() {
-        // Issue #159: 408 was previously fatal; now retried.
         assert!(is_retryable_status(408));
         assert!(is_retryable_status(500));
         assert!(is_retryable_status(502));
@@ -899,14 +895,13 @@ mod tests {
 
     #[test]
     fn retryable_status_excludes_429_and_unrelated_4xx() {
-        // 429 has its own RateLimited path; the rest of 4xx is fatal.
+        // HTTP 429 has its own RateLimited path. HTTP 408 uses transient retries.
         assert!(!is_retryable_status(400));
         assert!(!is_retryable_status(401));
         assert!(!is_retryable_status(403));
         assert!(!is_retryable_status(404));
         assert!(!is_retryable_status(425));
         assert!(!is_retryable_status(429));
-        // And the success / redirect ranges remain non-retryable.
         assert!(!is_retryable_status(200));
         assert!(!is_retryable_status(204));
         assert!(!is_retryable_status(301));

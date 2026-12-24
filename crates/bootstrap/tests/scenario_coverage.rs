@@ -1,10 +1,8 @@
-//! Scenario tests for the read-only `coverage` cache-readiness probe (issue #208).
+//! Scenario tests for the read-only `coverage` cache-readiness probe.
 //!
-//! Each scenario has a single PASS/FAIL criterion written before the test body.
-//! No network calls; all data is constructed in-process. Clock is fixed via
-//! hardcoded timestamps; no RNG is used. Each scenario seeds a cache via the
-//! read-write handle, drops it, then runs `run_coverage` — exercising
-//! `WalletCache::open_read_only` + `coverage_counts` end-to-end.
+//! Fixtures use fixed timestamps and in-process data without network calls
+//! or RNG. End-to-end cases call `run_coverage`. The concurrency scenario
+//! calls `coverage_counts` directly on a traced read-only connection.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -24,7 +22,7 @@ const WALLET_1_HEX: &str = "0x1111111111111111111111111111111111111111";
 const WALLET_2_HEX: &str = "0x2222222222222222222222222222222222222222";
 const MARKET_A: &str = "0xaaaa";
 const MARKET_B: &str = "0xbbbb";
-// Polymarket source-bit (any non-zero tag; coverage does not read it).
+// The wallet-set source bit is arbitrary here because coverage ignores provenance.
 const SOURCE_BITS: i64 = 1;
 
 fn wallet(hex: &str) -> WalletAddress {
@@ -190,8 +188,7 @@ fn scenario_coverage_partial_prior_stamp_is_incomplete_and_unmigrated_reader_wor
     }
 }
 
-// ---------------------------------------------------------------------------
-// #608: every coverage count must observe ONE committed state.
+// Every coverage count must observe one committed state.
 //
 // The probe reads the partial-marker count and the three market sets in separate
 // statements. Without a read transaction a backfill committing mid-probe leaves

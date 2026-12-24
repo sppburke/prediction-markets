@@ -273,7 +273,7 @@ fn build_fixture(path: &Path, mib: u64) -> Result<()> {
         .context("fixture size overflows u64")?;
     // Reference builder's 55% groups / 25% sealed budgets; remaining space is indexes.
     // One activity row in 10,000 carries an overflow body: Forge's large tables sampled
-    // about none (#694), so chains stay present without dominating the walk.
+    // about none, so chains stay present without dominating the walk.
     let group_row_bytes = 330 + (16 * 1024 - 200) / OVERFLOW_ROW_EVERY;
     let group_rows = bytes / 100 * 55 / group_row_bytes;
     let wallet_count = usize::try_from((group_rows / 2).clamp(9, 40_000))?;

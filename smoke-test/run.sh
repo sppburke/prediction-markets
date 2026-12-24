@@ -5,7 +5,8 @@
 #   bash smoke-test/run.sh
 #
 # Requirements:
-#   - .env file in repo root with PE_POLYGON_HTTP_URL and PE_POLYGON_WS_URL
+#   - Repository-root .env with PE_SUPABASE_URL and credentials for the required initial
+#     service_config read. Authoritative mode also requires PE_SUPABASE_SECRET_KEY.
 #   - Binary already built: cargo build --release -p pe-service
 #
 # The process runs for 30 minutes, then SIGINT is sent automatically.
@@ -24,7 +25,6 @@ if [[ ! -f target/release/pe-service ]]; then
     exit 1
 fi
 
-# Load secrets into environment.
 set -a
 source .env
 set +a
@@ -33,7 +33,6 @@ echo "Starting pe-service smoke test (30 min)..."
 echo "Logs: smoke-test/service.log"
 echo "Press Ctrl-C to stop early."
 
-# Run for 30 minutes then send SIGINT for graceful shutdown.
 timeout --signal=INT 1800 ./target/release/pe-service smoke-test/service.toml 2> >(tee smoke-test/service.log >&2) || {
     code=$?
     # exit code 124 = timeout (expected); 130 = SIGINT (user Ctrl-C); 0 = clean exit

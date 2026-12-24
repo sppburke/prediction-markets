@@ -1,13 +1,12 @@
-//! Live account contexts (#508): the 30-second Supabase poll of the `accounts` control
-//! table into an `ArcSwap` snapshot the orchestrator reads
-//! per event.
+//! A 30-second Supabase poll publishes `accounts` control rows to an `ArcSwap`
+//! snapshot that the orchestrator reads per event.
 //!
-//! Accounts are LIVE-ONLY identities (Decision 1): nothing here touches the shared paper
+//! Accounts are live-only identities. Nothing here touches the shared paper
 //! book. The snapshot orders targets primary-first, then `(execution_order,
 //! account_id)`. An account whose slug fails the Rust [`AccountId`] grammar is
 //! excluded loudly (fail closed for that account; the SQL `CHECK` should make this
-//! unreachable). With no armed accounts the snapshot is empty and the copy path behaves
-//! exactly as the Phase-A baseline (no dispatch seeds are staged).
+//! unreachable). Unarmed accounts remain visible in the snapshot. Without an armed
+//! account with available credential metadata, the orchestrator stages no dispatch seed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,11 +22,10 @@ use crate::live_mode::{ModeDecision, evaluate_mode};
 use crate::live_projections::LiveProjectionWriter;
 use crate::supabase_reader::{SupabaseError, auth_token};
 
-/// Most attempts a single poll tick may make (#620); [`live_accounts_attempt_plan`] lowers it when
-/// the interval cannot pay for them. Supabase returns intermittent gateway 504s in short bursts;
-/// with one attempt per tick, four consecutive bursts exhaust [`LIVE_ACCOUNTS_STALE_AFTER_SECS`] and
-/// the snapshot is marked stale — which skips live mode passes and failed the #545 financial-era
-/// preparation gate after the downtime was already spent.
+/// Maximum attempts per poll tick. [`live_accounts_attempt_plan`] reduces the count
+/// to fit the interval. Retrying short gateway 504 bursts can preserve control availability
+/// within the tick. A failed poll makes control unavailable immediately, independently
+/// of the age limit [`LIVE_ACCOUNTS_STALE_AFTER_SECS`].
 const LIVE_ACCOUNTS_POLL_ATTEMPTS: u32 = 3;
 
 /// Wait between attempts. Deliberately short: the whole sequence must fit inside one tick.
@@ -46,16 +44,14 @@ const LIVE_ACCOUNTS_MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
 /// Control and metadata are fetched independently. Each control attempt makes one request.
 const LIVE_ACCOUNTS_REQUESTS_PER_ATTEMPT: u32 = 1;
 
-/// Snapshot staleness bound (#514): 4 × the 30 s accounts poll cadence
-/// ([`crate::config_poller::CONFIG_POLL_INTERVAL_SECS`]), the `_GLOSSARY.md` polled-source
-/// block threshold. Canonical: `docs/_GLOSSARY.md` `live_accounts_stale_after_secs`.
+/// The snapshot staleness bound is 4 × the 30 s accounts poll cadence
+/// ([`crate::config_poller::CONFIG_POLL_INTERVAL_SECS`]).
 pub const LIVE_ACCOUNTS_STALE_AFTER_SECS: i64 = 120;
 
 /// One `accounts` row as returned by PostgREST (service-role read), joined client-side
-/// with its credential-binding metadata. The sizing columns are deliberately absent: the
-/// poller never consumed them (the fan-out owns sizing and reads them with an exact
-/// `::text` cast), and the `numeric` dollar column decoded as a JSON number broke this
-/// DTO's `Option<String>` declaration, freezing the snapshot at its boot value (#514).
+/// with its credential-binding metadata. The fan-out owns sizing and reads dollar amounts
+/// with an exact `::text` cast. PostgREST otherwise emits `numeric` as a JSON number,
+/// which cannot decode into `Option<String>` and would prevent snapshot refresh.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AccountRow {
     pub account_id: String,
@@ -88,8 +84,8 @@ pub struct AccountContext {
     pub effective_live_mode: String,
     pub custody_wallet_address: Option<String>,
     pub custody_wallet_kind: Option<String>,
-    /// Credential binding frozen into dispatch targets (Decision 10); `None` when no
-    /// sealed bundle has been verified for this control generation.
+    /// Credential metadata frozen into dispatch targets when available for this generation.
+    /// The fan-out verifies the sealed bundle against this binding at admission.
     pub credential_binding: Option<(i64, String)>,
 }
 
@@ -107,7 +103,7 @@ pub struct LiveAccountsSnapshot {
     pub accounts: Vec<AccountContext>,
     /// Unix time of the last SUCCESSFUL accounts fetch that produced this snapshot;
     /// `None` = never successful (the `Default` posture when the boot fetch fails), which
-    /// is always stale (#514).
+    /// is always stale.
     pub fetched_at_unix: Option<i64>,
     /// A failed read marks control unavailable, even while the last success is recent.
     pub control_available: bool,
@@ -153,7 +149,7 @@ impl LiveAccountsSnapshot {
     }
 
     /// Validate raw rows into a snapshot. Invalid slugs are excluded loudly; ordering is
-    /// primary first, then `(execution_order, account_id)` (Decision 4).
+    /// primary first, then `(execution_order, account_id)`.
     #[must_use]
     pub fn from_rows(rows: Vec<AccountRow>, creds: &[CredentialMetaRow]) -> Self {
         let mut accounts = Vec::with_capacity(rows.len());
@@ -197,8 +193,8 @@ impl LiveAccountsSnapshot {
     }
 
     /// Whether this snapshot is recent enough to admit NEW live work — dispatch staging,
-    /// pending-target dispatch, and effective-mode writes (#514). A never-successful
-    /// snapshot, an age ≥ [`LIVE_ACCOUNTS_STALE_AFTER_SECS`], or a future `fetched_at_unix`
+    /// pending-target dispatch, and effective-mode writes. Unavailable control, no successful
+    /// fetch, age ≥ [`LIVE_ACCOUNTS_STALE_AFTER_SECS`] or a future `fetched_at_unix`
     /// all fail closed. In-flight order recovery and redemption reconciliation deliberately
     /// do NOT gate on freshness: suppressing them would be the worse harm.
     #[must_use]
@@ -324,8 +320,8 @@ fn credentials_url(base_url: &str) -> String {
 }
 
 /// Fetch only `accounts` control rows (service-role; PostgREST).
-/// A fetch failure keeps the last-known-good snapshot (the caller logs and retries on
-/// the next poll — the #398 config-poller posture).
+/// A failed control poll retains the last successful rows for display and marks
+/// control unavailable until a successful refresh.
 pub async fn fetch_live_accounts(
     client: &reqwest::Client,
     base_url: &str,
@@ -336,8 +332,8 @@ pub async fn fetch_live_accounts(
 }
 
 /// As [`fetch_live_accounts`], with an optional per-request timeout. The poller derives one from its
-/// interval so a hung request cannot consume the whole tick; a timeout surfaces as
-/// [`SupabaseError::Transport`], which is exactly what it is.
+/// interval to bound each request. A timeout while sending surfaces as
+/// [`SupabaseError::Transport`], while a body timeout surfaces as [`SupabaseError::Decode`].
 async fn fetch_live_accounts_within(
     client: &reqwest::Client,
     base_url: &str,
@@ -482,10 +478,9 @@ async fn poll_live_accounts_once(
     outcome
 }
 
-/// Poll loop: refresh the snapshot every `interval_secs`, keeping last-known-good only after every
-/// attempt in the tick has failed. Spawned beside the config poller with the same 30 s cadence
-/// (#508). Retrying inside the tick matters because the staleness bound is exactly four intervals:
-/// without it, a burst of four failed polls marks the snapshot stale (#620).
+/// Refresh control every `interval_secs` on the config poller's production cadence.
+/// Retry transient failures within the tick. A failed poll immediately disables control
+/// while retaining last-good rows for display. The age bound independently limits freshness.
 pub async fn run_live_accounts_poller(
     live: LiveAccounts,
     client: reqwest::Client,
@@ -643,7 +638,7 @@ mod tests {
 
     #[test]
     fn real_postgrest_body_with_numeric_sizing_column_decodes() {
-        // The live `accounts` row that broke the poller (#514): `live_sizing_dollar_usd` is
+        // In an `accounts` response, `live_sizing_dollar_usd` is
         // `numeric`, so PostgREST serializes it as a JSON NUMBER. A body that still carries
         // the sizing columns must decode (the select omits them; serde ignores extras).
         let body = r#"[{
@@ -823,11 +818,10 @@ mod tests {
         assert!(url.starts_with("https://example.test/rest/v1/accounts?select=account_id,"));
     }
 
-    /// #620. Scenario: the accounts endpoint returns HTTP 504 for the first two attempts of a tick
+    /// The accounts endpoint returns HTTP 504 for the first two attempts of a tick
     /// and succeeds on the third — the shape Supabase's gateway actually produces.
     /// PASS: the poll returns a snapshot within the single tick, having made 3 accounts requests.
-    /// FAIL: the poll returns an error, i.e. the burst cost the whole interval (the pre-fix
-    /// behavior, which after four such intervals marks the snapshot stale).
+    /// FAIL: the poll returns an error despite a successful third attempt within the tick.
     #[tokio::test]
     async fn transient_gateway_failures_recover_inside_one_tick() {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -875,7 +869,7 @@ mod tests {
         server.abort();
     }
 
-    /// #620. An authorization denial answers identically however many times it is asked, so it must
+    /// An authorization denial answers identically however many times it is asked, so it must
     /// not consume the retry budget.
     /// PASS: exactly one accounts request, and the 401 is returned.
     /// FAIL: more than one request (budget wasted on an error that cannot change).
@@ -918,11 +912,11 @@ mod tests {
         server.abort();
     }
 
-    /// #620. `RequestBuilder::timeout` covers the response body, so a stall *after* the 200 status
+    /// `RequestBuilder::timeout` covers the response body, so a stall *after* the 200 status
     /// line surfaces from `Response::json` as `Decode`, not `Transport`.
     /// PASS: the poll recovers inside the tick, having made 3 accounts requests.
-    /// FAIL: the poll returns the first `Decode` after one attempt — the pre-fix classification,
-    /// which leaves body-phase stalls costing a whole interval each.
+    /// FAIL: returning the first timeout-related `Decode` without retrying costs the
+    /// whole poll interval for a transient body stall.
     #[tokio::test]
     async fn body_phase_timeouts_recover_inside_one_tick() {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1202,7 +1196,7 @@ mod tests {
         assert_eq!(attempts, LIVE_ACCOUNTS_POLL_ATTEMPTS);
     }
 
-    /// Only gateway/transport failures are worth another attempt inside the tick.
+    /// Transport failures, HTTP 5xx responses and response-body timeouts are retryable.
     #[test]
     fn only_transient_errors_are_retried() {
         assert!(live_accounts_error_is_transient(&SupabaseError::Status(

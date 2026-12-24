@@ -25,7 +25,6 @@ import urllib.request
 import zlib
 from zoneinfo import ZoneInfo
 
-# docs/_GLOSSARY.md watchdog_missed_copies
 CT = ZoneInfo("America/Chicago")
 AUDIT_SLOT = time(8, 7)
 FIRST_EXPECTED_DAY = date(2026, 12, 10)
@@ -94,7 +93,7 @@ with open(sys.argv[1], 'rb') as f:
         remaining -= len(block)
 """
 
-# One bounded indexed SELECT per wallet; joins are primary-key lookups.
+# Two bounded reads per wallet cover activity groups and independently recorded decisions.
 # No time scan of no_copy_dispositions. No transaction is held across wallets.
 REMOTE_LEDGER = """
 import json, sqlite3, sys

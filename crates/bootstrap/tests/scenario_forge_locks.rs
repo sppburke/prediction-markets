@@ -1,4 +1,4 @@
-//! Real-process Forge lock interoperability and legacy-transition scenarios (#544).
+//! Real-process Forge lock interoperability and legacy-transition scenarios.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]

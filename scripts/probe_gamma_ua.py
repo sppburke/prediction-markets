@@ -1,29 +1,21 @@
 #!/usr/bin/env python3
 """
-Phase-0 live probe for issue #382 — Tier-1 confirmation of Gamma/CLOB batching + browser-UA
-behaviour BEFORE the Rust `GammaMarketsClient` rewrite.
+Live diagnostic for Gamma batching and Gamma/CLOB User-Agent behavior.
 
-The Rust clients fetch Gamma `/markets` one condition_id per request (~20 req/s). The Python
-proof scripts (`backfill_end_dates.py`, `oos_gamma.py`) already batch many ids per request via
-repeat-key `?condition_ids=A&condition_ids=B&…` at ~1200 markets/s — but ONLY the `&closed=true`
-variant is Tier-1 proven, and `gamma.rs:5-6` claims all batching "fails silently". The open
-(plain) endpoint, which the two open bootstrap passes and `MidPriceCache` rely on, is unproven.
-This probe records the full live matrix so the rewrite is evidence-gated, not speculative.
+The Rust Gamma client batches condition IDs with repeated query keys on both plain
+and closed requests. This probe compares that shape with comma-separated IDs and
+checks the effect of different User-Agent headers.
 
 It is a one-shot DIAGNOSTIC, not a regression test — it makes live network calls and is never run
 in CI. The reusable pure logic (`build_url`, `demux`) is covered by `scripts/test_probe_gamma_ua.py`
 (no network), which IS run in CI.
 
-What it records (matches issue #382 Phase-0 AC):
-  - Gamma `/markets` single-id × {plain, &closed=true} × {no-UA, browser-UA}  → 403-gating per variant.
-      * resolved + &closed=true + no-UA  = the live paper-pnl POLLER path        (AC item a)
-      * resolved + &closed=true + no-UA  = the MarketEndCache closed path         (AC item b, same path)
-  - Gamma repeat-key BATCH (browser-UA): closed×50 (proven) AND plain×50         (AC item d: does plain batch?).
-  - Gamma BATCH cap probe: request 100 ids, observe how many come back (≤50 ⇒ cap 50).
-  - Gamma `&limit=500` does not truncate a full 50-id batch.
-  - Gamma comma-separated batch  → confirms repeat-key is required (comma fails).
-  - CLOB `/markets?closed=true` × {no-UA, browser-UA}                            (AC item c: CLOB sole
-      resolution source post-#372 yet carries no UA today — does it 403?).
+The probe records the following comparisons.
+  - User-Agent variants on closed Gamma and CLOB requests.
+  - Single-ID plain and closed Gamma requests using a browser User-Agent.
+  - Repeated-key batches on plain and closed Gamma requests, including a headerless closed batch.
+  - A larger plain batch to probe response caps, and comma-separated IDs as a control.
+  - Returned counts and requested-ID coverage under the configured limit.
 
 Run: `python3 scripts/probe_gamma_ua.py`            (pulls anchor ids from data/wallet_cache.db)
   or: `python3 scripts/probe_gamma_ua.py --resolved 0x.. --open 0x..`
@@ -40,13 +32,11 @@ from urllib.parse import urlsplit
 
 GAMMA_BASE = "https://gamma-api.polymarket.com/markets"
 CLOB_BASE = "https://clob.polymarket.com/markets"
-# The proven scripts claim a browser UA is REQUIRED for Gamma/CLOB &closed=true (else 403) —
-# backfill_end_dates.py:21, clob_vs_polygon_reconciliation.py:65. This probe tests that claim against
-# the *headerless* case the current Rust reqwest clients actually send. Candidate `gamma_browser_ua`.
+# Compare the browser User-Agent used for closed-market requests with a headerless control
+# and urllib's automatic header to distinguish header-specific 403 responses.
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) prediction-edge/1.0"
-# UA dimension: NO_UA replicates a bare reqwest::Client (no User-Agent header at all — what the current
-# Rust ReqwestFetcher sends). The product UA mimics datadash_discovery.rs:195. Python-urllib is urllib's
-# auto-injected default. Browser is the proven one.
+# NO_UA models a bare client with no User-Agent header. The product, urllib and browser
+# variants distinguish omission from a client-specific header value.
 NO_UA = None
 PRODUCT_UA = "prediction-edge/1.0"
 PYTHON_UA = "Python-urllib/3.11"
@@ -55,9 +45,7 @@ LIMIT = 500  # candidate canonical `gamma_batch_limit_param` (backfill_end_dates
 DB = "data/wallet_cache.db"
 
 
-# --------------------------------------------------------------------------------------------------
 # Pure logic (importable, no network) — covered by test_probe_gamma_ua.py.
-# --------------------------------------------------------------------------------------------------
 def build_url(base: str, ids: list[str], *, closed: bool, limit: int, comma: bool = False) -> str:
     """Build a Gamma `/markets` URL for `ids`.
 
@@ -90,14 +78,8 @@ def demux(data: list[dict]) -> dict[str, dict]:
     return out
 
 
-# --------------------------------------------------------------------------------------------------
-# Live calls (only reached from main()). `raw_get` uses http.client so headers are sent EXACTLY as
-# given — `ua=None` sends NO User-Agent header at all, replicating a bare `reqwest::Client` (the
-# current Rust ReqwestFetcher). urllib would auto-inject `Python-urllib/x` and mask the real
-# headerless behaviour, so it is deliberately avoided here. This is the whole point of the probe:
-# does the code-as-shipped (no UA) actually 403 on &closed=true, or is the "browser UA required"
-# warning stale?
-# --------------------------------------------------------------------------------------------------
+# Live calls use http.client so `ua=None` omits User-Agent entirely. urllib would inject
+# `Python-urllib/x`, masking the distinction between an absent header and a rejected value.
 UA_VARIANTS = [("no-UA", NO_UA), ("empty", ""), ("python", PYTHON_UA), ("product", PRODUCT_UA), ("browser", BROWSER_UA)]
 
 
@@ -208,7 +190,7 @@ def main() -> int:
     gamma_closed_single = build_url(GAMMA_BASE, [res1], closed=True, limit=rl)
     clob_closed = f"{CLOB_BASE}?closed=true&limit=10"
 
-    # --- A. UA-gating sweep on the critical &closed=true paths (the Phase-1 decision) ------------
+    # --- A. User-Agent sweep on &closed=true paths -----------------------------------------------
     print("## A. UA sweep on &closed=true (does the headerless code-as-shipped 403?)")
     for _, ua in UA_VARIANTS:
         call("gamma resolved closed", gamma_closed_single, ua, requested=[res1])
@@ -250,8 +232,8 @@ def main() -> int:
     def blocked(by_ua):  # which UAs 403
         return [ua for ua, _ in UA_VARIANTS if by_ua.get(ua) and by_ua[ua]["status"] == 403]
 
-    # The shipped Rust Gamma/CLOB clients send NO User-Agent header (bare reqwest) — so the `no-UA`
-    # row, not "any 403 in the sweep", is what tells us whether the deployed code 403s.
+    # The no-UA row isolates rejection of headerless requests; other variants
+    # independently probe browser-style headers.
     g_ship = gamma_closed_by_ua.get("no-UA")
     c_ship = clob_by_ua.get("no-UA")
     g_block, c_block = blocked(gamma_closed_by_ua), blocked(clob_by_ua)
@@ -272,7 +254,7 @@ def main() -> int:
           f"→ {'cap > 50 (>=100 safe); keep 50 per issue unless adopting higher' if cap_row and cap_row['n'] and cap_row['n'] > 60 else 'cap ~50'}")
     print(f"  comma-separated batch: returned={comma_row['n'] if comma_row else '?'} (repeat-key REQUIRED — comma fails)")
 
-    print("\n## Candidate _GLOSSARY defaults (confirmed from rows above)")
+    print("\n## Candidate defaults (confirmed from rows above)")
     print(f"  gamma_batch_size = {args.batch_size}")
     print(f"  gamma_batch_limit_param = {args.limit}")
     print(f"  gamma_browser_ua = {BROWSER_UA!r}")

@@ -8,8 +8,6 @@ use pe_event_log::{ContentType, EnvelopeIn, LogError, LogTailBinding, Reader, Sc
 use tempfile::TempDir;
 use time::OffsetDateTime;
 
-// ── helpers ──────────────────────────────────────────────────────────────────
-
 fn tmp_dir() -> TempDir {
     tempfile::tempdir().unwrap()
 }
@@ -236,12 +234,10 @@ fn writer_open_creates_file_with_header() {
 fn writer_open_verifies_header_on_existing_file() {
     let dir = tmp_dir();
     let path = dir.path().join("existing.log");
-    // Create a valid log first.
     {
         let mut w = Writer::open(&path).unwrap();
         w.append(make_envelope(b"x".to_vec())).unwrap();
     }
-    // Re-opening should succeed.
     let _w2 = Writer::open(&path).unwrap();
 }
 
@@ -367,7 +363,6 @@ fn donor_frame_tamper_is_rejected_before_it_can_join_the_chain() {
         let path1 = dir.path().join("chain1.log");
         let path2 = dir.path().join("chain2.log");
 
-        // Write two legitimate envelopes to path1.
         {
             let mut w = Writer::open(&path1).unwrap();
             w.append(make_envelope(payload1)).unwrap();
@@ -380,14 +375,13 @@ fn donor_frame_tamper_is_rejected_before_it_can_join_the_chain() {
             w.append(make_envelope(b"donor".to_vec())).unwrap();
         }
 
-        // Build a tampered file: take the header + frame0 from path1, then frame1 from path2
-        // (which has a wrong prev_hash for position 1 in path1's chain).
+        // Append path2's frame 0 after path1's frame 0. The donor repeats sequence zero
+        // and carries the genesis predecessor hash instead of path1's first frame hash.
         let bytes1 = std::fs::read(&path1).unwrap();
         let bytes2 = std::fs::read(&path2).unwrap();
 
         // path1 frame0 starts at offset 5. Find where frame1 starts.
         // path2 frame0 starts at offset 5.
-        // Read len of frame0 in path1.
         if bytes1.len() >= 9 && bytes2.len() >= 9 {
             let len0 = u32::from_le_bytes([bytes1[5], bytes1[6], bytes1[7], bytes1[8]]) as usize;
             let frame0_end = 5 + 4 + len0 + 4;
@@ -429,7 +423,7 @@ fn replay_preflight_rejects_truncation_before_exposing_a_valid_prefix() {
     }
 
     let full_bytes = std::fs::read(&path).unwrap();
-    // Truncate at the midpoint — guaranteed to fall in the middle of some frame.
+    // This fixture relies on the byte midpoint falling inside a compressed frame.
     let trunc_len = full_bytes.len() / 2;
     std::fs::write(&path, &full_bytes[..trunc_len]).unwrap();
 
@@ -824,8 +818,8 @@ fn scanner_rejects_interior_length_corruption_without_repair() {
 
 #[test]
 fn scanner_rejects_length_corruption_that_swallows_the_crc_without_repair() {
-    // A LEN of (remaining - 4 - k) reads the real body, the real CRC and part of the following
-    // frame as the "body", then runs short by k bytes on the CRC read. The body then holds a
+    // A LEN of `remaining - k` absorbs the real body, its CRC and following frame bytes,
+    // leaving only k of the four required CRC bytes. The body then holds a
     // complete zstd frame plus trailing bytes, which proves length corruption: this must refuse,
     // never publish the preceding prefix, and never authorize truncating the intact frames.
     for k in 0_usize..4 {
@@ -1529,7 +1523,6 @@ fn tail_recovers_from_transient_truncation() {
     let dir = tmp_dir();
     let path = dir.path().join("tail_trunc.log");
 
-    // Write 2 events and flush.
     {
         let mut w = Writer::open(&path).unwrap();
         w.append(make_envelope(b"first".to_vec())).unwrap();
@@ -1664,7 +1657,6 @@ fn cross_version_replay_fixture_validates() {
         .join("v1_single_frame.log");
 
     if !fixture.exists() {
-        // Fixture not yet present — generate it on first run.
         generate_fixture(&fixture);
     }
 
@@ -1727,8 +1719,8 @@ fn generate_fixture(path: &std::path::Path) {
 
 #[test]
 fn write_rejects_frame_its_scanner_would_refuse() {
-    // The writer must never append a frame the reopen scan rejects (#544 review):
-    // an incompressible payload past MAX_FRAME_BYTES fails the append with
+    // The writer must never append a frame the reopen scan rejects.
+    // An incompressible payload past MAX_FRAME_BYTES fails the append with
     // FrameTooLarge instead of succeeding and making the log unopenable.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("big.log");
@@ -1761,14 +1753,14 @@ fn open_with_expected_tail_refuses_repair_on_mismatch() {
     writer.sync().unwrap();
     drop(writer);
     let good = Scanner::verify(&path).unwrap();
-    // Damage the final length prefix the way the review's tamper repro does.
+    // Increasing the final length by one makes the frame consume a CRC byte.
     let mut bytes = std::fs::read(&path).unwrap();
     let header = 5; // MAGIC + VERSION
     bytes[header] = bytes[header].wrapping_add(1);
     std::fs::write(&path, &bytes).unwrap();
     // The +1 LEN swallows one CRC byte, so the body holds a complete zstd frame plus a trailing
-    // byte: detectable length corruption. The binding-gated open refuses, and since #605 so does
-    // the ordinary open (it must never truncate-repair an intact frame behind a corrupted LEN).
+    // byte, proving length corruption. Both binding-gated and ordinary open must refuse
+    // to truncate an intact frame behind a corrupted LEN.
     let refused = Writer::open_with_expected_tail(&path, &good);
     assert!(matches!(
         refused,
@@ -1780,7 +1772,6 @@ fn open_with_expected_tail_refuses_repair_on_mismatch() {
         Writer::open(&path),
         Err(LogError::CrcMismatch { .. })
     ));
-    // And the file was not mutated by either refusal.
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 

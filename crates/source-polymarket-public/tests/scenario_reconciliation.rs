@@ -1268,10 +1268,9 @@ async fn still_full_one_second_activity_window_is_typed_incomplete() {
 
 /// Serves the live `/activity` contract from one row store: `start` and `end`
 /// are both INCLUSIVE seconds, rows come back newest-first, and each page
-/// holds at most 500 rows at the requested offset (2026-09-01 live evidence,
-/// docs/15). The map-keyed fixtures above cannot express inclusivity; this
-/// fake reproduces the saturated-split live failure found in the #544
-/// activation rehearsal.
+/// holds at most 500 rows at the requested offset. The map-keyed fixtures above
+/// cannot express inclusivity. This fake reproduces boundary-second duplication
+/// when a saturated window is split without advancing the inclusive lower bound.
 struct InclusiveActivityApi {
     rows: Vec<Value>,
 }
@@ -1327,8 +1326,8 @@ impl pe_source_polymarket_public::PageFetcher for InclusiveActivityApi {
 async fn saturated_split_against_the_inclusive_live_api_returns_each_row_exactly_once() {
     // 5,499 rows share one second: enough to saturate the parent window at
     // the maximum offset, while the split-off one-second window still
-    // completes. Pre-fix, the post-split upper window re-received the
-    // boundary-second rows (inclusive `start`) and failed RowOutsideBounds.
+    // completes. Reusing the boundary second as inclusive `start` would
+    // duplicate those rows in the upper window and cause RowOutsideBounds.
     let mut rows = vec![activity_row(
         10,
         "0xold".to_owned(),
@@ -1380,7 +1379,7 @@ async fn saturated_split_against_the_inclusive_live_api_returns_each_row_exactly
 
 #[tokio::test]
 async fn semantic_read_matches_the_default_read_without_row_provenance() {
-    // The bulk collector's read (#588): a saturated split, so several segments
+    // The bulk collector's saturated split produces several segments
     // and a discarded probe, read with and without per-row provenance.
     let mut rows = vec![activity_row(
         10,
@@ -1483,7 +1482,7 @@ async fn semantic_read_matches_the_default_read_without_row_provenance() {
     bucketed.sort_by(order);
     assert_eq!(direct, bucketed);
 
-    // One fill listed again two venue seconds later (#747) is one group at the
+    // One fill listed again two venue seconds later is one group at the
     // earlier second either way; a later row that is not an exact copy keeps the
     // exclusion text either way.
     let copied = InclusiveActivityApi::new(vec![

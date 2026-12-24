@@ -33,7 +33,7 @@ class Selection(unittest.TestCase):
         every = ("rust", "drift", "generation", "financial")
         for path, groups in {
             "README.md": (),
-            "docs/22-LAUNCH-CHECKLIST.md": (),
+            "docs/19-WINNER-FOLLOW-STRATEGY.md": (),
             "site/app/page.tsx": (),
             ".github/workflows/site.yml": (),
             ".agents/skills/dev-cycle/SKILL.md": (),

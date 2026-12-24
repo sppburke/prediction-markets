@@ -1,6 +1,7 @@
-//! Sole Supabase watchlist refresh and serialized projection worker (#339, #544).
+//! Sole Supabase watchlist refresh and serialized projection worker.
 //!
-//! Score refreshes remain fail-soft and never empty the live set. Every successful score refresh,
+//! Periodic refresh failures preserve live membership. Boot requires a successful fetch
+//! and removes wallets without current scores. Every successful score refresh,
 //! membership swap, or durable-fence removal coalesces through one bounded dirty signal. This task
 //! snapshots effective membership (live minus durable fences) and replaces the public projection
 //! through `service_watchlist_replace_v1` using the last applied `service_runtime.updated_at` token.
@@ -32,7 +33,7 @@ pub enum BootScoreRefreshError {
     ProducerGateClosed,
 }
 
-/// Fetch and apply the same survivor-score batch at boot and on the periodic cadence.
+/// Refresh existing scores on the periodic cadence. Boot separately filters unscored wallets.
 /// The writer lock keeps this score update serialized with membership publication.
 async fn refresh_scores_once(
     live: &LiveWatchlist,
@@ -214,7 +215,7 @@ pub struct WatchlistProjectionStatusSnapshot {
     pub last_error: Option<ProjectionStatusError>,
 }
 
-/// Shared projection status consumed by `status.json` and Lane J's supervisor status surface.
+/// Shared watchlist projection status exposed through `status.json`.
 #[derive(Clone)]
 pub struct WatchlistProjectionStatus {
     inner: Arc<ArcSwap<WatchlistProjectionStatusSnapshot>>,
@@ -452,8 +453,8 @@ pub fn effective_projection_entries(
         .collect()
 }
 
-/// Execute one latest-state projection attempt. On conflict the caller clears its token and
-/// retries from a fresh runtime-token read on the existing cadence.
+/// Execute one latest-state projection attempt. A conflict clears the token here
+/// so the caller's next scheduled attempt reads a fresh runtime token.
 pub async fn project_once<P: WatchlistProjector>(
     live: &LiveWatchlist,
     paper_state: &PaperStateDb,

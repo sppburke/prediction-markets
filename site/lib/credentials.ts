@@ -1,4 +1,4 @@
-// Pure credential-rotation helpers (#508 Phase C, Decision 9).
+// Pure credential-rotation helpers.
 // Ciphertext is display-safe only through its short SHA-256 fingerprint; plaintext never enters
 // RPC arguments, metadata queries, API responses, or the account_events audit payload.
 import { createHash } from "node:crypto";

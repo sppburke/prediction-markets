@@ -1,10 +1,10 @@
-//! Shared collateral-path executable-ask planner (#545).
+//! Shared collateral-path executable-ask planner.
 //!
 //! Ordinary BUYs sign an exact collateral principal. The expected paper quantity is the sum of
 //! improved ask quantities, while `shares` is the minimum taker quantity derived at the worst
 //! accepted tick. Flooring can put the actual signed maker/taker ratio just above that walked ask.
 //! The isolated canary keeps its exact-share behavior through
-//! [`plan_exact_shares`], which uses the same private ask walk.
+//! [`plan_exact_shares`], which walks requested shares separately from the collateral-principal walk.
 
 use pe_core_types::{CollateralAmount, ContractQty, Price, ShareAmount};
 use rust_decimal::prelude::ToPrimitive as _;
@@ -55,7 +55,8 @@ pub struct LadderPlan {
     pub best_ask: Price,
     /// Worst walked ask accepted by this plan.
     pub limit_price: Price,
-    /// Signed minimum taker quantity, `floor_atomic(principal / limit_price)`.
+    /// Signed minimum taker quantity. Collateral-path BUYs floor `principal / limit_price`
+    /// to the normalized tick's decimal scale plus two places, up to six.
     pub shares: ShareAmount,
     /// Exact signed maker principal.
     pub worst_case_debit: CollateralAmount,

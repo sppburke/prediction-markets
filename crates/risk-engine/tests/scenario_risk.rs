@@ -54,8 +54,8 @@ fn scenario_3_kill_switch_at_minus_1000() {
 
 /// Scenario 5 (defense-in-depth): Per-trade size cap fires when proposed exceeds snapshot cap.
 ///
-/// Under normal flow `clamp_contracts_to_cap` prevents this. This scenario tests that the
-/// gate still fires if the clamp is bypassed (bug detection).
+/// The risk gate independently rejects an oversized proposal even if upstream sizing
+/// failed to enforce the recorded cap.
 ///
 /// PASS: `Blocked(PerTradeSizeExceeded)` when `proposed_trade_bps = 999 > per_trade_cap_bps = 25`.
 #[test]
@@ -82,9 +82,9 @@ fn scenario_6_snapshot_cap_field_controls_gate() {
 
 /// Scenario 7: Unlimited cap (10_000 bps) — trade above the 25-bps default is approved.
 ///
-/// 50 bps is above the 25-bps mode default (would have been blocked by the old mode-keyed
-/// match), but below all pure-wallet concentration caps (market 200, leader 300, family
-/// 800 bps), so the risk gate approves when `per_trade_cap_bps = 10_000`.
+/// 50 bps exceeds the 25-bps mode default but stays below the canonical concentration
+/// caps (market 200, leader 300, family 800 bps). The recorded `per_trade_cap_bps = 10_000`
+/// therefore permits the trade.
 ///
 /// PASS: `Approved` when `proposed_trade_bps = 50 ≤ per_trade_cap_bps = 10_000`.
 #[test]

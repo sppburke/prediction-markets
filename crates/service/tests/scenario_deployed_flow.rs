@@ -1,4 +1,4 @@
-//! #588 F2: runtime admission, real stream/poller copying, expiry, restart, and sealed qualification.
+//! Runtime admission, real stream/poller copying, expiry, restart, and sealed qualification.
 #![cfg(feature = "scenario")]
 #![allow(
     clippy::unwrap_used,
@@ -24,13 +24,13 @@ mod golden;
 /// Related gate coverage lives in `scenario_execution_gates`, whose pre-Start fixtures disable
 /// both horizon bounds and whose mandatory-cap case asserts zero book requests; it does not prove
 /// unchanged-policy horizon/impact admission. Pure horizon boundaries are tested by
-/// `orchestrator::tests::{rejects_too_far_out, rejects_too_soon, bounds_are_inclusive_at_edges}`.
+/// `orchestrator::tests::same_day_horizon_boundaries_for_midnight_noon_and_offset_markers`.
 /// Real `LiveAdmissionBuilder` over mocked HTTP is covered by `scenario_paper_prepared_freshness`'s
 /// `reverse_completion_admission_executes_and_qualifies_exactly` and `scenario_boot_order`'s
 /// `staged_recovery_records_admission_before_observation_producers_start`; consumption of released
 /// targets in `live_fanout::tests::ordered_execution_is_primary_first_and_next_waits_for_terminal`.
-/// Naturally eligible production opportunities remain operator acceptance under issue #588 and
-/// the identifier-bound check in `docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md`, step 6.
+/// Naturally eligible production opportunities require operator acceptance using the
+/// `source_trade_id` to check for duplicate copies across readers.
 /// Membership source envelopes still use `AdmissionPreparer::record_artifact` wall time, so exact
 /// replay within this run does not assert cross-run byte equality of receipts or sealed digests.
 #[tokio::test]
@@ -64,14 +64,14 @@ async fn paper_service_rollout_restarts_settles_and_replays() {
     rollout::run().await;
 }
 
-/// PASS: a run that crosses a UTC midnight gets a usable daily-boundary mark from the fixture.
+/// PASS: the historical mark adapter obtains the expected price at a fixed UTC cutoff.
 #[tokio::test]
 async fn paper_service_rollout_serves_the_daily_boundary_mark() {
     rollout::boundary_mark().await;
 }
 
-/// PASS: duplicate delivery is refused by the existing prepared-identity guard and credits no
-/// cash twice. This exercises the real settlement control once, without altering golden policy.
+/// PASS: the settlement control receives the same candidate twice. The duplicate is refused,
+/// cash is credited once, and golden policy remains unchanged.
 #[tokio::test]
 async fn paper_service_rollout_duplicate_resolution_candidate_never_credits_twice() {
     use pe_core_types::{

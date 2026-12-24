@@ -1,8 +1,6 @@
 //! `pe-bootstrap` — wallet discovery, seeded schema-two cache collection and watchlists.
 //!
 //! Provisioning prerequisites: docs/26, "15/5-minute loop: seeded cache".
-//! The legacy Data API v1 bulk pipeline was retired in #842.
-//! Canonical defaults: `docs/_GLOSSARY.md`, "Bootstrap defaults".
 
 pub mod cache;
 pub mod cache_migration;
@@ -28,7 +26,7 @@ pub mod watchlist_phase;
 pub mod winner_discovery;
 
 pub use config::BootstrapConfig;
-// Re-exports for callers that previously imported these from the crate root.
+// Preserve the crate-root import path for existing callers.
 pub use watchlist_phase::build_seed_watchlist;
 
 use std::collections::HashSet;
@@ -42,17 +40,15 @@ use time::OffsetDateTime;
 const RESOLUTION_AUDIT_REPAIR_LIMIT: usize = 5_000;
 const RESOLUTION_AUDIT_END_BUFFER_SECS: i64 = 3_600;
 
-/// Request timeout for the payout walk's CLOB `/markets?closed=true` pages: on 2026-10-16
-/// two pages took 50-107 s at the origin, so the shared 10 s timeout could never complete
-/// them (#788). Canonical default `clob_payout_request_timeout_secs` in `docs/_GLOSSARY.md`.
+/// Payout-walk CLOB `/markets?closed=true` pages can take 50-107 s at the origin,
+/// exceeding the shared 10 s timeout.
 const CLOB_PAYOUT_REQUEST_TIMEOUT_SECS: u64 = 120;
 
 /// Fetcher-internal retries for the payout walk: none, because each one re-issues the same
-/// slow query; the walk's own page retries (`clob_page_max_retries`) still apply (#788).
-/// Canonical default `clob_payout_fetch_retries` in `docs/_GLOSSARY.md`.
+/// slow query. The walk's own page retries (`clob_page_max_retries`) still apply.
 const CLOB_PAYOUT_FETCH_RETRIES: u32 = 0;
 
-/// Outcome of [`fetch_resolutions_and_schedules`] (issue #201).
+/// Outcome of [`fetch_resolutions_and_schedules`].
 ///
 /// The optional Gamma stages (schedules/liquidity, null-rewrite,
 /// schedule-backfill) soft-fail independently: a failure logs a warning and
@@ -62,10 +58,10 @@ const CLOB_PAYOUT_FETCH_RETRIES: u32 = 0;
 /// (exit 2), matching the backfill convention.
 #[derive(Debug, Default, Clone)]
 pub struct ResolutionsReport {
-    /// Names of optional stages that soft-failed this run (e.g. `"clob"`).
+    /// Names of optional stages that soft-failed this run (e.g. `"gamma"`).
     pub stages_failed: Vec<&'static str>,
-    /// CLOB markets quarantined this run because their `tokens[]` order diverged
-    /// from the stored authoritative Gamma `clob_token_ids` order (issue #429).
+    /// CLOB markets quarantined because a token conflicts with its stored
+    /// condition or known outcome index.
     /// Non-zero is a data-integrity anomaly the caller surfaces as partial (exit
     /// 2); the quarantined markets' token rows were skipped, never mispriced.
     pub clob_order_mismatches: usize,
@@ -73,46 +69,41 @@ pub struct ResolutionsReport {
 
 impl ResolutionsReport {
     /// True when the run needs operator attention: an optional stage soft-failed,
-    /// or a CLOB token-order divergence quarantined a market (issue #429). Callers
+    /// or a CLOB token mapping conflict quarantined a market. Callers
     /// surface this as an exit-2 partial.
     pub fn has_failures(&self) -> bool {
         !self.stages_failed.is_empty() || self.clob_order_mismatches > 0
     }
 }
 
-/// Multi-source resolution + schedule pipeline (issue #149, extracted in #166).
+/// Multi-source resolution and schedule pipeline.
 ///
-/// CLOB is the **primary, sole** market-resolution source (issue #369): the
-/// on-chain Polygon RPC scan was removed. Existing `source='polygon'` rows are
-/// retained (`INSERT OR IGNORE` never overwrites them), so CLOB is authoritative
-/// for markets polygon never resolved and for all future markets —
-/// "primary-for-new", not a rewrite of history.
+/// CLOB is the sole market-resolution source. Existing known winners retain
+/// their original source and timestamps, including legacy `source='polygon'`
+/// rows. A known CLOB winner can upgrade a NULL winner and its metadata.
 ///
 /// - CLOB closed-market pagination → `source='clob'` (`end_date_iso` approx).
 ///   **Primary; hard-fails** so a CLOB outage aborts the run rather than silently
 ///   producing a resolutions pass missing the gold source.
 /// - Gamma schedules → `source='gamma'` (open markets only).
 /// - Gamma liquidity → only Gamma exposes liquidity (open markets).
-/// - Gamma null-schedule rewrite pass (issue #137 Sub-PR 2).
-/// - Gamma schedule backfill for resolved-but-unscheduled markets (issue #137
-///   durable follow-up): inserts a `market_schedules` row for resolved markets that
-///   never had their schedule fetched while open.
+/// - Gamma null-schedule rewrite pass.
+/// - Gamma schedule backfill inserts a `market_schedules` row for resolved markets
+///   that never had their schedule fetched while open.
 ///
-/// `open_ids` is computed AFTER CLOB so Gamma only fetches truly-still-open
-/// markets. `market_ids` scopes the run — pass `cache.all_market_ids()` for the
-/// full pipeline or just the wallets-newly-fetched market set for targeted backfill.
+/// After CLOB, `open_ids` excludes markets with recorded resolutions. `market_ids`
+/// scopes the Gamma stages. The CLOB walk and cache-wide resolution audit run
+/// independently of that selection.
 ///
-/// `config.rebuild_resolutions = true` first deletes the CLOB cursor row, then
-/// drops every imprecise-source row (`'gamma'`, `'clob'`) so the CLOB stage
-/// re-populates from page 1. Retained `source='polygon'` rows are NOT deleted —
-/// they keep their exact block-timestamp `resolved_at_unix`. With the on-chain
-/// scan gone there is no precise re-derivation, so a rebuild re-fetches `'clob'`
-/// rows from CLOB only. Idempotent — safe on every run.
+/// `config.rebuild_resolutions = true` clears the legacy CLOB cursor and staged
+/// payout walk, then deletes `'gamma'` and `'clob'` resolutions to restart at page 1.
+/// The deletion preserves `source='polygon'` rows. Known Polygon winners keep
+/// their exact block timestamps, while a NULL winner can be upgraded by CLOB.
 ///
 /// The final stage audits every traded, scheduled market whose end is more than
 /// one hour past, repairing missing terminal rows through the per-market CLOB
-/// endpoint and classifying every other missing market by venue truth (issue
-/// #523). Only OUR-side inability to record available venue truth — fetch
+/// endpoint and classifying every other missing market by venue truth.
+/// Only OUR-side inability to record available venue truth — fetch
 /// failures, identity mismatches, contradictory payloads, unrecordable terminal
 /// states, or a clipped population — returns
 /// [`BootstrapError::ResolutionAuditIncomplete`] (exit 75). Venue-side
@@ -140,10 +131,10 @@ pub async fn fetch_resolutions_and_schedules(
 
     // CLOB closed-market pagination — primary resolution source; hard-fail
     // (propagate). A CLOB outage aborts the run rather than silently producing a
-    // resolutions pass missing the gold source (issue #369).
+    // resolutions pass missing its primary source.
     let clob_report = run_clob_closed_markets(&clob_fetcher, cache).await?;
 
-    // The Gamma stages are fallback/auxiliary sources (issue #201): a failure in
+    // The Gamma stages are auxiliary sources. A failure in
     // one must NOT abort the others. Each is soft-failed — logged and recorded in
     // the report — and the pipeline continues. A non-empty `stages_failed` makes
     // the caller exit 2 (partial).
@@ -176,7 +167,7 @@ pub async fn fetch_resolutions_and_schedules(
 
 /// Populate only the schema-v2 CLOB payout generation on a side cache. Unlike
 /// the legacy `resolutions` workflow, this never reads or writes the sealed v1
-/// resolution/cursor owners (#544).
+/// resolution/cursor owners.
 pub async fn populate_clob_payout_v2(
     config: &BootstrapConfig,
     cache: &mut WalletCache,
@@ -196,8 +187,8 @@ pub async fn populate_clob_payout_v2(
 }
 
 /// CLOB closed-market pagination → `source='clob'` (`end_date_iso` approx).
-/// Primary, sole market-resolution source (issue #369). Also maps the
-/// full-universe token→condition map with positional `outcome_index` (issue #429).
+/// Sole market-resolution source. Also builds the full-universe token→condition
+/// map with positional `outcome_index`.
 fn build_clob_fetcher(
     config: &BootstrapConfig,
 ) -> Result<clob::ClobFetcher<pe_source_polymarket_public::ReqwestFetcher>, BootstrapError> {
@@ -208,7 +199,7 @@ fn build_clob_fetcher(
 }
 
 /// The payout walk's CLOB fetcher: its own request timeout and no retries inside
-/// the fetcher, so a slow page is waited out once rather than re-requested (#788).
+/// the fetcher, so a slow page is waited out once per walk-level attempt.
 fn build_clob_payout_fetcher(
     config: &BootstrapConfig,
 ) -> Result<clob::ClobFetcher<pe_source_polymarket_public::ReqwestFetcher>, BootstrapError> {
@@ -237,7 +228,7 @@ async fn run_clob_closed_markets<F: PageFetcher + Send + Sync + 'static>(
     if report.order_mismatches > 0 {
         // Quarantined markets' token rows were skipped (never mispriced); surface
         // loudly so a real CLOB-order ≠ Gamma-order divergence is investigated
-        // before trusting the token map (issue #429).
+        // before trusting the token map.
         tracing::error!(
             order_mismatches = report.order_mismatches,
             "bootstrap: CLOB token-order divergence vs Gamma map — markets quarantined (token rows skipped)"
@@ -253,11 +244,11 @@ async fn run_clob_closed_markets<F: PageFetcher + Send + Sync + 'static>(
     Ok(report)
 }
 
-/// Per-market outcome of one audit pass (issue #523). Every attempted id maps
+/// Per-market outcome of one audit pass. Every attempted id maps
 /// to exactly one disposition through one total match over the parsed response
 /// state, so the fail-closed overflow is structural: any combination not
-/// explicitly enumerated lands in `Blocked`. Non-blocking dispositions write
-/// nothing — the market stays in the missing set and is retried next cycle.
+/// explicitly enumerated lands in `Blocked`. Unresolved venue dispositions write
+/// nothing and remain eligible for retry. `Repaired` and `Voided` write terminal rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuditDisposition {
     /// Venue closed with a complete winning vector — terminal row written.
@@ -267,8 +258,8 @@ enum AuditDisposition {
     /// Open (`active=true`), past its venue end date — ordinary venue lag.
     Lagged,
     /// Open (`active=true`), venue end date in the future — our stored schedule
-    /// end is stale (write-once); not actually due. The schedule row is
-    /// deliberately untouched (look-ahead contract, `docs/26`).
+    /// end is stale (write-once) and the market is not due. Keep the original
+    /// schedule to avoid look-ahead bias.
     Extended,
     /// Open, `active=false` — delisted/inactive venue inventory.
     Inactive,
@@ -276,7 +267,7 @@ enum AuditDisposition {
     /// truth exists to record, so missing diagnostic metadata must not block.
     OpenUnknown,
     /// Closed, winner flags absent/incomplete — venue has not exposed a usable
-    /// winner yet; never write a premature NULL (issue #519 review).
+    /// winner yet. Never write a premature NULL.
     Pending,
     /// Our-side inability to record available venue truth — fails the audit.
     Blocked,
@@ -327,11 +318,11 @@ impl AuditCounts {
 /// Audit and repair the resolution population consumed by production ranking.
 /// Runs after every schedule writer so the query observes same-run Gamma rows.
 ///
-/// Ordered classification (issue #523) — blocking is reserved for OUR-side
-/// inability to record available venue truth; each blocked market warns
-/// individually with a typed reason (the docs/26 operator escape needs the
-/// identity), while non-blocking classes are summary-counted only. Cache write
-/// errors propagate via `?` as fatal exit 1, unchanged.
+/// Ordered classification reserves blocking for OUR-side
+/// inability to record available venue truth. Log each blocked market ID with
+/// a typed reason so operators can verify that market's status. Non-blocking
+/// classes are summary-counted only. Cache write errors propagate via `?` as
+/// fatal exit 1, unchanged.
 async fn run_resolution_audit<F: PageFetcher + Send + Sync + 'static>(
     clob_fetcher: &clob::ClobFetcher<F>,
     cache: &mut WalletCache,
@@ -475,8 +466,8 @@ async fn run_resolution_audit<F: PageFetcher + Send + Sync + 'static>(
     Ok(counts)
 }
 
-/// Gamma schedules + liquidity for still-open markets (computed AFTER the CLOB
-/// stage so only truly-open markets are fetched).
+/// Gamma schedules and liquidity for IDs still unresolved after the CLOB stage.
+/// The request's open-market filter determines which markets Gamma returns.
 async fn run_gamma_schedules_liquidity(
     config: &BootstrapConfig,
     cache: &mut WalletCache,
@@ -493,8 +484,8 @@ async fn run_gamma_schedules_liquidity(
         config.gamma_base_url.clone(),
         ReqwestFetcher::new(gamma_client).with_min_interval_ms(gamma::GAMMA_MIN_INTERVAL_MS),
     );
-    // Fused open pass (#382): one batched `OpenOnly` request serves both schedule and liquidity,
-    // halving the open-pass request volume vs the two separate passes on a cold cache.
+    // Sharing each `OpenOnly` batch between schedule and liquidity avoids duplicate requests
+    // on a cold cache.
     let (schedule_rows, liquidity_rows) = gamma_fetcher
         .fetch_schedules_and_liquidity(&open_ids, cache)
         .await?;
@@ -507,7 +498,7 @@ async fn run_gamma_schedules_liquidity(
     Ok(())
 }
 
-/// Gamma null-schedule rewrite pass (issue #137 Sub-PR 2). Scoped to the
+/// Gamma null-schedule rewrite pass. Scoped to the
 /// trade-set ∩ null-schedule markets.
 async fn run_gamma_null_rewrite(
     config: &BootstrapConfig,
@@ -540,8 +531,8 @@ async fn run_gamma_null_rewrite(
     Ok(())
 }
 
-/// Gamma schedule backfill for resolved-but-unscheduled markets (issue #137
-/// durable follow-up). The Gamma schedules stage fetches open markets only and the
+/// Gamma schedule backfill for resolved-but-unscheduled markets.
+/// The Gamma schedules stage fetches open markets only and the
 /// null-rewrite stage rewrites only existing NULL rows, so a market that resolved
 /// before its schedule was ever
 /// fetched is left with NO `market_schedules` row forever. This stage fetches
@@ -602,7 +593,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    // #788: the payout walk's CLOB fetcher waits up to 120 s and never retries
+    // The payout walk's CLOB fetcher waits up to 120 s and never retries
     // inside the fetcher; the legacy `resolutions` walk's keeps 10 s and 3.
     #[test]
     fn payout_and_legacy_clob_fetchers_keep_their_own_policies() {
@@ -667,7 +658,7 @@ mod tests {
     }
 
     #[tokio::test]
-    // Also the issue #523 proof that `active` is irrelevant to terminal
+    // `active` is irrelevant to terminal
     // handling: neither fixture carries the field, and both still record.
     async fn resolution_audit_repairs_winner_and_records_voided_terminal_row() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -742,7 +733,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_audit_partial_winner_vector_stays_pending_and_writes_nothing() {
-        // Issue #523: `[true, absent]` must never resolve — a wrongly recorded
+        // `[true, absent]` must never resolve — a wrongly recorded
         // winner is permanent. Pending is non-blocking: the run succeeds.
         let dir = tempfile::TempDir::new().unwrap();
         let mut cache = WalletCache::open(&dir.path().join("cache.db")).unwrap();
@@ -764,7 +755,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_audit_invalid_winner_payload_blocks() {
-        // Issue #523: `[true, true, absent]` is contradictory — Invalid, blocked.
+        // `[true, true, absent]` is contradictory — Invalid, blocked.
         let dir = tempfile::TempDir::new().unwrap();
         let mut cache = WalletCache::open(&dir.path().join("cache.db")).unwrap();
         seed_audit_trade(&cache, "trade-i", "invalid");
@@ -790,7 +781,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_audit_open_market_with_explicit_winner_blocks() {
-        // Issue #523: an open response carrying an explicit winner is
+        // An open response carrying an explicit winner is
         // contradictory venue state — fail closed.
         let dir = tempfile::TempDir::new().unwrap();
         let mut cache = WalletCache::open(&dir.path().join("cache.db")).unwrap();
@@ -819,7 +810,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_audit_terminal_with_unparseable_end_blocks() {
-        // Issue #523: terminal venue truth we cannot faithfully record — the
+        // Terminal venue truth we cannot faithfully record — the
         // wedge class the gate exists for.
         let dir = tempfile::TempDir::new().unwrap();
         let mut cache = WalletCache::open(&dir.path().join("cache.db")).unwrap();
@@ -846,7 +837,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_audit_absent_closed_field_blocks() {
-        // Issue #523: presence-preserving `closed` — venue schema drift fails
+        // Presence-preserving `closed` ensures venue schema drift fails
         // closed instead of collapsing into `false`.
         let dir = tempfile::TempDir::new().unwrap();
         let mut cache = WalletCache::open(&dir.path().join("cache.db")).unwrap();
@@ -873,7 +864,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_audit_open_classes_are_non_blocking_and_accounted() {
-        // Issue #523: lagged / extended / inactive / open_unknown all pass,
+        // Lagged / extended / inactive / open_unknown all pass,
         // write nothing, and the counters account for the whole attempted
         // population (the test-only accounting identity).
         let dir = tempfile::TempDir::new().unwrap();
@@ -922,7 +913,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_audit_open_active_with_unparseable_end_is_open_unknown() {
-        // Issue #523: missing diagnostic metadata on an OPEN market never
+        // Missing diagnostic metadata on an OPEN market never
         // blocks — active=true with a malformed venue end is open_unknown.
         let dir = tempfile::TempDir::new().unwrap();
         let mut cache = WalletCache::open(&dir.path().join("cache.db")).unwrap();
@@ -943,7 +934,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_audit_closed_pending_with_unparseable_end_stays_pending() {
-        // Issue #523 precedence proof: winner classification runs BEFORE the
+        // Winner classification runs BEFORE the
         // end-date requirement, so incomplete flags stay non-blocking Pending
         // even when the end date is malformed.
         let dir = tempfile::TempDir::new().unwrap();

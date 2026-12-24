@@ -1,9 +1,9 @@
-//! Account-scoped Supabase live projections + effective-mode control writes (#508).
+//! Account-scoped Supabase live projections and effective-mode control writes.
 //!
 //! The service is the sole writer of `live_fills` / `live_positions` /
 //! `live_account_state` (service-role only from birth) and commits its effective-mode
 //! transitions through the `account_set_effective_mode` control RPC so state + audit
-//! event land atomically (Decision 8 / the #397 sole-writer precedent). Projection
+//! event land atomically. Projection
 //! writes are idempotent (insert-only fills ignore duplicates; mutable rows merge) and
 //! converge on the per-account reconcile pass (the `supabase_sink` self-heal precedent);
 //! the account-tagged raw journal remains the audit/replay history — these rows exist
@@ -136,7 +136,7 @@ impl LiveProjectionWriter {
 
     /// Commit an effective-mode transition through the `account_set_effective_mode`
     /// control RPC (state + one sanitized audit event in one transaction — the service
-    /// is the SOLE writer of the effective value, Decision 8).
+    /// is the sole writer of the effective value).
     pub async fn set_effective_mode(
         &self,
         account_id: &str,

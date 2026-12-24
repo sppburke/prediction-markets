@@ -2,12 +2,12 @@
 """Read-only Forge/VPS watchdog, run every minute by Hermes --no-agent.
 
 Stdout goes to Telegram verbatim, only for a problem, its resolution, an event or a requested test
-(owner, 2026-11-18: no routine status); otherwise no output. Python 3.11+, stdlib only.
+with no routine status messages. Python 3.11+, stdlib only.
 Config: ~/.config/pe-watchdog/watchdog.env (KEY=VALUE: PE_SUPABASE_URL,
 PE_SUPABASE_ANON_KEY, PE_HEALTH_URL). State: ~/.local/state/pe-watchdog/state.json.
 Create ~/.config/pe-watchdog/send-test-alert for a TEST line. Create
 ~/.config/pe-watchdog/reset-health-episode just before installing a new version (docs/35): the
-next run drops what an earlier version left in the state. --dry-run prints only what would be sent,
+next run resets selected episode and probe state while retaining cursors and counters. --dry-run prints only what would be sent,
 without writing state or removing either flag. Runs never overlap.
 """
 
@@ -34,7 +34,7 @@ STATE = HOME / ".local/state/pe-watchdog/state.json"
 CT = ZoneInfo("America/Chicago")
 # Forge cycles lengthen over time, so the newest ranking batch is late once it is LATE_MARGIN past the usual gap
 # between batches: the median of the newest LATE_GAPS gaps, which, over all of them, a single long gap such as a
-# planned stop barely moves (docs/_GLOSSARY.md watchdog_late_batch).
+# planned stop barely moves.
 LATE_GAPS = 7
 LATE_MARGIN = dt.timedelta(hours=2)
 HOST_TIMEOUT = 120
@@ -91,8 +91,8 @@ RECOVERIES = {
         "supabase refresh failed; keeping current watchlist",
 }
 # pe-service rereads service_config (crates/service/src/config_poller.rs) and its live accounts
-# (crates/service/src/live_accounts.rs, main.rs) from Supabase every 30 s and retries a failed read on the next
-# tick, so only repeated failures are a problem (docs/_GLOSSARY.md watchdog_config_reads).
+# (crates/service/src/live_accounts.rs, main.rs) from Supabase on a polling interval. Transient account
+# failures can retry within a tick. Alert on repeated failures.
 CONFIG_READ_FAILURES = frozenset({
     "service_config poll failed; keeping last-known-good config",
     "service_config poll timed out; keeping last-known-good config",
@@ -106,10 +106,9 @@ CONFIG_READ_PROBLEM = 3
 # meanwhile a best-effort task whose input channel closed first logs "best-effort owner degraded".
 SHUTDOWN_WINDOW = dt.timedelta(minutes=2)
 # pe-service answers /health/ready with 503 while fewer than two of its live trade-feed connections
-# deliver trades (crates/service/src/health.rs readiness_issues), and copying continues through its
-# polling backup meanwhile. Polymarket's announced trading-engine restarts silence that feed for
-# minutes, so a 503 listing only these reasons is a problem once it lasts FEED_QUIET_WINDOW
-# (docs/_GLOSSARY.md watchdog_feed_quiet_window).
+# deliver trades (crates/service/src/health.rs readiness_issues). Healthy polling can sustain copying
+# during a feed outage. Polymarket's announced trading-engine restarts silence that feed for
+# minutes, so a 503 listing only these reasons is a problem once it lasts FEED_QUIET_WINDOW.
 FEED_ISSUES = frozenset({"activity_ws_unavailable", "activity_ws_redundancy_degraded"})
 FEED_QUIET_WINDOW = dt.timedelta(minutes=20)
 # Plain words for every reason readiness_issues can report; an unknown reason is shown as named.
@@ -134,7 +133,7 @@ UNCLASSIFIED = "not classified (recorded before an install)"
 BOOK_SKIP = re.compile(r"price-impact book unusable: (?!empty ask book \()(.+) \(fail closed\)")
 # A new connection from the VPS to each of these is through TLS in about 0.05 s. One that takes longer than
 # SLOW_CONNECT_SECONDS, or never gets there, is a bad sample. Two within SLOW_WINDOW are a problem until
-# SLOW_CLEAR good ones in a row (docs/_GLOSSARY.md watchdog_slow_connect).
+# SLOW_CLEAR good ones in a row.
 PROBES = {"clob": ("order service", "clob.polymarket.com"), "data": ("data service", "data-api.polymarket.com")}
 SLOW_CONNECT_SECONDS = 2.0
 SLOW_WINDOW = dt.timedelta(minutes=30)
@@ -142,7 +141,7 @@ SLOW_CLEAR = 30
 # curl exits before or during the TLS handshake: DNS, connect, timeout, TLS, certificate.
 CONNECT_FAILURES = frozenset({6, 7, 28, 35, 60})
 # Polymarket refused a request: an HTTP 429 that the fetcher retries, or a data-service read given up after its
-# retries over an HTTP status (docs/_GLOSSARY.md watchdog_venue_refusals). The given-up messages carry other errors too.
+# retries over an HTTP status. The given-up messages carry other errors too.
 VENUE_RETRY = "rate limited by the venue; retrying after the requested wait"
 VENUE_GIVEN_UP = frozenset({"fixed-end activity reconciliation will retry", "anchor refresh deferred"})
 VENUE_ERROR = re.compile(r"[^:]+: (?:activity|positions) fetch failed for \S+: "

@@ -1,9 +1,7 @@
-// next-auth v5 (Auth.js) config for Google authentication (#398 WS3, #508 Phase C).
-//
-// Strict Google OAuth, single allowed identity, JWT sessions. Served behind an nginx TLS proxy on
-// the DuckDNS host, so `trustHost: true` lets next-auth derive its https origin from the forwarded
-// request headers (no bare-IP / port ambiguity). Secrets are read lazily, so `next build` stays
-// green without them.
+// next-auth v5 (Auth.js) uses Google OAuth and JWT sessions for the admin and authorized viewers.
+// Behind the nginx TLS proxy, `trustHost: true` lets next-auth derive the HTTPS origin from
+// forwarded request headers. Google credentials are read when the provider is configured.
+// The service-role client is created only when an account lookup is needed.
 //
 // Gates: `authorized` is Edge-safe and checks session presence only; `signIn` admits the hard-coded
 // admin or exactly one account.login_email match through the service-role client. Live/account

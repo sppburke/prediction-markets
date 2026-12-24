@@ -1,8 +1,8 @@
 //! SQLite schema for the paper-trader crash-safe state mirror.
 //!
-//! `journal_mode = WAL` + `synchronous = NORMAL` gives per-commit durability
-//! without full-fsync cost (matching `bootstrap`'s wallet cache). The service
-//! checkpoints the WAL every second instead of inside commits (#813).
+//! With WAL and `synchronous = NORMAL`, commits can remain unsynced until
+//! checkpoint. A power loss can discard recent commits. The service schedules
+//! a WAL checkpoint every second outside shared-connection commits.
 //! The schema is versioned via `PRAGMA user_version`; see [`SCHEMA_VERSION`].
 
 /// Current on-disk schema version, written to `PRAGMA user_version` on create
@@ -10,24 +10,22 @@
 pub const SCHEMA_VERSION: i64 = 3;
 
 /// Schema version whose whole-contract financial columns are migrated once on open. An installed
-/// main written by a pre-#545 binary is at this version until the first writable open upgrades it.
+/// main written by a legacy whole-contract binary stays at this version until its first writable upgrade.
 pub const LEGACY_EXACT_MIGRATION_VERSION: i64 = 2;
 
 /// `meta` key under which the event-log reconciliation cursor is stored.
 pub(crate) const META_LAST_APPLIED_EVENT_SEQ: &str = "last_applied_event_seq";
 
-/// `meta` key under which the Supabase authoritative catch-up watermark is stored
-/// (issue #397): the highest event-log `seq` whose fill has been applied to the
-/// authoritative Supabase `commit_fill` RPC. Parallel to [`META_LAST_APPLIED_EVENT_SEQ`]
-/// (the local SQLite reconciliation cursor) but kept **separate** so a SQLite-only
-/// reconcile never advances it; on SQLite loss the row is ABSENT (`None`) → a safe full
-/// idempotent replay that includes seq 0 (the RPC gate debits each fill at most once).
-/// `Some(0)` is distinct: seq 0 confirmed (#510). Local-only state — the event log,
-/// whose frames it counts, is itself local. Advanced at runtime by
-/// `commit_fill_authoritative` on each confirmed successor fill (#510).
+/// Local `meta` key for the legacy Supabase catch-up watermark. The frame walk
+/// advances over non-fill frames and completed dispositions, including settled
+/// refusals. It uses `commit_fill_v2` for legacy fills.
+///
+/// This watermark is separate from [`META_LAST_APPLIED_EVENT_SEQ`] so SQLite-only
+/// reconciliation cannot advance it. An absent row (`None`) requires idempotent
+/// replay including sequence zero. `Some(0)` means sequence zero is covered.
 pub(crate) const META_LAST_SUPABASE_APPLIED_EVENT_SEQ: &str = "last_supabase_applied_event_seq";
 
-/// Active financial-era metadata (#545). The Start keys are written as one transaction;
+/// Active financial-era metadata. The Start keys are written as one transaction and
 /// `financial_last_prepared_seq` advances only with a local financial projection commit.
 pub(crate) const META_FINANCIAL_START_SEQ: &str = "financial_start_seq";
 pub(crate) const META_FINANCIAL_START_HASH: &str = "financial_start_hash";
@@ -36,7 +34,7 @@ pub(crate) const META_FINANCIAL_LAST_PREPARED_SEQ: &str = "financial_last_prepar
 /// Single-row `bankroll` table primary key.
 pub(crate) const BANKROLL_ROW_ID: i64 = 0;
 
-/// DDL run on every open (idempotent via `IF NOT EXISTS`).
+/// Idempotent DDL run by writable [`crate::PaperStateDb::open`] using `IF NOT EXISTS`.
 pub(crate) const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;

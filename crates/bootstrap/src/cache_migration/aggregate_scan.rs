@@ -1,15 +1,14 @@
 //! Reads a wallet's stored activity aggregates using more than one core.
 //!
 //! Decoding a stored row and serializing its canonical JSON are the validation
-//! traversal's dominant cost, and both are per row (#670). One reader packs raw
+//! traversal's dominant cost, and both are per row. One reader packs raw
 //! column bytes into contiguous batches, workers decode and serialize them, and
 //! the caller consumes batches in stored order, so every commitment still sees
 //! the same bytes in the same sequence a serial read produces.
 //!
-//! The serial read this replaced ran in phases: it decoded a whole wallet,
-//! counted it, then serialized it. Streaming detects failures earlier than that,
-//! so a failure is carried to the phase that used to report it rather than
-//! returned where it was found.
+//! Failure precedence follows the serial reference's whole-wallet decode, count
+//! and serialization order. Streaming can detect failures earlier, so each failure
+//! is held until its corresponding phase.
 
 use std::collections::VecDeque;
 use std::mem;
@@ -21,15 +20,15 @@ use rusqlite::{Connection, Row, Rows, params};
 
 use super::{ActivityAggregate, BootstrapError, StoredActivityRow, decode_activity_aggregate};
 
-/// This pipeline's measured knee (#670).
+/// This pipeline's measured knee.
 const BATCH_ROWS: usize = 512;
 /// A four-core host runs this many workers beside its reader and consumer.
 const MAX_WORKERS: usize = 3;
 /// Stored rows carry unbounded text, so a batch also ends once its packed
 /// columns reach this size.
 const BATCH_TEXT_BYTES: usize = 4 * 1024 * 1024;
-/// Packed columns queued across all workers. One batch is always admitted, so
-/// rows wider than this still make progress, alone.
+/// Packed-column threshold for admitting another batch across all workers.
+/// An oversized batch can cross the threshold and pauses subsequent admissions.
 const OUTSTANDING_TEXT_BYTES: usize = 32 * 1024 * 1024;
 /// Column indexes carrying stored integers; the rest are text.
 const INT_COLUMNS: [usize; 3] = [3, 7, 8];
@@ -355,8 +354,8 @@ impl Scan {
         }
     }
 
-    /// A worker may hold one queued batch beside the one it is decoding, and
-    /// the packed columns in flight are bounded; one batch is always admitted.
+    /// A worker may queue one batch beside the one it is decoding. The byte
+    /// threshold applies before dispatch, so one batch can exceed it.
     fn has_room(&self, cursor: &Cursor) -> bool {
         cursor.in_flight < self.workers.len() * 2
             && (cursor.in_flight == 0 || cursor.outstanding_bytes < OUTSTANDING_TEXT_BYTES)
@@ -440,8 +439,7 @@ mod tests {
     /// three-worker arrangement Forge produces must read identically.
     const WORKER_COUNTS: [usize; 2] = [1, 3];
 
-    /// The serial read this scan replaced: one statement, rows decoded and
-    /// serialized in stored order.
+    /// Serial reference using one statement, with rows decoded and serialized in stored order.
     fn serial_read(
         connection: &Connection,
         wallet_hex: &str,

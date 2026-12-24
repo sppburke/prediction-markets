@@ -1,7 +1,7 @@
 //! Fail-closed two-source market admission for ordinary live Polymarket copies.
 //!
-//! This generalizes the isolated canary checks without changing them. Unlike canary admission,
-//! NegRisk markets are admitted and `neg_risk` is carried into order preparation. Gamma and CLOB
+//! Ordinary live admission permits v1 NegRisk markets and carries `neg_risk` into
+//! order preparation. The v2 route requires non-NegRisk evidence. Gamma and CLOB
 //! legacy fee flags/rates remain audit-only in their raw source envelopes. The scheduled end is
 //! an explicit source-owned evidence field parsed from the shared CLOB long-market row.
 
@@ -251,7 +251,8 @@ fn ordered_binary_positions(condition: &PolymarketConditionId, ids: [U256; 2]) -
     ids[1] == U256::from_be_bytes(position)
 }
 
-/// Paper uses the same market evidence and rules while allowing delayed matching.
+/// Paper allows delayed matching and reads `clobTokenIds` without selecting
+/// the ordinary-live protocol route.
 pub fn validate_paper_market(
     gamma_raw: &[u8],
     clob_raw: &[u8],
@@ -270,7 +271,7 @@ pub fn validate_paper_market(
     )
 }
 
-/// The admitted tick of two reported minimum ticks (#881). Equal positive ticks keep `first`
+/// The admitted tick of two reported minimum ticks. Equal positive ticks keep `first`
 /// unchanged. Polymarket refines a trading market's tick from `0.01` to `0.001`, and its sources
 /// publish the change at different times, so that pair admits its `0.01` input. Zero or any other
 /// pair is a disagreement.
@@ -412,11 +413,11 @@ fn validate_market(
     })
 }
 
-/// The Gamma series recurrence copied by gate F (#782) and scored by the ranker (#784).
+/// The Gamma series recurrence copied by gate F and scored by the ranker.
 pub const FIFTEEN_MINUTE_RECURRENCE: &str = "15m";
 
 /// Slug prefix of Polymarket's test series ("PolyV2 Soak …", "PolyV2 … Canary"), which gate F never
-/// copies (#869).
+/// copies.
 pub const POLYMARKET_TEST_SERIES_SLUG_PREFIX: &str = "polyv2";
 
 /// A Gamma event's recurrence: its first series' `recurrence` string, `None` for any other shape.
@@ -475,9 +476,8 @@ fn validate_state(
     if !require_immediate_matching {
         return Ok(());
     }
-    // The long CLOB market is the delay authority. Gamma's `secondsDelay` is nullable and usually
-    // absent (Gamma OpenAPI; docs/15-SOURCES.md 2026-09-15), so it may only corroborate: a
-    // positive delay on either side, or no CLOB delay at all, fails closed.
+    // Gamma often omits `secondsDelay`, so only the long CLOB market can confirm zero delay.
+    // A positive delay from either source blocks immediate matching.
     match (gamma.seconds_delay, clob.seconds_delay) {
         (None | Some(0), Some(0)) => Ok(()),
         (_, None) => Err(LiveMarketError::MissingDelay),

@@ -1,4 +1,4 @@
-//! Shared build-identity derivation and staging verification (#544).
+//! Shared build-identity derivation and staging verification.
 //!
 //! Release-like profiles accept only a clean Git checkout with a full object identity. Dev/test
 //! profiles deliberately use `dev-dirty` for a dirty or unavailable checkout so local iteration

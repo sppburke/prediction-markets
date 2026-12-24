@@ -1,4 +1,4 @@
-//! Exact paper HTTP-view scenarios for issue #545 RC14.
+//! Exact paper HTTP-view scenarios.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -38,7 +38,7 @@ fn state(db: Arc<PaperStateDb>, initial_bankroll: rust_decimal::Decimal) -> Arc<
     })
 }
 
-/// RC14-PAPER-HTTP-DECIMALS
+/// Exact decimal serialization in paper HTTP responses
 ///
 /// Preconditions: an empty $100.250000 book and a second book with one exact fractional fill.
 /// PASS: every money/price/quantity field in the four paper API views serializes as a decimal
@@ -162,7 +162,7 @@ async fn exact_paper_api_contract_uses_decimal_strings() {
     );
 }
 
-/// RC14-PAPER-HTTP-UNAVAILABLE
+/// Typed unavailable response for missing paper prices
 ///
 /// Preconditions: the coherent paper snapshot has one open exact position, and its fresh cache row
 /// intentionally has no strict outcome price.

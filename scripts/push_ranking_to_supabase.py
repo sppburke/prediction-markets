@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Publish one latency-shifted wallet ranking to Supabase.
 
-The exact request is durably recorded before the first network write. The
-``publish_ranking_batch`` RPC owns batch creation/reuse and entry insertion in
-one database transaction, so transient retries cannot expose a partial ranking
-or create duplicate epochs. The VPS reads ``latest_ranking`` and applies the
-absolute-loss demotion test.
+With ``--request-file``, the exact request is saved before publication. The
+``publish_ranking_batch_v2`` RPC writes the batch, entries and scope drops
+transactionally. Idempotent retries cannot expose a partial ranking or duplicate
+epochs. The service reads the latest ranking and applies its admission and demotion rules.
 
 REST-only (PostgREST) via ``SUPABASE_SECRET_KEY``. After successful publication,
 old batch history is pruned to ``--keep-batches`` (0 disables pruning).
@@ -40,7 +39,7 @@ TEMPFAIL_EXIT = 75
 
 class CacheStaleError(Exception):
     """The trade, resolution-content, or completed-CLOB-sweep freshness contract
-    (docs/26) was not honoured, so publication must fail closed."""
+    was not honoured, so publication must fail closed."""
 
 
 class RankingUnavailableError(ValueError):
@@ -155,16 +154,16 @@ def filter_active_rows(rows, db_path, active_window_hours, max_staleness_hours, 
                        *, publication_history=None):
     """Drop ranked rows whose wallet has no cached trade within ``active_window_hours``.
 
-    Aborts with :class:`CacheStaleError` unless the newest trade, newest resolution
-    fetch, and successful CLOB completion marker are all within
-    ``max_staleness_hours``. The cursor probe accepts only a present row whose
+    Require a recent trade, resolution fetch and completed CLOB sweep within
+    ``max_staleness_hours``. Stale schema-one trades raise ``RankingUnavailableError``.
+    Other freshness failures raise ``CacheStaleError``. The cursor probe accepts only a present row whose
     value is exactly ``''``; a non-empty value proves an interrupted walk. The
     ``wallet_hex`` comparison is case-insensitive (both sides lowercased).
     Returns ``(kept_rows, dropped_count, last_trade_map)`` where
     ``last_trade_map`` is lowercased ``wallet_hex`` -> last ``timestamp_unix``
     for every queried wallet that has a cached trade (reused to stamp each
-    pushed entry with its real last trade, #357; a wallet with no cached trade
-    is absent -> its entry's last_trade_unix is NULL).
+    pushed entry with its real last trade. A wallet with no cached trade is
+    absent from the map, so a lookup yields no timestamp).
     """
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -185,7 +184,7 @@ def filter_active_rows(rows, db_path, active_window_hours, max_staleness_hours, 
             error_type = RankingUnavailableError if _cache_schema(con) < 2 else CacheStaleError
             raise error_type(
                 f"cache {db_path!r} newest trade is {age}h old "
-                f"(> {max_staleness_hours}h bound) — backfill before pushing (docs/26)"
+                f"(> {max_staleness_hours}h bound) — backfill before pushing"
             )
         newest_resolution = _newest_resolution_fetch(con)
         if (
@@ -199,27 +198,25 @@ def filter_active_rows(rows, db_path, active_window_hours, max_staleness_hours, 
             )
             raise CacheStaleError(
                 f"cache {db_path!r} newest resolution fetch is {age}h old "
-                f"(> {max_staleness_hours}h bound) — refresh resolutions before pushing "
-                "(docs/26)"
+                f"(> {max_staleness_hours}h bound) — refresh resolutions before pushing"
             )
         sweep = _clob_sweep_completed_at(con)
         if sweep is None:
             raise CacheStaleError(
                 f"cache {db_path!r} has no completed CLOB sweep marker — refresh "
-                "resolutions before pushing (docs/26)"
+                "resolutions before pushing"
             )
         cursor_value, completed_at = sweep
         if cursor_value != "":
             raise CacheStaleError(
                 f"cache {db_path!r} CLOB sweep is incomplete (cursor={cursor_value!r}) — "
-                "refresh resolutions before pushing (docs/26)"
+                "refresh resolutions before pushing"
             )
         if now - completed_at > max_staleness_hours * 3600:
             age = f"{(now - completed_at) / 3600:.1f}"
             raise CacheStaleError(
                 f"cache {db_path!r} completed CLOB sweep is {age}h old "
-                f"(> {max_staleness_hours}h bound) — refresh resolutions before pushing "
-                "(docs/26)"
+                f"(> {max_staleness_hours}h bound) — refresh resolutions before pushing"
             )
         wallets_lower = sorted({r["wallet"].lower() for r in rows})
         if certificates is None:
@@ -360,10 +357,11 @@ def _bool(r, k):
 def build_entries(top, last_trade_map):
     """Build the `ranking_entries` rows for one batch.
 
-    Each entry carries the wallet's real last-trade timestamp (#357) from ``last_trade_map``
+    Each entry carries the wallet's real last-trade timestamp from ``last_trade_map``
     (lowercased ``wallet_hex`` -> ``timestamp_unix``); ``None`` when no cache was supplied or
-    the wallet had no cached trade. The VPS seeds each admitted wallet's poll cursor — the
-    inactivity clock — from this value, so it must be keyed by the lowercased wallet."""
+    the wallet had no cached trade. The VPS uses this timestamp to seed initial poll cursors
+    for newly admitted wallets (existing delivery cursors are preserved, and activity clocks
+    advance independently), so it must be keyed by the lowercased wallet."""
     entries = []
     for i, r in enumerate(top, start=1):
         entries.append({
@@ -373,7 +371,7 @@ def build_entries(top, last_trade_map):
             "n_trades": int(float(r["n_filled"])) if r.get("n_filled") else None,
             "hit_rate": _num(r, "hit_rate"), "avg_price": _num(r, "avg_price"),
             "last_trade_unix": last_trade_map.get(r["wallet"].lower()),
-            # The ranker's eligibility verdict (#518): pe-service admits only `true` rows.
+            # pe-service admits only rows with a true ranker eligibility verdict.
             "survives": _bool(r, "survives"),
         })
     return entries
@@ -585,33 +583,32 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--universe-size", type=int, default=0)
     ap.add_argument("--git-sha", default="")
     ap.add_argument("--notes", default="")
-    # Batch retention (#411): after a successful push, prune ranking_batches to the newest
-    # N (CASCADE drops their entries), bounding the append-only history. 0 disables it.
+    # After a successful push, prune ranking_batches to the newest N
+    # (CASCADE drops their entries) to bound append-only history; 0 disables it.
     ap.add_argument("--keep-batches", type=int, default=1080,
                     help="keep only the newest N ranking_batches after a successful push "
-                         "(0 disables; docs/_GLOSSARY ranking_batches_retention; default 1080 "
-                         "batches cover a span set by the actual push cadence)")
-    # Active-only upload filter (issue #350 WS3). Off unless --db is given.
+                         "(0 disables; default 1080 batches cover a span set by the actual "
+                         "push cadence)")
+    # The active-only upload filter requires --db.
     ap.add_argument("--db", default=None,
                     help="wallet_cache.db; when set, drop ranked wallets idle beyond "
                          "--active-window-hours and abort if the cache itself is stale")
     ap.add_argument("--active-window-hours", type=int, default=72,
                     help="drop ranked wallets with no cached trade in the last N hours "
-                         "(docs/_GLOSSARY upload_active_window_hours; default 72)")
+                         "(default 72)")
     ap.add_argument("--max-cache-staleness-hours", type=int, default=24,
                     help="abort the push if the cache's newest trade is older than N hours "
-                         "(docs/_GLOSSARY upload_max_cache_staleness_hours; default 24)")
+                         "(default 24)")
     return ap
 
 
 def prune_old_batches(url: str, key: str, keep: int) -> int | None:
     """Prune `ranking_batches` to the newest `keep` rows (CASCADE drops their entries),
-    bounding the append-only history (#411). Returns the deleted cutoff `batch_id`, or
+    bounding the append-only history. Returns the deleted cutoff `batch_id`, or
     ``None`` when nothing was pruned (``keep <= 0`` disables it, or ≤ keep batches exist).
 
-    Count-based, not id-range: `batch_id` is `bigserial` with possible gaps from orphan-batch
-    deletes (a failed entries-insert deletes its just-created batch), so the cutoff is the
-    (keep+1)-th newest id — ordering desc and skipping the
+    `bigserial` IDs can have gaps even when publication is transactional. Retention counts
+    rows, using the (keep+1)-th newest ID as the cutoff. Skipping the
     newest `keep` means the live `max(batch_id)` (what `latest_ranking` reads) is never in the
     delete range. PostgREST cannot express ``NOT IN (SELECT … LIMIT N)``, hence GET-cutoff +
     DELETE-below-it. Raises on transport/HTTP error; the caller treats prune as best-effort
@@ -640,8 +637,8 @@ def prepare_publish_request(a: argparse.Namespace, process_now: int) -> dict:
         rows = list(csv.DictReader(ranked_file))
     universe_count = len(rows)  # full ranked universe, recorded before the active filter
 
-    # Active-only upload filter (issue #350 WS3): when a cache is provided, drop ranked
-    # wallets with no trade in the last --active-window-hours and abort outright if the
+    # When a cache is provided, the active-only upload filter drops ranked
+    # wallets with no trade in the last --active-window-hours and aborts outright if the
     # cache itself is stale (a stale cache would otherwise filter out *everyone*). Runs
     # before the Supabase write so a stale cache never creates an orphaned batch. Filtering
     # before the top-N cut fills the uploaded bench with active wallets rather than padding
@@ -656,7 +653,7 @@ def prepare_publish_request(a: argparse.Namespace, process_now: int) -> dict:
         print(f"active-filter: dropped {dropped} wallet(s) idle > {a.active_window_hours}h "
               f"per {a.db}; {len(rows)} remain")
 
-    # #518: the ranker's verdict is the single quality authority for live admission, so a
+    # The ranker's verdict is the single quality authority for live admission, so a
     # batch that cannot state it must never be published. Checked BEFORE the sort — a sort key
     # mixing None with bools raises at comparison time — and before any durable/network write.
     unverdicted = [r.get("wallet", "?") for r in rows if _bool(r, "survives") is None]
@@ -687,10 +684,10 @@ def prepare_publish_request(a: argparse.Namespace, process_now: int) -> dict:
 
     if a.manifest_file is None:
         raise ValueError("publication preparation requires the bound oracle manifest")
-    # "" is a caller bug, not "no manifest": open() fails loudly below (#536).
+    # An empty manifest path is a caller error and must fail when opened.
     with open(a.manifest_file, encoding="utf-8") as mf:
         manifest = json.load(mf)
-    # #536: config_hash must BIND the manifest to the ranking actually being
+    # config_hash must bind the manifest to the ranking actually being
     # published — a stale/mixed run directory must never publish ranking A under
     # the replay identity of ranking B.
     actual = hashlib.sha256(open(a.ranked_csv, "rb").read()).hexdigest()
@@ -700,7 +697,7 @@ def prepare_publish_request(a: argparse.Namespace, process_now: int) -> dict:
             f"manifest binds ranking {str(declared)[:16]}… but --ranked-csv digests "
             f"{actual[:16]}… — mixed or stale run directory; refusing to publish"
         )
-    # #784: a new publication, re-pushes included, must come from a scoped ranking.
+    # Every new publication, including a re-push, must come from a scoped ranking.
     scope = manifest.get("market_scope")
     recurrence = scope.get("recurrence") if isinstance(scope, dict) else None
     recurrences = recurrence.split(",") if isinstance(recurrence, str) else []
@@ -867,9 +864,8 @@ def publish_request_to_supabase(request: dict, url: str, key: str) -> int:
             f"with ranks 1..{len(entries)}"
         )
     # The rank/batch assertion above already proves an exact, ordered 1..N response, so each
-    # row lines up with its submitted entry by position. Confirm the verdict round-tripped
-    # (#518): a legacy replayed request submitted no verdict, so `None` vs stored SQL NULL
-    # matches and passes; a fresh batch must store exactly what it sent.
+    # row lines up with its submitted entry by position. Verify that every submitted
+    # verdict round-tripped identically.
     mismatched = [
         row.get("rank")
         for row, entry in zip(latest, entries)
@@ -882,7 +878,7 @@ def publish_request_to_supabase(request: dict, url: str, key: str) -> int:
         )
     print(f"latest_ranking rows: {len(latest)} (batch_id={batch_id})")
 
-    # #536: the stored config_hash must round-trip exactly (None for legacy replays).
+    # Verify exact config_hash round-trip whenever the request supplies a hash.
     submitted_hash = request["batch"].get("config_hash")
     if submitted_hash is not None:
         _, stored = _req(
@@ -898,7 +894,7 @@ def publish_request_to_supabase(request: dict, url: str, key: str) -> int:
             )
         print(f"config_hash round-trip verified ({submitted_hash[:16]}…)")
 
-    # Bound the append-only ranking_batches history (#411). Best-effort — the atomic
+    # Bounding the append-only ranking_batches history is best-effort because the atomic
     # publication and exact verification already succeeded, so cleanup self-heals later.
     keep_batches = request["keep_batches"]
     try:

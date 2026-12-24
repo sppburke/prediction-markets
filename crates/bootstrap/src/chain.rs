@@ -1,21 +1,14 @@
-//! Bootstrap-local Polygon PoS contract constants (relocated in #326 PR4).
+//! Bootstrap-local Polygon PoS contract constants.
 //!
-//! The `source-onchain-polygon` crate was deleted in the operator/funder purge
-//! (#326), and the on-chain CTF resolution scan was removed when CLOB became the
-//! sole market-resolution source (#369). The surviving bootstrap paths need a
-//! small set of Polygon PoS contract constants; V1 stays local for legacy migration,
-//! while V2 is re-exported from the venue owner:
+//! CLOB is the sole market-resolution source. Bootstrap keeps V1 constants local
+//! for legacy migration and re-exports V2 constants from the venue owner.
+//! The bootstrap consumers are
 //!
 //! - [`auto_migrate_legacy`](crate::migrate::auto_migrate_legacy) — legacy
 //!   V1-done enum-state synthesis for the `wallet_set.json` one-shot
 //!   ([`ALL_EXCHANGE_CONTRACTS`], [`TOPIC_ORDER_FILLED_V1`]).
 //! - [`normalise_condition_id`] — `0x` condition-id canonicalisation shared by
-//!   the Gamma `/events` sweep (relocated from the deleted `dune.rs` in #335).
-//!
-//! On-chain wallet enumeration, the delta scan, funder discovery, and the CTF
-//! resolution scan were all deleted with their callers, so the fetcher
-//! abstraction and the `eth_getLogs` bisect primitive did NOT survive — only the
-//! exchange/order-filled constants and `normalise_condition_id` remain here.
+//!   the Gamma `/events` sweep.
 //!
 //! Every locally owned constant carries its original `verified <date> from <source>` comment.
 
@@ -51,19 +44,16 @@ pub const ALL_EXCHANGE_CONTRACTS: [Address; 4] = [
 pub const TOPIC_ORDER_FILLED_V1: B256 =
     b256!("d0a08e8c493f9c94f29311604c9de1b4e8c8d4c06bd0c789af57f2d65bfec0f6");
 
-/// Canonical "what to scan" set used by the legacy enum-state synthesis.
+/// Known `OrderFilled` topic hashes in V1-to-V2 order.
 pub const ALL_ORDER_FILLED_TOPICS: [B256; 2] = [TOPIC_ORDER_FILLED_V1, TOPIC_ORDER_FILLED_V2];
 
-/// Normalise a varbinary-cast condition id to `0x`-prefixed lowercase hex.
+/// Replace a leading `\x` with `0x`, preserving the remaining characters and their case.
 ///
 /// Upstream casts of the form `CAST(conditionid AS VARCHAR)` emit a `\x`-prefixed
 /// string (e.g. `\x0aff…`); the cache stores `0x`-prefixed strings to match the
 /// Polymarket trade-data format. The Gamma `/events` sweep ([`crate::events`])
 /// normalises its `conditionId` through this single source of truth so the join
 /// key `market_events.condition_id ↔ trades.market_id` never drifts by source.
-///
-/// Relocated from the deleted `dune.rs` in #335: it outlived its original SQL
-/// caller, but the Gamma path still needs it.
 pub(crate) fn normalise_condition_id(raw: &str) -> String {
     if let Some(hex) = raw.strip_prefix("\\x") {
         format!("0x{hex}")

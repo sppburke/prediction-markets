@@ -1,4 +1,4 @@
-//! Scenario: deterministic exact wallet-second commits (#544).
+//! Scenario: deterministic exact wallet-second commits.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -1658,11 +1658,9 @@ fn different_markets_create_independent_pending_deliveries_and_restart_does_not_
     assert_eq!(restarted.leader_positions().unwrap(), before);
 }
 
-/// RC14-DECISION-FINAL-RECEIPT
-///
-/// Preconditions: one admitted first-entry bucket has an open `decision_pending` continuation and
-/// the paper serializer has synchronized its FinancialFinal receipt.
-/// PASS: terminalization removes legacy copied fill evidence, retains the exact Final receipt, and
+/// An admitted first-entry bucket has an open `decision_pending` continuation.
+/// The fixture supplies a synthetic `FinancialFinal` receipt without copied fill evidence.
+/// PASS: terminalization retains the exact Final receipt without legacy fill evidence, and
 /// replay returns the same receipt after reopening SQLite.
 /// FAIL: the receipt is absent/changed, legacy fill evidence survives, or replay rejects the row.
 #[test]
@@ -3804,7 +3802,7 @@ fn imported_certification_and_later_discovery_preserve_recorded_replay() {
     let result = engine
         .commit_read(vec![other], &context(100, true), zero_basis())
         .unwrap();
-    // S4's late record drops B; the earlier admitted A remains immutable.
+    // The late record drops B while the earlier admission of A remains immutable.
     assert_eq!(result.newly_fenced, None);
     assert_eq!(
         paper.activity_group_state(later.group_id.key()).unwrap(),

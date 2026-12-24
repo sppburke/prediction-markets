@@ -3,18 +3,16 @@
 //! "Resolution time" is, in priority order:
 //! 1. `umaEndDate` — the on-chain UMA resolution timestamp. The exact actual
 //!    resolution, but present only once the market has resolved.
-//! 2. `endDate` — the scheduled market close. Empirically present on every market
-//!    (100/100 non-sports and 78/78 sports sampled), so it is the always-available
-//!    forward expiration while a market is still open. For sports it is the game's
-//!    scheduled end (occasionally approximate), which is immaterial to a 72h gate.
+//! 2. `endDate` — the scheduled market close, occasionally approximate for sports.
+//!    It appeared in all 100 non-sports and 78 sports markets sampled, but the
+//!    dashboard reports an unknown time when neither timestamp is usable.
 //!
 //! Gamma's plain `/markets?condition_ids={id}` returns only OPEN markets; resolved
-//! markets require `&closed=true`. We try the plain query first (the live case the
-//! gate cares about), then fall back to `&closed=true` (resolved markets, for the
-//! dashboard).
+//! markets require `&closed=true`. The dashboard tries the plain query first,
+//! then falls back to `&closed=true` for resolved markets.
 //!
 //! Cache semantics: absent from map → not yet validated. Failed, empty, or invalid responses are
-//! returned as unknown but remain absent, so the next ordinary signal retries (#544).
+//! returned as unknown but remain absent, so the next dashboard lookup retries.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,8 +29,7 @@ struct GammaMarketRaw {
     /// On-chain UMA resolution timestamp, RFC 3339 (e.g. `"2026-06-06T03:45:40Z"`).
     /// Present only once the market has resolved.
     uma_end_date: Option<String>,
-    /// Scheduled market close, RFC 3339 (e.g. `"2026-06-06T00:30:00Z"`). Present on
-    /// every market — the always-available forward expiration before resolution.
+    /// Optional scheduled market close in RFC 3339 (e.g. `"2026-06-06T00:30:00Z"`).
     end_date: Option<String>,
     /// `open` / `proposed` / `resolved` (or absent).
     uma_resolution_status: Option<String>,
@@ -43,14 +40,14 @@ struct GammaMarketRaw {
 pub struct MarketResolution {
     /// When the contract expires/resolves (Unix seconds), or `None` if unknown.
     pub resolution_unix: Option<i64>,
-    /// Exact Gamma field selected for the decision (`uma_end_date` or `end_date`).
+    /// Dashboard timestamp source (`gamma.uma_end_date` or `gamma.end_date`).
     pub source: Option<String>,
     /// UMA resolution status (`resolved`/`proposed`/…), for display.
     pub status: Option<String>,
 }
 
-/// Thread-safe market-resolution cache shared between the orchestrator gate and
-/// the dashboard so both reference the same resolution time.
+/// Thread-safe dashboard cache. The orchestrator obtains scheduled end times
+/// directly from admission evidence.
 #[derive(Clone)]
 pub struct MarketEndCache {
     inner: Arc<Mutex<HashMap<MarketId, MarketResolution>>>,
@@ -92,7 +89,6 @@ impl MarketEndCache {
 
     /// Resolution timing for `market_id`, fetching from Gamma if not yet seen.
     pub async fn resolution(&self, market_id: &MarketId) -> MarketResolution {
-        // Fast path: already cached.
         {
             let map = self.inner.lock().await;
             if let Some(cached) = map.get(market_id) {
@@ -110,7 +106,6 @@ impl MarketEndCache {
     }
 
     /// Resolution time (Unix seconds) for `market_id`, or `None` if unknown.
-    /// Convenience for the horizon gate.
     pub async fn resolution_unix(&self, market_id: &MarketId) -> Option<i64> {
         self.resolution(market_id).await.resolution_unix
     }
@@ -187,7 +182,7 @@ fn validated_resolution(market: &GammaMarketRaw) -> Option<MarketResolution> {
 }
 
 /// Build a [`MarketResolution`] from a raw market: prefer the exact resolution
-/// (`umaEndDate`), fall back to the always-present scheduled close (`endDate`).
+/// (`umaEndDate`), then use the scheduled close (`endDate`) if available.
 fn extract(m: &GammaMarketRaw) -> MarketResolution {
     let uma = m.uma_end_date.as_deref().and_then(parse_timestamp);
     let end = m.end_date.as_deref().and_then(parse_timestamp);
@@ -212,7 +207,6 @@ fn parse_timestamp(s: &str) -> Option<i64> {
     if let Ok(dt) = time::OffsetDateTime::parse(s, &Rfc3339) {
         return Some(dt.unix_timestamp());
     }
-    // Normalise Postgres form: space → 'T', bare "+00" → "+00:00".
     let mut norm = s.replace(' ', "T");
     if norm.ends_with("+00") {
         norm.push_str(":00");
@@ -245,7 +239,7 @@ mod tests {
             end_date: Some("2026-06-06T00:30:00Z".into()),
             uma_resolution_status: Some("proposed".into()),
         };
-        // 2026-06-06T00:30:00Z (always-present scheduled close)
+        // 2026-06-06T00:30:00Z (scheduled close fallback)
         let resolution = extract(&m);
         assert_eq!(resolution.resolution_unix, Some(1_780_705_800));
         assert_eq!(resolution.source.as_deref(), Some("gamma.end_date"));

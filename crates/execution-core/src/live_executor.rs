@@ -108,7 +108,7 @@ pub struct LiveOrderRequest {
     pub economic: crate::economic::EconomicPrepared,
 }
 
-/// Venue-neutral negRisk-aware preparation request.
+/// Polymarket preparation request carrying the outcome token, negRisk flag and BUY route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveVenuePrepareRequest {
     pub condition_id: PolymarketConditionId,
@@ -145,7 +145,7 @@ impl<S> LiveVenuePrepared<S> {
     }
 }
 
-/// Fresh authenticated venue state for the negRisk-selected spender.
+/// Fresh authenticated venue state for the spender selected by the admitted BUY route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveVenueAccountState {
     pub observed_at: OffsetDateTime,
@@ -158,7 +158,7 @@ pub struct LiveVenueAccountState {
     pub schema_version: u16,
     pub parser_version: u16,
     pub evidence: Vec<RawHttpAttempt>,
-    /// Descriptor hashes in exact attempt order, including transport failures.
+    /// Descriptor hashes in the exact order of the successful account-read attempts.
     pub request_descriptor_hashes: Vec<String>,
 }
 
@@ -491,8 +491,8 @@ fn classify_raw_account_responses(
         selected_spender: selected_spender.to_owned(),
         collateral_balance,
         allowance,
-        // The ordinary service has no separate local reservation owner yet; the durable
-        // dispatch reservation prevents another account/order from overtaking this read.
+        // This observation exposes the venue balance. The service separately checks
+        // journal-derived reservations before admitting another order.
         reconciled_free_collateral: collateral_balance,
         schema_version: 1,
         parser_version: 1,
@@ -671,9 +671,9 @@ pub type LiveAccountStateFuture<'a> = Pin<
     Box<dyn Future<Output = Result<LiveVenueAccountState, LiveVenueAccountReadError>> + Send + 'a>,
 >;
 
-/// Venue seam owned by execution-core. Implementations must perform exactly one request in
-/// `post_once`; `reconcile_and_cancel_by_order_hash` must locate by signed order hash and cancel
-/// any unexpected live order before reporting a terminal no-fill.
+/// `post_once` may send at most one request. An expired send deadline produces
+/// `NotAttempted`. `reconcile_and_cancel_by_order_hash` must locate by signed order hash
+/// and cancel any unexpected live order before reporting a terminal no-fill.
 pub trait LiveOrderVenue: Send + Sync {
     type Submission: Send;
 
@@ -2552,8 +2552,8 @@ mod tests {
         assert_common_terminal_evidence(&events);
     }
 
-    /// PASS: account admission, Prepared, and POST facts sample the injected clock after their
-    /// respective awaited boundaries instead of reusing the tick's first instant.
+    /// Admission and preparation use fresh clock samples. The POST and its response-derived
+    /// reconciliation carry the venue's send-point timestamp.
     #[tokio::test]
     async fn durable_execution_facts_use_post_attempt_and_reconciliation_clocks() {
         let dir = tempdir().unwrap();
@@ -2623,10 +2623,8 @@ mod tests {
         ));
     }
 
-    /// PASS: all three crash seams between synchronized Approved admission and synchronized
-    /// Prepared resume the frozen identity without appending a second admission.
-    /// FAIL: any crash seam appends a second Approved admission or resumes under a different
-    /// identity.
+    /// The three interruption points share an Approved-only durable prefix. Resuming
+    /// that prefix must leave one admission and append exactly one Prepared record.
     #[tokio::test]
     async fn approved_admission_crash_seams_resume_without_duplicate_admission() {
         let source_dir = tempdir().unwrap();

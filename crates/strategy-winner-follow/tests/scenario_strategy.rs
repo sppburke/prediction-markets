@@ -21,8 +21,6 @@ use pe_strategy_winner_follow::{
 use rust_decimal_macros::dec;
 use time::macros::datetime;
 
-// ─── helpers ─────────────────────────────────────────────────────────────────
-
 const NOW: time::OffsetDateTime = datetime!(2024-07-01 00:00:00 UTC);
 
 fn wallet(b: u8) -> WalletAddress {
@@ -39,7 +37,7 @@ fn quality(q: u8) -> ReconstructionQuality {
     ReconstructionQuality::new(q).expect("quality in 0..=100")
 }
 
-/// Win rate identical to the signal price: fee model pushes c_net above p → NoEdge.
+/// The win rate equals the leader-price sizing input, giving zero Kelly edge.
 fn p_at_market() -> Probability {
     Probability::new(dec!(0.40)).expect("0.40 is valid")
 }
@@ -86,8 +84,8 @@ fn clean_snapshot() -> RiskSnapshot {
 
 // ─── scenario 1 ──────────────────────────────────────────────────────────────
 
-/// When p == leader_price, the fee model increases c_net above p, so Kelly edge
-/// is negative → NoEdge.
+/// When `p == leader_price`, `evaluate` supplies `c == p`. The zero Kelly edge
+/// produces no contracts.
 ///
 /// PASS: `Err(NoEdge)`.
 #[test]
@@ -137,10 +135,8 @@ fn scenario_positive_p_breaks_no_edge() {
 
 // ─── scenario 4 ──────────────────────────────────────────────────────────────
 
-/// The risk engine's intraday drawdown stop fires at -200 bps when integrated
-/// from `evaluate`. Since the probability placeholder yields `NoEdge` before
-/// reaching the risk gate, this scenario exercises the risk engine directly to
-/// confirm the underlying block is wired correctly.
+/// Exercise the intraday drawdown threshold directly on a clean risk snapshot,
+/// independently of strategy sizing.
 ///
 /// PASS: `evaluate_risk` returns `Blocked(IntradayDrawdownStop)` at -200 bps.
 #[test]
@@ -207,9 +203,9 @@ fn scenario_flip_approved_passes_gate() {
     );
 }
 
-// ─── scenario 10: clamp to 0 when bankroll < price → NoEdge ──────────────────
+// ─── scenario 10: Kelly allocation below one contract → NoEdge ──────────────────
 
-/// With bankroll=$0.30 < price=$0.40, clamp returns 0 contracts → NoEdge.
+/// With bankroll=$0.30 and price=$0.40, the Kelly allocation floors to zero whole contracts.
 ///
 /// PASS: `Err(NoEdge)`.
 #[test]
@@ -238,7 +234,7 @@ fn scenario_bankroll_below_price_yields_no_edge() {
 // ─── proptest ────────────────────────────────────────────────────────────────
 
 proptest::proptest! {
-    /// `evaluate` is deterministic: identical inputs always produce the same result.
+    /// Repeated evaluations agree on success or failure and, on success, contract count and idempotency key.
     #[test]
     fn evaluate_is_deterministic(bankroll_raw in 1_000u64..=1_000_000u64) {
         let signal = make_signal(0x20, LeaderAction::Entry);

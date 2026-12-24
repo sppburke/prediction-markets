@@ -1,4 +1,4 @@
-//! Resumable paper-state v1-to-v2 boot authority transition (#544).
+//! Resumable paper-state v1-to-v2 boot authority transition.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -57,7 +57,7 @@ pub struct PaperMigrationSession {
     version_one_backup: PathBuf,
 }
 
-/// Fail-closed #544 activation prerequisites from the already-applied runtime
+/// Fail-closed activation prerequisites from the already-applied runtime
 /// snapshot. The migration must not rename its v2 main while the impact gate is
 /// disabled or the reviewed unlimited per-trade posture changed.
 pub fn validate_initial_configuration(config: &RuntimeConfig) -> Result<()> {
@@ -189,7 +189,7 @@ pub fn append_remote_authority_snapshot(
 }
 
 /// The installed record's recorded source-log activation binding, read before the boot walk so
-/// the walk can bind it under the writer lock (#572). Only this module turns it into a proof.
+/// the walk can bind it under the writer lock. Only this module turns it into a proof.
 pub(crate) struct InstalledSourcePrefix {
     binding: LogTailBinding,
 }
@@ -260,7 +260,7 @@ impl PaperMigrationBoot {
     }
 
     /// [`Self::prepare`] for an installed generation whose source prefix the boot walk already
-    /// matched (#572): the source prefix scan is skipped only when the re-read record's
+    /// matched. The source prefix scan is skipped only when the re-read record's
     /// activation source binding equals the proof's; any difference takes the full path.
     pub(crate) fn prepare_installed(
         paths: PaperMigrationPaths,
@@ -282,9 +282,8 @@ impl PaperMigrationBoot {
         );
         let schema = MigrationMetadata::schema_version(&paths.fixed_main)
             .context("inspect fixed paper-state schema before normal open")?;
-        // An installed main written by a pre-#545 binary is still at the exact-migration
-        // version; the ordinary writable open that follows this pre-check migrates it in
-        // place (#567).
+        // An installed main can still be at the exact-migration schema version.
+        // The ordinary writable open after this pre-check migrates it in place.
         if schema == SCHEMA_VERSION || schema == LEGACY_EXACT_MIGRATION_VERSION {
             let mut record = MigrationMetadata::read(&paths.fixed_main)
                 .context("read installed paper migration record")?
@@ -525,7 +524,7 @@ impl PaperMigrationSession {
 
 /// Offline: rebind the installed activation tails of a generation that was moved as a whole (the
 /// rehearsal's private copy) to the configured paths, after proving that every configured log
-/// still carries the recorded activation prefix with the installed branch's own checks (#570).
+/// still carries the recorded activation prefix with the installed branch's own checks.
 /// Returns `false` without writing when a moved copy's recorded paths already match; never touches
 /// the logs. The paper-state owner refuses a main that is still in its recorded origin directory
 /// (the production generation) whether or not its paths match.

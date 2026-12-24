@@ -1,32 +1,30 @@
-//! #530: service-owned single-writer sink for raw websocket source frames.
+//! Service-owned single-writer sink for websocket observations and other source evidence.
 //!
-//! A SEPARATE append-only log (`source_event_log_path`) from the paper fill
-//! log, so the fill log's consumers (boot reconciliation, dispatch recovery,
-//! the Supabase mirror) stay byte-identical — they deserialize every frame as
-//! a paper fill and must never meet a source frame. The generic event-log
+//! The append-only source log (`source_event_log_path`) is separate from the
+//! paper log. Boot reconciliation, dispatch recovery and the Supabase mirror
+//! consume paper records and must never encounter raw source frames. The generic event-log
 //! writer supplies the replay invariant (sequence, hash chain, raw payload).
 //!
-//! Durability contract (one state machine, review-settled): the caller appends
+//! The durability contract requires the caller to append
 //! (with `sync`) BEFORE delivering the trade for decisions. Any append/sync
 //! durability uncertainty POISONS the writer instance. The sink discards that
-//! instance, and websocket delivery stays blocked (REST fallback + dedup carry
-//! the trades) until [`SourceEventSink::try_reopen`] succeeds: `Writer::open`
-//! repairs only a scanner-proven incomplete tail, re-verifies the complete
-//! prefix, and synchronizes it.
+//! instance. The coordinator retains the failed envelope and blocks further delivery
+//! until [`SourceEventSink::try_reopen`] succeeds, the receipt index catches up
+//! and the envelope is durably retried. Reopen uses the verified source-log path
+//! with the applicable retention boundary.
 
 use std::path::{Path, PathBuf};
 
 use pe_event_log::{AppendReceipt, EnvelopeIn, EventEnvelope, LogError, LogTailBinding, Writer};
 
-/// Single-owner handle for the source event log. Owned by the ingest task; no
-/// channel or command/ack layer — append-before-deliver is enforced by call
-/// order inside that one task.
+/// The ingest coordinator owns the runtime writer. It synchronizes each append
+/// before delivering a websocket trigger or acknowledging a bounded external request.
 #[derive(Debug)]
 pub struct SourceEventSink {
     path: PathBuf,
     writer: Option<Writer>,
     /// Crate-private one-shot faults for the coordinator's module tests only
-    /// (#546): fail the next append, post-frame synchronization, or reopen exactly once.
+    /// to fail the next append, post-frame synchronization, or reopen exactly once.
     /// Absent from production builds.
     #[cfg(test)]
     fail_next_append: bool,
@@ -169,8 +167,8 @@ impl SourceEventSink {
     }
 
     /// Attempt recovery: reopen the log, which re-verifies the file header and
-    /// hash chain. Only a successful reopen clears poison. Called from the
-    /// reconnect cycle so recovery needs no dedicated timer.
+    /// hash chain. Only a successful reopen clears poison. The coordinator retries
+    /// on its own bounded backoff while retaining the failed envelope.
     pub fn try_reopen(&mut self) -> bool {
         pe_event_log::run_blocking(|| {
             if !self.poisoned() {

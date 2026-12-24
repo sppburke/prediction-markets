@@ -15,7 +15,6 @@ pub enum WatchlistTier {
 /// A single ranked entry in the watchlist.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchlistEntry {
-    /// Wallet address.
     pub wallet: WalletAddress,
     pub tier: WatchlistTier,
     /// Ranking signal in basis points: the scaled latency-shift t-statistic of the published
@@ -23,20 +22,21 @@ pub struct WatchlistEntry {
     pub leader_score_bps: BasisPoints,
     /// Lower confidence bound of the daily return (basis points). Current producers write 0.
     pub lcb_5pct_bps: BasisPoints,
-    /// Empirical win rate: wins / closed_trades within the eligibility window (basis points, 0–10 000).
-    /// Used as Kelly input `p`. Honest zero sentinel when no trade data is available.
+    /// Kelly probability input in basis points (0–10,000): imported service rows use the
+    /// repriced-position hit rate (defaulting to zero when unavailable), and bootstrap
+    /// watchlists use the empirical win rate.
     pub win_rate_bps: BasisPoints,
     /// Number of closed trades observed within the eligibility window.
     pub closed_trades_in_window: u32,
-    /// Minimum reconstruction quality across all ledgers contributing to this entry.
+    /// Minimum contributing ledger quality (imported service rows use 100).
     pub reconstruction_quality: ReconstructionQuality,
 }
 
 /// Snapshot of the current ranked watchlist.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Watchlist {
-    /// Entries sorted descending by `leader_score_bps`.
-    /// Active entries appear before incubator entries within each score band.
+    /// Entries sorted descending by `leader_score_bps`, with active entries before
+    /// incubator entries within each score band.
     pub entries: Vec<WatchlistEntry>,
     /// Timestamp at which the source snapshot was taken.
     pub snapshot_at: SourceTimestamp,

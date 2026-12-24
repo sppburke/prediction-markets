@@ -24,7 +24,7 @@ use time::OffsetDateTime;
 
 const WINNER_HEX: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const LOSER_HEX: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-// Fixed timestamp well after all fixture trade timestamps (~2023-11-15 + 2 days).
+// Fixed snapshot 400 seconds after the latest fixture trade.
 const SNAPSHOT_UNIX: i64 = 1_700_200_000;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -40,7 +40,6 @@ async fn seed_watchlist_passes_winner_and_rejects_loser() {
     let loser = WalletAddress::from_hex(LOSER_HEX).unwrap();
     let wallets = vec![winner, loser];
 
-    // Seed recorded fixtures directly.
     let dir = TempDir::new().unwrap();
     let mut cache = WalletCache::open(&dir.path().join("cache.db")).unwrap();
     insert_page(
@@ -50,7 +49,7 @@ async fn seed_watchlist_passes_winner_and_rejects_loser() {
     );
     insert_page(&mut cache, loser, &fixture("polymarket_trades_loser.json"));
 
-    // Reconstruct ledgers per-wallet (mirrors production rank phase).
+    // Match the watchlist command's per-wallet ledger reconstruction.
     let snapshot_at = SourceTimestamp(OffsetDateTime::from_unix_timestamp(SNAPSHOT_UNIX).unwrap());
     let mut ledgers = Vec::new();
     for wallet in &wallets {
@@ -61,21 +60,17 @@ async fn seed_watchlist_passes_winner_and_rejects_loser() {
         ledgers.extend(build_trader_ledgers(&trades, u32::MAX, None));
     }
 
-    // Build seed watchlist with default filter thresholds.
     let watchlist = build_seed_watchlist(ledgers, snapshot_at, &FilterConfig::default());
 
-    // Winner must be in the watchlist.
     let winner_in = watchlist.entries.iter().any(|e| e.wallet == winner);
     assert!(winner_in, "winner wallet should be in the seed watchlist");
 
-    // Loser must NOT be in the watchlist.
     let loser_in = watchlist.entries.iter().any(|e| e.wallet == loser);
     assert!(
         !loser_in,
         "loser wallet should be excluded from the seed watchlist"
     );
 
-    // Sanity: exactly one active entry.
     assert_eq!(watchlist.active_count, 1);
     assert_eq!(watchlist.incubator_count, 0);
 }

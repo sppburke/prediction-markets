@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// Reasons `WinnerFollowStrategy::evaluate` returns `Err`.
 #[derive(Debug, thiserror::Error)]
 pub enum WinnerFollowError {
-    /// Signal kind (or requested mode) resolved to Shadow — no `OrderIntent` emitted.
+    /// The requested mode is Shadow, so no `OrderIntent` is emitted.
     #[error("shadow mode: signal recorded but not executed")]
     ShadowMode,
 
@@ -16,7 +16,7 @@ pub enum WinnerFollowError {
     #[error("flip action requires human approval (flip_human_approved = false)")]
     FlipNotApproved,
 
-    /// Kelly sizing returned zero contracts — no edge at current price.
+    /// No executable allocation, including a zero sizing price or zero whole contracts.
     #[error("no edge: Kelly sizing produced zero contracts")]
     NoEdge,
 
@@ -28,7 +28,7 @@ pub enum WinnerFollowError {
     #[error("risk inputs unavailable")]
     RiskInputsUnavailable,
 
-    /// Underlying Kelly sizing computation failed (invalid inputs).
+    /// Kelly sizing failed on invalid inputs or an unrepresentable contract count.
     #[error("Kelly sizing error: {0}")]
     KellySizing(#[from] KellyError),
 }

@@ -1,4 +1,4 @@
-//! Shared Polymarket CLOB market-resolution normalization (#544).
+//! Shared Polymarket CLOB market-resolution normalization.
 //!
 //! This module is the sole owner of the CLOB `/markets` response shape used for
 //! version-two payout evidence. It preserves presence for closure, fifty-fifty,
@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
-/// Version of the normalized CLOB payout-evidence schema introduced by #544.
+/// Version of the normalized CLOB payout-evidence schema.
 pub const CLOB_RESOLUTION_SCHEMA_VERSION: u32 = 2;
-/// Version of the source-owned CLOB resolution parser introduced by #544.
+/// Version of the source-owned CLOB resolution parser.
 pub const CLOB_RESOLUTION_PARSER_VERSION: u32 = 2;
 /// Documented terminal cursor returned by the CLOB `/markets` walk.
 pub const CLOB_END_CURSOR: &str = "LTE=";

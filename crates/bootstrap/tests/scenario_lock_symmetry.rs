@@ -1,10 +1,9 @@
-//! Scenario: persistent `CacheMutationLock` symmetry (issues #193, #544).
+//! Scenario: persistent `CacheMutationLock` symmetry.
 //!
 //! Wallet-cache mutators must not run concurrently against the same cache; the
-//! binary acquires `CacheMutationLock` centrally before every writable open. This test pins the
-//! contract: if a sweep is "running" (modelled by holding the lock manually), a
-//! second cache-mutating subcommand's lock-acquire fails fast with the
-//! documented operator-facing error.
+//! lock must be held before writable access. These tests acquire the lock
+//! directly and verify that a competing acquisition fails promptly with
+//! an operator-facing error.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -13,20 +12,12 @@ use pe_bootstrap::error::BootstrapError;
 use pe_bootstrap::lock::CacheMutationLock;
 use tempfile::TempDir;
 
-/// PASS: while ANY mutator holds the cache lock, a fresh acquire (from
-///       another enumeration arm or from the backfill subcommand) is
-///       refused with `BootstrapError::Invalid` and an operator-facing
-///       message that names the holder PID.
-/// FAIL: the second acquire succeeds (race window open — either arm could
-///       silently clobber the other's cursor write).
+/// PASS: while a guard holds the cache lock, a second acquisition returns
+/// `BootstrapError::Invalid` with the holder PID in the operator-facing message.
+/// FAIL: concurrent acquisition succeeds or the error omits the holder PID.
 ///
-/// This is a generic test of the lock contract, but its existence in #193
-/// is what pins the **invariant** that both arms (and the subcommand) all
-/// route through the same `CacheMutationLock` rather than racing on
-/// `source_cursor` writes. Removing the Dune-arm acquire (regressing #193)
-/// would not break this test directly — but it WOULD break the unit-test-
-/// level invariant that any future "Dune arm acquires the lock" change
-/// can rely on. Pinning the contract here documents the intent.
+/// All cache mutators must share this lock to prevent competing writes.
+/// This test exercises lock contention independently of CLI dispatch.
 #[test]
 fn cache_lock_refuses_concurrent_acquire_from_any_caller() {
     let dir = TempDir::new().unwrap();
@@ -56,9 +47,7 @@ fn cache_lock_released_on_drop_allows_subsequent_acquire() {
 
     {
         let _first = CacheMutationLock::acquire(&cache_path).unwrap();
-        // First holder simulates the in-progress enumeration arm.
     }
-    // After drop, the backfill subcommand can acquire.
     let _backfill = CacheMutationLock::acquire(&cache_path).unwrap();
 }
 

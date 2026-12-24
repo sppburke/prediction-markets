@@ -6,8 +6,9 @@
 //! tracks the live mid. Fetches delegate to the shared batched
 //! [`GammaMarketsClient`](pe_source_polymarket_public::GammaMarketsClient) over a rate-limited
 //! [`ReqwestFetcher`](pe_source_polymarket_public::ReqwestFetcher) (per-instance ≤ 20 req/s,
-//! matching the other Gamma fetchers in this binary); a market whose fetch fails or lacks
-//! `outcomePrices` is simply omitted, so the caller marks that position's unrealized P&L as null.
+//! matching the other Gamma fetchers in this binary). Best-effort reads omit markets
+//! without usable prices. The paper P&L endpoint requires complete strict prices and
+//! returns HTTP 503 when valuation is unavailable.
 //!
 //! Open vs settled classification is the caller's job (via the resolution store) —
 //! this cache fetches mids for the held markets it is handed.
@@ -37,7 +38,7 @@ use crate::risk_inputs::RiskInputsUnavailable;
 /// How long a cached mid stays fresh before a refetch.
 const TTL: Duration = Duration::from_secs(60);
 const NANOS_PER_MILLISECOND: i128 = 1_000_000;
-/// Min spacing between requests on this fetcher: 50 ms ⇒ ≤ 20 req/s. See `_GLOSSARY`.
+/// Min spacing between requests on this fetcher: 50 ms ⇒ ≤ 20 req/s.
 /// (Batch concurrency is the client's `GAMMA_CONCURRENCY`; this gate still bounds actual throughput.)
 const GAMMA_MIN_INTERVAL_MS: u64 = 50;
 /// Schema two binds the Gamma response or failure to the exact request that the strict price
@@ -62,11 +63,9 @@ pub(crate) enum GammaPriceAttemptRecord {
     },
 }
 
-/// Per-market Gamma liquidity metadata captured alongside the mids, for the
-/// fill-time market-snapshot rows of WS2 (issue #350). It rides on the same
-/// `/markets` fetch as the mids (these fields are free), is cached with them, and
-/// is **not yet consumed** by the orchestrator — wired in a later PR — so it adds
-/// zero fill-path risk.
+/// Gamma liquidity metadata shares the `/markets` response and cache entry with
+/// the mids. The snapshot worker consumes it for fill-time market snapshots
+/// enqueued by the orchestrator.
 #[derive(Debug, Clone, Default)]
 pub struct MidMarketSnapshot {
     /// Gamma `liquidity` (USD order-book depth indicator). `None` when the field
@@ -103,7 +102,7 @@ struct RecordedGammaPages {
     failure_receipts: Vec<(String, AppendReceipt)>,
 }
 
-/// Strict current-price evidence used by financial risk inputs (#545).
+/// Strict current-price evidence used by financial risk inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MidPriceObservation {
     pub price: Price,
@@ -610,11 +609,10 @@ impl<F: PageFetcher + Send + Sync> MidPriceCache<F> {
     /// surface is byte-identical whether or not snapshots are read.
     ///
     /// Best-effort: a client error (transient fetch / corrupt response) is logged and this tick
-    /// serves only what was cached — coarser than the pre-#382 per-ID skip. The live Kelly path
-    /// (`orchestrator`) fetches one market per call, so a failing market omits only itself; the
-    /// multi-market dashboard call (`paper_api`) instead drops every stale market for that tick,
-    /// self-healing on the next [`TTL`] refresh. A market that is unknown, in a 4xx chunk, or lacks
-    /// `outcomePrices` is omitted, so the caller marks its unrealized P&L null.
+    /// retains available cache entries. A failed batch can leave multiple markets
+    /// without fresh prices. Best-effort callers omit unavailable markets, while
+    /// strict callers require usable evidence for every requested outcome.
+    /// `paper_api` reports unavailable valuation if that strict check fails.
     /// `clock` stamps every page appended by this call, so observation time and any later
     /// freshness validation share one origin (wall clock in production, the injected clock in tests).
     async fn ensure_entries<C>(&self, market_ids: &[MarketId], clock: C) -> EnsuredEntries
@@ -624,8 +622,8 @@ impl<F: PageFetcher + Send + Sync> MidPriceCache<F> {
         let mut out: HashMap<MarketId, CachedEntry> = HashMap::new();
         let mut stale: Vec<MarketId> = Vec::new();
 
-        // Brief lock: serve fresh entries, collect the rest. Never held across a fetch. Freshness
-        // is judged on the cache clock so the refetch decision and the strict validation agree.
+        // Never hold the cache lock across a fetch. The TTL check can retain future-dated
+        // entries after clock rollback, so strict validation separately rejects them.
         {
             let now = clock();
             let ttl = time::Duration::seconds(i64::try_from(TTL.as_secs()).unwrap_or(i64::MAX));
@@ -732,7 +730,7 @@ impl<F: PageFetcher + Send + Sync> MidPriceCache<F> {
                 // Demux by the echoed `conditionId`: a hit is structurally the requested market, so a
                 // cross-market row (keyed under its own id) can never be attributed here.
                 let Some(m) = fetched.markets.markets.get(&id.to_string()) else {
-                    continue; // unknown / 4xx-unfetched / absent → omit (P&L stays null)
+                    continue; // No market row is available from this response.
                 };
                 // No / malformed `outcomePrices` → skip rather than mis-value the market.
                 let Some(mids) = m.outcome_prices.clone() else {
@@ -919,8 +917,8 @@ mod tests {
 
     /// The exact URL the shared client builds for a single-id `OpenOnly` batch
     /// (`condition_ids={id}` plus the canonical limit, no `&closed=true`). The
-    /// orchestrator/snapshot worker fetch one market per call, so every live mid fetch is a
-    /// batch-of-one keyed like this.
+    /// single-market fixture matches the snapshot worker's request. Strict portfolio
+    /// pricing can request several markets together.
     fn url(base: &str, id: &str) -> String {
         format!("{base}/markets?condition_ids={id}&limit={GAMMA_BATCH_LIMIT_PARAM}")
     }
@@ -2209,14 +2207,13 @@ mod tests {
 
     #[tokio::test]
     async fn ttl_hit_serves_without_refetch() {
-        // Second call uses an empty fetcher; the value must come from the cache.
         let mut fx = HashMap::new();
         fx.insert(
             url(BASE, "0xcond"),
             br#"[{"conditionId":"0xcond","outcomePrices":"[\"0.50\",\"0.50\"]"}]"#.to_vec(),
         );
         let cache = MidPriceCache::with_fetcher(FixtureFetcher::new(fx), BASE.to_string());
-        let _ = cache.fetch_mids(&[mid("0xcond")]).await; // populate
+        let _ = cache.fetch_mids(&[mid("0xcond")]).await;
         let out = cache.fetch_mids(&[mid("0xcond")]).await; // within TTL → cache
         assert_eq!(
             out.get(&mid("0xcond")).unwrap(),
@@ -2267,7 +2264,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_fields_absent_yield_none_and_empty_without_dropping_mids() {
         // A row with no liquidity/volume/clobTokenIds still yields its mids; the
-        // snapshot is simply empty. Proves the new fields are non-regressive.
+        // snapshot is simply empty. Optional metadata cannot suppress valid mids.
         let mut fx = HashMap::new();
         fx.insert(
             url(BASE, "0xcond"),
@@ -2329,7 +2326,6 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_mids_unchanged_when_snapshot_fields_present() {
-        // Regression guard: the extra Gamma fields do not alter the mids result.
         let mut fx = HashMap::new();
         fx.insert(
             url(BASE, "0xcond"),
@@ -2345,14 +2341,13 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_served_from_cache_within_ttl() {
-        // Second call uses an empty fetcher; the snapshot must come from the cache.
         let mut fx = HashMap::new();
         fx.insert(
             url(BASE, "0xcond"),
             br#"[{"conditionId":"0xcond","outcomePrices":"[\"0.5\",\"0.5\"]","liquidity":"12.5","clobTokenIds":"[\"t0\",\"t1\"]"}]"#.to_vec(),
         );
         let cache = MidPriceCache::with_fetcher(FixtureFetcher::new(fx), BASE.to_string());
-        let _ = cache.fetch_snapshots(&[mid("0xcond")]).await; // populate
+        let _ = cache.fetch_snapshots(&[mid("0xcond")]).await;
         let out = cache.fetch_snapshots(&[mid("0xcond")]).await; // within TTL → cache
         let snap = out.get(&mid("0xcond")).unwrap();
         assert_eq!(snap.liquidity, Some(Decimal::new(125, 1)));
@@ -2397,9 +2392,8 @@ mod tests {
 
     #[tokio::test]
     async fn unexpected_json_types_do_not_drop_mids() {
-        // bool liquidity, object volume, native-array-of-numbers token ids — all
-        // unexpected types. None must fail the row: scalars → None, and the mids
-        // still parse (the zero-fill-path-risk guarantee, for any JSON shape).
+        // Boolean liquidity, object volume and a numeric token-ID field must leave
+        // the optional metadata unavailable while preserving the valid mids.
         let mut fx = HashMap::new();
         fx.insert(
             url(BASE, "0xcond"),
@@ -2420,8 +2414,8 @@ mod tests {
 
     #[tokio::test]
     async fn multi_id_batch_demuxes_and_rejects_cross_market_row() {
-        // The dashboard path (`paper_api::fetch_mids(&open_markets)`) fetches many markets in one
-        // batch. The client builds a single repeat-key URL; the response arrives out of order and
+        // A multi-market `fetch_mids` request uses a single repeat-key URL.
+        // The response arrives out of order and
         // carries an unrelated row. Each requested market gets its own mids; the intruder (`0xZ`) is
         // keyed under its own id and never attributed to a requested market.
         let mut fx = HashMap::new();

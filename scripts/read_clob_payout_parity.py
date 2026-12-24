@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Export/read one #544 payout row for the Rust cross-reader scenario.
+"""Export and read one v2 payout row for the Rust cross-reader scenario.
 
 The chain is SQLite -> Parquet export -> DuckDB view -> canonical Python reader.
-Only the canonical vector is printed on the final line; the Rust caller compares
-those bytes with its typed `BinaryPayoutVector`.
+The final line contains `CANONICAL_VECTOR=` followed by the canonical vector.
+The Rust caller strips the prefix before comparing bytes with its typed `BinaryPayoutVector`.
 """
 from __future__ import annotations
 

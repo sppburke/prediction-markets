@@ -1,5 +1,5 @@
 //! Offline validation for the canonical, versioned resolver-card contract, plus the
-//! automated venue-settlement admission record for ordinary live copy (#508).
+//! automated venue-settlement admission record for ordinary live copy.
 
 #![forbid(unsafe_code)]
 

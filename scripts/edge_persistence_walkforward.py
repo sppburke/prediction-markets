@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Edge-persistence walk-forward experiment (test #2 + edge-metric validation).
+Walk-forward experiment measuring edge persistence and validating ranking metrics.
 
 Answers two questions on the EXISTING cache (no Dune re-pull needed):
 
@@ -8,8 +8,8 @@ Answers two questions on the EXISTING cache (no Dune re-pull needed):
       If the top-K wallets ranked on a trailing window have ~0 or negative
       realized edge in the forward window, copy-trading has no edge to capture.
 
-  Q2 (the framework): does price-normalized calibration-edge LCB rank more
-      persistently than the current return-on-cost LCB, or than raw win rate?
+  Q2 (the framework): does calibration-edge LCB rank more persistently than
+      per-position return-on-cost LCB or raw win rate?
 
 Method
 ------
@@ -24,7 +24,7 @@ Eligibility: >= MIN_TRADES resolved positions in the training window.
 
 Metrics compared (all per-wallet, computed on the training window):
   edge_lcb  : mean(outcome - entry) - z * stderr     <- proposed
-  ret_lcb   : mean((outcome-entry)/entry) - z*stderr  <- current score.rs basis
+  ret_lcb   : mean((outcome-entry)/entry) - z*stderr  (per position)
   win_rate  : mean(outcome)                           <- the naive metric
   (baseline): no ranking - mean fwd edge of ALL eligible wallets
 
@@ -44,8 +44,8 @@ DAY = 86_400
 TRAIN_DAYS = 180
 FWD_DAYS = 30
 STEP_DAYS = 30
-MIN_TRADES = 15          # matches dune_min_closed_markets / ranker active_min_closed
-TOP_K = 50               # matches active_watchlist_size
+MIN_TRADES = 15          # resolved positions per training window
+TOP_K = 50
 Z = 1.645                # one-tailed 5th percentile
 MIN_ELIGIBLE = 30        # skip windows with too few eligible wallets to be meaningful
 
@@ -71,7 +71,6 @@ def load_positions(db_path):
     """
     rows = con.execute(q).fetchall()
     con.close()
-    # keep only sane prices in (0,1)
     out = []
     for w, vwap, won, resolved in rows:
         if vwap is None or vwap <= 0.0 or vwap >= 1.0:
@@ -154,7 +153,6 @@ def main():
     t = tmin + TRAIN_DAYS * DAY
     last = tmax - FWD_DAYS * DAY
 
-    # accumulators
     agg = {m: {"fwd_edge": [], "spearman": []} for m in ("edge_lcb", "ret_lcb", "win_rate")}
     baseline_fwd = []
     decay = {0: [], 1: [], 2: []}   # forward sub-windows 0-30d, 30-60d, 60-90d
@@ -178,7 +176,6 @@ def main():
             elif fwd_lo <= resolved < fwd_hi:
                 fwd_by_w[w].append((vwap, won))
 
-        # eligible wallets + their training metrics
         elig = {}
         for w, ps in train_by_w.items():
             s = wallet_window_stats(ps)
@@ -189,7 +186,6 @@ def main():
             t += STEP_DAYS * DAY
             continue
 
-        # forward realized edge per wallet
         fwd_edge = {}
         for w, ps in fwd_by_w.items():
             fwd_edge[w] = statistics.fmean([won - vwap for vwap, won in ps])

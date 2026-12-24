@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freeze and compare the purge-free Forge source watermark (#544)."""
+"""Freeze and compare the purge-free Forge source watermark."""
 
 import argparse
 import csv
@@ -19,11 +19,10 @@ from partial_backfill_wallets import partial_backfill_wallets
 
 MANIFEST_VERSION = 1
 # Payout, finalize, export, both ranking passes and re-finalize after a completed
-# collection; an initial head that cannot also cover them takes a reserve top-up
-# (`candidate_top_up_reserve_hours` in docs/_GLOSSARY.md).
+# collection; an initial head that cannot also cover them takes a reserve top-up.
 TOP_UP_RESERVE_HOURS = 7
 
-# Fixed parser texts for the owner-approved unrepresentable-row exceptions (#821).
+# Exact parser messages identify the permitted unrepresentable-row exceptions.
 UNREPRESENTABLE_PRICE = "activity row has invalid price"
 UNREPRESENTABLE_MAPPING = "activity row has invalid condition/outcome mapping"
 UNREPRESENTABLE_DECIMAL = "is not an exactly representable decimal"
@@ -160,11 +159,10 @@ def finalized_certificates(connection: sqlite3.Connection) -> dict | None:
 def newest_trade_unix(connection: sqlite3.Connection) -> int | None:
     """The cache's newest trade, the watermark the publisher's freshness gate reads.
 
-    Schema one reads ``trades``. Schema two reads only ``TRADE`` groups of its
-    latest completed generation (#544). Certification admits that generation's
-    rows only under its wallet receipts with aggregates, so the newest of those
-    wallets' newest trades is the generation's newest trade. Receipts are
-    retained in the staging table, or embedded in an authentic legacy manifest.
+    Schema one reads ``trades``. When available, finalized certificates supply
+    the newest trade directly. The legacy schema-two fallback finds the newest
+    trade among wallets with receipts for the latest completed generation.
+    Receipts may be staged or embedded in the legacy manifest.
     """
     schema = int(_one(connection, "PRAGMA user_version") or 0)
     if schema == -2:
@@ -227,13 +225,10 @@ def snapshot(db_path: Path, day_utc: str, versions: dict, configuration: dict) -
                 connection,
                 "SELECT MAX(generation) FROM clob_payout_coverage_manifests_v2",
             )
-            # This snapshot runs inside the publication freshness window (#588).
-            # Finalize certified the latest generation's row count as its
-            # manifest's group count. A finalized fresh identity of that generation
-            # proves no row has moved since: fresh admission clears `finalized`
-            # before any carry, and the frozen collector refuses a fresh identity.
-            # Any other cache, including one from before #588 without the identity
-            # column, counts its rows; the newest trade is read per wallet.
+            # Prefer finalized certificate counts and timestamps within the freshness window.
+            # Otherwise, a matching finalized fresh identity permits the manifest count
+            # because fresh admission clears `finalized` before any carry and the frozen
+            # collector refuses a fresh identity; uncertified caches fall back to counting rows.
             certified = any(
                 row[1] == "fresh_collection_json"
                 for row in connection.execute("PRAGMA table_info(cache_v2_migration_state)")
@@ -731,7 +726,7 @@ def _candidate_obligations(side: sqlite3.Connection, head: dict | None, *, compl
                            window_start: int | None, window_end: int | None,
                            market_floor: int | None, fill_window: int, scope: dict) -> bool:
     holds = []
-    # A wallet that ever carried an infra mark is excluded, never a hold or successor (#826).
+    # A wallet that ever carried an infra mark is excluded, never a hold or successor.
     ever_infra = ever_infra_wallets(side)
     # Rules 1 and 2 also apply before the initial collection and on frozen resumes.
     for wallet, active, tombstoned, tradeable in side.execute("""SELECT w.wallet_hex, w.is_active,
@@ -758,7 +753,7 @@ def _candidate_obligations(side: sqlite3.Connection, head: dict | None, *, compl
             holds.append(reason)
     successor = False
     if head is not None:
-        # Rule 3: mirror ActivityWalletReceiptProof::partial(), after the infra (#826) and E11 exceptions.
+        # Mirror ActivityWalletReceiptProof::partial() after applying the infrastructure and E11 exceptions.
         for wallet, raw, reason, count, pages in side.execute("""SELECT wallet_hex, acquisition_json,
                 exclusion_reason, aggregate_count, page_evidence_json
                 FROM activity_wallet_coverage_staging_v2 WHERE generation = ? ORDER BY wallet_hex""",
@@ -903,7 +898,7 @@ def candidate_targets(prior_path: Path | None, side_path: Path, *, after_collect
                 # Only the initial head may take a reserve-only successor (rule 5).
                 if age > max_staleness_hours * 3600:
                     raise ValueError("activity top-up is stale; preserve the cycle and repair the held head")
-                # A sealed identity-4 head still admits identity 5 before finalizing (#822).
+                # A sealed identity-4 head still admits identity 5 before finalizing.
                 if head["version"] == 4:
                     generation += 1
             elif head["version"] < 5 or age + TOP_UP_RESERVE_HOURS * 3600 > max_staleness_hours * 3600:
@@ -912,7 +907,7 @@ def candidate_targets(prior_path: Path | None, side_path: Path, *, after_collect
 
 
 def activation_batch_recorded(side_path: Path, batch_id: str) -> bool:
-    """Whether the side cache already records this cycle's activation batch (#788).
+    """Whether the side cache already records this cycle's activation batch.
 
     `activate-next` commits the batch row and its cohort in one transaction, so the row
     proves this cycle's discovery and activation finished; a retried cycle can skip
@@ -962,8 +957,8 @@ def scope_drops(db: Path) -> dict[tuple[str, str, str], dict]:
 
 def uncovered_drops(source: Path, target: Path) -> list[dict]:
     """The drops of `source` that `target` does not keep as early: drops are cumulative per wallet and keep their
-    earliest second (docs/_GLOSSARY.md), so a drop counts as kept only by one of the same wallet and scope starting no
-    later. Sorted by wallet and scope."""
+    earliest second, so a drop counts as kept only by one of the same wallet and scope starting no later.
+    Sorted by wallet and scope."""
     kept = scope_drops(target)
     return [{"wallet_hex": key[0], **drop} for key, drop in sorted(scope_drops(source).items())
             if key not in kept or kept[key]["dropped_at_unix"] > drop["dropped_at_unix"]]

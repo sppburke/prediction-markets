@@ -28,7 +28,7 @@ use crate::{
 /// Build wallet-level [`TraderLedger`]s from a trade slice.
 ///
 /// - `trades` — all raw trades to reconstruct; may be any order (sorted per-wallet internally).
-/// - `audit_window_days` — stored on each returned ledger for downstream scoring.
+/// - `audit_window_days` — audit metadata copied to each ledger.
 /// - `wallet_filter` — when `Some`, only builds ledgers for wallets in the set; when `None`,
 ///   builds for every wallet present in `trades`.
 ///
@@ -226,7 +226,6 @@ pub(crate) fn match_against_queue(
         }
     }
 
-    // Remove fully consumed entries in one pass.
     entries.drain(0..n_consumed);
 
     if closing.contracts > 0 {
@@ -248,7 +247,7 @@ pub(crate) fn fills_to_open(key: &BucketKey, side: Side, fills: &[Fill]) -> Opti
         return None;
     }
 
-    // FIFO-weighted average entry price.
+    // Remaining contract quantities weight the average after FIFO matching.
     let total_cost: Decimal = fills.iter().fold(Decimal::ZERO, |acc, f| {
         acc + f.price.0 * Decimal::from(f.contracts)
     });

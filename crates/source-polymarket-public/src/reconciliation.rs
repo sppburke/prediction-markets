@@ -1,4 +1,4 @@
-//! Complete fixed-end activity and current-position reads (#544).
+//! Complete fixed-end activity and current-position reads.
 //!
 //! These readers prove one captured response generation complete. They do not
 //! claim either public endpoint is final, so callers must use the causal
@@ -223,7 +223,7 @@ pub async fn fetch_complete_activity_with_acceptance(
 
 /// [`fetch_complete_activity`] for a caller that uses only semantic row fields.
 /// Each row's raw JSON, raw hash and source ID are released as its page parses,
-/// so a multi-million-row history fits in memory (#588); page evidence, row
+/// so a multi-million-row history fits in memory. Page evidence, row
 /// order and every semantic field are unchanged.
 /// Row acceptance is explicit so acquisition 3 can retain missing mappings
 /// without changing public reconciliation's strict contract.
@@ -481,7 +481,7 @@ fn assemble_activity(
     complete.sort_by_key(|segment| (segment.bounds.end, segment.bounds.start));
     // Rows sit inside their segment's bounds and completed segments are
     // disjoint ascending intervals, so sorting each segment and concatenating
-    // is the global order; sort keys exist for one segment at a time (#588).
+    // is the global order. Sort keys exist for one segment at a time.
     let mut rows = Vec::with_capacity(complete.iter().map(|segment| segment.rows.len()).sum());
     for segment in &mut complete {
         let mut keyed_rows = std::mem::take(&mut segment.rows)
@@ -561,9 +561,7 @@ async fn fetch_activity_segment(
                 limit: RECONCILIATION_PAGE_LIMIT,
             });
         }
-        // The live API `start` parameter is inclusive (a row at exactly the
-        // requested second is returned; verified live 2026-09-01, docs/15), so
-        // the exclusive lower window bound goes on the wire as `start + 1`.
+        // The API includes rows at `start`, so send `start + 1` to exclude the lower bound.
         let url = PolymarketEndpoint::UserPositionActivityPage {
             user: requested_wallet.to_string(),
             end: bounds.end,
@@ -673,7 +671,8 @@ async fn fetch_activity_segment(
     }
 }
 
-/// Ordinary/combo identity established only by complete activity evidence.
+/// Ordinary/combo classification from activity evidence or a journal-verified
+/// ordinary market admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PositionClassification {
@@ -681,7 +680,8 @@ pub enum PositionClassification {
     Combo,
 }
 
-/// One mapped asset identity plus its activity-proven ordinary/combo classification.
+/// One mapped asset identity with its ordinary/combo classification, including
+/// ordinary identities verified by journaled admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityAssetIdentity {
     pub condition_id: PolymarketConditionId,
@@ -981,7 +981,7 @@ impl ActivityAssetMapping {
         Ok(())
     }
 
-    /// Every activity-backed token, whether its stamped identity is consistent or unresolved.
+    /// All mapped and unresolved tokens, including journal-verified ordinary assets.
     pub fn tokens(&self) -> impl Iterator<Item = &PolymarketTokenId> {
         let mut tokens = self
             .by_asset
@@ -998,7 +998,7 @@ impl ActivityAssetMapping {
         &self.unresolved
     }
 
-    /// Return the unanimous activity classification for `asset`.
+    /// Return the unambiguous activity classification or journal-verified ordinary classification.
     #[must_use]
     pub fn classification(&self, asset: &PolymarketTokenId) -> Option<PositionClassification> {
         self.classification_by_asset.get(asset).copied().flatten()

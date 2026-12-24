@@ -1,23 +1,23 @@
-//! Polymarket live-data activity websocket transport (#530, #546).
+//! Polymarket live-data activity websocket transport.
 //!
 //! `wss://ws-live-data.polymarket.com` is the officially listed real-time
 //! data endpoint whose activity subscription and payload are published by the
 //! first-party client, without published completeness, uptime, ordering,
 //! continuity, or resume guarantees (`docs/15-SOURCES.md` carries the entry
-//! and the re-check policy). It streams every platform trade with wallet
+//! and the re-check policy). It streams platform-wide trades with wallet
 //! attribution (`proxyWallet` — the same identity axis the REST `/activity`
 //! endpoint reports), measured at p50 0.80s / p95 1.32s versus the leader's
-//! trade timestamp. The CLOB market websocket remains wallet-anonymous
-//! (#282/#300) — this feed is the only attributed push path.
+//! trade timestamp. The CLOB market websocket remains wallet-anonymous.
+//! This feed is the only attributed push path.
 //!
 //! Division of ownership: this module owns the transport (dial + subscribe,
 //! read), the frame envelope (topic routing, exact payload extraction), the
-//! policy constants, and the per-connection reconnect backoff. Normalizing a
-//! payload into an `IncomingTrade` and deciding liveness from normalized rows
-//! belong to the service's `activity_ingest`, which runs
+//! policy constants, and the per-connection reconnect backoff. The service's
+//! `activity_ingest` uses the source parser to obtain an `ActivityTradeObservation`,
+//! credits liveness from accepted rows, and runs
 //! [`ACTIVITY_WS_READER_COUNT`] independent readers over this transport: a
-//! connection can stay open and acknowledged while delivering no activity
-//! (#546 experiments, 2026-08-31), so only a parser-accepted activity row
+//! connection can stay open and acknowledged while delivering no activity,
+//! so only a parser-accepted activity row
 //! proves a reader alive.
 
 use serde::Deserialize;
@@ -35,17 +35,15 @@ pub const ACTIVITY_WS_SCHEMA_VERSION: u32 = 1;
 /// Version of the envelope parser below.
 pub const ACTIVITY_WS_PARSER_VERSION: u32 = 1;
 
-/// Independent reader connections per service process (#546). Three keeps two
+/// Independent reader connections per service process. Three keeps two
 /// live readers after the measured connection-local silent failure.
-/// Canonical home: `docs/_GLOSSARY.md` (`activity_ws_reader_count`).
 pub const ACTIVITY_WS_READER_COUNT: usize = 3;
 /// A reader with no normalized activity row for this long is not live. While
 /// reading, it drops its socket at the deadline and re-dials after its own
 /// backoff; while blocked on a full fan-in send it keeps the socket and its
-/// retained row (health still derives it non-live) and drops only after that
-/// frame drains. Six times the largest activity gap measured on a healthy
-/// connection (4.775s, #546).
-/// Canonical home: `docs/_GLOSSARY.md` (`activity_ws_normalized_activity_timeout_secs`).
+/// retained row even if health reports it non-live. Successful delivery renews
+/// the deadline on the same socket. The timeout is about six times the largest
+/// measured healthy activity gap (4.775s).
 pub const ACTIVITY_WS_NORMALIZED_ACTIVITY_TIMEOUT_SECS: u64 = 30;
 /// Reconnect backoff doubles from 1s and is capped here.
 pub const ACTIVITY_WS_BACKOFF_CAP_SECS: u64 = 60;
@@ -122,10 +120,10 @@ pub fn backoff_secs(consecutive_reconnects: u32) -> u64 {
     (1u64 << exp).min(ACTIVITY_WS_BACKOFF_CAP_SECS)
 }
 
-/// Reader-owned reconnect accounting (#530 review F3): ONE persistent counter
+/// Reader-owned reconnect accounting uses one persistent counter
 /// across connection cycles, so connect-success/immediate-silence cycles
 /// escalate instead of hammering at 1s forever. Only a normalized activity
-/// row counts as progress (#546): connect, acknowledgement, keepalive, and
+/// row counts as progress. Connect, acknowledgement, keepalive, and
 /// envelope-level parsing prove nothing about delivery.
 #[derive(Debug, Clone, Default)]
 pub struct ReconnectBackoff {
@@ -176,13 +174,10 @@ pub struct ActivityWsStream {
 
 /// Install the process-default rustls crypto provider exactly once.
 ///
-/// The dependency graph carries TWO providers — `ring` (reqwest's
-/// `rustls-tls`) and `aws-lc-rs` (tokio-tungstenite's
-/// `rustls-tls-webpki-roots`) — so rustls 0.23 has no implicit default and
-/// `ClientConfig::builder()` PANICS on first use. That panic crash-looped
-/// pe-service on the 2026-08-25 #530 deploy (rustls crypto/mod.rs:249);
-/// tests never caught it because every websocket test uses fake streams.
-/// Pinning `ring` adds no compilation (both are already built).
+/// The service dependency graph can enable both `ring` and `aws-lc-rs`.
+/// With both providers enabled, rustls 0.23 cannot choose an implicit
+/// default and `ClientConfig::builder()` can panic. Install `ring` before
+/// the first TLS connection. In-process socket fixtures bypass TLS setup.
 fn ensure_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -350,7 +345,7 @@ mod tests {
     #[test]
     fn envelope_layer_makes_no_field_claims() {
         // A payload without a wallet is still an activity payload at this layer;
-        // the service normalizer is the single acceptance boundary (#546).
+        // the downstream activity parser determines whether it is a usable trade.
         let frame = r#"{"topic":"activity","type":"trades","payload":{"price":"0.5"}}"#;
         let (payloads, missing) = parse_activity_frame(frame).unwrap();
         assert_eq!((payloads.len(), missing), (1, 0));
@@ -364,7 +359,7 @@ mod tests {
 
     #[test]
     fn crypto_provider_installs_and_tls_config_builds() {
-        // Regression for the 2026-08-25 crash-loop: without an installed
+        // Without an installed
         // process default, this exact builder call panics under the dual-
         // provider graph. No network involved.
         ensure_crypto_provider();

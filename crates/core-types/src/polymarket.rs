@@ -15,7 +15,7 @@ impl fmt::Display for PolymarketConditionId {
     }
 }
 
-/// Polymarket ERC-1155 token ID — identifies a specific outcome's collateral token.
+/// Polymarket ERC-1155 token ID identifying a specific outcome position.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PolymarketTokenId(pub String);

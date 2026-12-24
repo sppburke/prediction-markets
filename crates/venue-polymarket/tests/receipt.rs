@@ -1,4 +1,4 @@
-//! Network-free Polygon receipt fixtures for ordinary-live finality (#545).
+//! Network-free Polygon receipt fixtures for ordinary-live finality.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -75,7 +75,8 @@ fn prepared(neg_risk: bool) -> PreparedPolymarketBuy {
     }
 }
 
-/// PASS: both supported V2 exchanges decode exact fractional quantity and event fee.
+/// Both CTF exchange fixtures decode one fill. The standard fixture checks fractional
+/// quantity, principal and fee. The NegRisk fixture checks its whole-share quantity.
 #[test]
 fn standard_and_neg_risk_receipts_decode_exactly() {
     let standard = parse_receipt_response(STANDARD, &format!("0x{}", "11".repeat(32)))
@@ -95,7 +96,8 @@ fn standard_and_neg_risk_receipts_decode_exactly() {
     assert_eq!(fills[0].quantity, ShareAmount::from_atomic(2_000_000));
 }
 
-/// PASS: chain, finalized-head, and canonical-block parsers reject disagreement and null tags.
+/// Parse the expected chain and finalized head, reject a null finalized tag, and
+/// reject canonical-block height or hash disagreement.
 #[test]
 fn finality_responses_are_strict() {
     assert_eq!(
@@ -126,7 +128,7 @@ fn finality_responses_are_strict() {
     );
 }
 
-/// PASS: pending, reverted, removed, malformed, and prepared-identity disagreement fail closed.
+/// A pending receipt returns `Ok(None)`. Reverted, removed, malformed or identity-mismatched evidence is rejected.
 #[test]
 fn receipt_failure_classes_are_typed() {
     assert!(
@@ -202,7 +204,8 @@ fn receipt_failure_classes_are_typed() {
     );
 }
 
-/// PASS: reuse of a raw log identity conflicts before an unrelated order hash can be filtered.
+/// Different raw log contents under the same transaction hash and log index conflict
+/// before unrelated order hashes can be filtered.
 #[test]
 fn filtered_unrelated_log_identity_collision_is_rejected() {
     let mut receipt: serde_json::Value = serde_json::from_slice(STANDARD).unwrap();

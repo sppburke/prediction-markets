@@ -1,4 +1,4 @@
-//! Supabase-authoritative hot runtime configuration (#398, #544).
+//! Supabase-authoritative hot runtime configuration.
 //!
 //! `service_config` is parsed as one complete proposal. Missing, duplicate, unknown, malformed,
 //! or cross-field-inconsistent rows reject the proposal without changing any applied field. The
@@ -20,7 +20,7 @@ use thiserror::Error;
 
 use crate::config::ServiceConfig;
 
-/// Exact post-Start hot-key allowlist (#545). Every key is mandatory exactly once except
+/// Exact post-Start hot-key allowlist. Every key is mandatory exactly once except
 /// `kelly_fraction_override`, which may be absent.
 pub const HOT_CONFIG_KEYS: [&str; 15] = [
     "active_watchlist_size",
@@ -67,7 +67,7 @@ pub enum ConfigEra {
     Financial15,
 }
 
-/// Exact database-row retirement set used by the guarded operator migration (#544).
+/// Exact database-row retirement set used by the guarded operator migration.
 pub const REMOVED_CONFIG_KEYS: [&str; 22] = [
     "bankroll_usd",
     "bench_overfetch",
@@ -173,7 +173,7 @@ struct LegacyCompatibility {
     polymarket_fee_rate: Decimal,
 }
 
-/// Exact `RuntimeConfig` wire shape frozen by pre-#545 version-two continuations (#584).
+/// Exact legacy `RuntimeConfig` wire shape frozen by version-two continuations.
 #[derive(Debug, Deserialize)]
 struct Pre545RuntimeConfig {
     active_watchlist_size: usize,
@@ -234,7 +234,7 @@ impl From<Pre545RuntimeConfig> for RuntimeConfig {
     }
 }
 
-/// Decode only the exact pre-#545 frozen configuration shape retained by issue #584.
+/// Decode only the exact legacy configuration shape frozen by version-two continuations.
 pub(crate) fn decode_pre_545_runtime_config(
     value: serde_json::Value,
 ) -> Result<RuntimeConfig, serde_json::Error> {

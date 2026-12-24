@@ -1,4 +1,4 @@
-//! Scenario: durable websocket obligations hold and revisit the fixed source second (#544).
+//! Scenario: durable websocket obligations hold and revisit the fixed source second.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -295,7 +295,7 @@ async fn delayed_indexing_restart_and_four_paths_apply_one_aggregate() {
     paper_state
         .set_cursor(&wallet(), epoch.saturating_add(20))
         .unwrap();
-    // A wallet with no anchor covers everything (#555): anchor an empty
+    // A wallet with no anchor covers everything, so anchor an empty
     // ledger below the scenario epoch so the bucket is post-cutoff.
     paper_state
         .install_anchors(&[AnchorInstallRecord {

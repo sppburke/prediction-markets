@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-// Canonical defaults: docs/_GLOSSARY.md; these are not configuration keys.
+// These are not configuration keys.
 const HISTORY_READ_AHEAD_CONNECTIONS: usize = 8;
 const HISTORY_READ_AHEAD_CACHE_KIB: u64 = 2_048;
 const HISTORY_READ_AHEAD_CHUNK_BYTES: usize = 65_536;

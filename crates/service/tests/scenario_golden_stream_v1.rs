@@ -1,4 +1,4 @@
-//! I16 golden future-stream source and economic replay scenario.
+//! Golden future-stream source and economic replay scenario.
 
 #![cfg(feature = "scenario")]
 

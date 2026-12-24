@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DuckDB-vs-SQLite bit-parity tests for the 72hr ranker read-layer (issue #375).
+"""DuckDB-vs-SQLite parity tests for the 72hr ranker read-layer.
 
 Builds one deterministic on-disk SQLite cache whose `trades` / `market_resolutions`
 / `market_schedules` declare the REAL column types (`outcome_id`/`contracts`
@@ -11,9 +11,10 @@ BIGINT/VARCHAR behaviour is exercised, then:
   * runs pass-1 under the DuckDB engine -> CSVs;
   * asserts the qualifying-positions set is identical and the ranked stats are
     identical to rtol 1e-9 (the parity guarantee);
-  * (pass-2 lost its DuckDB path at the #536 cutover — it reads the SQLite ranker
-    price store only, so no pass-2 parity claim exists to test)
-  * asserts `get_engine` auto-detect falls back to SQLite on a missing/stale snapshot.
+  * limits SQLite-versus-DuckDB parity to pass one. Pass two prices certified
+    schema-two first-entry prints through DuckDB.
+  * checks the schema-one SQLite fallback for missing or stale snapshots and
+    the schema-two refusal when a verified DuckDB snapshot is unavailable.
 
 Fixture edge cases (each must be handled identically by both engines): first-buy
 dedup (a later same-market buy is ignored), a sell (side filter), out-of-window,
@@ -21,10 +22,11 @@ out-of-band, unresolved market, a non-numeric `price_str`, and an exact
 `price_str="1.0"` (the open-interval `0<price<1` boundary). Timestamps within a
 (wallet,market) and within a (market,outcome) tape are DISTINCT except in the
 dedicated equal-timestamp tie test: tape order is total via the (timestamp_unix,
-source_trade_id) secondary key (#530), so exact ties resolve identically across
+source_trade_id) secondary key, so exact ties resolve identically across
 engines and repeated runs — no residual.
 
-Deterministic: fixed window + as-of + timestamps; no clock, no RNG, no network.
+Ranking fixtures use fixed windows, as-of values and timestamps. Snapshot-age tests also
+use the current clock to construct stale files.
 Requires duckdb (skips with a clear message if unavailable).
 
 Run: `python3 scripts/test_ranker_duck_parity.py`
@@ -140,11 +142,11 @@ def build_parity_cache(path: str) -> None:
     conn.execute("INSERT INTO trades VALUES (?,?,?,?,?,?,?,?)",
                  (W("a"), "sell", "MA1", 1, "0.55", 100, ts(2026, 2, 6), tid()))
 
-    # Pass-2 tapes: a same-(market,outcome) fill ~25s after each qualifying entry, plus a
-    # decoy earlier/later trade so bisect has to find the right index. DISTINCT timestamps.
+    # Additional buys at +25s and +200s have distinct timestamps. The original wallet's
+    # later buy must leave its first entry unchanged.
     for w, mid, oid, px, t, win in _QUALIFYING:
         conn.execute("INSERT INTO trades VALUES (?,?,?,?,?,?,?,?)",
-                     (w, "buy", mid, oid, f"{float(px) + 0.01:.3f}", 50, t + 25, tid()))  # the fill
+                     (w, "buy", mid, oid, f"{float(px) + 0.01:.3f}", 50, t + 25, tid()))  # Same-wallet repeat buy.
         conn.execute("INSERT INTO trades VALUES (?,?,?,?,?,?,?,?)",
                      (W("z"), "buy", mid, oid, f"{float(px) + 0.02:.3f}", 50, t + 200, tid()))  # later decoy
 
@@ -160,7 +162,7 @@ def build_parity_cache(path: str) -> None:
 
 
 def write_market_scope(path, condition_ids, *, end_date_min=0, completed_at=2**62, fees=None) -> str:
-    """A minimal valid `pe-bootstrap market-scope` file (#784) listing `condition_ids`."""
+    """A minimal valid `pe-bootstrap market-scope` file listing `condition_ids`."""
     ids = sorted(set(condition_ids))
     proof = {"request_cursor": None, "returned_next_cursor": None, "raw_sha256": "0" * 64,
              "observed_at_unix": 0, "received_at_unix": 0, "source_at_unix": None}
@@ -187,7 +189,7 @@ def fee_evidence(rate=0.01, family="crypto_fees_v2"):
 
 
 def all_markets_scope(db: str, path) -> str:
-    """A scope listing every market in a fixture cache, so a test scores what it did before #784."""
+    """List every fixture market so scope filtering cannot exclude any fixture position."""
     ids = set()
     with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -485,7 +487,7 @@ def build_certified_cache(db: str, *, entry=ts(2026, 2, 5)) -> tuple[list[dict],
 
 def build_format_three_cache(db: str, *, identity_version=4, classifier_version=6, asset_suffix="",
                              with_prints=False, entry=None):
-    """Python-built C2-C5 fixture; activity mirrors deliberately disagree."""
+    """Python-built format-three cache fixture with deliberately inconsistent activity mirrors."""
     import rank_cycle_manifest as cycle
 
     if entry is None:
@@ -603,7 +605,7 @@ def _export_certified_cache(db: str, pq: str, expected_wallets: set[str] | None 
             "SELECT fresh_collection_json FROM src.cache_v2_migration_state").fetchone()[0]
         three = raw_identity is not None and json.loads(raw_identity)["version"] in (4, 5)
         if three:
-            # Change 4: format 3 exports the committed spool, with no marker join.
+            # Format 3 exports the committed spool without a marker join.
             projection = exp._export_v3_projection(con, db, pq, 100)
             payout_count = exp._export_table(con, pq, "clob_payout_evidence_v2", 100)
             exp._write_v3_export_manifest(pq, payout_count, projection)
@@ -670,7 +672,7 @@ def assert_certified_full_incremental_equivalence(full: str, incremental: str) -
             engine.close()
             watermark = cycle.snapshot(Path(db), "2027-01-15", {}, {})["source_watermark"]["activity"]
             with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as sqlite:
-                # Change 2: manifests commit fetched sets; certificates commit effective history.
+                # Manifests commit fetched sets. Certificates commit effective history.
                 certificates = sqlite.execute(
                     "SELECT wallet_hex, generation, newest_source_unix, newest_trade_unix, "
                     "aggregate_count, source_row_count, ordered_digest, scope_drops_json "
@@ -827,7 +829,7 @@ def assert_certified_seeded_publication_equivalence(
         survivors = {row["wallet_hex"] for row in a["entries"] if row["survives"]}
         assert survivors, "no survivor to compare"
         # The survivor's entries are priced from the shared tape: each sample is the retained print
-        # wallet's reference (0.25 + i in market i), not the survivor's own entry print (0.20 + i).
+        # wallet's reference ((25 + i) / 100 in market i), distinct from the survivor's ((20 + i) / 100).
         with open(b_out / "oracle_outcomes.csv", newline="", encoding="utf-8") as handle:
             priced = [row for row in csv.DictReader(handle)
                       if row["wallet"] in survivors and row["outcome"] == "repriced"]
@@ -839,7 +841,7 @@ def assert_certified_seeded_publication_equivalence(
 
 
 def assert_certified_excluded_newest_is_stale(db: str, excluded: str, process_now: int) -> None:
-    """AC5: an older excluded certificate cannot lend freshness to this head."""
+    """An older excluded certificate cannot lend freshness to this head."""
     import push_ranking_to_supabase as publisher
     import rank_cycle_manifest as cycle
 
@@ -898,7 +900,8 @@ class DuckParityTest(unittest.TestCase):
                     row["end_date_unix"] = row["source_time_unix"] + 3600
                     row["price_weighted_share_amount_str"] = "0.125000000000" if ordinal == 1 else "0.500000000000"
                     if ordinal in (1, 3):
-                        # A wallet needs two evaluable entries to be ranked at all (#588).
+                        # Two evaluable entries are required for repricing eligibility. Wallets
+                        # below that threshold can still appear with a false verdict.
                         row["wallet_hex"] = W("a")
                     conn.execute(
                         "UPDATE activity_groups_v2 SET condition_id=?, asset=?, source_time_unix=?, "
@@ -928,8 +931,8 @@ class DuckParityTest(unittest.TestCase):
                 rows.extend(prints)
                 rows.sort(key=lambda row: row["source_trade_id"])
                 conn.execute("UPDATE cache_v2_migration_state SET ranker_projection_count=?", (len(rows),))
-                # Freshness MUST come from these nonprojected rows: a recent
-                # SELL, an unresolved BUY, and excluded old-generation history.
+                # The recent nonprojected SELL and unresolved BUY supply freshness.
+                # Excluded old-generation history must contribute nothing.
                 for ordinal, wallet, side, market, generation in (
                     (10, W("a"), "sell", "condition", 7),
                     (11, W("b"), "buy", "unresolved", 7),
@@ -1294,7 +1297,7 @@ class DuckParityTest(unittest.TestCase):
         """PASS: a position whose stored outcome index disagrees with its traded
         token takes the token's place in the payout evidence, for both outcome
         and payoff; an asset missing from its market's tokens is a structurally
-        invalid projected row (#690). FAIL: the stored index is scored, or the
+        invalid projected row. FAIL: the stored index is scored, or the
         missing asset is silently dropped."""
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "v2.db")
@@ -1772,7 +1775,7 @@ class DuckParityTest(unittest.TestCase):
         The frozen v1 fixture is ranked, then every market receives a v2 payout
         vector opposite its legacy winner (plus one fifty-fifty row). The v1
         qualifying positions, metrics, survivor verdicts, and output basket must
-        remain byte-identical; #545 alone may switch the economic reader.
+        remain byte-identical; the schema-one economic reader ignores v2 payouts.
         """
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "cache.db")
@@ -1843,8 +1846,8 @@ class DuckParityTest(unittest.TestCase):
             export(db, pq)
             self.assertEqual(run_pass1(db, out_duck, "duck", pq), 0)
 
-            # AC (#530): the exported snapshot carries source_trade_id with zero NULLs
-            # — the tie key must exist and be total in the DuckDB path's real input.
+            # The exported snapshot must contain source_trade_id with zero NULLs so
+            # the DuckDB tie key is total on the actual input.
             import duckdb as _d
             nn = _d.connect().execute(
                 f"SELECT count(*) FILTER (WHERE source_trade_id IS NULL), count(*) "
@@ -1852,7 +1855,7 @@ class DuckParityTest(unittest.TestCase):
             self.assertEqual(nn[0], 0, "NULL source_trade_id in exported snapshot")
             self.assertGreater(nn[1], 0)
 
-            # AC: identical qualifying-positions SET.
+            # Qualifying positions must match as an unordered set.
             ps_sql = positions_set(str(Path(out_sql) / "qualifying_positions_72hr.csv"))
             ps_duck = positions_set(str(Path(out_duck) / "qualifying_positions_72hr.csv"))
             pos_ok = ps_sql == ps_duck
@@ -1861,7 +1864,7 @@ class DuckParityTest(unittest.TestCase):
                   f"sym_diff={len(ps_sql ^ ps_duck)})")
             self.assertTrue(pos_ok, f"positions diverge: {ps_sql ^ ps_duck}")
 
-            # AC: identical ranked stats (rtol 1e-9), same wallets, same tstat order.
+            # Ranked statistics must match at rtol 1e-9, with identical wallets and t-stat order.
             r_sql = {r["wallet"]: r for r in read_rows(str(Path(out_sql) / "ranked_72hr_buyandhold.csv"))}
             r_duck_rows = read_rows(str(Path(out_duck) / "ranked_72hr_buyandhold.csv"))
             r_duck = {r["wallet"]: r for r in r_duck_rows}
@@ -1887,11 +1890,11 @@ class DuckParityTest(unittest.TestCase):
     @unittest.skipUnless(HAVE_DUCKDB, "duckdb not installed")
     def test_duck_firstbuy_tie_is_atomic(self) -> None:
         """Two buys for the SAME (wallet, market) at the SAME timestamp but DIFFERENT
-        outcome_id/price/contracts: the GROUP BY `arg_min(struct_pack(...))` dedup (#387) must
+        outcome_id/price/contracts: the GROUP BY `arg_min(struct_pack(...))` dedup must
         return ONE source row's columns ATOMICALLY — never a frankenrow mixing columns across
-        the tied rows. #530 Phase C: the tie now resolves DETERMINISTICALLY to the row with
-        the smaller `source_trade_id` (the (ts, id-slices) arg_min key), so exactly one
-        specific row passes — the previously-accepted "either row" is a regression."""
+        the tied rows. The tie resolves deterministically to the row with
+        the smaller `source_trade_id` (the (ts, id-slices) arg_min key), so only that
+        specific row passes."""
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "tie.db")
             pq = str(Path(tmp) / "pq")
@@ -1988,7 +1991,6 @@ class DuckParityTest(unittest.TestCase):
                 self.assertEqual(len(pos), 1)
                 sq = (int(pos[0]["outcome_id"]), f'{pos[0]["price"]:.2f}', int(pos[0]["contracts"]))
 
-                # DuckDB engine pick.
                 export(db, pq)
                 con = ranker_duck.get_engine(force="duck", parquet_dir=pq, max_age_hours=0)
                 df = ranker_duck.duck_extract_positions(
@@ -2028,8 +2030,7 @@ class DuckParityTest(unittest.TestCase):
 
     def test_bad_threads_env_falls_back(self) -> None:
         """A non-integer PE_RANKER_DUCKDB_THREADS (operator typo) must NOT crash get_engine —
-        it falls back to the default thread cap, since this runs before any SQLite fallback
-        (#387)."""
+        it falls back to the default thread cap, since this runs before any SQLite fallback."""
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "c.db")
             pq = str(Path(tmp) / "pq")
@@ -2138,7 +2139,7 @@ class BulkRootFence(unittest.TestCase):
 
 
 class MarketScopeLoad(unittest.TestCase):
-    """`ranker_duck.load_market_scope` accepts only a complete, self-consistent scope file (#784)."""
+    """`ranker_duck.load_market_scope` accepts only a complete, self-consistent scope file."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

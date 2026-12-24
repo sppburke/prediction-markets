@@ -17,22 +17,22 @@ export interface WalletLiveStats {
   rank: Numeric; // null if aged out of the current batch
   ls_edge: Numeric;
   ls_tstat: Numeric;
-  fill_rate: Numeric; // repricing coverage 0..1 (#536: fraction of positions repriced at the minute reference; wire name kept)
+  fill_rate: Numeric; // Repricing coverage 0..1, excluding price-band drops from the denominator. Wire name retained.
   n_trades: Numeric; // repriced positions in the eval window
   hit_rate: Numeric; // fraction 0..1 — outcome rate among repriced positions (no win_rate_bps column)
   avg_price: Numeric; // mid price 0..1
-  last_trade_unix: Numeric; // epoch s of the wallet's real last on-chain trade at the last rank push (#357); null if aged out / pre-#357 batch
+  last_trade_unix: Numeric; // Epoch seconds of the last on-chain trade at rank publication. Null for aged-out wallets or batches predating this field.
 }
 
-// The single `service_runtime` row: pe-service's current paper watchlist size (the wallets
-// it actually copies). Published by the service because the count is in-memory only and the
-// site cannot derive it from the ranking. Absent/0 until the service has published once.
+// The singleton `service_runtime` row holds the paper watchlist count and projection token.
+// The service publishes both atomically with membership. The ranking alone cannot establish
+// the watched set. The schema seeds a zero count before the first publication.
 export interface ServiceRuntime {
   watchlist_size: Numeric;
   updated_at: string;
 }
 
-// One `service_config` KV row (#398 WS1). `value_type` drives the admin panel's typed input.
+// Each `service_config` row's `value_type` drives the admin panel's typed input.
 export type ConfigValueType = "bool" | "integer" | "decimal" | "text";
 export interface ServiceConfigRow {
   key: string;
@@ -57,7 +57,7 @@ interface FillBase {
   inserted_at: string;
 }
 
-// One exact row of the anon-readable `paper_fills` table (per-wallet detail tape).
+// Paper-fill detail from the anon-readable `paper_fills` table. Legacy rows can lack a Prepared sequence.
 export interface PaperFill extends FillBase {
   principal: Numeric;
   fee: Numeric;
@@ -70,7 +70,7 @@ export type OpenFill = Pick<
   "leader_wallet" | "market_id" | "outcome_id" | "side" | "contracts" | "fill_price" | "principal" | "fee"
 >;
 
-// Display-safe #508 account control state. Credential ciphertext is intentionally absent.
+// Display-safe account control state. Credential ciphertext is intentionally absent.
 export interface AccountAdminRow {
   account_id: string;
   is_primary: boolean;

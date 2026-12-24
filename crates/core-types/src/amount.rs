@@ -45,7 +45,7 @@ macro_rules! exact_amount {
             /// Version-two activity paths should use [`Self::from_decimal_exact`]
             /// or [`Self::from_atomic`]. This checked helper exists for version-one
             /// frames whose quantities were already projected to whole contracts
-            /// before the trustworthy activity boundary (#544).
+            /// before the trustworthy activity boundary.
             pub fn from_whole(whole: u64) -> Result<Self, Error> {
                 whole
                     .checked_mul(ATOMIC_SCALE)
@@ -62,8 +62,8 @@ macro_rules! exact_amount {
                 if value.is_sign_negative() {
                     return Err(Error::OutOfRange { field: $field });
                 }
-                // checked_mul: a near-MAX Decimal (reachable from untrusted source
-                // payloads since #544's parser) must reject, never panic (#544 review).
+                // Untrusted payloads can contain near-MAX decimals. Checked multiplication
+                // must reject overflow without panicking.
                 let scaled = value
                     .checked_mul(Decimal::from(ATOMIC_SCALE))
                     .ok_or(Error::OutOfRange { field: $field })?;

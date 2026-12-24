@@ -1,18 +1,14 @@
 //! Polymarket CLOB `/book` order-book fetcher (public, no auth).
 //!
 //! Supplies the decision's current ask ladder and the liquidity-at-fill snapshot
-//! worker (WS2 of issue #350). This module is the **fetcher only**: it fetches a token's order
-//! book over the public CLOB REST endpoint and parses the ask side into
-//! `Decimal` levels. The downstream `absorbable_usd_100bps` derivation (Σ
-//! price·size within 1% of best ask) lives in the snapshot worker that consumes
-//! [`OrderBook`] (PR-H), so the fetcher carries no money math beyond a faithful
-//! string→`Decimal` parse.
+//! worker. The fetcher parses ask levels into `Decimal` and retains the book's
+//! identity and tick size. [`OrderBook`] prepares validated levels for planning.
+//! The snapshot worker derives `absorbable_usd_100bps` by summing price × size
+//! within 1% of the best ask.
 //!
-//! Endpoint: `GET https://clob.polymarket.com/book?token_id=<id>` — re-confirmed
-//! public/no-auth, HTTP 200 with `asks`/`bids` as arrays of `{price, size}`
-//! **string** levels and a bogus token id returning `404` (2026-06-16;
-//! `docs/15-SOURCES.md`). Only the ask side is parsed — the copy path is buy-only
-//! and a BUY consumes the ask side.
+//! `GET https://clob.polymarket.com/book?token_id=<id>` returns HTTP 200 with
+//! `asks` and `bids` arrays. Each level has `price` and `size` as strings.
+//! An unknown token id returns `404`. We parse only asks because copies are buys.
 
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr as _;
@@ -28,14 +24,10 @@ use serde_json::value::RawValue;
 
 use crate::activity_ingest::{SourceLogHandle, SourceLogHandleError};
 
-/// Live Polymarket CLOB REST base URL.
 const CLOB_BASE_URL: &str = "https://clob.polymarket.com";
-/// Minimum interval between `/book` requests — ≤ 5 req/s sustained, the
-/// canonical Polymarket CLOB REST limit in `docs/_GLOSSARY.md`
-/// (`polymarket_clob_min_interval_ms` = 200; "Venue rate limits" table).
+/// Minimum interval between `/book` requests — ≤ 5 req/s sustained.
 const CLOB_MIN_INTERVAL_MS: u64 = 200;
-/// Per-request timeout for the `/book` call — `clob_book_request_timeout_secs`
-/// in `docs/_GLOSSARY.md`. Shared by decision and snapshot reads. The decision
+/// Decision and snapshot reads share this per-request `/book` timeout. The decision
 /// bounds its entire fetch with `orchestrator::CLOB_BOOK_HOT_PATH_TIMEOUT_SECS`
 /// and fails closed on timeout; the snapshot worker keeps its partial-snapshot policy.
 const CLOB_REQUEST_TIMEOUT_SECS: u64 = 5;
@@ -104,18 +96,18 @@ pub struct OrderBook {
     /// were constructed as typed values use a deterministic canonical ask hash.
     pub response_blake3: String,
     /// Client-side fetch completion time (Unix ms), stamped by the
-    /// [`ClobBookFetcher`] implementations (#508 Phase A). The impact-gate
+    /// [`ClobBookFetcher`] implementations. The impact-gate
     /// planner refuses to price an order off a snapshot older than the shared
     /// ladder staleness bound. `from_book_json` leaves it `0` (parse-only).
     pub fetched_at_ms: u64,
     /// Synchronized identity of the exact raw body when recording is enabled.
     /// Parse-only and deterministic fixture books leave this absent.
     pub source_receipt: Option<AppendReceipt>,
-    /// The snapshot's own `tick_size` (#881); typed fixture books leave it absent.
+    /// The snapshot's own `tick_size`. Typed fixture books leave it absent.
     pub tick_size: BookTickSize,
 }
 
-/// A `/book` body's `tick_size` field (#881).
+/// A `/book` body's `tick_size` field.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BookTickSize {
     /// No `tick_size` key, or a body in serde's positional (array) form, which has no field names.
@@ -209,7 +201,7 @@ impl OrderBook {
         })
     }
 
-    /// The tick an order on this book is planned and signed on (#881): the snapshot's own tick
+    /// Orders are planned and signed on the snapshot's own tick
     /// when it equals the admitted tick or is its partner in Polymarket's `0.01`/`0.001`
     /// refinement, the admitted tick when the book carries none, and `None` (the book is
     /// unusable) when its tick is invalid or contradicts the admission.
@@ -230,7 +222,7 @@ impl OrderBook {
     }
 
     /// The positive-size, positive-price ask ladder sorted ascending by price —
-    /// the planner input (#508 Phase A). Zero-size dust and non-positive prices
+    /// the planner input. Zero-size dust and non-positive prices
     /// are filtered (they must not anchor a fill basis); sizes are truncated to
     /// the 6-dp exact share scale (never overstating depth); a level whose
     /// price is not a valid [`pe_core_types::Price`] (out of `[0, 1]`) yields
@@ -271,7 +263,7 @@ fn book_tick_size(bytes: &[u8]) -> BookTickSize {
         .map_or(BookTickSize::Invalid, BookTickSize::Valid)
 }
 
-/// The lexical contract shared with the deployment auditor (#881): ASCII digits, optionally `.`
+/// The deployment auditor requires ASCII digits, optionally `.`
 /// and 1 to 28 digits, nothing else, valued within [`Price`].
 fn parse_book_tick(text: &str) -> Option<Price> {
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
@@ -462,9 +454,8 @@ fn unix_ms(at: time::OffsetDateTime) -> u64 {
     u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
 }
 
-/// Deterministic [`ClobBookFetcher`] returning pre-loaded books keyed by token
-/// id. Used by unit/scenario tests and the PR-H snapshot-worker scenarios; no
-/// network, no clock.
+/// Fixture [`ClobBookFetcher`] returning preloaded books by token ID without network I/O.
+/// A zero `fetched_at_ms` is replaced with the current time. Preset timestamps survive.
 pub struct FixtureClobBookFetcher {
     books: HashMap<String, OrderBook>,
 }
@@ -514,7 +505,7 @@ mod tests {
     use rust_decimal_macros::dec;
 
     /// A body mirroring the live `/book` shape captured 2026-06-16: `asks`/`bids`
-    /// as `{price, size}` string levels plus scalar meta fields we ignore. Asks
+    /// as `{price, size}` string levels plus market, token and tick metadata. Asks
     /// are listed high→low as the venue returns them.
     const REAL_SHAPE: &str = r#"{
         "market": "0x5b534e0f41523ad9cce972e32e223b33fc8180cba7c1d9b849f62a6c00848eb1",
@@ -542,8 +533,8 @@ mod tests {
         Price::new(text.parse().unwrap()).unwrap()
     }
 
-    /// PASS: the `/book` tick follows the lexical contract shared with the deployment auditor
-    /// (#881); these vectors are the auditor's `tick_vectors.json`.
+    /// PASS: the `/book` tick follows the deployment auditor's lexical contract
+    /// using the auditor's `tick_vectors.json`.
     #[test]
     fn book_tick_size_follows_the_shared_lexical_contract() {
         let with_tick = |json: &str| {
@@ -686,7 +677,7 @@ mod tests {
     #[test]
     fn best_ask_is_minimum_price_regardless_of_order() {
         // Real `/book` lists asks high→low; best ask is the lowest price,
-        // computed via min (not position) so PR-H's "within 1% of best ask"
+        // computed via min (not position) so the snapshot's "within 1% of best ask"
         // holds whatever order the venue returns.
         let book = OrderBook::from_book_json(REAL_SHAPE.as_bytes()).unwrap();
         assert_eq!(book.best_ask(), Some(dec!(0.61)));
@@ -701,7 +692,6 @@ mod tests {
 
     #[test]
     fn missing_asks_field_defaults_to_empty() {
-        // A body lacking `asks` parses to an empty book rather than erroring.
         let book = OrderBook::from_book_json(br#"{"asset_id":"token","bids": []}"#).unwrap();
         assert!(book.asks.is_empty());
     }

@@ -1,29 +1,28 @@
-//! `pe-bootstrap prices-history` — the CLV/Gamma data backfill of the retired ranker bake-off (issue
-//! #421 PR4). A standalone, resumable, additive-only backfill; **not** a stage of the daily
-//! `rank_and_push.sh` refresh (that pipeline is discover → backfill → events → resolutions → purge).
+//! `pe-bootstrap prices-history` — standalone, resumable, additive-only CLV/Gamma
+//! backfill for the retired ranker bake-off. Not a stage of the daily
+//! `rank_and_push.sh` refresh.
 //!
 //! Two passes over the resolved-market universe, both idempotent:
 //!
 //! 1. **Gamma `createdAt` → `market_schedules.start_date_unix`** (the `entry_timing_vs_creation`
 //!    feature). UPDATE-only via [`GammaFetcher::backfill_start_dates`]; markets already populated or
 //!    absent are skipped.
-//! 2. **CLOB `/prices-history` → `market_price_history`** (the true-CLV series). For each resolved
-//!    market's mapped CLOB tokens with no rows yet, fetch the hourly series over the pre-resolution
+//! 2. **CLOB `/prices-history` → `market_price_history`** (the true-CLV series). For mapped
+//!    tokens without history on non-Polygon markets with winners, fetch the configured series over the pre-resolution
 //!    window `[close_ref − window, close_ref]` and write it. Fetches run concurrently (to overlap
 //!    network RTT under the dedicated ~100 req/s gate); writes are serial, batched transactions.
 //!
 //! The heavy second pass is bounded by `prices_history_token_limit` (0 = unbounded) and is resumable
 //! — a re-run skips `(market, token)` pairs that already have rows.
 //!
-//! Every pass-2 row is stamped `source = 'clob'` (issue #429 PR3); the CLOB `/prices-history` series
-//! is the only writer today (PR2's `clob_only` verdict dropped the planned trades pass). `source`
-//! exists so a future trades-derived series can be distinguished and so the coverage ledger
-//! (`price_series_coverage_report`) can attribute points.
+//! Every price-history row from this pass is stamped `source = 'clob'`.
+//! Provenance distinguishes CLOB points from other series and lets
+//! `price_series_coverage_report` count CLOB coverage independently.
 //!
 //! **Run before `purge`, never after.** `pe-bootstrap purge` hard-deletes `trades` by wallet. The
 //! CLOB series is purge-independent (it never reads `trades`), so today the ordering is moot — but
 //! the `INSERT OR IGNORE` write-once guarantee plus this ordering rule are what keep a captured
-//! series stable if a trades-derived `source` is ever added (#429 PR3 step 6).
+//! series stable if a trades-derived `source` is ever added.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,7 +44,7 @@ pub struct PricesHistoryReport {
     pub tokens_fetched: usize,
     /// `(market, token)` series whose fetch hit a non-fatal error and were skipped (retry next run).
     pub tokens_failed: usize,
-    /// Price points inserted into `market_price_history` (pre-`INSERT OR IGNORE` count).
+    /// Price points submitted to `INSERT OR IGNORE`, including ignored duplicates.
     pub points_written: usize,
 }
 
@@ -53,7 +52,7 @@ pub struct PricesHistoryReport {
 /// call on the ~1.4M-market universe.
 const START_DATE_CHUNK: usize = 20_000;
 
-/// Flush threshold for the price-history write batch — one transaction per this many points.
+/// Flush after a complete token series brings the batch to at least this many points.
 const PRICE_FLUSH_BATCH: usize = 10_000;
 
 /// Run both backfill passes. See the module docs for semantics.
@@ -64,8 +63,9 @@ pub async fn run_prices_history(
     let mut report = PricesHistoryReport::default();
 
     // ── Pass 1: Gamma createdAt → start_date_unix ────────────────────────────────
-    // Scope to decided-outcome markets (same filter as pass 2's price-series targets): a voided
-    // market yields no qualifying first-buy positions, so fetching its createdAt would be wasted.
+    // Both passes require an explicit winner because voided markets have no
+    // qualifying first-buy positions. Only the price-series pass also requires
+    // mapped tokens and excludes Polygon resolutions.
     let missing_start = cache.market_ids_missing_start_date();
     let resolved = cache.resolved_market_ids_with_winner();
     let start_targets: Vec<String> = missing_start.intersection(&resolved).cloned().collect();

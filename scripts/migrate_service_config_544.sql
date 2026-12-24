@@ -1,4 +1,4 @@
--- #544 operator migration: retire only the reviewed service_config rows.
+-- Operator migration to retire only the reviewed service_config rows.
 --
 -- Idempotent. Apply with psql. The preflight and DELETE share one
 -- transaction, so any unknown key raises before mutation and exits nonzero while listing the

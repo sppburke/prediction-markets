@@ -1,4 +1,4 @@
-//! Core strategy evaluation: signal → Kelly → risk gate → `OrderIntent`.
+//! Core strategy evaluation from signal through configured sizing and risk to `OrderIntent`.
 
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive as _;
@@ -104,7 +104,8 @@ impl OrganicCanaryPolicy {
 
 /// Winner-Follow strategy evaluator.
 ///
-/// Holds the approval-flag config; all other inputs are passed per-signal.
+/// Retains `WinnerFollowConfig`, including approvals, sizing mode and Kelly override.
+/// Signal, probability, risk snapshot, bankroll and execution mode are supplied per evaluation.
 pub struct WinnerFollowStrategy {
     config: WinnerFollowConfig,
 }
@@ -115,13 +116,13 @@ impl WinnerFollowStrategy {
     }
 
     /// Replace the strategy config in place. The orchestrator calls this per event to apply the
-    /// latest Supabase-authoritative runtime config (#398 WS1) without reconstructing the strategy.
+    /// latest Supabase-authoritative runtime config without reconstructing the strategy.
     pub fn set_config(&mut self, config: WinnerFollowConfig) {
         self.config = config;
     }
 
     /// Read the current strategy config. The orchestrator derives the impact-gate planner
-    /// budget from `sizing_mode` (#508 Phase A).
+    /// budget from `sizing_mode`.
     pub fn config(&self) -> &WinnerFollowConfig {
         &self.config
     }
@@ -129,10 +130,9 @@ impl WinnerFollowStrategy {
     /// Evaluate a leader signal at the leader's own entry price.
     ///
     /// Thin wrapper over [`Self::evaluate_at_price`] that sizes against
-    /// `signal.leader_price` — the historical/replay basis. The live copy path calls
-    /// [`Self::evaluate_at_price`] with the *current* market price instead (issue #339);
-    /// legacy callers may retain this leader-price basis; economic paper/live/backtest callers
-    /// supply their derived all-in price explicitly.
+    /// `signal.leader_price` for callers requiring the legacy leader-price basis.
+    /// Economic paper, live and backtest callers supply their derived all-in sizing
+    /// price through the explicit-price evaluation methods.
     pub fn evaluate(
         &self,
         signal: &LeaderSignal,
@@ -151,11 +151,11 @@ impl WinnerFollowStrategy {
     /// 1. Gate Flip actions on `flip_human_approved`.
     /// 2. Use the requested `mode` directly as the effective mode (no signal-kind clamping).
     /// 3. Return `Err(ShadowMode)` for Shadow — no order emitted.
-    /// 4. Size contracts by `config.sizing_mode`:
-    ///    `Dollar { usd }` → `floor(usd / all_in_kelly_price)` (bypasses Kelly + `p`);
-    ///    `Contract { contracts }` → exactly `contracts` (bypasses Kelly + price math);
-    ///    `Kelly` → select the mode fraction and pass the caller's exact all-in `c` unchanged to
-    ///    `size_contracts`.
+    /// 4. Reject zero sizing price, then allocate according to `config.sizing_mode`.
+    ///    `Dollar` floors `usd / all_in_kelly_price`. `CashFraction` floors
+    ///    `fraction × bankroll / all_in_kelly_price`. `Contract` uses the fixed count.
+    ///    Only `Kelly` uses `p` and passes the selected fraction and caller's exact
+    ///    all-in `c` to `size_contracts`.
     /// 5. Return `NoEdge` if the allocation is zero.
     /// 6. Gate on the caller's complete risk snapshot.
     /// 7. Build and return `OrderIntent` with that allocation unchanged.
@@ -190,7 +190,7 @@ impl WinnerFollowStrategy {
         )
     }
 
-    /// Paper evaluates the same strategy gates while signing the venue planner's exact limit.
+    /// Paper evaluates the same gates and records the venue planner's exact limit in the intent.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_at_price_with_limit(
         &self,
@@ -202,7 +202,6 @@ impl WinnerFollowStrategy {
         bankroll: Decimal,
         mode: ExecutionMode,
     ) -> Result<OrderIntent, WinnerFollowError> {
-        // 1. Flip gate.
         if signal.action == LeaderAction::Flip && !self.config.flip_human_approved {
             return Err(WinnerFollowError::FlipNotApproved);
         }
@@ -210,7 +209,6 @@ impl WinnerFollowStrategy {
         // 2. Effective mode = requested mode (no per-signal-kind clamping).
         let effective_mode = mode;
 
-        // 3. Shadow → record only, no order.
         if effective_mode == ExecutionMode::Shadow {
             return Err(WinnerFollowError::ShadowMode);
         }
@@ -221,13 +219,10 @@ impl WinnerFollowStrategy {
 
         // 4. Produce the uncapped allocation. The venue planner is the sole cap owner.
         let contracts: u64 = match self.config.sizing_mode {
-            SizingMode::Dollar { usd } => {
-                // Fixed USD allocation: bypass Kelly fraction + size_contracts.
-                (usd / all_in_kelly_price.0)
-                    .floor()
-                    .to_u64()
-                    .ok_or(WinnerFollowError::NoEdge)?
-            }
+            SizingMode::Dollar { usd } => (usd / all_in_kelly_price.0)
+                .floor()
+                .to_u64()
+                .ok_or(WinnerFollowError::NoEdge)?,
             SizingMode::CashFraction { fraction } => fraction
                 .checked_mul(bankroll)
                 .and_then(|usd| usd.checked_div(all_in_kelly_price.0))
@@ -235,7 +230,6 @@ impl WinnerFollowStrategy {
                 .ok_or(WinnerFollowError::NoEdge)?,
             SizingMode::Contract { contracts } => contracts,
             SizingMode::Kelly => {
-                // 4. Kelly fraction.
                 let kf = self.effective_kelly_fraction(effective_mode);
 
                 let kelly_input = KellyInput {
@@ -261,7 +255,6 @@ impl WinnerFollowStrategy {
             RiskDecision::Blocked(reason) => return Err(WinnerFollowError::Blocked(reason)),
         }
 
-        // 7. Build OrderIntent.
         Ok(build_order_intent(signal, contracts, limit_price))
     }
 
@@ -322,13 +315,13 @@ fn kelly_fraction(
     }
 }
 
-/// Build the idempotency key per `_GLOSSARY.md` — public so the #508 dispatch aggregate
-/// can derive its `dispatch_id` from the same canonical identity the order intent carries.
+/// Build the idempotency key. This is public so the dispatch aggregate can derive
+/// its `dispatch_id` from the same canonical identity the order intent carries.
 ///
 /// Format: `wf|{leader}|{source_trade_id}|{market}|{outcome}|{side}|{bucket}`
 /// where `bucket = floor(observed_at_ms / 1_000) = observed_at.unix_timestamp()`.
 /// Canonical `wf|leader|source|market|outcome|side|bucket` key from raw parts —
-/// the single format owner shared with offline decision replay (#544), so the
+/// the single format owner shared with offline decision replay, so the
 /// replay binding compares EXACT equality rather than substrings.
 pub fn build_idempotency_key_parts(
     leader: &str,

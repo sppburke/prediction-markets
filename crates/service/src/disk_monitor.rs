@@ -1,7 +1,7 @@
 //! Free-space guard for the filesystems holding ordinary-service durable state, and the paper-state
 //! WAL checkpointer: the service's shared paper-state connection never checkpoints inside its commits,
 //! so this owner checkpoints it every `PAPER_CHECKPOINT_SECS`, on the paper-state handle's own
-//! checkpoint connection (#813, #754).
+//! checkpoint connection.
 
 use std::collections::HashSet;
 use std::io;
@@ -18,7 +18,6 @@ use crate::config::ServiceConfig;
 use crate::health::SharedHealth;
 use crate::supervisor::{ShutdownPhase, ShutdownReceiver, TaskExit, TaskFailure, TaskResult};
 
-/// Compiled defaults; see `docs/_GLOSSARY.md` configuration defaults.
 pub const DISK_FREE_WARN_BYTES: u64 = 15_000_000_000;
 pub const DISK_FREE_FLOOR_BYTES: u64 = 5_000_000_000;
 pub const DISK_SAMPLE_SECS: u64 = 60;

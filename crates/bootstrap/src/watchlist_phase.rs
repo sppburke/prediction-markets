@@ -7,8 +7,8 @@
 //! Standalone contract: this phase reads whatever trades are currently in `cache`
 //! — it does **not** re-fetch trades or re-enumerate wallets. Operators invoke
 //! `pe-bootstrap watchlist` when they want to recompute the seed watchlist from
-//! the cache's current state (e.g., after a manual cache edit, after
-//! `pe-bootstrap backfill` completes, or when debugging filter changes).
+//! the cache's current state, for example after a manual cache edit or
+//! when debugging filter changes.
 
 use std::path::{Path, PathBuf};
 
@@ -46,13 +46,12 @@ pub struct WatchlistReport {
 /// When `dump_ledgers_path` is `Some(path)`, the intermediate `Vec<TraderLedger>`
 /// is serialised to JSON at that path before filtering (useful for debugging).
 ///
-/// Honours `config.write_snapshot`: when `true`, persists a `leaderboard_snapshots`
-/// row-set; when `false`, only writes `watchlist.json`.
+/// `config.write_snapshot` controls persistence of a `leaderboard_snapshots`
+/// row-set independently of watchlist output and the optional ledger dump.
 ///
 /// # Precondition
-/// `wallets` should be the set that had trades fetched (typically obtained via
-/// `cache.wallets_with_source_bit(SRC_LEADERBOARD)` after winner-discovery and
-/// cache collection complete). An empty `wallets` slice produces an empty watchlist.
+/// The CLI supplies non-infrastructure wallets carrying `SRC_WALLET_SET_JSON`.
+/// Wallets without cached trades are skipped. An empty slice produces an empty watchlist.
 pub async fn run_watchlist(
     config: &BootstrapConfig,
     cache: &mut WalletCache,

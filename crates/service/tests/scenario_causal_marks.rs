@@ -1,4 +1,4 @@
-//! #545 causal boundary membership for late fill completion and replay.
+//! Causal boundary membership for late fill completion and replay.
 
 #![cfg(feature = "scenario")]
 #![allow(

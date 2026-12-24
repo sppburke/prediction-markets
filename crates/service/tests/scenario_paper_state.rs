@@ -1,14 +1,10 @@
-//! Scenario tests for the paper-state correctness slice (issue #282 Phase 1).
+//! Paper-state deduplication and recovery scenarios.
 //!
-//! Scenarios:
-//!   AC1 — a trade delivered twice (same source_trade_id) ⇒ exactly one fill and one
-//!         leader-ledger ingest.
-//!   AC2 — a watchlisted trade that produces no order (Shadow) is still marked seen, so
-//!         its duplicate is not re-ingested into the leader ledger.
-//!   AC4 — after "restart", the leader PositionLedger is rehydrated from paper-state and
-//!         a previously-filled trade does not re-fire.
-//!   AC5 — a fill written to the event log but not committed to SQLite (crash) is
-//!         replayed on restart, exactly once.
+//! - Duplicate pre-Start deliveries produce one leader-ledger ingest and no fill.
+//! - A duplicate in Shadow mode also leaves the ledger unchanged.
+//! - Reopening paper state restores the acknowledged leader position.
+//! - A fill synchronized to the event log before a simulated SQLite commit failure
+//!   is reconciled exactly once.
 //!
 //! Run with: cargo nextest run -p pe-service --features scenario
 
@@ -55,8 +51,6 @@ use tokio::sync::mpsc;
 mod support;
 use support::{LegacyFillSource, LegacyPaperFill, install_empty_anchor, send_trade_bucket};
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
 fn leader_wallet() -> WalletAddress {
     serde_json::from_str("\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"").unwrap()
 }
@@ -86,7 +80,7 @@ fn make_watchlist(wallet: WalletAddress) -> Watchlist {
     }
 }
 
-/// A BUY trade from `leader_wallet` in `market`, 100 contracts at 0.50.
+/// A leader trade at 0.50 with caller-supplied side and whole-contract quantity.
 fn trade(source_trade_id: &str, side: Side, contracts: u64, observed_unix: i64) -> IncomingTrade {
     let ts = OffsetDateTime::from_unix_timestamp(observed_unix).unwrap();
     IncomingTrade {
@@ -104,7 +98,7 @@ fn trade(source_trade_id: &str, side: Side, contracts: u64, observed_unix: i64) 
     }
 }
 
-/// Strategy config that deterministically fills via the flat sizing path.
+/// Fixed-dollar sizing configuration for the pre-Start scenarios.
 fn flat_fill_config() -> WinnerFollowConfig {
     WinnerFollowConfig {
         sizing_mode: SizingMode::Dollar { usd: dec!(100) },
@@ -116,20 +110,19 @@ fn make_writer(dir: &TempDir) -> pe_service::paper_recovery::PaperLog {
     pe_service::paper_recovery::PaperLog::open(dir.path().join("paper.log")).unwrap()
 }
 
-/// Copy-entry gate disabled for these correctness tests: fail-open (no band since #339).
-/// Paired with an empty history map so every first Entry is admitted.
+/// The entry gate remains fail-closed. The harness records complete history
+/// and installs an empty anchor for the fixture leader.
 fn disabled_entry_gate() -> CopyEntryGateConfig {
     CopyEntryGateConfig
 }
 
-/// Mid-price cache fixture quoting `price` for both outcomes of every market in `markets`,
-/// so an admitted signal can fetch a current price and reach a fill (#339).
+/// Mid-price fixture quoting `price` for both outcomes of every supplied market.
+/// Pre-Start decisions terminate before financial pricing.
 fn mid_cache_for(markets: &[MarketId], price: &str) -> MidPriceCache<FixtureFetcher> {
     const BASE: &str = "http://gamma.test";
     let mut fx = HashMap::new();
     for m in markets {
-        // Single-id `OpenOnly` batch URL the shared GammaMarketsClient builds (#382 Phase 3b);
-        // the orchestrator fetches one market per signal, so each is a batch-of-one.
+        // Match the shared GammaMarketsClient's single-ID `OpenOnly` batch URL.
         let url = format!("{BASE}/markets?condition_ids={m}&limit=500");
         let body = format!(
             r#"[{{"conditionId":"{m}","outcomePrices":"[\"{price}\",\"{price}\"]","clobTokenIds":"[\"{m}-0\",\"{m}-1\"]"}}]"#
@@ -144,7 +137,7 @@ fn paper_state_at(dir: &TempDir) -> Arc<PaperStateDb> {
 }
 
 /// Feed `trades` through a fresh orchestrator (with the given mode/config/leader-ledger)
-/// and run until both channels close. Shares `dir` so the paper.log / paper_state.db persist.
+/// and close the control channel after acknowledgement. Shares `dir` so the paper.log / paper_state.db persist.
 async fn run_trades(
     dir: &TempDir,
     paper_state: Arc<PaperStateDb>,
@@ -162,7 +155,6 @@ async fn run_trades(
         })
         .unwrap();
     install_empty_anchor(&paper_state, leader_wallet(), 0);
-    // Quote every traded market at 0.50 so an admitted signal can fetch a current price.
     let markets: Vec<MarketId> = trades.iter().map(|t| t.market_id.clone()).collect();
     let mid_price_cache = mid_cache_for(&markets, "0.50");
     let books = trades
@@ -199,8 +191,6 @@ async fn run_trades(
             min_resolution_horizon_secs: 0,
             max_fill_price: Decimal::ZERO,
             min_fill_price: Decimal::ZERO,
-            // #486: pin the pre-feature haircut basis so this existing assertion stays byte-
-            // identical (no /book fetch; leader × 1.05).
             price_impact_cap_bps: 100,
             entry_gate_config: disabled_entry_gate(),
             runtime_config: None,
@@ -228,7 +218,7 @@ async fn run_trades(
     run.await.unwrap();
 }
 
-/// Count `LegacyPaperFill` frames in the paper event log (each fill is one frame).
+/// Count all replay items in the fixture's paper log, returning zero if the log is absent.
 fn paper_fill_count(dir: &TempDir) -> usize {
     let path = dir.path().join("paper.log");
     if !path.exists() {
@@ -254,18 +244,17 @@ fn whole_shares(value: u64) -> u64 {
         .atomic()
 }
 
-// ── AC1 ──────────────────────────────────────────────────────────────────────
+// ── Duplicate pre-Start delivery ──────────────────────────────────────────────
 
 /// PASS: a trade delivered twice (same source_trade_id, distinct receipt times)
-///       yields exactly one fill and one leader-ledger ingest.
-/// FAIL: two fills, or leader long-contracts doubled.
+///       yields no pre-Start fill and exactly one leader-ledger ingest.
+/// FAIL: any financial fill or a doubled leader position.
 #[tokio::test]
 async fn ac1_duplicate_trade_fills_and_ingests_once() {
     let dir = TempDir::new().unwrap();
     let paper_state = paper_state_at(&dir);
     paper_state.init_bankroll(Decimal::from(10_000u32)).unwrap();
 
-    // The same venue record arrives again with a later receipt time.
     let t1 = trade("dup-tx", Side::Buy, 100, 1_700_000_000);
     let mut t2 = t1.clone();
     t2.received_at = OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap();
@@ -293,7 +282,7 @@ async fn ac1_duplicate_trade_fills_and_ingests_once() {
     println!("PASS: AC1 duplicate bucket ingests once without a pre-Start fill");
 }
 
-// ── AC2 ──────────────────────────────────────────────────────────────────────
+// ── Shadow-mode deduplication ─────────────────────────────────────────────────
 
 /// PASS: a watchlisted trade that produces no order (Shadow mode) is still marked
 ///       seen, so its duplicate does not re-ingest the leader ledger (no double-count).
@@ -308,7 +297,6 @@ async fn ac2_no_fill_trade_is_still_deduped() {
     let mut t2 = t1.clone();
     t2.received_at = OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap();
 
-    // Shadow mode → evaluate returns ShadowMode → no order produced.
     run_trades(
         &dir,
         paper_state.clone(),
@@ -328,18 +316,16 @@ async fn ac2_no_fill_trade_is_still_deduped() {
     println!("PASS: AC2 no-fill bucket is ingested once");
 }
 
-// ── AC4 ──────────────────────────────────────────────────────────────────────
+// ── Leader-ledger recovery ───────────────────────────────────────────────────
 
-/// PASS: after a restart, the leader PositionLedger is rehydrated from paper-state
-///       (so the next trade sees the existing position, not a fresh Entry), and a
-///       previously-filled trade does not re-fire.
-/// FAIL: the rehydrated ledger lacks the leader's position, or the filled trade is
-///       no longer marked seen.
+/// PASS: reopening paper state restores the acknowledged 100-share leader position
+///       so subsequent classification can observe the existing holding.
+/// FAIL: the rehydrated ledger lacks the position or restores the wrong quantity.
 #[tokio::test]
 async fn ac4_leader_ledger_rehydrates_on_restart() {
     let dir = TempDir::new().unwrap();
 
-    // Run 1: a BUY 100 establishes the leader's position and a fill.
+    // A pre-Start BUY establishes the leader's 100-share position without a paper fill.
     {
         let paper_state = paper_state_at(&dir);
         paper_state.init_bankroll(Decimal::from(10_000u32)).unwrap();
@@ -355,7 +341,6 @@ async fn ac4_leader_ledger_rehydrates_on_restart() {
         assert_eq!(leader_long(&paper_state), whole_shares(100));
     }
 
-    // "Restart": reopen the persisted DB and rebuild the in-memory ledger.
     let restarted = Arc::new(PaperStateDb::open(&dir.path().join("paper_state.db")).unwrap());
     let ledger = build_leader_ledger(&restarted).unwrap();
     let key = MarketOutcomeId::new(market(), OutcomeId(0));
@@ -371,7 +356,7 @@ async fn ac4_leader_ledger_rehydrates_on_restart() {
     println!("PASS: AC4 leader ledger rehydrates after acknowledged bucket commit");
 }
 
-// ── AC5 ──────────────────────────────────────────────────────────────────────
+// ── Recovery after log sync and before SQLite commit ──────────────────────────
 
 fn fill_intent() -> OrderIntent {
     OrderIntent {
@@ -425,13 +410,11 @@ async fn ac5_crash_between_log_and_sqlite_reconciles() {
         Some(Decimal::from(10_000u32))
     );
 
-    // Restart reconciliation replays the uncommitted fill exactly once.
     let applied = reconcile_paper_state(&log_path, &paper_state).unwrap();
     assert_eq!(applied, 1, "one fill replayed");
     // BUY 100 @ 0.50, haircut 0 → 50 debited.
     assert_eq!(paper_state.bankroll().unwrap(), Some(dec!(9950.00)));
 
-    // A second reconcile is a no-op (no double-apply).
     let again = reconcile_paper_state(&log_path, &paper_state).unwrap();
     assert_eq!(again, 0, "no fill replayed twice");
     assert_eq!(paper_state.bankroll().unwrap(), Some(dec!(9950.00)));

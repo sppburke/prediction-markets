@@ -1,13 +1,13 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Scenario: liquidity-at-fill capture worker (issue #350 WS2 PR-H) end-to-end through
-//! deterministic fixtures — no network, no clock, no RNG. Drives the public surface
+//! Exercise the liquidity-at-fill capture worker with deterministic local fixtures.
+//! The mid-price cache reads the clock for freshness. The scenarios drive the public surface
 //! (`pe_service::snapshot_worker::*`) the orchestrator wires after a BUY fill:
 //!
 //! - AC-FULL — `/book` success ⇒ a full SQLite row (Gamma scalars + `absorbable_usd_100bps`
 //!   + raw asks); the Supabase mirror is invoked once.
-//! - AC-PARTIAL — `/book` failure (absent token) ⇒ a partial row (Gamma scalars only).
+//! - AC-PARTIAL — missing `/book` fixture for a known token ⇒ a partial row (Gamma scalars only).
 //! - AC-SELL — a SELL fill enqueues nothing.
 //! - AC-BLOCK — a full channel drops the request without blocking; the dropped counter
 //!   advances and the queued request is retained (the fill path never blocks).
@@ -147,7 +147,7 @@ async fn ac_full_writes_full_row_and_mirrors() {
     );
 }
 
-// PASS: an absent CLOB token (book fetch fails) writes a partial row — Gamma scalars present,
+// PASS: a missing book fixture for token 222 writes a partial row — Gamma scalars present,
 //       absorbable + asks null.
 // FAIL: no row, or absorbable/asks populated, or Gamma scalars dropped.
 #[tokio::test]

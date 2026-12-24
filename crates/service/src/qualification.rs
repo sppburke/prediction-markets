@@ -1,7 +1,8 @@
-//! Network-free financial-era preparation and sealed paper qualification (#545).
+//! Network-free financial-era preparation, Start, and sealed paper qualification.
 //!
-//! This module deliberately owns no HTTP client. It consumes only verified framed logs and the
-//! read-only paper-state projection, and emits canonical compact JSON with a trailing line feed.
+//! Preparation and qualification use local evidence without an HTTP client. Start resets
+//! the writable paper-state projection and appends a synchronized `QualificationStarted`
+//! record. Qualification reports use compact JSON with a trailing line feed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -333,8 +334,11 @@ impl QualificationReport {
 
 /// Run the sealed verifier and atomically replace the requested report file.
 ///
-/// Evidence failures produce an `InsufficientEvidence` report. A known older Start is rejected
-/// before report replacement; encoding and write failures are also returned as errors.
+/// Retention-sidecar preflight failures (`require_complete_source_prefix`),
+/// `LogError::Retired`, and incompatible-Start errors return before report
+/// replacement; encoding and write failures also propagate. Other verification
+/// failures (including missing or truncated logs without a retention sidecar)
+/// replace the report file with an `InsufficientEvidence` report.
 pub async fn run_qualify(
     options: &QualifyOptions,
 ) -> Result<(QualificationVerdict, String), QualificationError> {
@@ -530,7 +534,7 @@ fn source_observation_from_envelope(
     }
 }
 
-/// Receipt-backed source adapters shared by sealed decision selection (#574).
+/// Receipt-backed source adapters shared by sealed decision selection.
 #[derive(Clone, Copy)]
 enum SealedSource<'a> {
     Map(&'a BTreeMap<u64, SourceObservation>),
@@ -2142,7 +2146,7 @@ pub(crate) fn decision_rows_for_source_prefix(
 }
 
 /// Select sealed decisions from the process-wide receipt index without retaining source payloads
-/// while walking the source prefix (GitHub issue #574).
+/// while walking the source prefix.
 #[cfg(test)]
 pub(crate) fn decision_rows_for_indexed_source_prefix(
     state: &PaperStateDb,
@@ -2156,7 +2160,7 @@ pub(crate) fn decision_rows_for_indexed_source_prefix(
 }
 
 /// The walked, verified source prefix and, separately, its decision selection, so an
-/// insufficient-evidence seal can still close the prefix its walk verified (#588).
+/// insufficient-evidence seal can still close the prefix its walk verified.
 pub(crate) fn indexed_source_prefix_selection(
     state: &PaperStateDb,
     index: &SourceReceiptIndex,
@@ -2752,7 +2756,7 @@ fn source_trade_universe_with_commitments(
 }
 
 /// One source frame as the universe fold sees it, borrowed from either a replayed
-/// `SourceObservation` (offline map path) or a walked `EventEnvelope` (runtime path) (#574).
+/// `SourceObservation` (offline map path) or a walked `EventEnvelope` (runtime path).
 struct SourcePageRef<'a> {
     receipt: AppendReceipt,
     source_id: &'a str,
@@ -3393,8 +3397,8 @@ pub fn canonical_membership_json(
 }
 
 /// Offline inspection (docs/29): classify one captured reconciliation page envelope with the production
-/// parser, in the format its recorded schema selects, and name the rows held as non-executable anomalies
-/// (#822). Full source-log chain verification stays with the caller.
+/// parser, in the format its recorded schema selects, and name the rows held as non-executable anomalies.
+/// Full source-log chain verification stays with the caller.
 pub fn classify_activity_page_json(
     payload: &[u8],
 ) -> Result<serde_json::Value, QualificationError> {
@@ -3575,7 +3579,7 @@ enum MembershipSourceBoundary {
     SealedPrefix(Option<EventSeq>),
 }
 
-/// Immutable source-log view shared by every membership record during one boot replay (#572).
+/// Immutable source-log view shared by every membership record during one boot replay.
 pub(crate) struct PublishedMembershipSource {
     index: SourceReceiptIndex,
     boundary: MembershipSourceBoundary,
@@ -5735,7 +5739,7 @@ pub enum FinancialEraCommand {
     Prepare,
     Start,
     RollbackCheck,
-    /// The gates that are meaningful while the service is still *running* (#618). The activation
+    /// The gates that are meaningful while the service is still *running*. The activation
     /// driver runs this immediately before the stop, so a refusal costs no downtime, and again the
     /// moment the service is inert, so a refusal the shutdown itself caused is found in seconds
     /// rather than after the backup and integrity check.
@@ -5772,8 +5776,8 @@ pub fn run_financial_era(
         FinancialEraCommand::RollbackCheck => rollback_check_financial_era(&manifest, config),
         FinancialEraCommand::Preflight => {
             if manifest.predecessor_start.is_some() {
-                // The same short answer as the first-era preflight below: local files and the small
-                // paper log only. The source-log rebuild belongs to `prepare` and Start.
+                // Successor preflight scans the paper log, reads paper state, and verifies the
+                // live journal tail. The source-log rebuild belongs to `prepare` and Start.
                 validate_financial_target_config(config)?;
                 let rows = read_financial_config_rows(financial_config_rows_path)?;
                 let hot_config_hash = derive_successor_hot_config_hash(&rows, config)?;
@@ -5799,19 +5803,17 @@ pub fn run_financial_era(
             let config_rows = read_financial_config_rows(financial_config_rows_path)?;
             let hot_config_hash = derive_hot_config_hash(&config_rows, config)?;
             let accounts = verify_live_status_posture(&config.status_path)?;
-            // #624: this is the gate that cost 100 minutes of downtime. `prepare` evaluates the
-            // membership proof roughly 95 minutes AFTER the stop, so a single member missing its
-            // `position_validations` row was discovered with production already down and the
-            // window unrecoverable. It is a local read, so it belongs here with the others.
+            // Check membership proofs before stopping the service. A missing member's
+            // `position_validations` row would otherwise surface only during preparation,
+            // after downtime has already begun. This check needs only local state.
             //
             // The opener is the one `prepare` itself uses: read-only, `query_only`, a 5s busy
             // timeout, and it admits an unmigrated schema. That matters because the PRE-stop
             // preflight runs while the live service still holds the database; WAL allows the
             // concurrent reader.
             //
-            // This shrinks the exposure rather than removing it: a stopped service commits no
-            // activity, so validations freeze at the stop, and the residual race between a passing
-            // preflight and `prepare` collapses from ~100 minutes to the seconds in between.
+            // Validations can change between preflight and shutdown. Once the service
+            // stops committing activity, they remain frozen through `prepare`.
             let state =
                 PaperStateDb::open_read_only_allowing_unmigrated(&manifest.paths.paper_state)?;
             derive_membership_proofs_hash(&state, &manifest.membership)?;
@@ -6013,15 +6015,13 @@ fn retain_live_preparation_sources(
     Ok(source_envelopes)
 }
 
-/// The `status.json` half of [`verify_live_preparation_posture`] (#618): the part of the posture
+/// The `status.json` half of [`verify_live_preparation_posture`]: the part of the posture
 /// that is *only* meaningful against a running service — the account snapshot is not stale, no
 /// dispatch work is pending or ready, and every account the status names is uniquely `off` and
 /// unarmed. Returns those account ids, which the caller unions with the live journal's.
 ///
-/// Split out so the activation driver can ask this question **before** it stops the service, and
-/// again the moment the service is inert, instead of only after an hour of backup and integrity
-/// work has already been spent (#545 attempt 15). Behaviour is unchanged: same predicates, same
-/// order, same messages, same error variants.
+/// The activation driver checks this posture immediately before and after stopping the
+/// service so a refusal is detected before expensive backup and integrity checks.
 fn verify_live_status_posture(
     status_path: &Path,
 ) -> Result<HashSet<AccountId>, QualificationError> {
@@ -13322,7 +13322,7 @@ mod tests {
     /// and write the exported Financial15 rows the preflight reads.
     fn preflight_fixture(root: &Path) -> (FinancialEraManifest, ServiceConfig, PathBuf) {
         let (mut manifest, mut config) = financial_era_live_source_fixture(root);
-        // #628: one valid member, so the membership-proof gate has something to prove. Same rows
+        // Include one valid member so the membership-proof gate has something to prove. Same rows
         // as `initial_membership_proof_does_not_read_current_projection`.
         let member = WalletAddress([42; 20]);
         let at = manifest.start_unix;
@@ -13378,9 +13378,9 @@ mod tests {
         )
     }
 
-    /// #618, #628. The preflight must cover exactly the five gate groups that are valid against a running
-    /// service, and NOT the journal, source-log or paper-state gates — those assert on a tail that
-    /// is still moving while the service runs.
+    /// First-era preflight checks five gate groups, including membership proofs in paper state.
+    /// It must avoid scanning the live journal, source log, and paper log while their tails
+    /// can still move.
     ///
     /// Proof by absence rather than by corruption: a corrupted source log would still be passed by
     /// an implementation that read the live journal but not the source log. Here every file the
@@ -13391,9 +13391,8 @@ mod tests {
     fn preflight_reads_the_paper_state_but_never_scans_a_log() {
         let temp = tempfile::tempdir().unwrap();
         let (manifest, config, _) = preflight_fixture(temp.path());
-        // #628: the preflight gained a fifth gate -- the membership proof -- so it now reads the
-        // paper state. What must STILL hold is that it scans no LOG: that is what keeps it a
-        // seconds-long answer, and what lets it run before the stop instead of 95 minutes after.
+        // Membership proof verification requires paper state. Avoiding log scans keeps
+        // first-era preflight fast enough to run before shutdown.
         for forbidden in [
             &manifest.paths.paper_log,
             &manifest.paths.source_log,
@@ -13416,9 +13415,8 @@ mod tests {
         );
         assert_eq!(report["live_accounts"], 1);
 
-        // The gate must be load-bearing for the exact defect that cost attempt 16 its 100 minutes:
-        // a member whose current position validation is gone. Everything else about the fixture
-        // stays valid, so only the membership gate can refuse -- and it has to say so.
+        // Remove one member's current position validation while keeping every other input
+        // valid. Only the membership gate can refuse, and it must identify the missing evidence.
         let member = manifest.membership[0];
         let connection = rusqlite::Connection::open(&manifest.paths.paper_state).unwrap();
         connection
@@ -13463,7 +13461,7 @@ mod tests {
         );
     }
 
-    /// #618. Each promised gate must have its own refusal: a fixture that is valid everywhere else
+    /// Each promised gate must have its own refusal: a fixture that is valid everywhere else
     /// cannot detect an omitted gate.
     #[test]
     fn preflight_refuses_on_each_of_its_four_gate_groups() {
@@ -13506,7 +13504,7 @@ mod tests {
             "the incident-only risk halt release must refuse"
         );
 
-        // 4. live-status group — the #618 gate itself.
+        // 4. Live-status group.
         let temp = tempfile::tempdir().unwrap();
         let (_, config, _) = preflight_fixture(temp.path());
         fs::write(
@@ -13520,7 +13518,7 @@ mod tests {
         );
     }
 
-    /// #618. Every live-status refusal the post-stop preparation makes, the preflight makes too —
+    /// Every live-status refusal the post-stop preparation makes, the preflight makes too —
     /// that equivalence is what lets the driver trust an earlier observation.
     #[test]
     fn preflight_live_status_refusals_match_preparation() {
@@ -13580,7 +13578,7 @@ mod tests {
         }
     }
 
-    /// #618. The preflight needs the exported rows exactly as prepare does; an absent or malformed
+    /// The preflight needs the exported rows exactly as prepare does; an absent or malformed
     /// export is evidence it cannot do without.
     #[test]
     fn preflight_requires_the_exported_financial15_rows() {
@@ -13917,9 +13915,9 @@ mod tests {
         assert_eq!(sequence, EventSeq(2));
         let bytes = fs::read(&paths.source_log).unwrap();
         let frame_start = usize::try_from(offset).unwrap();
-        // The oversized LEN runs the body read short; the four (remaining - 4 - k) values read the
-        // body completely and run short by k bytes on the CRC. Every one must classify as
-        // corruption, never as a repairable partial tail, and must leave both logs untouched.
+        // The oversized LEN runs the body read short. Each `remaining - k` length leaves
+        // only k of four CRC bytes for k in 0..4. Every case must classify as corruption,
+        // never as a repairable partial tail, and must leave both logs untouched.
         let pristine = bytes.clone();
         let remaining = bytes.len() - frame_start - 4;
         let mut corrupt_lens = vec![67_108_864_u32];
@@ -14354,12 +14352,10 @@ mod tests {
         assert_eq!(before, after);
 
         manifest.state = "guarded".to_owned();
-        // #626: Start recomputes the preparation and requires equality with the manifest's stored
-        // copy before emitting the event from it. That copy now reaches the manifest over stdin,
-        // because a 21.7 MB binding cannot be a single argv element -- so the check the transport
-        // relies on has to be shown to fire. It had no negative test. Assert it BEFORE the
-        // successful Start below: once a Start exists, retries take the recorded-receipt path
-        // instead of recomputing.
+        // Start must recompute the preparation and match the manifest before emitting the
+        // event. The driver uses stdin because a 21.7 MB binding exceeds a single argv
+        // element. Test a mismatch before the successful Start because later retries use
+        // the recorded receipt and bypass recomputation.
         let mut tampered = manifest.clone();
         let mut truncated = preparation.clone();
         truncated.start.membership_proofs_hash.pop();
@@ -15399,7 +15395,7 @@ mod tests {
         }
     }
 
-    /// The offline Map adapter and runtime Index adapter preserve the pre-#574 characterization.
+    /// The offline Map adapter and runtime Index adapter must both match the selection oracle.
     #[test]
     fn qualification_selection_matches_characterization_through_both_adapters() {
         let oracle = include_str!("../tests/fixtures/qualification_selection_oracle.txt");
@@ -15445,8 +15441,8 @@ mod tests {
         );
     }
 
-    /// A retained pre-#545 terminal row decodes during the full history walk but remains outside
-    /// post-Start receipt selection (#584).
+    /// A retained legacy terminal row decodes during the full history walk but remains outside
+    /// post-Start receipt selection.
     #[test]
     fn selectors_decode_past_a_retained_pre_545_row_and_exclude_it() {
         let fixture = selection_oracle::build_selection_oracle_fixture("post_start_v3");
@@ -15553,7 +15549,7 @@ mod tests {
         );
     }
 
-    /// Both #574 adapters return identical point evidence and exact receipt refusals.
+    /// The Map and Index adapters return identical point evidence and exact receipt refusals.
     #[test]
     fn sealed_source_map_and_index_adapters_are_equivalent() {
         let fixture = selection_oracle::build_selection_oracle_fixture("post_start_v3");
@@ -15606,7 +15602,7 @@ mod tests {
         }
     }
 
-    /// An indexed #574 point read maps the underlying risk-input failure without hiding its text.
+    /// An indexed point read maps the underlying risk-input failure without hiding its text.
     #[test]
     fn sealed_source_index_maps_point_read_failure() {
         let fixture = selection_oracle::build_selection_oracle_fixture("post_start_v3");
@@ -15628,7 +15624,7 @@ mod tests {
         ));
     }
 
-    /// An uncarried #574 candidate is evidence-insufficient; physical corruption remains EventLog.
+    /// An uncarried candidate is evidence-insufficient; physical corruption remains EventLog.
     #[test]
     fn indexed_selection_distinguishes_unreached_prefix_from_corruption() {
         for mismatch_hash in [false, true] {
@@ -15675,7 +15671,7 @@ mod tests {
         assert!(matches!(error, QualificationError::EventLog(_)), "{error}");
     }
 
-    /// A stale #574 index cannot reconstruct a page that the candidate file carries.
+    /// A stale index cannot reconstruct a page that the candidate file carries.
     #[test]
     fn indexed_selection_refuses_reconstructed_page_absent_from_index() {
         let fixture = selection_oracle::build_selection_oracle_fixture("post_start_v3");
@@ -16797,7 +16793,8 @@ mod tests {
     }
 
     /// PASS: an authentic exact observation of an absent history identity keeps it unaccounted
-    /// for beside a disposed corrected observation; without it, #719's exemption still applies.
+    /// for beside a disposed corrected observation. Without that exact observation, the
+    /// disposed corrected observation can account for the absent history identity.
     #[test]
     fn absent_history_with_an_exact_observation_is_not_excused() {
         for exact in [false, true] {

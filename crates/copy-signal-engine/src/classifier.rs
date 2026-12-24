@@ -121,7 +121,7 @@ pub fn classify_leader_action(
 
 /// `remaining / original ≤ near_close_remaining_pct / 100` using integer arithmetic.
 /// Cross-multiplies in `u128` so untrusted near-`u64::MAX` atomic quantities compare
-/// exactly instead of saturating into an Exit/Trim misclassification (#544 review).
+/// exactly instead of saturating into an Exit/Trim misclassification.
 fn is_near_close(remaining: ShareAmount, original: ShareAmount, config: &SignalConfig) -> bool {
     if original == ShareAmount::ZERO {
         return true;

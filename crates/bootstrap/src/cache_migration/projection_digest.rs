@@ -1,7 +1,7 @@
 //! Hashes the ranker projection in committed order using more than one core.
 //!
 //! The digest joins every projection row back to its activity group and payout
-//! and hashes one sorted-key JSON object per row (#675). Through the caller's
+//! and hashes one sorted-key JSON object per row. Through the caller's
 //! own connection, which may hold a transaction, the join stays on the calling
 //! thread; building and serializing each row's object moves to workers, and the
 //! calling thread feeds the unchanged hasher in query order, so the committed
@@ -29,7 +29,7 @@ use super::{
     RANKER_PROJECTION_FROM_SQL, RANKER_PROJECTION_RANGE_SQL, to_i64,
 };
 
-/// The activity scan's batch, and its measured knee, carried over.
+/// Batch size at the activity scan's measured throughput knee.
 const BATCH_ROWS: usize = 512;
 /// A four-core host runs this many workers beside its reader and consumer.
 const MAX_WORKERS: usize = 3;
@@ -458,7 +458,7 @@ mod tests {
     const WORKER_COUNTS: [usize; 2] = [1, 3];
     const READER_COUNTS: [usize; 3] = [1, 3, 8];
 
-    /// The serial loop this module replaced, kept as the reference.
+    /// Serial reference for digest and error-parity tests.
     fn serial_digest(connection: &Connection) -> Result<String, BootstrapError> {
         let mut statement = connection.prepare(RANKER_PROJECTION_DIGEST_SQL)?;
         let rows = statement.query_map(params![GENERATION], |row| {

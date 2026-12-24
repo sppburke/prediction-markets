@@ -819,7 +819,7 @@ fn reclamation_evidence_cli_reports_and_enforces_activation_gate() {
 
 #[test]
 fn removed_clear_infra_exclusion_refuses_before_any_open() {
-    // #826: infra marks are permanent; the old command name must not fall through to `all`.
+    // Infra marks are permanent. The obsolete command must be explicitly refused.
     let dir = TempDir::new().unwrap();
     let cache_path = dir.path().join("cache.db");
     let lock_path = pe_bootstrap::lock::lock_path_for(&cache_path);
@@ -928,7 +928,7 @@ fn fresh_generation_cli_refuses_malformed_values_and_legacy_flag_mixes() {
     ] {
         let output = run_cli_with_env(dir.path(), &cache_path, &args, &[("RUST_LOG", "error")]);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
-        // The JSON tracing subscriber writes to standard output.
+        // The CLI sends JSON tracing to stderr. Search both streams for diagnostics.
         let logged = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),

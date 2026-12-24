@@ -570,8 +570,8 @@ pub struct CampaignAttemptRecord {
     pub origin: AttemptOrigin,
     pub attribution: AttemptAttribution,
     pub shares: ShareAmount,
-    /// Conservative unresolved cost. A reconciled no-fill reduces this to zero; a fill retains
-    /// exact debit for the campaign because settlement/redemption is operator-reconciled.
+    /// Worst-case debit until reconciliation supplies the filled collateral, zero for a no-fill.
+    /// Authoritative reconciliation clears the debit when a previously held position disappears.
     pub open_debit: CollateralAmount,
 }
 

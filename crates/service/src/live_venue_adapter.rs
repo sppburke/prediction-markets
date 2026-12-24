@@ -1,9 +1,8 @@
 //! Ordinary-live bindings from the concrete Polymarket clients to execution-core.
 //!
-//! The V2 client intentionally exposes raw, observed reconciliation rather than separate
-//! authenticated account/order methods. This adapter consumes that one composite seam for both
-//! account admission and order-hash recovery, preserving every raw observation in the
-//! execution-core audit types. Market admission records fresh Gamma-long, CLOB-long, and compact
+//! The V2 client exposes separate raw account probes and order-hash reconciliation.
+//! This adapter retains the corresponding observations in execution-core audit types.
+//! Market admission records fresh Gamma-long, CLOB-long, and compact
 //! CLOB responses before composing the shared artifact. The long observations use a 60-second
 //! freshness window; the independently fetched executable ladder keeps its stricter two-second
 //! venue-owned bound.
@@ -310,8 +309,8 @@ impl PolymarketLiveVenue {
         #[cfg(not(all(test, feature = "scenario")))]
         let client = CanaryV2Client::new(clob_credentials, host).await;
         let client = client.map_err(|error| LiveVenueAdapterError::Client(error.to_string()))?;
-        // Authentication/version observations belong to the first real read, not to a later
-        // unrelated operation. The composite reconciliation call captures its own responses.
+        // Discard client-setup observations so subsequent account and reconciliation
+        // reads retain only their own request evidence.
         let _ = client.take_observations();
         let account_id = AccountId::new(&credentials.account_id)
             .map_err(|error| LiveVenueAdapterError::Client(error.to_string()))?;
@@ -891,7 +890,7 @@ fn trade_matches_order(trade: &Value, order_id: &str) -> bool {
 }
 
 /// Applies the compact CLOB market rules to validated long-market evidence: minimum order size and
-/// neg-risk must agree, and the tick reconciles as in source admission (#881), with the admitted
+/// neg-risk must agree, and the tick reconciles as in source admission, with the admitted
 /// tick written back. Admission and source-backed replay share it so both apply one rule.
 pub(crate) fn reconcile_compact_rules(
     market: &mut LiveMarketEvidence,
@@ -1122,8 +1121,8 @@ impl LiveAdmissionBuilder {
     }
 }
 
-/// One per-account Relayer adapter. Submission delegates to the venue client; recovery polls the
-/// exported transaction path because `RelayerTransportClient` has no public by-id query.
+/// Per-account Relayer adapter. Submission delegates to the venue client.
+/// Recovery validates the transaction ID before polling the exported transaction path.
 pub struct LiveRedemptionAdapter {
     transport: RelayerTransportClient,
     http: reqwest::Client,
@@ -1795,7 +1794,7 @@ mod tests {
         (StatusCode::OK, axum::Json(body)).into_response()
     }
 
-    /// The admission fixture with Gamma, long and compact ticks replaced (#881).
+    /// The admission fixture with Gamma, long and compact ticks replaced.
     async fn tick_admission_fixture(
         axum::extract::State((gamma, long, compact)): axum::extract::State<(
             &'static str,
@@ -1821,8 +1820,8 @@ mod tests {
     }
 
     /// PASS: every arrangement of Polymarket's `0.01`/`0.001` refinement across Gamma, long and
-    /// compact admits `0.01` for paper and live (unanimous ticks keep their value), each build
-    /// records exactly three responses, and every other disagreement refuses (#881).
+    /// compact admits `0.01` under historical and current paper policies. Unanimous ticks
+    /// keep their value, each build records three responses and other disagreements refuse.
     #[tokio::test]
     async fn tick_refinement_admits_the_coarse_tick_in_every_arrangement() {
         let cases = [
@@ -1903,7 +1902,7 @@ mod tests {
     }
 
     /// PASS: the shared compact step refuses a compact minimum-size or neg-risk disagreement even
-    /// beside a reconcilable tick pair, and writes the admitted tick otherwise (#881).
+    /// beside a reconcilable tick pair, and writes the admitted tick otherwise.
     #[test]
     fn compact_rules_refuse_size_and_neg_risk_disagreements_beside_a_tick_pair() {
         let gamma = json!([{
@@ -2365,7 +2364,6 @@ mod tests {
                 appended.send(receipt).unwrap();
             }
             if expected == "success" {
-                // Every acknowledgement is released: completion is awaited, never polled.
                 let admission = build.await.unwrap().unwrap();
                 assert_eq!(
                     admission.receipts,

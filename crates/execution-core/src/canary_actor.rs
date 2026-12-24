@@ -243,8 +243,9 @@ impl CanaryActorHandle {
         self.request(|reply| Command::Status { reply }).await
     }
 
-    /// Priority kill: latch admission while holding the same gate as dispatch, wake the actor,
-    /// and acknowledge only after the actor syncs the closure event.
+    /// Latch admission under the dispatch gate and wake the actor. A new kill for an existing
+    /// campaign requires durable closure before acknowledgement. Duplicate receipts and absent
+    /// campaigns can be acknowledged without another closure event.
     pub async fn kill(&self, receipt: CommandReceipt) -> Result<(), CanaryActorError> {
         self.kill_until(receipt, None).await
     }

@@ -1,8 +1,7 @@
-//! Scenario tests for the Gamma `/events` sweep (issue #206).
+//! Scenario tests for the Gamma `/events` sweep.
 //!
-//! Each scenario has a single PASS/FAIL criterion written before the test body.
-//! No network calls — the sweep runs against a `FixtureFetcher`. Clock is fixed
-//! via hardcoded timestamps; no RNG is used.
+//! The scenarios use in-process fixture fetchers, including a scripted HTTP 422
+//! response. The sweep records the current fetch time, which the assertions ignore.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -104,7 +103,6 @@ fn run_fixture_sweep() -> (WalletCache, TempDir) {
         .unwrap();
     let report = rt.block_on(fetcher.sweep(&mut cache)).unwrap();
 
-    // Sanity on the report shape (not the scenario PASS criteria themselves).
     assert_eq!(report.total_traded_markets, 3);
     assert_eq!(report.conditions_mapped, 2);
     assert_eq!(report.tokens_mapped, 4); // 2 markets × 2 clobTokenIds
@@ -131,7 +129,7 @@ fn scenario_events_groups_markets_under_shared_event() {
 
 #[test]
 fn scenario_events_orphan_self_maps_and_full_coverage() {
-    // PASS: every traded market has a market_events row (AC2), and the market
+    // PASS: every traded market has a market_events row, and the market
     //       with no Gamma event self-maps to itself (event_id == condition_id).
     // FAIL: any traded market is unmapped, or the orphan does not self-map.
     let (cache, _dir) = run_fixture_sweep();
@@ -155,7 +153,7 @@ fn scenario_events_orphan_self_maps_and_full_coverage() {
 #[test]
 fn scenario_events_maps_token_ids_to_conditions() {
     // PASS: every clobTokenId from the swept markets resolves to its market's
-    //       conditionId in token_conditions (issue #207 — the on-chain join map).
+    //       conditionId in token_conditions, the token-to-market join map.
     // FAIL: any token id is missing or maps to the wrong condition.
     let (cache, _dir) = run_fixture_sweep();
     let pass = cache.token_condition_count() == 4
@@ -177,8 +175,8 @@ fn scenario_events_maps_token_ids_to_conditions() {
 #[test]
 fn scenario_events_422_at_page_boundary_treated_as_end_of_data() {
     // PASS: sweep completes without error when Gamma returns HTTP 422 on the
-    //       second page (Gamma's "offset >= total" signal). Events from the
-    //       first page must be mapped correctly.
+    //       second page (Gamma's "offset >= total" signal) and reports one
+    //       event seen from the first page.
     // FAIL: sweep returns Err (422 fatally aborts the sweep).
     let dir = TempDir::new().unwrap();
     let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();

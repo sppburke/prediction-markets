@@ -1,14 +1,11 @@
-//! Pure portfolio valuation — the single source of truth for the dashboard's
-//! realized/unrealized P&L split and per-trade marks.
+//! Pure portfolio valuation for the realized/unrealized P&L split and per-fill marks.
 //!
-//! No I/O. The service tier fetches live mids and passes them in as data; the
-//! settlement source is the in-memory [`ResolutionStore`]. Open vs settled is
-//! decided **solely** by [`ResolutionStore::is_settled`] — never by any cache —
-//! so the summary card and the per-trade table, both derived from one
-//! [`value_portfolio`] call, cannot drift.
+//! [`value_portfolio`] performs no I/O. Callers supply mids and an in-memory
+//! [`ResolutionStore`]. Position valuation checks [`ResolutionStore::is_settled`],
+//! and per-fill valuation reads settlement details from the same store.
 //!
 //! Accounting identities (`T = current_bankroll − initial_bankroll`):
-//! - `open_cost`           = Σ over open fills of exact principal and fee (buy +, sell −)
+//! - `open_cost`           = Σ (principal + fee) for buys and Σ (fee − principal) for sells backing live positions
 //! - `open_market_value`   = Σ over open positions of `(long − short) × mid[outcome_id]`
 //! - `realized_pnl`        = `T + open_cost`
 //! - `unrealized_pnl`      = `open_market_value − open_cost`
@@ -50,7 +47,7 @@ pub struct TradeValuation {
 /// Aggregate + per-fill output of [`value_portfolio`].
 #[derive(Debug, Clone)]
 pub struct ValuationOutput {
-    /// `T + open_cost` — P&L from settled markets (bankroll-derived).
+    /// `T + open_cost` includes settlements and fully closed round trips on unsettled markets.
     pub realized_pnl: Decimal,
     /// `open_market_value − open_cost` — mark-to-market of open positions.
     pub unrealized_pnl: Decimal,
@@ -62,12 +59,11 @@ pub struct ValuationOutput {
     /// Live open positions with no live mid; valued at 0 in the aggregate, marked
     /// `None` per row.
     pub open_positions_missing_price: usize,
-    /// Count of genuinely-open positions (non-zero net contracts, market unsettled).
+    /// Count of unsettled positions with a nonzero long or short quantity.
     pub open_position_count: usize,
     /// `(T + all_fills_cost) − recorded total_credits` — bankroll-implied settlement
     /// credits vs. the recorded total. ~0 in normal operation; the zero-floor
-    /// bankroll debit clamp is a known legitimate source of drift. Callers log (not
-    /// panic) when it exceeds tolerance.
+    /// bankroll debit clamp is a known legitimate source of drift.
     pub reconciliation_drift: Decimal,
     /// Per-fill valuations, parallel to the input `fills` slice.
     pub trades: Vec<TradeValuation>,
@@ -75,8 +71,8 @@ pub struct ValuationOutput {
 
 /// Value the portfolio from DB state + live mids. Pure and deterministic.
 ///
-/// A `(market, outcome)` is a **live open position** when it has a net position
-/// (`long ≠ short`) on an unsettled market. `open_market_value` marks those
+/// A `(market, outcome)` is a **live open position** when either long or short
+/// quantity is nonzero on an unsettled market. `open_market_value` marks those
 /// positions; `open_cost` is the signed cost of the fills that back them. Gating
 /// `open_cost` on *live* positions (not merely unsettled markets) means a position
 /// fully closed before settlement — a buy then equal sell — realizes its round-trip
@@ -143,7 +139,7 @@ pub fn value_portfolio(
 
     // Reconciliation (split-independent): the bankroll-implied settlement credits
     // (`T + all_fills_cost`) should equal the recorded `total_credits`. Drift flags a
-    // bankroll↔settlement skew (e.g. the zero-floor debit clamp); logged, not panicked.
+    // bankroll↔settlement skew, for example from the zero-floor debit clamp.
     let implied_credits = t.checked_add(all_fills_cost).unwrap_or(t);
     let reconciliation_drift = implied_credits
         .checked_sub(resolutions.total_credits())
@@ -189,13 +185,11 @@ fn mid_for(
 
 /// Realized P&L of a single **settled** fill from its exact payout, principal, and fee,
 /// where `resolved` is the settled price of the fill's outcome (`0` if
-/// the outcome index is out of range, matching the prior inline behaviour).
+/// the outcome index is out of range).
 ///
-/// This is the settled branch of [`value_fill`]; `value_fill` calls it so the
-/// dashboard's realized P&L and the underperformance-knockout statistic (#350 WS1)
-/// share a single definition rather than two formulas that can silently drift.
-/// Returns `0` on any decimal-overflow step (the same saturating behaviour
-/// `value_fill` had).
+/// [`value_fill`] and the underperformance statistic share this calculation so their
+/// settled-fill P&L cannot drift. Payout multiplication overflow substitutes a zero
+/// payout. Overflow in either subsequent subtraction returns zero P&L.
 ///
 /// Principal and fee are the recorded authority values; neither is reconstructed from
 /// quantity and fill price.
@@ -391,7 +385,6 @@ mod tests {
         let (_d, store) = store_with(&[]);
         let fills = vec![fill("0xm", 0, Side::Buy, 100, dec!(0.40))];
         let positions = vec![pos("0xm", 0, 100, 0)];
-        // No mid supplied for 0xm.
         let v = value_portfolio(
             &fills,
             &positions,
@@ -484,9 +477,8 @@ mod tests {
 
     #[test]
     fn realized_edge_matches_value_fill_realized_pnl() {
-        // Structural-reuse guarantee (#350 WS1): value_fill calls realized_edge, so
-        // for any settled fill the standalone primitive equals the per-trade realized
-        // P&L the dashboard shows. A drift between the two would be a logic bug.
+        // Settled per-fill valuation and the standalone realized-edge calculation
+        // must agree because both use the same payout and cost semantics.
         let (_d, store) = store_with(&[("0xm", vec![dec!(1), dec!(0)], dec!(100))]);
         let info = store.settlement_info(&mid("0xm")).unwrap();
 
@@ -510,7 +502,7 @@ mod tests {
         let sell = fill("0xm", 0, Side::Sell, 100, dec!(0.40));
         assert_eq!(realized_edge(&sell, &info), dec!(-60));
 
-        // Out-of-range outcome index resolves to price 0 (no panic, matches inline).
+        // An out-of-range outcome index resolves to price 0 without a panic.
         let oob = fill("0xm", 9, Side::Buy, 100, dec!(0.40));
         assert_eq!(realized_edge(&oob, &info), dec!(-40)); // (0 − 0.40) × 100
     }

@@ -1,6 +1,5 @@
-//! Pure, deterministic risk gate. Takes a typed `RiskSnapshot` (no live queries) and returns
-//! `RiskApproved` or a `RiskBlock` variant with the reason. No I/O, no network, deterministic
-//! from the snapshot.
+//! Pure, deterministic risk evaluation from a typed `RiskSnapshot`, without I/O or network access.
+//! Returns `RiskDecision::Approved` or `RiskDecision::Blocked` carrying a `RiskBlock` reason.
 
 pub mod block;
 pub mod engine;
@@ -26,7 +25,7 @@ pub const CANARY_PER_TRADE_CAP_BPS: BasisPoints = BasisPoints(50);
 pub const CANARY_MAX_ORDER_DEBIT: CollateralAmount = CollateralAmount::from_atomic(1_000_000);
 pub const CANARY_MAX_ALLOWANCE: CollateralAmount = CollateralAmount::from_atomic(8_000_000);
 
-/// Canonical `docs/19` absolute-loss kill-switch threshold.
+/// Absolute-loss kill-switch threshold for `DrawdownPolicy::Stops`.
 pub const KILL_SWITCH_DRAWDOWN_BPS: i32 = -1_000;
 pub const KILL_ONLY_DRAWDOWN_BPS: i32 = -3_000;
 pub const INTRADAY_STOP_BPS: i32 = -200;
@@ -90,7 +89,7 @@ use rust_decimal::prelude::ToPrimitive as _;
 /// Clamp `contracts` so the notional cost stays within `cap_bps / 10_000` of `bankroll`.
 ///
 /// Returns 0 when `cap_bps ≤ 0`, `bankroll ≤ 0`, or `price ≤ 0` (no trade can be sized).
-/// When `available_bankroll < price`, returns 0 — no fractional contracts.
+/// When the capped bankroll amount is below `price`, returns zero whole contracts.
 ///
 /// # Precondition
 /// `price` must be the per-contract limit price (same value used in Kelly sizing).

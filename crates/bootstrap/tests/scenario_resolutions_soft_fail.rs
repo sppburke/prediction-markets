@@ -1,16 +1,16 @@
-//! Scenario: post-#369 resolution-stage failure modes.
+//! Scenario: resolution-stage failure modes.
 //!
-//! After issue #369, CLOB is the **primary, hard-fail** resolution source and
+//! CLOB is the **primary, hard-fail** resolution source and
 //! the Gamma stages remain soft-fail. Two cases:
 //!
 //! 1. CLOB returns a fatal response ⇒ `fetch_resolutions_and_schedules`
 //!    propagates `Err` and aborts the pipeline (hard-fail).
-//! 2. CLOB succeeds while Gamma returns malformed JSON ⇒ the function returns
+//! 2. CLOB succeeds while Gamma returns an object instead of an array ⇒ the function returns
 //!    `Ok` with only `"gamma"` recorded in `stages_failed` (soft-fail).
 //!
 //! Deterministic, no live network: an in-process HTTP/1.1 server returns either
 //! a fatal 404 or one empty terminal CLOB page; the subsequent Gamma request
-//! receives malformed JSON so that stage soft-fails without retries.
+//! receives a JSON object where a market array is required, causing a soft failure without retries.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -84,7 +84,7 @@ async fn resolutions_hard_fail_on_fatal_clob_response() {
 }
 
 /// PASS: with CLOB serving one empty terminal page and Gamma returning
-/// malformed JSON, the function returns `Ok` with exactly `["gamma"]`
+/// a JSON object instead of the required array, the function returns `Ok` with exactly `["gamma"]`
 /// in `stages_failed`.
 /// FAIL: the function returns `Err`, or `stages_failed` is not exactly `["gamma"]`.
 #[tokio::test]

@@ -57,7 +57,7 @@ const COLUMNS: Col[] = [
     label: "Last trade",
     group: "hist",
     sort: (r) => num(r.last_trade_unix),
-    // Relative age is the at-a-glance inactivity read (#357); the absolute UTC date sits in the title. Measured from
+    // Relative age shows inactivity at a glance. The title holds the absolute UTC date. Measured from
     // the server render time so the server HTML and the browser's hydration render the same text.
     cell: (r, nowSec) => <span title={formatDate(r.last_trade_unix)}>{formatAge(r.last_trade_unix, nowSec)}</span>,
   },

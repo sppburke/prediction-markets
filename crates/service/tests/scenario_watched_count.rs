@@ -1,4 +1,4 @@
-//! Deterministic scenarios for the serialized watchlist projection (#544).
+//! Deterministic scenarios for the serialized watchlist projection.
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -1,4 +1,4 @@
-//! Sealed live-account credential decryption (#508 Decision 9).
+//! Sealed live-account credential decryption.
 //!
 //! The site seals each account's credential bundle to ONE service-scoped age/X25519
 //! recipient (`age-encryption` npm, armored output) and stores only ciphertext in
@@ -19,10 +19,10 @@ use age::x25519::Identity;
 use serde::Deserialize;
 
 /// File name of the age identity inside `$CREDENTIALS_DIRECTORY` (the systemd
-/// `LoadCredential=` drop-in maps it; docs/35 deploy runbook).
+/// `LoadCredential=` drop-in maps it).
 pub const AGE_IDENTITY_CREDENTIAL: &str = "pe-age-identity";
 
-/// Typed decrypt failures. Every variant fails closed (the account cannot arm).
+/// Every decryption failure prevents use of the account's credentials.
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
     #[error("age identity unavailable: {0}")]
@@ -36,7 +36,7 @@ pub enum CredentialError {
 }
 
 /// The expected binding for one decrypt: the `account_credentials` row identity the
-/// dispatch target froze (Decision 10) — an exact match is required.
+/// dispatch target froze. An exact match is required.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialBinding {
     pub account_id: String,
@@ -57,7 +57,7 @@ pub struct LiveAccountCredentials {
     pub api_key: String,
     pub api_secret: String,
     pub api_passphrase: String,
-    // Redemption transport credentials (Decision 12; Relayer transport in v1).
+    // Redemption transport credentials for the v1 Relayer transport.
     #[serde(default)]
     pub relayer_api_key: Option<String>,
     #[serde(default)]
@@ -67,7 +67,7 @@ pub struct LiveAccountCredentials {
 }
 
 /// Load the age identity from `$CREDENTIALS_DIRECTORY/pe-age-identity` (systemd
-/// `LoadCredential=`). Absent/invalid ⇒ typed error (accounts can never arm).
+/// `LoadCredential=`). A missing or invalid identity prevents credential loading.
 pub fn load_identity_from_credentials_dir() -> Result<Identity, CredentialError> {
     let dir = std::env::var("CREDENTIALS_DIRECTORY")
         .map_err(|_| CredentialError::Identity("CREDENTIALS_DIRECTORY unset".into()))?;

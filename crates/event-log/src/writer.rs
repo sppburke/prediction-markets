@@ -28,7 +28,7 @@ impl DurableWrite for File {
     }
 }
 
-/// Identity of one synchronized frame: its sequence and BLAKE3 chain hash (#545).
+/// A synchronized frame is identified by its sequence and BLAKE3 chain hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppendReceipt {
     pub sequence: EventSeq,
@@ -55,9 +55,9 @@ pub enum CheckpointPrefix {
 
 /// Single-writer handle for an append-only event log file.
 ///
-/// Acquires an OS advisory exclusive lock on open. A partial final frame is truncated and
-/// synchronized only after the shared scanner proves the preceding physical prefix. Any uncertain
-/// append, flush, or synchronization permanently poisons this instance (#544).
+/// Acquires an OS advisory exclusive lock on open. Tail repair requires an accepted prefix
+/// and a scanner-proven incomplete final frame. A deferred checkpoint requires separate
+/// prefix verification. Any uncertain append, flush or synchronization permanently poisons this instance.
 pub struct Writer {
     path: PathBuf,
     inner: BufWriter<Box<dyn DurableWrite>>,
@@ -87,12 +87,11 @@ impl Writer {
     #[tracing::instrument(skip_all, fields(path = %path.as_ref().display()))]
     /// Open for append, repairing a scanner-proven incomplete final frame by truncation.
     ///
-    /// Repair is heuristic at the wire level: a torn final write and a tampered final
-    /// length prefix are indistinguishable byte patterns, so ordinary open bounds the
-    /// loss to the final frame (interior damage stays fatal — the chain hash covers
-    /// every verified frame). Callers holding a trusted tail binding (migration and
-    /// activation paths) must use [`Self::open_with_expected_tail`], which refuses
-    /// destructive repair when the verified prefix disagrees with the binding (#544).
+    /// Some damaged length prefixes resemble torn writes. A complete zstd frame with
+    /// trailing bytes proves length corruption and prevents repair. Interior verification
+    /// failures remain fatal. Use [`Self::open_with_expected_tail`] when the verified
+    /// tail must match a trusted binding exactly, or [`Self::open_verified`] when a
+    /// trusted prefix may have a valid suffix.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LogError> {
         let path = path.as_ref();
         let mut file = OpenOptions::new()
@@ -152,11 +151,11 @@ impl Writer {
         ))
     }
 
-    /// Open and verify an existing log under its exclusive writer lock (#572).
+    /// Open and verify an existing log under its exclusive writer lock.
     ///
-    /// Every verified frame is reported to `observer`. A scanner-proven incomplete final frame is
-    /// repaired only when it begins outside a matching trusted prefix; missing files are never
-    /// created by this entry point.
+    /// Every verified frame is reported to `observer`. A scanner-proven incomplete final
+    /// frame can be repaired. If a trusted prefix is supplied, it must match and end before
+    /// or at the tear. This entry point never creates missing files.
     pub fn open_verified(
         path: impl AsRef<Path>,
         expected_prefix: Option<&LogTailBinding>,
@@ -252,7 +251,7 @@ impl Writer {
     /// Checkpoint-assisted verification holds the same exclusive lock for raw-prefix checking,
     /// full-walk fallback, suffix verification, and torn-tail repair.
     ///
-    /// With `prefix_mode = Defer`, a used checkpoint skips all prefix reads. The caller's
+    /// With `prefix_mode = Defer`, a used checkpoint skips bulk prefix hashing. The caller's
     /// `digest` then contains only suffix bytes and is **not** a valid prefix digest. The
     /// caller must verify the skipped prefix independently before publishing a checkpoint.
     pub fn open_verified_checkpoint(
@@ -310,7 +309,7 @@ impl Writer {
         start(used);
         let suffix_started = std::time::Instant::now();
         if used && !deferred {
-            // Preserve Verify's header check. A deferred resume reads no prefix bytes.
+            // Verify checks the header even on resume. Defer can still authenticate retention pins.
             let mut reader = std::io::BufReader::new(&file);
             reader.seek(SeekFrom::Start(0))?;
             crate::frame::verify_file_header(path, &mut reader)?;
@@ -341,8 +340,8 @@ impl Writer {
     /// Open for append with a trusted external tail binding: destructive repair is
     /// permitted only when the scanner-verified prefix equals the binding exactly, so
     /// a tampered or shortened prefix fails closed instead of being "repaired" away.
-    /// Migration and activation paths, which hold stored bindings, must use this
-    /// entry; ordinary startup without a binding uses [`Self::open`] (#544 review).
+    /// Use this entry point for an exact stored tail. An extendable trusted prefix can
+    /// use [`Self::open_verified_checkpoint`]. Ordinary startup without a binding uses [`Self::open`].
     pub fn open_with_expected_tail(
         path: impl AsRef<Path>,
         expected: &LogTailBinding,
@@ -353,7 +352,7 @@ impl Writer {
         }
         let scan = crate::scanner::Scanner::inspect(path)?;
         let tail = &scan.verified_tail;
-        // A binding names one canonical file (#572): a byte-identical twin must not authorize
+        // A binding names one canonical file. A byte-identical twin must not authorize
         // this file's repair.
         if tail.path != expected.path {
             return Err(LogError::Io(std::io::Error::new(
@@ -495,7 +494,7 @@ impl Writer {
         Ok(())
     }
 
-    /// Synchronize pending appends and bind the writer's verified byte cursor (#572).
+    /// Synchronize pending appends and bind the writer's verified byte cursor.
     pub fn verified_tail(&mut self) -> Result<LogTailBinding, LogError> {
         self.sync()?;
         let actual_tail = self.inner.get_ref().len()?;

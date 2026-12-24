@@ -1,4 +1,4 @@
-//! Composed boot scenario for the read-once source-log walk (#572): one locked whole-file walk
+//! The read-once source-log boot scenario covers one locked whole-file walk
 //! plus one bounded suffix walk, publication only after success, the gated repair of a torn
 //! final frame, refusal of a truncation into the recorded prefix, a typed boot failure on poison
 //! followed by restart recovery, the handoff drift check, and the not-installed fallbacks.
@@ -664,7 +664,7 @@ fn migration_record_drift_after_the_walk_falls_back_to_the_full_prefix_verificat
 
 /// PASS: installed boot plus open-row validation reads less than 1.5 source-log lengths.
 /// FAIL: a hidden second whole-log pass exceeds that bound.
-/// Acceptance criterion 1: an installed boot reads the source log once (plus the bounded suffix
+/// An installed boot reads the source log once (plus the bounded suffix
 /// of its own appends). Measured through the process read counter rather than an internal
 /// counter, so a hidden second pass in the walk, migration resume, obligation rebuild, or the
 /// handoff would show up as a second file length. The index-backed membership path is measured
@@ -1283,13 +1283,13 @@ async fn pre_start_boot_membership_case(case: PreStartBootCase) {
     server.await.unwrap();
 }
 
-/// #628: the boot bankroll gate through the real binary, after a Start.
+/// Exercise the post-Start boot bankroll gate through the real binary.
 ///
 /// `main` decides per store whether the Start baseline still binds: the local store by its own
 /// fill count, the authority by its own progress marker (`paper_bankroll.last_prepared_seq`). The
 /// two legitimately disagree in production — the authority commits a fill before the local
-/// projection catches up — and before this gate every post-fill boot refused with the
-/// frozen-baseline message. Exercising the helper with literal booleans could not catch a `main`
+/// projection catches up. Enforcing the frozen baseline after a fill would refuse recovery.
+/// Exercising the helper with literal booleans could not catch a `main`
 /// that ignored the markers, so these cases boot the binary itself with `--exit-after-anchors`,
 /// which runs past both guards, the Start seed and the frame reconciliation before exiting.
 ///
@@ -1749,7 +1749,7 @@ async fn post_start_boot_bankroll_case_with_checkpoint_parity(
             .import_scope_drops(572, &[], &Default::default())
             .unwrap();
         // Restore the exact same initial durable state before each boot. The full walk and
-        // checkpoint must recover both the unmatched Prepared and the independent open entry.
+        // checkpoint must recover the unmatched Prepared and the open continuations identically.
         let initial = [&paths.fixed_main, &paths.source_log, &paths.paper_log]
             .map(|path| std::fs::read(path).unwrap());
         let mut expected = None;
@@ -5856,7 +5856,7 @@ fn retention_rebuild_checkpoint_loss_stale_epoch_poison_preparation_and_migratio
     PaperMigrationBoot::prepare(paths.clone(), NOW_UNIX + 21).unwrap();
 }
 
-/// #745. PASS: invalidation trims the receipt sidecar to the boundary, and recovery rebuilds an
+/// PASS: invalidation trims the receipt sidecar to the boundary, and recovery rebuilds an
 /// exactly sized window from it in which every receipt answers as before and every pin verifies.
 /// FAIL: a different window, a differing receipt or a failed pin.
 #[test]
@@ -6628,14 +6628,14 @@ fn retention_boot_runtime_indexed(
     (owner, task, obligations, index)
 }
 
-/// #745: right after an advance or a boot the window is exactly sized.
+/// Immediately after an advance or boot the window is exactly sized.
 fn assert_exact_receipt_window(index: &SourceReceiptIndex, source_log: &Path) {
     assert_receipt_window(index, source_log);
     let (_, len, capacity) = index.receipt_window_for_scenario();
     assert_eq!(capacity, len, "the window is exactly sized");
 }
 
-/// #745: memory holds exactly the receipts from the committed retention boundary to the tail,
+/// Memory holds exactly the receipts from the committed retention boundary to the tail,
 /// never the retired prefix, and the window capacity stays bounded by the window.
 fn assert_receipt_window(index: &SourceReceiptIndex, source_log: &Path) {
     let boundary = pe_event_log::RetentionAuthority::load(source_log)

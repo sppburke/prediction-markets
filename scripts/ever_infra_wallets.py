@@ -1,4 +1,4 @@
-"""Wallets that ever carried an infra mark (#826): never collected, ranked or published.
+"""Wallets that ever carried an infra mark are excluded from collection, ranking and publication.
 
 The cache's infra tombstones and live flags, plus the committed supplement for marks no cache
 still holds (deploy/forge/ever-infra-wallets.txt, the file the binary embeds). Standard library
@@ -15,7 +15,7 @@ _WALLET = re.compile(r"0x[0-9a-f]{40}")
 
 
 def parse_supplement(text: str) -> set[str]:
-    """One lowercase 0x-prefixed 40-hex wallet per line; '#' comment lines. Anything else refuses.
+    """Accept unique lowercase 0x-prefixed 40-hex wallets, empty lines and '#' comments.
 
     Lines split like Rust's `str::lines` (at `\n`, dropping one `\r` before it), so this reader and
     the binary's embedded copy accept exactly the same file.
