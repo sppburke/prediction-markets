@@ -98,7 +98,6 @@ All names start with `pe-`; the folders under `crates/` do not.
 | `paper-state`, `paper-pnl` | the service's SQLite state; paper settlement and valuation |
 | `bootstrap` | the `pe-bootstrap` program: finding wallets, collecting activity, building and certifying the cache |
 | `service` | the `pe-service` program: connects all of the above |
-| `config` | empty |
 
 ## Rules for dependencies
 

@@ -19,7 +19,7 @@ Read public wallets at `polymarket_base_url`. A condition ID names a market. A t
 | `/v2/trades` | `wallet_discovery.rs` | Find maker and taker wallets for ranking |
 | `/activity` | `cache_migration.rs`, `organic_canary.rs` | Frozen runs, resumes before v5, canary trades |
 | `/positions` | `organic_canary.rs`, `live_canary.rs` | Seed the canary and reconcile custody |
-| `/v2/activity` | `missed_copy_check.py`, `copy_cohort_report.py` | Audit trade coverage |
+| `/v2/activity` | `missed_copy_check.py` | Audit trade coverage |
 | `/` | `pe_watchdog.py` | Time the secure connection |
 
 Rust v2 callers repeat filters on **every page**. Send `limit` only on page one (`V2_PAGE_LIMIT` in
@@ -90,13 +90,12 @@ The service reads market details at `gamma_base_url`.
 |---|---|---|
 | `/markets?condition_ids=<id>` | `mid_price_cache.rs`, `market_end_cache.rs` | Prices and end times |
 | `/markets?condition_ids=<id>` | `gamma.rs` | Schedules and liquidity |
-| `/markets?condition_ids=<id>&closed=true` | `prices_history.rs` via `gamma.rs` | Fill missing start dates |
 | `/markets` by `clob_token_ids` or `condition_ids` | `asset_identity.rs` | Match tokens to outcomes |
 | `/markets?condition_ids=<id>&closed=true` | `mark_prices.rs` | Verify closure for paper pricing |
 | `/markets?condition_ids=<id>&include_tag=true` | `live_venue_adapter.rs` | Check markets before trading |
 | `/markets` with `include_tag=true`, `/tags/100265` | `bin/pe-service-live-canary.rs` | Verify direct tags |
 | `/markets` | `site/app/api/marks/route.ts` | Cache site prices with `TTL_MS` and `MARKETS_PER_REQUEST` |
-| `/markets` | `missed_copy_check.py`, `copy_cohort_report.py` | Check recurrence and protocol |
+| `/markets` | `missed_copy_check.py` | Check recurrence and protocol |
 | `/events` | `events.rs` | Map conditions to events and tokens by offset |
 | `/series?exclude_events=true` | `market_scope.rs` | List series by offset |
 | `/series/<id>` | `market_scope.rs` | Check a saved series ID, slug and recurrence |
@@ -141,7 +140,7 @@ The central limit order book (CLOB) supplies quotes, orders and payouts at `poly
 | GET `/markets/<condition>` | `market_membership.rs` | Find a negative-risk group |
 | GET `/markets/<condition>`, `/clob-markets/<condition>` | `live_venue_adapter.rs` | Compare market rules |
 | GET `/book?token_id=<id>` | `clob_book.rs`, `bin/pe-service-live-canary.rs` | Price a buy against asks |
-| GET `/prices-history?market=<token>` | `mark_prices.rs`, `prices_history.rs` | Value positions |
+| GET `/prices-history?market=<token>` | `mark_prices.rs` | Value positions |
 | GET `/version` | Bundled `order_builder.rs`, `client.rs` | Negotiate unless given a v2 timestamp |
 | GET `https://polymarket.com/api/geoblock` | `v2.rs` | Check the outbound IP's country |
 | GET `/auth/ban-status/closed-only` | `v2.rs` | Check account restrictions independently |
@@ -184,8 +183,7 @@ The authenticated lists of orders and of trades in `v2.rs` must each end with `L
 `clob_book.rs` sets `CLOB_MIN_INTERVAL_MS` and `CLOB_REQUEST_TIMEOUT_SECS`. `orchestrator.rs` adds
 `CLOB_BOOK_HOT_PATH_TIMEOUT_SECS`. `live_venue_adapter.rs` sets `LIVE_ORDER_REQUEST_TIMEOUT_SECS`
 and `RECONCILIATION_TIMEOUT_SECS`. Paper payout checks use `gamma_resolution_poll_interval_secs`.
-`mark_prices.rs` makes one attempt per window with `fidelity=1` minute. `crates/bootstrap/src/config.rs`
-sets `prices_history_min_interval_ms` and `prices_history_fidelity_minutes`.
+`mark_prices.rs` makes one attempt per window with `fidelity=1` minute.
 
 - [Book schema](https://docs.polymarket.com/api-spec/clob-openapi.yaml)
 - [Orders](https://docs.polymarket.com/trading/place-orders)

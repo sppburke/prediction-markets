@@ -22,13 +22,8 @@ const DEFAULT_POLYMARKET_BASE_URL: &str = "https://data-api.polymarket.com";
 const DEFAULT_POLYMARKET_CONCURRENCY: usize = 16;
 const DEFAULT_POLYMARKET_WALLET_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CLOB_BASE_URL: &str = "https://clob.polymarket.com";
-const DEFAULT_CLOB_CONCURRENCY: usize = 8;
 // CLOB token→condition coverage warning floor (percent).
 const DEFAULT_CLOB_TOKEN_COVERAGE_WARN_PCT: u8 = 90;
-// The usable CLOB price-series coverage warning floor of 60% sits just below
-// the measured ~63.6% usable-series ceiling, so a complete CLOB-only
-// backfill clears it while a starved/partial run trips it.
-const DEFAULT_PRICES_HISTORY_COVERAGE_WARN_PCT: u8 = 60;
 // Winner-discovery defaults.
 const DEFAULT_LEADERBOARD_REQUEST_INTERVAL_MS: u64 = 500;
 const DEFAULT_LEADERBOARD_TOP_N: u32 = 1_050;
@@ -194,14 +189,6 @@ pub struct BootstrapConfig {
     #[serde(default = "default_clob_base_url")]
     pub clob_base_url: String,
 
-    /// Maximum concurrent CLOB price-history fetches, with a minimum of one.
-    /// Set via `PE_BOOTSTRAP_CLOB_CONCURRENCY`.
-    #[serde(
-        default = "default_clob_concurrency",
-        alias = "bootstrap_clob_concurrency"
-    )]
-    pub clob_concurrency: usize,
-
     /// Warn when the CLOB token→condition coverage of resolved-with-winner
     /// markets falls below this percent after a `resolutions` run.
     /// Default 90: a full CLOB closed-markets re-walk maps ~94%+ of winner
@@ -213,41 +200,6 @@ pub struct BootstrapConfig {
         alias = "bootstrap_clob_token_coverage_warn_pct"
     )]
     pub clob_token_coverage_warn_pct: u8,
-
-    /// CLV price-history backfill window fetched before each market's close, in
-    /// seconds. The CLOB series is pulled over `[close_ref − this, close_ref]` so CLV can be measured
-    /// at 1h/6h/24h before close. Default 72h. Env `PE_BOOTSTRAP_PRICES_HISTORY_WINDOW_SECS`.
-    #[serde(default = "default_prices_history_window_secs")]
-    pub prices_history_window_secs: i64,
-
-    /// CLV price-history series granularity in minutes. Default 60 (hourly, coarse).
-    /// Env `PE_BOOTSTRAP_PRICES_HISTORY_FIDELITY_MINUTES`.
-    #[serde(default = "default_prices_history_fidelity_minutes")]
-    pub prices_history_fidelity_minutes: u32,
-
-    /// Minimum interval (ms) between dedicated CLOB `/prices-history` requests.
-    /// Default ~10ms (≈100 req/s, at the 1000 req/10s limit) — kept separate
-    /// from the 50ms Data-API gate. Env `PE_BOOTSTRAP_PRICES_HISTORY_MIN_INTERVAL_MS`.
-    #[serde(default = "default_prices_history_min_interval_ms")]
-    pub prices_history_min_interval_ms: u64,
-
-    /// Maximum `(market, token)` targets fetched in one `prices-history` run. `0` =
-    /// unbounded. Bounds one run's memory/time on the ~1.4M-market universe; the backfill is
-    /// resumable, so re-run to continue. Env `PE_BOOTSTRAP_PRICES_HISTORY_TOKEN_LIMIT`.
-    #[serde(default = "default_prices_history_token_limit")]
-    pub prices_history_token_limit: usize,
-
-    /// Warn when the usable CLOB price-series coverage of resolved-with-winner markets falls below
-    /// this percent after a `prices-history` run. "Usable" = ≥1 token with
-    /// ≥`MIN_USABLE_SERIES_POINTS` CLOB points. The default of 60 is just below the
-    /// measured ~63.6% ceiling, so a complete CLOB-only backfill clears it and a
-    /// starved/partial one flags. `0` disables the warn.
-    /// Env `PE_BOOTSTRAP_PRICES_HISTORY_COVERAGE_WARN_PCT`.
-    #[serde(
-        default = "default_prices_history_coverage_warn_pct",
-        alias = "bootstrap_prices_history_coverage_warn_pct"
-    )]
-    pub prices_history_coverage_warn_pct: u8,
 
     /// Inert Data API v1 setting retained for configuration compatibility.
     /// `PE_BOOTSTRAP_SKIP_TRADE_FETCH` and serialization/aliases retain their existing defaults.
@@ -548,37 +500,8 @@ fn default_clob_base_url() -> String {
     DEFAULT_CLOB_BASE_URL.to_owned()
 }
 
-const fn default_clob_concurrency() -> usize {
-    DEFAULT_CLOB_CONCURRENCY
-}
-
 const fn default_clob_token_coverage_warn_pct() -> u8 {
     DEFAULT_CLOB_TOKEN_COVERAGE_WARN_PCT
-}
-
-/// 72h pre-resolution CLV window.
-const fn default_prices_history_window_secs() -> i64 {
-    72 * 60 * 60
-}
-
-/// References the canonical `clob_prices_history_fidelity_minutes` constant (no duplicate default).
-fn default_prices_history_fidelity_minutes() -> u32 {
-    pe_source_polymarket_public::CLOB_PRICES_HISTORY_FIDELITY_MINUTES
-}
-
-/// References the canonical `clob_prices_history_min_interval_ms` constant (no duplicate default).
-fn default_prices_history_min_interval_ms() -> u64 {
-    pe_source_polymarket_public::CLOB_PRICES_HISTORY_MIN_INTERVAL_MS
-}
-
-/// `0` = unbounded per-run targets.
-const fn default_prices_history_token_limit() -> usize {
-    0
-}
-
-/// The usable price-series warning floor sits just below the measured ~63.6% CLOB ceiling.
-const fn default_prices_history_coverage_warn_pct() -> u8 {
-    DEFAULT_PRICES_HISTORY_COVERAGE_WARN_PCT
 }
 
 const fn default_leaderboard_request_interval_ms() -> u64 {
@@ -667,13 +590,7 @@ impl Default for BootstrapConfig {
             rebuild_resolutions: false,
             gamma_base_url: default_gamma_base_url(),
             clob_base_url: default_clob_base_url(),
-            clob_concurrency: default_clob_concurrency(),
             clob_token_coverage_warn_pct: default_clob_token_coverage_warn_pct(),
-            prices_history_window_secs: default_prices_history_window_secs(),
-            prices_history_fidelity_minutes: default_prices_history_fidelity_minutes(),
-            prices_history_min_interval_ms: default_prices_history_min_interval_ms(),
-            prices_history_token_limit: default_prices_history_token_limit(),
-            prices_history_coverage_warn_pct: default_prices_history_coverage_warn_pct(),
             skip_trade_fetch: false,
             write_snapshot: false,
             backfill_limit: default_backfill_limit(),
@@ -1123,24 +1040,6 @@ mod tests {
             let cfg = load(Some(std::path::Path::new("config.toml")))
                 .map_err(|e| figment::Error::from(e.to_string()))?;
             assert_eq!(cfg.clob_token_coverage_warn_pct, 75);
-            Ok(())
-        });
-    }
-
-    /// Price-series coverage warn floor defaults to 60% and round-trips from
-    /// `PE_BOOTSTRAP_PRICES_HISTORY_COVERAGE_WARN_PCT`.
-    #[test]
-    fn prices_history_coverage_warn_pct_default_and_env() {
-        assert_eq!(
-            BootstrapConfig::default().prices_history_coverage_warn_pct,
-            60
-        );
-        figment::Jail::expect_with(|jail| {
-            jail.create_file("config.toml", r#"output_path = "/tmp/watchlist.json""#)?;
-            jail.set_env("PE_BOOTSTRAP_PRICES_HISTORY_COVERAGE_WARN_PCT", "55");
-            let cfg = load(Some(std::path::Path::new("config.toml")))
-                .map_err(|e| figment::Error::from(e.to_string()))?;
-            assert_eq!(cfg.prices_history_coverage_warn_pct, 55);
             Ok(())
         });
     }

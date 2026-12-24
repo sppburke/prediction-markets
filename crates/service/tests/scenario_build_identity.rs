@@ -35,3 +35,19 @@ fn staging_preflight_rejects_a_mismatched_revision() {
             .contains("staged binary revision mismatch")
     );
 }
+
+#[test]
+fn unknown_option_does_not_start_the_service() {
+    let output = Command::new(env!("CARGO_BIN_EXE_pe-service"))
+        .arg("--verify-frame-identity-json")
+        .current_dir(tempfile::tempdir().unwrap().path())
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("unknown option --verify-frame-identity-json")
+    );
+}

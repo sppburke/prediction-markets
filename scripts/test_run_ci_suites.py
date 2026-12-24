@@ -39,7 +39,6 @@ class Selection(unittest.TestCase):
             ".agents/skills/dev-cycle/SKILL.md": (),
             ".claude/settings.json": (),
             "docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md": (),
-            "docs/29-ACTIVITY-LATENCY-MEASUREMENT.md": ("rust",),
             "docs/.gitattributes": ("rust", "drift"),
             "deploy/systemd/pe-service.service": ("drift",),
             "deploy/forge/ever-infra-wallets.txt": ("rust", "drift"),

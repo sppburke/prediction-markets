@@ -79,10 +79,9 @@ pub struct GammaMarket {
     /// Scheduled close time as unix seconds, parsed from `endDate`. `None` when Gamma omits or
     /// returns an unparseable `endDate` (the caller writes a NULL schedule row in that case).
     pub end_date_unix: Option<i64>,
-    /// Market creation time in Unix seconds, parsed from `createdAt` for the
-    /// `entry_timing_vs_creation` CLV feature. `None` when Gamma omits or returns an
-    /// unparseable `createdAt` (nullable upstream), so a missing creation time degrades to "unknown"
-    /// rather than failing the row.
+    /// Market creation time in Unix seconds, parsed from `createdAt`; `None` when Gamma omits it or it
+    /// does not parse. Nobody reads it, but it stays: without the raw field this parser version would
+    /// accept rows it used to reject, and recorded pages are parsed again.
     pub created_at_unix: Option<i64>,
     /// Current order-book depth indicator (USD). `None` when Gamma omits the field or sends an
     /// unparseable value (lenient decode — a bad scalar never fails the row).
@@ -1226,8 +1225,8 @@ mod tests {
 
     #[test]
     fn gamma_market_raw_parses_created_at() {
-        // `createdAt` feeds the entry_timing_vs_creation feature. Nullable upstream,
-        // so an omitted field → None; a present RFC 3339 value parses to unix seconds in the demux.
+        // Nullable upstream, so an omitted field → None; a present RFC 3339 value parses to unix
+        // seconds in the demux.
         let json = r#"[{"conditionId":"0xA","createdAt":"2024-01-15T00:00:00Z"},
                        {"conditionId":"0xB"}]"#;
         let raws: Vec<GammaMarketRaw> = serde_json::from_slice(json.as_bytes()).unwrap();

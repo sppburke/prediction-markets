@@ -3586,10 +3586,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pe-config"
-version = "0.1.0"
-
-[[package]]
 name = "pe-copy-signal-engine"
 version = "0.1.0"
 dependencies = [
@@ -3763,7 +3759,6 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "axum",
- "base64 0.22.1",
  "blake3",
  "figment",
  "fs2",

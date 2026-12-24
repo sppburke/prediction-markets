@@ -196,7 +196,6 @@ pub(crate) async fn replay_paper_mark_price(
         base_url.to_owned(),
         FixtureFetcher::new(HashMap::from([(url, history_payload.to_vec())])),
     )
-    .with_fidelity_minutes(1)
     .fetch_prices_history_classified(token_id, start_unix, cutoff_unix)
     .await
     .map_err(|error| BoundaryMarkError::Classification(error.to_string()))?;
