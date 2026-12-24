@@ -2,8 +2,7 @@
 """Export the ranker's read tables from SQLite to Parquet (#375, #545).
 
 FULL ATOMIC REWRITE each run: `trades` + `market_resolutions` + `market_schedules`
-(+ optional `market_price_history`, issue #421 PR4, `token_conditions`, issue #429 PR4,
-and `clob_payout_evidence_v2`, issue #544, when present) -> zstd Parquet under
+(+ optional `clob_payout_evidence_v2`, issue #544, when present) -> zstd Parquet under
 `--out-dir` (default data/parquet), via DuckDB's
 `sqlite_scanner`. Each file is
 written to `<name>.parquet.tmp` then `os.replace`-d into place, so a concurrent
@@ -47,11 +46,10 @@ import ranker_duck  # noqa: E402
 # `market_schedules` now also carries `start_date_unix` (issue #421 PR4); it rides along free via
 # `SELECT *`, so no change is needed here for that column.
 TABLES = ("trades", "market_resolutions", "market_schedules")
-# OPTIONAL tables (issue #421 PR4 — the CLV price series; #429 PR4 — its token→outcome map).
-# Absent on a pre-migration cache (the export attaches READ_ONLY and does not run schema), so each
-# is skipped with a warning rather than aborting the whole export. `ranker_duck.py` registers each
-# view conditionally to match. `true_clv` needs both `market_price_history` and `token_conditions`.
-OPTIONAL_TABLES = ("market_price_history", "token_conditions", "clob_payout_evidence_v2")
+# Absent on a pre-migration cache (the export attaches READ_ONLY and does not run schema), so it
+# is skipped with a warning rather than aborting the whole export. `ranker_duck.py` registers the
+# view conditionally to match.
+OPTIONAL_TABLES = ("clob_payout_evidence_v2",)
 
 # Schema two has one ranker input.  The marker table is intentionally tiny; the
 # identifiers, exact amounts, payout vector, and scheduled end remain owned by

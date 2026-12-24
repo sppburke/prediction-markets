@@ -29,7 +29,7 @@ ignore = [
     # (uninitialized page-cache memory when a database is opened with a crafted -wal of another
     # page size). The advisory exposes only a process that opens a database file, with its -wal,
     # that a less trusted party could have written; the crates that link it (pe-bootstrap,
-    # pe-service, pe-paper-state, pe-crypto-shadow) open only databases this workspace's own
+    # pe-service, pe-paper-state) open only databases this workspace's own
     # processes create on hosts we operate, or copies and backups of them. The fix is
     # libsqlite3-sys 0.39 through rusqlite 0.41, a breaking upgrade that changes the SQLite engine
     # of the production services, so it ships as its own change with its own qualification. The

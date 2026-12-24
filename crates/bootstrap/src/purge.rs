@@ -383,8 +383,7 @@ fn resolve_decision_csv(config: &BootstrapConfig) -> Result<PathBuf, BootstrapEr
 
 /// Parse the ranker decision CSV into the eligible set + the rule-A subset.
 ///
-/// Header-mapped manual parse (matches the `backtest::config::parse_csv_fractions`
-/// precedent): the pandas-emitted CSV has simple `wallet`/float columns with no
+/// Header-mapped manual parse: the pandas-emitted CSV has simple `wallet`/float columns with no
 /// embedded commas. Required columns: `wallet`, `eligible`, `tstat_net`,
 /// `mean_net`, `n_eff`. A wallet absent from the CSV is "not eligible" by
 /// construction (rank_72hr only emits wallets with qualifying positions).

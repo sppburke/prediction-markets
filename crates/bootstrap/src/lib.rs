@@ -237,7 +237,7 @@ async fn run_clob_closed_markets<F: PageFetcher + Send + Sync + 'static>(
     if report.order_mismatches > 0 {
         // Quarantined markets' token rows were skipped (never mispriced); surface
         // loudly so a real CLOB-order ≠ Gamma-order divergence is investigated
-        // before trusting true_clv coverage (issue #429).
+        // before trusting the token map (issue #429).
         tracing::error!(
             order_mismatches = report.order_mismatches,
             "bootstrap: CLOB token-order divergence vs Gamma map — markets quarantined (token rows skipped)"

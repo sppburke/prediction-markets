@@ -36,7 +36,7 @@ canonical TOML in `19-`.
 
 Dependency direction:
 
-`core-types → config/event-log/resolver-card/source-core/venue-core → source-*/venue-* → model-* → strategy-* → execution/risk → replay/backtest/service/cli`
+`core-types → config/event-log/resolver-card/source-core/venue-core → source-*/venue-* → model-* → strategy-* → execution/risk → replay/service/cli`
 
 - Source crates never depend on venue; venue never depends on strategy.
 - Strategies emit `OrderIntent`; only execution routers submit orders.
@@ -70,7 +70,9 @@ Dependency direction:
 
 ## Change-type classification
 
-Classify by the actual diff; mixed changes take the union.
+Before every push, `python3 scripts/run_ci_suites.py local` must exit 0 on the exact commit being
+pushed. It selects the suites from the changed files, as CI does. The checks below give earlier
+feedback while working; classify by the actual diff, and mixed changes take the union.
 
 ### `rust`
 
@@ -82,7 +84,6 @@ Run the full acceptance gate after targeted tests:
 rustc --version                                                        # must contain 1.95.0
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --doc --workspace --all-features
 cargo nextest run --workspace --all-features
 cargo deny check
 cargo audit
@@ -148,8 +149,7 @@ recorded fixtures, no live network, and isolated temporary storage. A scenario f
   same revision and environment.
 - A new test that fails or a previously passing path broken by the branch is a regression.
 - A nondeterministic test is a determinism defect; identify and fix the clock/RNG/shared-state source.
-- If a required command is unavailable locally, record the exact command/reason in the PR. CI is
-  authoritative only for that unavailable command; it does not excuse other local failures.
+- `local` has no exception: CI does not replace a check that fails or cannot run on this machine.
 
 ## Pull request evidence
 

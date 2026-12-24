@@ -3,10 +3,9 @@
 //! Key tables:
 //! - `trades` — append-only per-trade rows, indexed by `(wallet_hex, timestamp_unix)`.
 //! - `leaderboard_snapshots` — `(snapshot_at_unix, wallet_hex)` rows, one row-set per
-//!   `pe-bootstrap` run, written from the post-filtered watchlist. Read by
-//!   `pe-backtest` to constrain the candidate pool at each simulated week boundary.
+//!   `pe-bootstrap` run, written from the post-filtered watchlist when snapshots are on.
 //! - `market_resolutions` — one row per resolved market from the Gamma API.
-//!   `winning_outcome_id NULL` means voided/non-binary — the backtest skips these.
+//!   `winning_outcome_id NULL` means voided/non-binary.
 //! - `market_schedules` — one row per market whose scheduled `endDate` has been
 //!   fetched from Gamma. `end_date_unix NULL` means Gamma had no `endDate` for this
 //!   market (it is still in the skip-set to avoid re-fetching).
@@ -491,10 +490,10 @@ pub struct ClassifyInfraReport {
     pub dry_run: bool,
 }
 
-/// Backtest-readiness coverage counts (issue #208).
+/// Cache-readiness counts (issue #208).
 ///
-/// Every field is a *gap* count: `0` everywhere means the cache is ready for a
-/// backtest. Produced by [`WalletCache::coverage_counts`].
+/// Every field is a *gap* count: `0` everywhere means none of these gaps exists.
+/// Produced by [`WalletCache::coverage_counts`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CoverageReport {
     /// Active, non-infra wallets with an incomplete walk or no successful fetch
@@ -523,7 +522,7 @@ impl ResolutionAuditMissing {
 }
 
 impl CoverageReport {
-    /// True when every gap count is zero — the cache is backtest-ready.
+    /// True when every gap count is zero.
     pub fn is_clean(&self) -> bool {
         self.fetch_incomplete == 0 && self.missing_resolution == 0 && self.missing_schedule == 0
     }
@@ -859,9 +858,8 @@ impl WalletCache {
         // Migration (issue #429): add `outcome_index` (0-based positional outcome
         // ordinal: 0=YES,1=NO for binary) to `token_conditions` so the trades /
         // price-series join can map `trades.outcome_id` → token. Existing rows
-        // (events-sourced before this change) stay NULL until a re-run; the
-        // downstream true_clv join skips NULL. Mirrors the `start_date_unix`
-        // nullable-migration precedent above.
+        // (events-sourced before this change) stay NULL until a re-run. Mirrors
+        // the `start_date_unix` nullable-migration precedent above.
         add_column_if_missing(&conn, "token_conditions", "outcome_index", "INTEGER NULL")?;
         // Migration (issue #429 PR3): add `source` provenance to market_price_history so the CLV
         // bake-off can distinguish CLOB-derived points from a future trades-derived series. DBs
@@ -1164,8 +1162,7 @@ impl WalletCache {
         }
     }
 
-    /// Return every trade in the cache, sorted by timestamp ascending. Used by the
-    /// backtest binary's walk-forward simulation, which requires global timestamp order.
+    /// Return every trade in the cache, sorted by timestamp ascending.
     ///
     /// Memory: O(total_trades). For per-wallet streaming, use [`Self::trades_for`].
     pub fn all_trades(&self) -> Vec<RawTrade> {
@@ -1236,10 +1233,7 @@ impl WalletCache {
     /// same inputs is a no-op via `INSERT OR IGNORE`.
     ///
     /// When `wallets` is empty, a sentinel row with `wallet_hex = ""` is written so the
-    /// date is still recorded as "seeded but empty" — distinct from "never seeded". This
-    /// prevents the historical-seed driver from re-querying Dune for empty weeks on every
-    /// re-run, and lets the backtest distinguish "no wallets qualified that week" (apply
-    /// empty-pool semantics) from "no snapshot for this week" (fall back to prior).
+    /// date is still recorded as "seeded but empty" — distinct from "never seeded".
     pub fn insert_snapshot(
         &mut self,
         snapshot_at_unix: i64,
@@ -1319,42 +1313,6 @@ impl WalletCache {
         Ok(out)
     }
 
-    /// Load every snapshot row in the cache into an in-memory [`LeaderboardSnapshots`].
-    ///
-    /// Used by `pe-backtest` at simulation startup so the per-day filter can be
-    /// applied without round-tripping to SQLite on every iteration. Returns an
-    /// empty index when the table has no rows.
-    ///
-    /// Empty-week anchors (sentinel rows, see [`Self::EMPTY_SNAPSHOT_SENTINEL`])
-    /// produce an entry with an empty wallet set so the backtest can correctly
-    /// apply "no candidates this week" semantics rather than falling through.
-    pub fn load_all_snapshots(&self) -> Result<LeaderboardSnapshots, BootstrapError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT snapshot_at_unix, wallet_hex FROM leaderboard_snapshots \
-             ORDER BY snapshot_at_unix ASC, wallet_hex ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let at: i64 = r.get(0)?;
-            let hex: String = r.get(1)?;
-            Ok((at, hex))
-        })?;
-        let mut entries: Vec<(i64, HashSet<WalletAddress>)> = Vec::new();
-        for row in rows {
-            let (at, hex) = row?;
-            // Ensure an entry exists for `at` even when the only row is the empty-week
-            // sentinel (or any unparseable hex, defensively).
-            if entries.last().is_none_or(|(last_at, _)| *last_at != at) {
-                entries.push((at, HashSet::new()));
-            }
-            if let Ok(addr) = WalletAddress::from_hex(&hex)
-                && let Some((_, set)) = entries.last_mut()
-            {
-                set.insert(addr);
-            }
-        }
-        Ok(LeaderboardSnapshots { entries })
-    }
-
     // ── market_resolutions ────────────────────────────────────────────────────
 
     /// Insert a single market resolution. Idempotent with one deliberate
@@ -1363,8 +1321,7 @@ impl WalletCache {
     /// insert carries an explicit winner — then the row upgrades in place, so a
     /// row recorded while the venue's winner flag lagged can still heal.
     ///
-    /// `winning_outcome_id = None` means voided/non-binary — backtest will not
-    /// attempt to close positions on this market.
+    /// `winning_outcome_id = None` means voided/non-binary.
     pub fn insert_resolution(
         &mut self,
         market_id: &str,
@@ -1668,9 +1625,8 @@ impl WalletCache {
 
     /// Load all schedule rows into a [`ScheduleIndex`] keyed by [`MarketId`].
     ///
-    /// Includes rows where `end_date_unix IS NULL` (Gamma had no `endDate`). The
-    /// backtest uses presence in the index to distinguish "checked, no date → allow"
-    /// from "never fetched → fall back to `resolved_at_unix`".
+    /// Includes rows where `end_date_unix IS NULL` (no usable end date was found), so presence
+    /// in the index distinguishes "checked, no date" from "never fetched".
     ///
     /// # Precondition
     /// Returns an empty index when no schedules have been fetched.
@@ -1690,39 +1646,6 @@ impl WalletCache {
                 MarketId(VenueMarketId(market_id)),
                 MarketSchedule { end_date_unix },
             );
-        }
-        Ok(index)
-    }
-
-    /// Load schedules for only `markets` into a `ScheduleIndex` via per-market
-    /// primary-key lookups (mirrors [`Self::load_resolutions_for_markets`] / the
-    /// bounded [`Self::load_clob_marks`]). The injected-set bake-off path (#453) uses
-    /// this to avoid the full-table scan in [`Self::load_all_schedules`].
-    ///
-    /// Mirrors [`Self::load_all_schedules`] exactly for the requested markets: a row
-    /// with a NULL `end_date_unix` still enters the index (presence distinguishes
-    /// "checked, no date" from "never fetched"), so the result is identical to
-    /// [`Self::load_all_schedules`] restricted to `markets`.
-    ///
-    /// # Precondition
-    /// Returns an empty index when `markets` is empty.
-    pub fn load_schedules_for_markets(
-        &self,
-        markets: &HashSet<MarketId>,
-    ) -> Result<ScheduleIndex, BootstrapError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT end_date_unix FROM market_schedules WHERE market_id = ?1")?;
-        let mut index = ScheduleIndex::new();
-        for market in markets {
-            let rows = stmt.query_map(params![market.0.0], |r| {
-                let end_date_unix: Option<i64> = r.get(0)?;
-                Ok(end_date_unix)
-            })?;
-            for row in rows {
-                let end_date_unix = row?;
-                index.insert(market.clone(), MarketSchedule { end_date_unix });
-            }
         }
         Ok(index)
     }
@@ -2126,61 +2049,6 @@ impl WalletCache {
         }
     }
 
-    /// Build a [`ClobMarkIndex`] for `markets` ONLY (bounded — mirrors the
-    /// injected-set trade load), keeping `source = 'clob'` samples with
-    /// `t <= max_t` (the latest horizon the caller will mark at; later samples
-    /// are pruned to bound memory). Joins `market_price_history` to
-    /// `token_conditions` on `(condition_id, token_id)` so each series is keyed
-    /// by its 0-based `outcome_index` (= [`OutcomeId`]'s inner `u16`), exactly
-    /// like the true-CLV close query (`suff_stats.py` `_TRUE_CLV_SQL`). Rows with
-    /// a NULL `outcome_index` (legacy events-sourced tokens) or an unparseable
-    /// price are skipped.
-    ///
-    /// One prepared statement is reused across `markets`; per market the rows
-    /// arrive ordered by `(outcome_index, t)`, so each per-outcome `Vec` is built
-    /// ascending by `t` (the [`ClobMarkIndex::mark_at_or_before`] binary-search
-    /// precondition) without a re-sort.
-    pub fn load_clob_marks(
-        &self,
-        markets: &HashSet<MarketId>,
-        max_t: i64,
-    ) -> Result<ClobMarkIndex, BootstrapError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT tc.outcome_index, mph.t, mph.price \
-             FROM market_price_history mph \
-             JOIN token_conditions tc \
-               ON tc.condition_id = mph.market_id AND tc.token_id = mph.token_id \
-             WHERE mph.market_id = ?1 AND mph.source = 'clob' \
-               AND tc.outcome_index IS NOT NULL AND mph.t <= ?2 \
-             ORDER BY tc.outcome_index, mph.t",
-        )?;
-        let mut series: HashMap<MarketId, HashMap<u16, Vec<(i64, Decimal)>>> = HashMap::new();
-        for market in markets {
-            let rows = stmt.query_map(params![market.0.0, max_t], |r| {
-                let outcome_index: i64 = r.get(0)?;
-                let t: i64 = r.get(1)?;
-                let price_str: String = r.get(2)?;
-                Ok((outcome_index, t, price_str))
-            })?;
-            for row in rows {
-                let (outcome_index, t, price_str) = row?;
-                let Ok(outcome) = u16::try_from(outcome_index) else {
-                    continue; // out-of-range outcome ordinal; skip defensively
-                };
-                let Ok(price) = Decimal::from_str(&price_str) else {
-                    continue; // unparseable price string; skip
-                };
-                series
-                    .entry(market.clone())
-                    .or_default()
-                    .entry(outcome)
-                    .or_default()
-                    .push((t, price));
-            }
-        }
-        Ok(ClobMarkIndex { series })
-    }
-
     /// Resolve a single ERC-1155 `token_id` (decimal string) to its `condition_id`.
     ///
     /// The on-chain `OrderFilled` consumer (issue #207, Slice 1) normalises each
@@ -2431,7 +2299,7 @@ impl WalletCache {
         }
     }
 
-    /// Compute the four backtest-readiness gap counts (issue #208) in one read pass.
+    /// Compute the three readiness gap counts (issue #208) in one read pass.
     ///
     /// Each count is a dedicated `COUNT(*)` or set-difference — never a `.len()`
     /// over a list-materialising helper. `fetch_incomplete` counts marked or never-completed wallets, matching the incomplete
@@ -2516,7 +2384,6 @@ impl WalletCache {
     /// Load all resolved markets into a `ResolutionIndex` keyed by `MarketId`.
     ///
     /// Excludes rows where `winning_outcome_id IS NULL` (voided/non-binary markets).
-    /// Used by `pe-backtest` at startup for the per-day resolution sweep.
     pub fn load_all_resolutions(&self) -> Result<ResolutionIndex, BootstrapError> {
         let mut stmt = self.conn.prepare(
             "SELECT market_id, winning_outcome_id, resolved_at_unix \
@@ -2547,55 +2414,8 @@ impl WalletCache {
         Ok(index)
     }
 
-    /// Load resolutions for only `markets` into a `ResolutionIndex` via per-market
-    /// primary-key lookups (one prepared statement reused across markets, mirroring
-    /// [`Self::load_clob_marks`]). The injected-set bake-off path (#453) uses this to
-    /// avoid the full-table scan in [`Self::load_all_resolutions`] on the 155 GB cache.
-    ///
-    /// The `winning_outcome_id IS NOT NULL` predicate is preserved verbatim, so voided
-    /// markets are excluded exactly as in the full load; the returned index for the
-    /// requested markets is therefore identical to [`Self::load_all_resolutions`]
-    /// restricted to `markets` (the bit-identity property the bake-off relies on).
-    ///
-    /// # Precondition
-    /// Returns an empty index when `markets` is empty.
-    pub fn load_resolutions_for_markets(
-        &self,
-        markets: &HashSet<MarketId>,
-    ) -> Result<ResolutionIndex, BootstrapError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT winning_outcome_id, resolved_at_unix \
-             FROM market_resolutions \
-             WHERE market_id = ?1 AND winning_outcome_id IS NOT NULL",
-        )?;
-        let mut index = ResolutionIndex::new();
-        for market in markets {
-            let rows = stmt.query_map(params![market.0.0], |r| {
-                let winner_i64: i64 = r.get(0)?;
-                let resolved_at: i64 = r.get(1)?;
-                Ok((winner_i64, resolved_at))
-            })?;
-            for row in rows {
-                let (winner_i64, resolved_at_unix) = row?;
-                let Ok(winning_outcome_id) = OutcomeId::try_from(winner_i64) else {
-                    continue; // out-of-range value; skip defensively
-                };
-                index.insert(
-                    market.clone(),
-                    MarketResolution {
-                        winning_outcome_id,
-                        resolved_at_unix,
-                    },
-                );
-            }
-        }
-        Ok(index)
-    }
-
     /// Return the full resolution record for `market_id` if present, including
-    /// the `source` tag. Intended for diagnostics and scenario tests; the
-    /// backtest reads via [`Self::load_all_resolutions`] which does not
-    /// surface the source column.
+    /// the `source` tag. Intended for diagnostics and scenario tests.
     pub fn resolution_record(&self, market_id: &str) -> Option<(Option<u16>, i64, i64, String)> {
         self.conn
             .query_row(
@@ -4482,185 +4302,30 @@ pub struct MarketResolution {
 
 /// In-memory map from [`MarketId`] to [`MarketResolution`].
 ///
-/// Built once at backtest startup via [`WalletCache::load_all_resolutions`].
+/// Built by [`WalletCache::load_all_resolutions`].
 pub type ResolutionIndex = HashMap<MarketId, MarketResolution>;
 
 /// Scheduled-endDate record loaded from the `market_schedules` table.
 ///
-/// `end_date_unix = None` means Gamma had no `endDate` for this market — the backtest
-/// treats this as "allow through" (no suppression) rather than falling back to
-/// `resolved_at_unix`, which would leak future state.
+/// `end_date_unix = None` means no usable end date was found for this market.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketSchedule {
-    /// Unix seconds of the market's scheduled `endDate`, or `None` if Gamma had none.
+    /// Unix seconds of the market's scheduled `endDate`, or `None` if no usable one was found.
     pub end_date_unix: Option<i64>,
 }
 
 /// In-memory map from [`MarketId`] to [`MarketSchedule`].
 ///
-/// Built once at backtest startup via [`WalletCache::load_all_schedules`].
-/// Presence in this index means the market has been queried; absence means it has
-/// not yet been fetched and the buy-filter falls back to [`ResolutionIndex`].
+/// Built by [`WalletCache::load_all_schedules`]. Presence in this index means the market
+/// has been queried; absence means it has not yet been fetched.
 pub type ScheduleIndex = HashMap<MarketId, MarketSchedule>;
 
 /// In-memory map from [`MarketId`] to its Gamma `liquidity` USD value (current
 /// order-book depth indicator).
 ///
-/// Built once at backtest startup via [`WalletCache::load_all_liquidity`]. Used by
-/// the simulation's liquidity-aware sizing clamp ([`pe_risk_engine::clamp_contracts_to_liquidity`]).
-/// Absence of a market from this index means "no data" — the caller supplies
-/// `Decimal::ZERO` to the clamp, which falls below the `min_required_usd` floor
-/// and passes through.
+/// Built by [`WalletCache::load_all_liquidity`]. Absence of a market from this index means
+/// "no data".
 pub type LiquidityIndex = HashMap<MarketId, Decimal>;
-
-/// CLOB mid-price marks for a bounded set of markets, used by the injected-set
-/// backtest's forward mark-to-market (issue #436 Phase E). Built once from
-/// `market_price_history ⋈ token_conditions` (`source = 'clob'`) for ONLY the
-/// markets the injected wallets traded (mirrors [`WalletCache::load_clob_marks`],
-/// itself bounded like the injected-set trade load), then queried by binary
-/// search — no DB access in the simulation hot loop.
-#[derive(Debug, Default, Clone)]
-pub struct ClobMarkIndex {
-    /// `condition market_id → outcome_index → ascending (t_unix, mid_price)`.
-    series: HashMap<MarketId, HashMap<u16, Vec<(i64, Decimal)>>>,
-}
-
-impl ClobMarkIndex {
-    /// Most-recent CLOB mid at-or-before `t_unix` for the `(market, outcome)`
-    /// token, or `None` when no `source = 'clob'` sample exists at-or-before
-    /// `t_unix` — the position is then *uncovered* (it contributes `0` to the
-    /// mark and counts against MTM coverage, issue #436 E3).
-    ///
-    /// Matches the true-CLV close semantics (`suff_stats.py` `_TRUE_CLV_SQL`'s
-    /// `arg_max(price, t WHERE t <= close)`): the latest sample is used however
-    /// old it is — there is no staleness cap (operator decision, issue #436 E).
-    pub fn mark_at_or_before(
-        &self,
-        market: &MarketId,
-        outcome: OutcomeId,
-        t_unix: i64,
-    ) -> Option<Decimal> {
-        let samples = self.series.get(market)?.get(&outcome.0)?;
-        // partition_point: index of the first sample strictly after t_unix; the
-        // latest sample at-or-before t_unix is at idx - 1.
-        let idx = samples.partition_point(|(st, _)| *st <= t_unix);
-        if idx == 0 {
-            None
-        } else {
-            samples.get(idx - 1).map(|(_, p)| *p)
-        }
-    }
-
-    /// True when the index holds at least one CLOB sample for `(market, outcome)`.
-    pub fn covers(&self, market: &MarketId, outcome: OutcomeId) -> bool {
-        self.series
-            .get(market)
-            .is_some_and(|by_outcome| by_outcome.contains_key(&outcome.0))
-    }
-
-    /// Number of `(market, outcome)` token series held. For diagnostics and tests.
-    pub fn len(&self) -> usize {
-        self.series.values().map(HashMap::len).sum()
-    }
-
-    /// True when no series are held (no CLOB coverage for any injected market).
-    pub fn is_empty(&self) -> bool {
-        self.series.is_empty()
-    }
-}
-
-/// In-memory index of every leaderboard snapshot in the cache, sorted ascending.
-///
-/// Built once via [`WalletCache::load_all_snapshots`]; the backtest then queries
-/// [`LeaderboardSnapshots::for_date`] per simulated day. The internal layout is a
-/// sorted `Vec` rather than a `BTreeMap` because lookups are sequential by date
-/// in the simulation and a binary search is sufficient at current snapshot counts
-/// (typically 8–52 per cache).
-#[derive(Debug, Default, Clone)]
-pub struct LeaderboardSnapshots {
-    /// `(snapshot_at_unix, wallet set)` ascending by `snapshot_at_unix`.
-    entries: Vec<(i64, HashSet<WalletAddress>)>,
-}
-
-impl LeaderboardSnapshots {
-    /// True when no snapshots exist (the backtest's fallback path applies).
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Return the wallet set for the most-recent snapshot at or before `sim_date_unix`,
-    /// or `None` when the simulation date precedes the first seeded snapshot.
-    pub fn for_date(&self, sim_date_unix: i64) -> Option<&HashSet<WalletAddress>> {
-        // partition_point finds the index of the first entry strictly greater than
-        // sim_date_unix; the most-recent snapshot ≤ sim_date is at idx-1.
-        let idx = self.entries.partition_point(|(at, _)| *at <= sim_date_unix);
-        if idx == 0 {
-            None
-        } else {
-            self.entries.get(idx - 1).map(|(_, set)| set)
-        }
-    }
-
-    /// Return the `snapshot_at_unix` of the most-recent leaderboard snapshot
-    /// at-or-before `sim_date_unix`. Used by the simulation to detect pool
-    /// transitions for the log-gate.
-    pub fn snapshot_at_for_date(&self, sim_date_unix: i64) -> Option<i64> {
-        let idx = self.entries.partition_point(|(at, _)| *at <= sim_date_unix);
-        if idx == 0 {
-            None
-        } else {
-            self.entries.get(idx - 1).map(|(at, _)| *at)
-        }
-    }
-
-    /// Count of snapshots up to and including `sim_date_unix` in which `wallet`
-    /// was a leaderboard member.
-    ///
-    /// Used by the backtest's snapshot-aware win-rate prior to measure how long
-    /// a leader has been on the candidate pool: more appearances → more
-    /// evidence → weaker added shrinkage. Inclusive upper-bound semantics match
-    /// [`Self::for_date`] (`*at <= sim_date_unix`) — a wallet present on the
-    /// snapshot whose timestamp exactly equals `sim_date_unix` counts as 1.
-    ///
-    /// O(S) linear scan from the start, capped at the inclusive upper bound via
-    /// `partition_point`. At realistic snapshot counts (≤ 200) this is
-    /// negligible — see issue #129 for the amortisation analysis.
-    ///
-    /// # Precondition
-    /// Returns 0 when `sim_date_unix` precedes the first snapshot.
-    pub fn snapshot_appearances_up_to(&self, wallet: WalletAddress, sim_date_unix: i64) -> u32 {
-        let idx = self.entries.partition_point(|(at, _)| *at <= sim_date_unix);
-        let count = self.entries[..idx]
-            .iter()
-            .filter(|(_, set)| set.contains(&wallet))
-            .count();
-        u32::try_from(count).unwrap_or(u32::MAX)
-    }
-
-    /// Number of snapshots in the index. For diagnostics and tests.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Construct from raw `(unix, wallets)` pairs. Used by tests and the backtest's
-    /// in-memory fallback paths so the filter can be exercised without a SQLite file.
-    /// Pairs are sorted internally and duplicate timestamps are merged.
-    pub fn from_pairs(mut pairs: Vec<(i64, Vec<WalletAddress>)>) -> Self {
-        pairs.sort_by_key(|(at, _)| *at);
-        let mut entries: Vec<(i64, HashSet<WalletAddress>)> = Vec::with_capacity(pairs.len());
-        for (at, wallets) in pairs {
-            match entries.last_mut() {
-                Some((last_at, set)) if *last_at == at => {
-                    set.extend(wallets);
-                }
-                _ => {
-                    entries.push((at, wallets.into_iter().collect()));
-                }
-            }
-        }
-        Self { entries }
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn row_to_trade(
@@ -5179,97 +4844,6 @@ mod tests {
         assert_eq!(cache.token_condition_count(), 0);
     }
 
-    // ── bounded resolution/schedule loaders (issue #453) ─────────────────────────
-    //
-    // The bake-off injected path loads resolutions/schedules for only the traded
-    // markets. These prove the bounded loaders return exactly `load_all_*()`
-    // restricted to the requested set — the bit-identity property the optimization
-    // relies on — including the `winning_outcome_id IS NOT NULL` predicate.
-
-    fn mkt(id: &str) -> MarketId {
-        MarketId(VenueMarketId(id.to_owned()))
-    }
-
-    #[test]
-    fn load_resolutions_for_markets_equals_full_restricted() {
-        let dir = TempDir::new().unwrap();
-        let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();
-        // Two resolved markets, a VOIDED market (NULL winner), plus two extra
-        // unrelated markets that must never leak into a bounded load.
-        cache.insert_resolution("m-a", Some(0), 100, 100).unwrap();
-        cache.insert_resolution("m-b", Some(1), 110, 110).unwrap();
-        cache.insert_resolution("m-void", None, 120, 120).unwrap();
-        cache.insert_resolution("x-1", Some(0), 130, 130).unwrap();
-        cache.insert_resolution("x-2", Some(1), 140, 140).unwrap();
-
-        let full = cache.load_all_resolutions().unwrap();
-        // The full load already drops the voided market.
-        assert!(!full.contains_key(&mkt("m-void")));
-
-        // Request the resolved pair, the voided market, and an absent market. The
-        // bounded result must equal the full index restricted to that set.
-        let requested: HashSet<MarketId> = ["m-a", "m-b", "m-void", "m-absent"]
-            .into_iter()
-            .map(mkt)
-            .collect();
-        let bounded = cache.load_resolutions_for_markets(&requested).unwrap();
-        let expected: ResolutionIndex = full
-            .iter()
-            .filter(|(k, _)| requested.contains(*k))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        assert_eq!(bounded, expected);
-        // Concretely: only the two non-voided requested markets survive; the voided
-        // and absent markets are excluded, and the extra x-* never appear.
-        assert_eq!(bounded.len(), 2);
-        assert!(bounded.contains_key(&mkt("m-a")));
-        assert!(bounded.contains_key(&mkt("m-b")));
-        assert!(!bounded.contains_key(&mkt("m-void"))); // predicate preserved
-        assert!(!bounded.contains_key(&mkt("x-1")));
-    }
-
-    #[test]
-    fn load_resolutions_for_markets_empty_set_is_empty() {
-        let dir = TempDir::new().unwrap();
-        let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();
-        cache.insert_resolution("m-a", Some(0), 100, 100).unwrap();
-        let bounded = cache.load_resolutions_for_markets(&HashSet::new()).unwrap();
-        assert!(bounded.is_empty());
-    }
-
-    #[test]
-    fn load_schedules_for_markets_equals_full_restricted() {
-        let dir = TempDir::new().unwrap();
-        let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();
-        // A market with a concrete endDate, one with a NULL endDate (must still be
-        // present in the index — presence semantics), plus an extra unrelated market.
-        cache.insert_schedule("s-a", Some(200), 100).unwrap();
-        cache.insert_schedule("s-null", None, 100).unwrap();
-        cache.insert_schedule("x-1", Some(300), 100).unwrap();
-
-        let full = cache.load_all_schedules().unwrap();
-        // The NULL-endDate row is materialised (presence distinguishes "checked, no
-        // date" from "never fetched").
-        assert!(full.contains_key(&mkt("s-null")));
-
-        let requested: HashSet<MarketId> =
-            ["s-a", "s-null", "s-absent"].into_iter().map(mkt).collect();
-        let bounded = cache.load_schedules_for_markets(&requested).unwrap();
-        let expected: ScheduleIndex = full
-            .iter()
-            .filter(|(k, _)| requested.contains(*k))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        assert_eq!(bounded, expected);
-        // The NULL-endDate market is preserved; the extra x-1 never appears.
-        assert_eq!(bounded.len(), 2);
-        assert_eq!(
-            bounded.get(&mkt("s-null")).map(|s| s.end_date_unix),
-            Some(None)
-        );
-        assert!(!bounded.contains_key(&mkt("x-1")));
-    }
-
     #[test]
     fn token_condition_outcome_reads_back_and_misses_cleanly() {
         let dir = TempDir::new().unwrap();
@@ -5388,79 +4962,6 @@ mod tests {
         assert_eq!(cov.total, 2, "two winner markets");
         assert_eq!(cov.with_series, 2, "both have ≥1 point");
         assert_eq!(cov.usable, 1, "only 0xm1 has a ≥3-point token");
-    }
-
-    #[test]
-    fn load_clob_marks_binary_searches_at_or_before() {
-        let dir = TempDir::new().unwrap();
-        let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();
-        // 0xm1: outcome 0 (token t0, two samples) + outcome 1 (token t1); 0xm2: outcome 0 (token u0).
-        cache
-            .upsert_token_conditions_batch(
-                &[
-                    ("t0".to_string(), "0xm1".to_string(), 0),
-                    ("t1".to_string(), "0xm1".to_string(), 1),
-                    ("u0".to_string(), "0xm2".to_string(), 0),
-                ],
-                9,
-            )
-            .unwrap();
-        cache
-            .insert_price_history_batch(
-                &[
-                    ("0xm1".to_owned(), "t0".to_owned(), 100, "0.30".to_owned()),
-                    ("0xm1".to_owned(), "t0".to_owned(), 200, "0.55".to_owned()),
-                    ("0xm1".to_owned(), "t1".to_owned(), 150, "0.45".to_owned()),
-                    ("0xm2".to_owned(), "u0".to_owned(), 100, "0.90".to_owned()),
-                ],
-                "clob",
-            )
-            .unwrap();
-
-        let m1 = MarketId(VenueMarketId("0xm1".to_owned()));
-        let m2 = MarketId(VenueMarketId("0xm2".to_owned()));
-        let m_absent = MarketId(VenueMarketId("0xabsent".to_owned()));
-        let markets: HashSet<MarketId> = [m1.clone(), m2.clone(), m_absent.clone()]
-            .into_iter()
-            .collect();
-
-        // max_t = 199 prunes the t=200 sample on (0xm1, t0).
-        let idx = cache.load_clob_marks(&markets, 199).unwrap();
-        assert_eq!(
-            idx.mark_at_or_before(&m1, OutcomeId(0), 250),
-            Some(dec!(0.30))
-        );
-        assert_eq!(
-            idx.mark_at_or_before(&m1, OutcomeId(0), 100),
-            Some(dec!(0.30))
-        );
-        // Before the first sample → None (uncovered at that instant).
-        assert_eq!(idx.mark_at_or_before(&m1, OutcomeId(0), 99), None);
-        // Each outcome carries its own series.
-        assert_eq!(
-            idx.mark_at_or_before(&m1, OutcomeId(1), 160),
-            Some(dec!(0.45))
-        );
-        assert_eq!(
-            idx.mark_at_or_before(&m2, OutcomeId(0), 1000),
-            Some(dec!(0.90))
-        );
-        // Absent market / unmapped outcome → None + covers() false.
-        assert_eq!(idx.mark_at_or_before(&m_absent, OutcomeId(0), 1000), None);
-        assert!(!idx.covers(&m_absent, OutcomeId(0)));
-        assert!(idx.covers(&m1, OutcomeId(1)));
-        assert!(!idx.covers(&m2, OutcomeId(1)));
-
-        // Without the max_t prune, the later t=200 sample is the at-or-before mark.
-        let idx_full = cache.load_clob_marks(&markets, 10_000).unwrap();
-        assert_eq!(
-            idx_full.mark_at_or_before(&m1, OutcomeId(0), 250),
-            Some(dec!(0.55))
-        );
-        assert_eq!(
-            idx_full.mark_at_or_before(&m1, OutcomeId(0), 150),
-            Some(dec!(0.30))
-        );
     }
 
     #[test]
@@ -5881,9 +5382,8 @@ mod tests {
 
     #[test]
     fn empty_snapshot_insert_records_anchor_with_no_wallets() {
-        // Distinguishing "no qualifying wallets that week" from "never seeded" is
-        // load-bearing for the historical-seed driver and the backtest filter — see
-        // EMPTY_SNAPSHOT_SENTINEL doc above. An empty insert must persist the date.
+        // "No qualifying wallets that week" must stay distinct from "never seeded" (see the
+        // EMPTY_SNAPSHOT_SENTINEL doc above): an empty insert must persist the date.
         let dir = TempDir::new().unwrap();
         let mut cache = tmp_cache(&dir);
         cache.insert_snapshot(1_700_000_000, &[]).unwrap();
@@ -5914,18 +5414,6 @@ mod tests {
         let (at, wallets) = cache.snapshot_for_date(1_700_604_800).unwrap().unwrap();
         assert_eq!(at, 1_700_604_800, "must return W2's anchor, not W1's");
         assert!(wallets.is_empty(), "W2 was empty — must return empty set");
-    }
-
-    #[test]
-    fn empty_snapshot_load_all_includes_anchor() {
-        let dir = TempDir::new().unwrap();
-        let mut cache = tmp_cache(&dir);
-        cache.insert_snapshot(1_700_000_000, &[]).unwrap();
-        let snaps = cache.load_all_snapshots().unwrap();
-        assert_eq!(snaps.len(), 1, "empty-week anchor must appear in index");
-        let pool = snaps.for_date(1_700_000_000);
-        assert!(pool.is_some(), "for_date must resolve the anchor");
-        assert!(pool.unwrap().is_empty(), "wallet set must be empty");
     }
 
     #[test]
@@ -7204,73 +6692,6 @@ mod tests {
             resolved_at, polygon_resolved_at,
             "exact polygon block timestamp must be preserved"
         );
-    }
-
-    // ── snapshot_appearances_up_to ───────────────────────────────────────────
-
-    fn snap_fixture() -> LeaderboardSnapshots {
-        let alice = addr("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        let bob = addr("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-        let carol = addr("0xcccccccccccccccccccccccccccccccccccccccc");
-        // Three snapshots at unix 100, 200, 300:
-        //   t=100 : { alice }                    — alice's first appearance
-        //   t=200 : { alice, bob }               — bob joins
-        //   t=300 : { alice, bob, carol }        — carol joins
-        // alice is in every snapshot; bob in the last two; carol only in the last.
-        LeaderboardSnapshots::from_pairs(vec![
-            (100, vec![alice]),
-            (200, vec![alice, bob]),
-            (300, vec![alice, bob, carol]),
-        ])
-    }
-
-    #[test]
-    fn snapshot_appearances_zero_before_first_snapshot() {
-        let snaps = snap_fixture();
-        let alice = addr("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        assert_eq!(snaps.snapshot_appearances_up_to(alice, 50), 0);
-        // Boundary just below first snapshot.
-        assert_eq!(snaps.snapshot_appearances_up_to(alice, 99), 0);
-    }
-
-    #[test]
-    fn snapshot_appearances_zero_when_wallet_never_present() {
-        let snaps = snap_fixture();
-        let dave = addr("0xdddddddddddddddddddddddddddddddddddddddd");
-        assert_eq!(snaps.snapshot_appearances_up_to(dave, 1_000), 0);
-    }
-
-    #[test]
-    fn snapshot_appearances_inclusive_cutoff_matches_for_date() {
-        let snaps = snap_fixture();
-        let alice = addr("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        // `sim_date_unix == 100` — the timestamp of the first snapshot — must be
-        // counted (inclusive). Matches `for_date(100)` returning `Some(...)`.
-        assert!(snaps.for_date(100).is_some());
-        assert_eq!(snaps.snapshot_appearances_up_to(alice, 100), 1);
-        assert_eq!(snaps.snapshot_appearances_up_to(alice, 200), 2);
-        assert_eq!(snaps.snapshot_appearances_up_to(alice, 300), 3);
-        // Past the last snapshot — full count.
-        assert_eq!(snaps.snapshot_appearances_up_to(alice, 10_000), 3);
-    }
-
-    #[test]
-    fn snapshot_appearances_partial_subset() {
-        let snaps = snap_fixture();
-        let bob = addr("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-        // Bob's first appearance is t=200. At t=100 → 0; at t=200 → 1; at t=300 → 2.
-        assert_eq!(snaps.snapshot_appearances_up_to(bob, 100), 0);
-        assert_eq!(snaps.snapshot_appearances_up_to(bob, 199), 0);
-        assert_eq!(snaps.snapshot_appearances_up_to(bob, 200), 1);
-        assert_eq!(snaps.snapshot_appearances_up_to(bob, 299), 1);
-        assert_eq!(snaps.snapshot_appearances_up_to(bob, 300), 2);
-    }
-
-    #[test]
-    fn snapshot_appearances_full_count_when_present_in_every_snapshot() {
-        let snaps = snap_fixture();
-        let alice = addr("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        assert_eq!(snaps.snapshot_appearances_up_to(alice, i64::MAX), 3);
     }
 
     // ── first_mover_rank_cache ────────────────────────────────────────────────

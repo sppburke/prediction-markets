@@ -1,5 +1,5 @@
-//! `pe-bootstrap prices-history` — the CLV/Gamma data backfill for the ranker bake-off (issue #421
-//! PR4). A standalone, resumable, additive-only backfill; **not** a stage of the daily
+//! `pe-bootstrap prices-history` — the CLV/Gamma data backfill of the retired ranker bake-off (issue
+//! #421 PR4). A standalone, resumable, additive-only backfill; **not** a stage of the daily
 //! `rank_and_push.sh` refresh (that pipeline is discover → backfill → events → resolutions → purge).
 //!
 //! Two passes over the resolved-market universe, both idempotent:

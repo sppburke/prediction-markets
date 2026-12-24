@@ -109,12 +109,13 @@ class WeightedStatsGeneralTest(unittest.TestCase):
     def test_unbiased_weighted_variance_formula(self) -> None:
         vals = np.array([0.1, -0.2, 0.3])
         w = np.array([0.5, 1.0, 2.0])
-        wmean, wstd, _, _ = rd.weighted_stats(vals, w)
+        wmean, wstd, _, tstat = rd.weighted_stats(vals, w)
         big_w, v2 = float(w.sum()), float((w * w).sum())
         exp_mean = float((w * vals).sum() / big_w)
         exp_var = (big_w / (big_w * big_w - v2)) * float((w * (vals - exp_mean) ** 2).sum())
         self.assertAlmostEqual(wmean, exp_mean, places=12)
         self.assertAlmostEqual(wstd, math.sqrt(exp_var), places=12)
+        self.assertAlmostEqual(tstat, exp_mean / math.sqrt(exp_var) * math.sqrt(big_w * big_w / v2), places=12)
 
 
 class WeightedStatsNaNGuardTest(unittest.TestCase):

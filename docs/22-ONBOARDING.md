@@ -179,13 +179,12 @@ permission checks in [`36-POLYMARKET-V2-CANARY-RUNBOOK.md`](36-POLYMARKET-V2-CAN
 
 ## Acceptance gate
 
-Run this before pushing to confirm nothing is broken:
+Before pushing, `python3 scripts/run_ci_suites.py local` must exit 0 (see `AGENTS.md`). Its Rust part is:
 
 ```bash
 rustc --version | grep -F '1.95.0'
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --doc --workspace --all-features   # doctests only
 cargo nextest run --workspace --all-features   # unit + integration + scenario
 cargo deny check
 cargo audit

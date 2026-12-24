@@ -147,7 +147,7 @@ core-types
       -> model-core and model-*
       -> strategy-core, trader-index, copy-signal-engine, kelly-sizer,
          strategy-winner-follow, execution-core, risk-engine
-      -> replay, backtest, service, cli
+      -> replay, service, cli
 ```
 
 Hard rules:
@@ -208,21 +208,30 @@ Domain constraints:
 
 ## Build, test, and workflow gates
 
-The Rust acceptance gate used locally and in CI is:
+Before every push, this must exit 0 on the exact commit being pushed:
+
+```bash
+python3 scripts/run_ci_suites.py local
+```
+
+It runs every suite CI would run for the change: the Rust gate below, the Python drift guards, the
+Postgres scenarios in a throwaway container, the activation suites, the site build and the workflow
+contracts. Add new checks to that script. It needs Docker, `psql`, the cargo tools and Node; start it
+with a Python environment prepared like the analytics step in `.github/workflows/ci.yml`.
+
+The Rust gate is:
 
 ```bash
 rustc --version                                                        # must contain 1.95.0
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --doc --workspace --all-features
 cargo nextest run --workspace --all-features
 cargo deny check
 cargo audit
 cargo metadata --locked --format-version 1 > /dev/null
 ```
 
-Run a targeted test first with `cargo nextest run -p <crate> <test_name>`. The full Rust gate is
-required for Rust/workspace changes before push; document any command that genuinely cannot run.
+Run a targeted test first with `cargo nextest run -p <crate> <test_name>`.
 
 Tests must be deterministic and proportional to behavior: pure/property tests for rules, replay tests
 for production/replay parity, and scenarios for externally observable wiring, recovery, or risk. Use
@@ -237,10 +246,6 @@ bash scripts/check_skill_parity.sh
 python3 scripts/check_agent_workflow_contract.py
 git diff --check
 ```
-
-CI also runs repository Python drift guards and the Postgres RPC parity/concurrency scenario. When a
-change touches those surfaces, run the relevant exact checks locally or document CI as the unavailable
-environment-specific authority.
 
 ## Git, commits, and pull requests
 

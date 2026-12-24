@@ -520,7 +520,7 @@ pub fn load(path: Option<&Path>) -> Result<ServiceConfig, ServiceConfigError> {
         fig = fig.merge(Toml::file(p));
     }
     // Only forward env vars that map to known ServiceConfig fields.
-    // PE_BACKTEST_*, PE_BOOTSTRAP_*, PE_DUNE_*, and per-account polygon variants
+    // PE_BOOTSTRAP_*, PE_DUNE_*, and per-account polygon variants
     // are set in .env for sibling binaries and must not reach the service config
     // (which uses deny_unknown_fields).
     let env = Env::prefixed("PE_").lowercase(true).only(&[

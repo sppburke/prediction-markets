@@ -81,9 +81,7 @@ pub struct WinnerFollowConfig {
     #[serde(default)]
     pub kelly_fraction_override: Option<KellyFraction>,
     /// Per-trade size cap. Default: `ModeDefault` (25 bps LiveTiny / 100 bps Promoted).
-    ///
-    /// In backtest, override with `PE_BACKTEST_PER_TRADE_CAP=unlimited` to remove the cap
-    /// and observe true Kelly-fraction effects. See `docs/_GLOSSARY.md`.
+    /// See `docs/_GLOSSARY.md`.
     #[serde(default)]
     pub per_trade_cap: PerTradeCap,
     /// Expected fill slippage rate added to `c` for BUY orders, as a fraction.

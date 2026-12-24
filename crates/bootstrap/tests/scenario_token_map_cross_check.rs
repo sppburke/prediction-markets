@@ -3,9 +3,8 @@
 
 //! Scenario: CLOB token-order cross-check quarantines mispriced markets (issue #429).
 //!
-//! The full-universe token→condition map (with positional `outcome_index`) the
-//! true_clv join relies on is correct only if CLOB `/markets` `tokens[]` order
-//! matches the authoritative Gamma `clob_token_ids` order. `token_id` is the
+//! The full-universe token→condition map (with positional `outcome_index`) is
+//! correct only if CLOB `/markets` `tokens[]` order matches the authoritative Gamma `clob_token_ids` order. `token_id` is the
 //! on-chain CTF positionId — a globally-unique `(condition, outcome)` anchor — so
 //! a token whose CLOB array position differs from its stored Gamma
 //! `outcome_index` proves the two orderings disagree.
