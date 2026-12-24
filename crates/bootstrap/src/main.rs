@@ -95,7 +95,6 @@ async fn main() {
                 | "coverage"
                 | "winner-discovery"
                 | "participants-import"
-                | "prices-history"
                 | "purge"
                 | "activate-next"
                 | "purge-infra"
@@ -1276,38 +1275,6 @@ async fn main() {
                 }
             }
 
-            "prices-history" => {
-                match pe_bootstrap::prices_history::run_prices_history(
-                    &bootstrap_config,
-                    &mut cache,
-                )
-                .await
-                {
-                    Ok(r) => {
-                        tracing::info!(
-                            start_dates_updated = r.start_dates_updated,
-                            tokens_fetched = r.tokens_fetched,
-                            tokens_failed = r.tokens_failed,
-                            points_written = r.points_written,
-                            "prices-history: complete"
-                        );
-                        // Price-series coverage of the resolved-with-winner universe is a DB-state
-                        // metric logged after the backfill regardless of soft failures.
-                        log_price_series_coverage(
-                            &cache,
-                            bootstrap_config.prices_history_coverage_warn_pct,
-                        );
-                        // Per-token soft-fails (non-fatal fetch errors) → partial (exit 2): the run
-                        // is durable + resumable, re-run to retry the skipped tokens.
-                        if r.tokens_failed > 0 { 2 } else { 0 }
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "prices-history: fatal");
-                        1
-                    }
-                }
-            }
-
             "purge" => match purge::run_purge(&bootstrap_config, &mut cache, dry_run) {
                 Ok(r) => {
                     tracing::info!(
@@ -1508,40 +1475,6 @@ fn log_token_coverage(cache: &WalletCache, warn_pct: u8) {
             total,
             coverage_pct = pct,
             "resolutions: CLOB token→condition coverage"
-        );
-    }
-}
-
-/// Log CLOB price-series coverage after `prices-history` when the resolved-with-winner
-/// population is nonempty. Warn only when `warn_pct` is positive and the usable-series
-/// percentage falls below it. Partial backfills and sparse token maps can lower coverage.
-/// Use integer percentages to satisfy `float_arithmetic`.
-fn log_price_series_coverage(cache: &WalletCache, warn_pct: u8) {
-    let cov = cache.price_series_coverage_report();
-    if cov.total == 0 {
-        return;
-    }
-    let usable_pct = cov.usable.saturating_mul(100) / cov.total;
-    let with_series_pct = cov.with_series.saturating_mul(100) / cov.total;
-    if warn_pct > 0 && usable_pct < i64::from(warn_pct) {
-        tracing::warn!(
-            usable = cov.usable,
-            with_series = cov.with_series,
-            total = cov.total,
-            usable_pct,
-            with_series_pct,
-            warn_pct,
-            "prices-history: usable CLOB price-series coverage below threshold — re-run \
-             `pe-bootstrap prices-history` to backfill missing series (issue #429 PR3)"
-        );
-    } else {
-        tracing::info!(
-            usable = cov.usable,
-            with_series = cov.with_series,
-            total = cov.total,
-            usable_pct,
-            with_series_pct,
-            "prices-history: CLOB price-series coverage"
         );
     }
 }

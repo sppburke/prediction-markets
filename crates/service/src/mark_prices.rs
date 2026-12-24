@@ -214,7 +214,6 @@ impl HistoricalMarkAdapter {
                 let pages = HashMap::from([(url.clone(), body.clone())]);
                 let outcome =
                     ClobPricesHistoryClient::new(self.base_url.clone(), FixtureFetcher::new(pages))
-                        .with_fidelity_minutes(1)
                         .fetch_prices_history_classified(token_id, start_unix, cutoff_unix)
                         .await
                         .map_err(|error| BoundaryMarkError::Classification(error.to_string()))?

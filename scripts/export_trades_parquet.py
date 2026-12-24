@@ -43,7 +43,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ranker_duck  # noqa: E402
 
 # The three schema-one tables the ranker reads. Order is irrelevant (independent files).
-# `SELECT *` includes `market_schedules.start_date_unix` when the column exists.
 TABLES = ("trades", "market_resolutions", "market_schedules")
 # Absent on a pre-migration cache (the export attaches READ_ONLY and does not run schema), so it
 # is skipped with a warning rather than aborting the whole export. `ranker_duck.py` registers the

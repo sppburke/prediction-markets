@@ -42,7 +42,6 @@ DRIFT_SUITES = (
     "test_ranker_duck_parity.py",
     "test_latency_shift_ref_oracle.py",
     "test_probe_gamma_ua.py",
-    "test_copy_cohort_report.py",
 )
 DRIFT_SHARDS = {"test_rank_and_push.py": 4}
 CONTRACTS = {
@@ -72,11 +71,11 @@ SHARDS = {name: [f"{index}/{total}" for index in range(1, total + 1)]
           for name, total in {"nextest": 4, "generation": 3, "financial": 8}.items()}
 
 # A suite is skipped only when every changed file is one it cannot read, so a new kind of file runs it.
-NO_SUITE_READS = SITE_FILES + r"|\.agents/|\.claude/|[^/]+\.md$"
+NO_SUITE_READS = SITE_FILES + r"|\.agents/|\.claude/|docs/.*\.md$|[^/]+\.md$"
 CANNOT_READ = {
-    "rust": NO_SUITE_READS + r"|docs/(?!29-).*\.md$|deploy/systemd/"
-            r"|scripts/(test_)?(pe_watchdog|missed_copy_check|copy_cohort_report)\.py$",
-    "drift": NO_SUITE_READS + r"|docs/.*\.md$",
+    "rust": NO_SUITE_READS + r"|deploy/systemd/"
+            r"|scripts/(test_)?(pe_watchdog|missed_copy_check)\.py$",
+    "drift": NO_SUITE_READS,
 }
 # The activation suites read only these files. The workflow is listed because it defines their jobs.
 READS = {

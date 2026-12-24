@@ -36,8 +36,8 @@ pub use activity_ws::{
     WireFrame, backoff_secs, parse_activity_frame,
 };
 pub use clob_prices_history::{
-    CLOB_PRICES_HISTORY_FIDELITY_MINUTES, CLOB_PRICES_HISTORY_MIN_INTERVAL_MS, ClassifiedPage,
-    ClassifiedPricesHistory, ClobPricesHistoryClient, ClobPricesHistoryError, PricePoint,
+    ClassifiedPage, ClassifiedPricesHistory, ClobPricesHistoryClient, ClobPricesHistoryError,
+    PricePoint,
 };
 pub use clob_resolution::{
     BinaryPayoutVector, CLOB_END_CURSOR, CLOB_RESOLUTION_PARSER_VERSION,

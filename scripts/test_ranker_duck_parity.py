@@ -2071,21 +2071,16 @@ class BulkRootFence(unittest.TestCase):
         import backfill_end_dates
         import clob_vs_polygon_reconciliation as reconciliation
         import clob_winner_outcome_id_check as winner_check
-        import edge_persistence_walkforward
-        import holdcheck_oos_72hr
         import probe_gamma_ua
 
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "bulk.db"
-            empty = Path(tmp) / "empty.txt"
-            empty.write_text("")
             with sqlite3.connect(db) as connection:
                 connection.executescript("""PRAGMA user_version=-2;
                     CREATE TABLE token_conditions (condition_id TEXT, outcome_index INTEGER, token_id TEXT);
                     INSERT INTO token_conditions VALUES ('condition', 0, 'token');""")
             before = db.read_bytes()
             readers = (
-                ("edge persistence", lambda: edge_persistence_walkforward.load_positions(db)),
                 ("anchor probe", lambda: probe_gamma_ua.load_anchor_ids(str(db), 1)),
                 ("reconciliation", lambda: reconciliation._open_ro(str(db))),
             )
@@ -2094,8 +2089,6 @@ class BulkRootFence(unittest.TestCase):
                     read()
             with mock.patch.object(backfill_end_dates, "DB", str(db)), self.assertRaisesRegex(ValueError, "unfinished bulk root"):
                 backfill_end_dates.main()
-            with mock.patch.object(sys, "argv", ["holdcheck", "--db", str(db), "--universe", str(empty)]), self.assertRaisesRegex(ValueError, "unfinished bulk root"):
-                holdcheck_oos_72hr.main()
             # The historical OOS script executes at import and has a fixed DB path.
             # Redirect only its connection to the real fenced fixture, not its SQL.
             connect = sqlite3.connect

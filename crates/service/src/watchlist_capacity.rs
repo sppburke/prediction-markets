@@ -1190,6 +1190,7 @@ mod tests {
         let existing = WalletAddress([1; 20]);
         let newcomer = WalletAddress([2; 20]);
         let fenced = WalletAddress([3; 20]);
+        let missing = WalletAddress([4; 20]);
         let newcomer_last_trade = 1_700_000_123_i64;
         let ranking = Arc::new(std::sync::Mutex::new(vec![
             serde_json::json!({
@@ -1208,6 +1209,10 @@ mod tests {
                 "ls_tstat": "1.5",
                 "n_trades": 8,
                 "last_trade_unix": newcomer_last_trade
+            }),
+            serde_json::json!({
+                "batch_id": 1, "wallet_hex": missing.to_string(), "hit_rate": "0.55", "ls_tstat": "1.4",
+                "n_trades": 8, "last_trade_unix": newcomer_last_trade
             }),
         ]));
         let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1456,9 +1461,16 @@ mod tests {
             source_ids,
             vec![
                 "pe-service.watchlist-admission",
-                "pe-service.watchlist-capacity-config"
+                "pe-service.watchlist-capacity-config",
+                crate::watchlist_admission::MEMBERSHIP_DEFERRAL_SOURCE_ID
             ]
         );
+        // The wallet without a history is left out, and the record says so.
+        let deferral = &serde_json::from_slice::<serde_json::Value>(&source_records[2].1.payload)
+            .unwrap()["deferrals"][0];
+        assert_eq!(deferral["wallet"], missing.to_string());
+        assert_eq!(deferral["class"], "wallet_persistent");
+        assert_eq!(deferral["kind"], "history.missing");
         // The configuration receipt binds the generation, the target, and the exact published set.
         let config_payload =
             serde_json::from_slice::<serde_json::Value>(&source_records[1].1.payload).unwrap();

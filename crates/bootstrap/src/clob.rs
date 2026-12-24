@@ -194,8 +194,7 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
     /// writes an empty cursor. Schema two skips legacy cursors and resolution writes.
     ///
     /// Also maps every market's CLOB `tokens[]` into `token_conditions`
-    /// (`token_id → condition_id`, with the positional `outcome_index`) so the
-    /// trades / price-series join can resolve outcome → token. The
+    /// (`token_id → condition_id`, with the positional `outcome_index`). The
     /// closed-markets sweep is the only full-universe token source — Gamma
     /// `events` covers a curated slice — so this maps the universe at zero extra
     /// network cost. See [`ClobReport`] for the order-divergence quarantine.
@@ -387,10 +386,9 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
                     }
 
                     // Map this market's CLOB tokens (token_id → condition_id, with the
-                    // positional outcome_index) so the trades / price-series join can
-                    // resolve outcome → token.
+                    // positional outcome_index).
                     //
-                    // Order cross-check: the join's correctness rests on CLOB
+                    // Order cross-check: the mapping's correctness rests on CLOB
                     // `tokens[]` order matching the authoritative Gamma
                     // `clob_token_ids` order. `token_id` is the on-chain CTF
                     // positionId — a globally-unique (condition, outcome) anchor — so

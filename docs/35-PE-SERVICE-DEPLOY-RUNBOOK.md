@@ -167,7 +167,8 @@ past them. After the script exits, take the [lock](#when-it-stops-or-does-not-st
 how the start ended and complete the recovery, including that of an exit 78. Only then archive `attempt.t0us`,
 remove `recovery-required`, both in the folder that `unfinished` names, and unlock.
 
-Then launch: the same build to go on, a build with a fix, or [the older one](#undo-a-deployment). If the script
+Then launch: the same build to go on, a build with a fix, or [the older one](#undo-a-deployment). While the
+service is down, do it without waiting for the owner's answer; if it runs, a launch is another restart. If the script
 stopped because of error lines in the boot journal, the same build fails on the same lines again. If you judge them
 harmless, resolve the start and leave it at that: the next deployment takes over.
 

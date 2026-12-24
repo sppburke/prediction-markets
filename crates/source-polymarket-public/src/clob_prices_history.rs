@@ -1,27 +1,8 @@
-//! Polymarket CLOB price-history client for the CLV data pipeline.
+//! Polymarket CLOB price-history client.
 //!
-//! Fetches the historical price series for one CLOB token (asset id) via
-//! `GET {base}/prices-history?market={token}&startTs=&endTs=&fidelity=`. The
-//! `pe-bootstrap prices-history` subcommand uses it to materialize a coarse
-//! pre-resolution series per market into `market_price_history`, for the Closing-Line-Value
-//! estimator of the retired ranker bake-off.
-//!
-//! ## API contract (docs.polymarket.com OpenAPI, last checked 2026-06-23)
-//! - Host: `https://clob.polymarket.com` (the shared `clob_base_url`).
-//! - `GET /prices-history` query params: `market` (the token/asset id, **not** the
-//!   `0x` condition id), `startTs`/`endTs` (unix seconds), `fidelity` (granularity
-//!   in MINUTES; default 1). Response: `{"history":[{"t":<unix u32>,"p":<float>}]}`.
-//! - Rate limit: 1000 req/10s on the GET. The subcommand drives this client with a
-//!   **dedicated** [`ReqwestFetcher`](crate::ReqwestFetcher) whose
-//!   `with_min_interval_ms` is lowered to ~10ms (≈100 req/s) so it does not loosen
-//!   the 50ms gate that protects the stricter Data-API (`/trades`/`/activity`) loops.
-//!
-//! ## Scope note
-//! Only the singular `GET /prices-history` is implemented here. The batch
-//! `POST /batch-prices-history` (`maxItems:20`) would require extending the
-//! GET-only [`PageFetcher`] trait. The CLV pipeline uses a per-token GET
-//! because each market has a distinct pre-resolution
-//! window (a single batch window cannot match per-market close times).
+//! `GET {base}/prices-history?market={token}&startTs=&endTs=&fidelity=` returns the price series of one
+//! token: `{"history":[{"t":<unix seconds>,"p":<number>}]}`. `market` is the token (asset) id, **not** the
+//! `0x` condition id.
 
 use pe_source_core::SourceError;
 use rust_decimal::Decimal;
@@ -30,34 +11,22 @@ use serde_json::value::RawValue;
 
 use crate::fetcher::PageFetcher;
 
-/// The dedicated `/prices-history` fetcher can make about 100 requests per second
-/// without relaxing the Data API rate limit. Set its interval with
-/// [`with_min_interval_ms`](crate::ReqwestFetcher::with_min_interval_ms).
-pub const CLOB_PRICES_HISTORY_MIN_INTERVAL_MS: u64 = 10;
-
-/// Hourly samples let us measure CLV at 1, 6 and 24 hours before close without
-/// the noise of last-minute price moves. Fidelity is in minutes.
-pub const CLOB_PRICES_HISTORY_FIDELITY_MINUTES: u32 = 60;
+/// Minutes between two samples.
+const FIDELITY_MINUTES: u32 = 1;
 
 /// One sample of a CLOB token's price series.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PricePoint {
     /// Sample time, unix seconds.
     pub t: i64,
-    /// Mid price at `t` (in `[0,1]`). Held as [`Decimal`] — never `f64` — so it round-trips into the
-    /// decimal-string `market_price_history.price` column without precision loss.
+    /// Mid price at `t` (in `[0,1]`).
     pub price: Decimal,
 }
 
-/// Errors from [`ClobPricesHistoryClient::fetch_prices_history`].
-///
-/// The bulk reader maps [`SourceError::Fatal`] to an empty series so one bad
-/// token cannot abort a backfill. HTTP 408 and 429 follow transient and rate-limit
-/// handling respectively. Non-fatal fetch failures and malformed responses surface here.
+/// Errors from [`ClobPricesHistoryClient::fetch_prices_history_classified`].
 #[derive(Debug, thiserror::Error)]
 pub enum ClobPricesHistoryError {
-    /// A non-fatal fetch failure (transient/5xx after retries, or rate-limited after the gate). The
-    /// backfill loop logs and skips the token; the row is absent, so a re-run retries it.
+    /// A non-fatal fetch failure (transient/5xx after retries, or rate-limited after the gate).
     #[error("clob prices-history fetch: {0}")]
     Fetch(String),
     /// A response body was not the expected `{"history":[{"t","p"}]}` JSON shape.
@@ -65,72 +34,20 @@ pub enum ClobPricesHistoryError {
     Parse(String),
 }
 
-/// CLOB `/prices-history` client. Generic over [`PageFetcher`] so production uses
-/// [`ReqwestFetcher`](crate::ReqwestFetcher) and tests use [`FixtureFetcher`](crate::FixtureFetcher).
+/// CLOB `/prices-history` client. The service hands it answers it has already recorded, through
+/// [`FixtureFetcher`](crate::FixtureFetcher), so that valuing and replaying parse them the same way.
 pub struct ClobPricesHistoryClient<F: PageFetcher> {
     base_url: String,
     fetcher: F,
-    fidelity_minutes: u32,
 }
 
 impl<F: PageFetcher + Send + Sync> ClobPricesHistoryClient<F> {
-    /// Build a client with the canonical hourly fidelity.
     pub fn new(base_url: String, fetcher: F) -> Self {
-        Self {
-            base_url,
-            fetcher,
-            fidelity_minutes: CLOB_PRICES_HISTORY_FIDELITY_MINUTES,
-        }
+        Self { base_url, fetcher }
     }
 
-    /// Override the series granularity in minutes (clamped to ≥ 1).
-    pub fn with_fidelity_minutes(mut self, minutes: u32) -> Self {
-        self.fidelity_minutes = minutes.max(1);
-        self
-    }
-
-    /// Fetch the price series for `token_id` over `[start_ts, end_ts]` at the configured fidelity.
-    ///
-    /// Returns the points in the order Gamma/CLOB returns them (ascending `t` in practice; the caller
-    /// must not assume sortedness). An empty `Vec` means either the market had no series in the window
-    /// or the fetch returned [`SourceError::Fatal`], as for an unknown token.
-    ///
-    /// # Errors
-    /// [`ClobPricesHistoryError::Fetch`] on a non-fatal source error (transient/rate-limited);
-    /// [`ClobPricesHistoryError::Parse`] on a malformed response body.
-    pub async fn fetch_prices_history(
-        &self,
-        token_id: &str,
-        start_ts: i64,
-        end_ts: i64,
-    ) -> Result<Vec<PricePoint>, ClobPricesHistoryError> {
-        let url = build_prices_history_url(
-            &self.base_url,
-            token_id,
-            start_ts,
-            end_ts,
-            self.fidelity_minutes,
-        );
-        let bytes = match self.fetcher.fetch_page(&url).await {
-            Ok(b) => b,
-            Err(SourceError::Fatal { message }) => {
-                // Treat a fatal token lookup as empty so one bad token cannot
-                // abort the backfill. Transient and rate-limit failures surface.
-                tracing::debug!(token_id, error = %message, "clob_prices_history: fatal → empty series");
-                return Ok(Vec::new());
-            }
-            Err(e) => return Err(ClobPricesHistoryError::Fetch(e.to_string())),
-        };
-
-        let parsed: PricesHistoryResponseRaw = serde_json::from_slice(&bytes)
-            .map_err(|e| ClobPricesHistoryError::Parse(e.to_string()))?;
-        points_from_response(parsed)
-    }
-
-    /// Targeted-path twin of [`Self::fetch_prices_history`] with exhaustive response
-    /// classification into points, a valid empty series, or a rejected fatal
-    /// request. Only a valid empty series establishes durable no-series evidence.
-    /// Transient/rate-limited failures and malformed bodies still error. The raw body is
+    /// Fetch one series and say what the answer was: points, a valid empty series, or a rejected
+    /// request. Only a valid empty series is durable evidence that there is none. The raw body is
     /// returned for provenance hashing.
     ///
     /// # Errors
@@ -142,13 +59,7 @@ impl<F: PageFetcher + Send + Sync> ClobPricesHistoryClient<F> {
         start_ts: i64,
         end_ts: i64,
     ) -> Result<ClassifiedPage, ClobPricesHistoryError> {
-        let url = build_prices_history_url(
-            &self.base_url,
-            token_id,
-            start_ts,
-            end_ts,
-            self.fidelity_minutes,
-        );
+        let url = build_prices_history_url(&self.base_url, token_id, start_ts, end_ts);
         let bytes = match self.fetcher.fetch_page(&url).await {
             Ok(b) => b,
             Err(SourceError::Fatal { message }) => {
@@ -162,19 +73,9 @@ impl<F: PageFetcher + Send + Sync> ClobPricesHistoryClient<F> {
             }
             Err(e) => return Err(ClobPricesHistoryError::Fetch(e.to_string())),
         };
-        // On the targeted path, a valid empty series requires a
-        // PRESENT empty `history` array; a body with no `history` key (schema drift, a
-        // proxy error page) must never become durable no-series truth.
-        #[derive(Deserialize)]
-        struct StrictResponseRaw<'a> {
-            #[serde(borrow)]
-            history: Vec<MarketPriceRaw<'a>>,
-        }
-        let parsed: StrictResponseRaw = serde_json::from_slice(&bytes)
+        let parsed: PricesHistoryResponseRaw = serde_json::from_slice(&bytes)
             .map_err(|e| ClobPricesHistoryError::Parse(e.to_string()))?;
-        let points = points_from_response(PricesHistoryResponseRaw {
-            history: parsed.history,
-        })?;
+        let points = points_from_response(parsed)?;
         let outcome = if points.is_empty() {
             ClassifiedPricesHistory::Empty
         } else {
@@ -197,18 +98,17 @@ pub(crate) fn build_prices_history_url(
     token_id: &str,
     start_ts: i64,
     end_ts: i64,
-    fidelity_minutes: u32,
 ) -> String {
     format!(
-        "{base}/prices-history?market={token_id}&startTs={start_ts}&endTs={end_ts}&fidelity={fidelity_minutes}"
+        "{base}/prices-history?market={token_id}&startTs={start_ts}&endTs={end_ts}&fidelity={FIDELITY_MINUTES}"
     )
 }
 
-/// Serde DTO for the `/prices-history` response: `{"history":[{"t","p"}]}`. `history` defaults to empty
-/// when omitted, so `{}` yields no points. Explicit `null` fails array deserialization.
+/// The response body. `history` is required: a body without it (schema drift, a proxy error page) must
+/// never become durable evidence that there is no series.
 #[derive(Deserialize)]
 struct PricesHistoryResponseRaw<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     history: Vec<MarketPriceRaw<'a>>,
 }
 
@@ -255,8 +155,7 @@ fn points_from_response(
 
 /// Exhaustive classification of one targeted `/prices-history` page fetch.
 ///
-/// The targeted ranker-oracle path must never conflate "the venue says there is no series"
-/// with a rejected request. A fatal lookup failure supplies no evidence that
+/// The caller must never conflate "the venue says there is no series" with a rejected request. A fatal lookup failure supplies no evidence that
 /// a valid query would return an empty history.
 #[derive(Debug)]
 pub enum ClassifiedPricesHistory {
@@ -290,10 +189,10 @@ mod tests {
 
     #[test]
     fn build_url_has_fixed_param_order() {
-        let url = build_prices_history_url(BASE, "12345", 1_000, 2_000, 60);
+        let url = build_prices_history_url(BASE, "12345", 1_000, 2_000);
         assert_eq!(
             url,
-            "https://clob.polymarket.com/prices-history?market=12345&startTs=1000&endTs=2000&fidelity=60"
+            "https://clob.polymarket.com/prices-history?market=12345&startTs=1000&endTs=2000&fidelity=1"
         );
     }
 
@@ -325,18 +224,6 @@ mod tests {
         assert!(parse_price_lexeme(raw.p).is_err());
     }
 
-    #[test]
-    fn response_parses_history_and_defaults_empty() {
-        let resp: PricesHistoryResponseRaw =
-            serde_json::from_str(r#"{"history":[{"t":100,"p":0.5},{"t":160,"p":0.55}]}"#).unwrap();
-        assert_eq!(resp.history.len(), 2);
-        let empty: PricesHistoryResponseRaw = serde_json::from_str("{}").unwrap();
-        assert!(
-            empty.history.is_empty(),
-            "missing history → empty, not error"
-        );
-    }
-
     fn client(map: HashMap<String, Vec<u8>>) -> ClobPricesHistoryClient<FixtureFetcher> {
         ClobPricesHistoryClient::new(BASE.to_owned(), FixtureFetcher::new(map))
     }
@@ -349,46 +236,12 @@ mod tests {
     }
 
     #[test]
-    fn fetch_returns_points_on_happy_path() {
-        let mut map = HashMap::new();
-        map.insert(
-            build_prices_history_url(BASE, "tok", 1_000, 2_000, 60),
-            br#"{"history":[{"t":1000,"p":0.4},{"t":1600,"p":0.7}]}"#.to_vec(),
-        );
-        let points = rt()
-            .block_on(client(map).fetch_prices_history("tok", 1_000, 2_000))
-            .unwrap();
-        assert_eq!(
-            points,
-            vec![
-                PricePoint {
-                    t: 1000,
-                    price: Decimal::new(4, 1)
-                },
-                PricePoint {
-                    t: 1600,
-                    price: Decimal::new(7, 1)
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn fetch_treats_unknown_token_4xx_as_empty() {
-        // FixtureFetcher returns SourceError::Fatal for an unmapped URL → empty series, not an error.
-        let points = rt()
-            .block_on(client(HashMap::new()).fetch_prices_history("missing", 0, 1))
-            .unwrap();
-        assert!(points.is_empty(), "4xx token must yield an empty series");
-    }
-
-    #[test]
     fn classified_fetch_distinguishes_points_empty_and_rejected() {
         // Points, with the raw body returned for provenance hashing.
         let body = br#"{"history":[{"t":1000,"p":0.4}]}"#.to_vec();
         let mut map = HashMap::new();
         map.insert(
-            build_prices_history_url(BASE, "tok", 1_000, 2_000, 60),
+            build_prices_history_url(BASE, "tok", 1_000, 2_000),
             body.clone(),
         );
         let page = rt()
@@ -400,7 +253,7 @@ mod tests {
         // Valid empty history — durable no-series truth, body retained.
         let mut map = HashMap::new();
         map.insert(
-            build_prices_history_url(BASE, "tok", 1_000, 2_000, 60),
+            build_prices_history_url(BASE, "tok", 1_000, 2_000),
             br#"{"history":[]}"#.to_vec(),
         );
         let page = rt()
@@ -412,7 +265,7 @@ mod tests {
         // the targeted path. A missing array must produce a parse error.
         let mut map = HashMap::new();
         map.insert(
-            build_prices_history_url(BASE, "tok", 1_000, 2_000, 60),
+            build_prices_history_url(BASE, "tok", 1_000, 2_000),
             b"{}".to_vec(),
         );
         let err = rt()

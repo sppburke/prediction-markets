@@ -80,7 +80,9 @@ for memory on Forge while a ranking stage runs, no long transactions on the prod
 Deploying is part of finishing a change (owner, 2026-12-23). After the merge you may restart the affected
 service once, or install the release on Forge between two ranking cycles. Then check it live and report it.
 If a new version does not come up, its script may stop the trading service, or start the website's previous
-release again. Tell the owner at once.
+release again. Tell the owner at once. If that left the trading service stopped, bring it back without waiting
+for an answer (owner, 2026-12-24): find the cause, then deploy the version that ran before or a corrected one, as
+the runbook says.
 
 Anything else needs the owner's explicit words for that action, every time:
 

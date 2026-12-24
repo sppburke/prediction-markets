@@ -79,7 +79,8 @@ neither list; only the daily check finds that, by comparing with Polymarket's ow
 4. Prove three things in production: the installed version is yours, the program is healthy, and the
    change does what the plan promised. Compare with the numbers from before.
 5. If something goes wrong, keep the evidence and don't experiment on the running system. Correct the
-   release or undo it the way the runbook says, and tell the owner at once.
+   release or undo it the way the runbook says, and tell the owner at once. A trading service that a failed
+   deployment left stopped comes back this way without waiting for the owner's answer.
 
 ## Handle an alert
 

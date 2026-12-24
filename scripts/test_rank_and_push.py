@@ -835,7 +835,6 @@ Path('stage2_done').write_text('yes')
         self.assertEqual(len(rerank), 1)
         self.assertNotIn("--emit-targets", rerank[0])
         self.assertIn("--git-sha", rerank[0])
-        self.assertNotIn("prices-history", self._log("pe_bootstrap.log") or "")
         self.assertIn("--manifest-file", self._log("push.log") or "")
 
 
@@ -2852,7 +2851,6 @@ raise SystemExit(subprocess.run([sys.executable, 'scripts/_rank_cycle_manifest_r
         self.assertTrue(self._log("export.log"))
         self.assertTrue(self._log("rank.log"))
         self.assertTrue((self.root / "capture_done").is_file())
-        self.assertNotIn("prices-history", self._bootstrap_ops())
         self.assertTrue(self._log("rerank.log"))
 
     def test_candidate_capture_failure_stops_before_pass_two(self):
@@ -2861,7 +2859,6 @@ raise SystemExit(subprocess.run([sys.executable, 'scripts/_rank_cycle_manifest_r
         result = self._run(exit_env={"STUB_CAPTURE_MODE": "fail"})
         self.assertEqual(result.returncode, 47, result.stderr + result.stdout)
         self.assertTrue((self.root / "capture_started").is_file())
-        self.assertNotIn("prices-history", self._bootstrap_ops())
         self.assertIsNone(self._log("rerank.log"))
 
     def test_export_failure_reaps_background_candidate_capture(self):

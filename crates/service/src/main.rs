@@ -394,71 +394,6 @@ async fn run() -> Result<()> {
         println!("{}", pe_service::build_info::version_line());
         return Ok(());
     }
-    if args
-        .iter()
-        .any(|argument| argument == "--verify-frame-identity-json")
-    {
-        let mut payload = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut payload)
-            .context("read the captured frame identity from stdin")?;
-        let identity = pe_service::qualification::verify_frame_identity_json(&payload)
-            .context("verify the captured frame identity")?;
-        println!("{identity}");
-        return Ok(());
-    }
-    if args
-        .iter()
-        .any(|argument| argument == "--classify-activity-page-json")
-    {
-        let mut payload = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut payload)
-            .context("read the captured activity page from stdin")?;
-        let classified = pe_service::qualification::classify_activity_page_json(&payload)
-            .context("classify the captured activity page")?;
-        println!("{classified}");
-        return Ok(());
-    }
-    if let Some(position) = args
-        .iter()
-        .position(|argument| argument == "--canonical-membership-json")
-    {
-        let kind = args.get(position + 1).context(
-            "--canonical-membership-json requires membership_changed or a membership artifact source ID",
-        )?;
-        let mut payload = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut payload)
-            .context("read the membership payload from stdin")?;
-        let canonical = pe_service::qualification::canonical_membership_json(kind, &payload)
-            .context("decode the membership payload")?;
-        println!("{canonical}");
-        return Ok(());
-    }
-    if let Some(position) = args
-        .iter()
-        .position(|argument| argument == "--receipt-coverage-json")
-    {
-        let [source_log, walk, kept @ ..] = &args[position + 1..] else {
-            anyhow::bail!(
-                "--receipt-coverage-json requires a source log, a walk sequence and kept sequences"
-            );
-        };
-        let kept = kept
-            .iter()
-            .map(|sequence| sequence.parse())
-            .collect::<Result<std::collections::BTreeSet<usize>, _>>()
-            .context("parse the kept sequences")?;
-        let (walk_hash, newest) = pe_service::source_checkpoint::lacked_receipt_coverage(
-            std::path::Path::new(source_log),
-            walk.parse().context("parse the walk sequence")?,
-            &kept,
-        )
-        .context("read the receipt records below the walk")?;
-        println!(
-            "{}",
-            serde_json::json!({"walk_hash": walk_hash.to_hex().to_string(), "newest_lacked_received_ms": newest})
-        );
-        return Ok(());
-    }
     if let Some(position) = args
         .iter()
         .position(|argument| argument == "--verify-staged-revision")
@@ -589,6 +524,14 @@ async fn run() -> Result<()> {
         .context("run network-free financial-era command")?;
         println!("{result}");
         return Ok(());
+    }
+
+    // Everything above exits. Without this check an option it does not know would start the service.
+    if let Some(option) = args.iter().find(|argument| {
+        argument.starts_with('-')
+            && !["--exit-after-anchors", "--print-config"].contains(&argument.as_str())
+    }) {
+        anyhow::bail!("unknown option {option}");
     }
 
     let cfg = load_config()?;

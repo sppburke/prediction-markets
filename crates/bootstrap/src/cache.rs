@@ -195,26 +195,6 @@ CREATE TABLE IF NOT EXISTS market_schedules (
     source          TEXT    NOT NULL DEFAULT 'gamma'
 );
 
--- Coarse pre-resolution CLOB price series per (market, token) for the ranker CLV bake-off
--- (issue #421 PR4). `market_id` is the `0x` condition id (join key to trades.market_id); `token_id`
--- is the decimal-string CLOB asset id (the `prices-history?market=` query param); `t` is the sample
--- unix second; `price` is the mid stored as a decimal string (TEXT, like trades.price_str — no f64
--- round-trip). `source` is the series provenance (issue #429 PR3): `'clob'` for the CLOB
--- `/prices-history` backfill, the only writer today (PR2's `clob_only` verdict dropped the trades
--- pass). Populated by the `prices-history` subcommand; `INSERT OR IGNORE` on the PK makes the
--- backfill resumable and **write-once** — a later re-run, or a future second source, never overwrites
--- a captured point, so a `purge` that hard-deletes trades cannot shift an already-written series. The
--- PK's (market_id, token_id) prefix also serves the per-token resume check, so no secondary index is
--- needed.
-CREATE TABLE IF NOT EXISTS market_price_history (
-    market_id TEXT    NOT NULL,
-    token_id  TEXT    NOT NULL,
-    t         INTEGER NOT NULL,
-    price     TEXT    NOT NULL,
-    source    TEXT    NOT NULL DEFAULT 'clob',
-    PRIMARY KEY (market_id, token_id, t)
-);
-
 -- Maps Polymarket conditionId → Gamma event (issue #206). One condition belongs
 -- to exactly one event; events group multiple markets (e.g. neg-risk bundles),
 -- which is the unit the sign-randomization skill test randomizes over. Populated
@@ -648,35 +628,6 @@ pub struct ActivationBatch {
     pub reused: bool,
 }
 
-/// One `(market, token)` work item for the `prices-history` CLOB backfill,
-/// with the per-market close reference anchoring the pre-resolution window.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PriceBackfillTarget {
-    /// `0x` condition id (= `trades.market_id`).
-    pub market_id: String,
-    /// CLOB token/asset id (the `prices-history?market=` query param).
-    pub token_id: String,
-    /// Close reference, unix seconds: `market_schedules.end_date_unix` when known, else
-    /// `market_resolutions.resolved_at_unix`. The fetch window is `[close_ref − window, close_ref]`.
-    pub close_ref_unix: i64,
-}
-
-/// Minimum points in a `(market, token)` series for it to count as "usable" in
-/// [`WalletCache::price_series_coverage_report`].
-const MIN_USABLE_SERIES_POINTS: i64 = 3;
-
-/// CLOB price-series coverage over the resolved-with-winner universe, returned by
-/// [`WalletCache::price_series_coverage_report`] and logged after a `prices-history` backfill.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PriceSeriesCoverage {
-    /// Resolved-with-winner markets — the coverage denominator.
-    pub total: i64,
-    /// Of `total`, markets with ≥1 CLOB price-history row, even below the usable threshold.
-    pub with_series: i64,
-    /// Of `total`, markets with ≥1 token carrying ≥ `MIN_USABLE_SERIES_POINTS` CLOB points.
-    pub usable: i64,
-}
-
 pub struct WalletCache {
     conn: Connection,
 }
@@ -839,27 +790,11 @@ impl WalletCache {
             "source",
             "TEXT NOT NULL DEFAULT 'gamma'",
         )?;
-        // Add `start_date_unix` (Gamma `createdAt`) to market_schedules
-        // for the entry-timing CLV feature. Existing rows stay NULL until the `prices-history`
-        // subcommand backfills them; an unfetched market remaining NULL is the honest "unknown
-        // creation time" sentinel (no downstream gate treats NULL as eligible).
-        add_column_if_missing(&conn, "market_schedules", "start_date_unix", "INTEGER NULL")?;
         ensure_clob_payout_counts(&conn)?;
         // Add `outcome_index` (0-based positional outcome
-        // ordinal: 0=YES,1=NO for binary) to `token_conditions` so the trades /
-        // price-series join can map `trades.outcome_id` → token. Existing rows
-        // (events-sourced before this change) stay NULL until a re-run. Mirrors
-        // the `start_date_unix` nullable-migration precedent above.
+        // ordinal: 0=YES,1=NO for binary) to `token_conditions` so a join can
+        // map `trades.outcome_id` → token. Rows written before the column existed stay NULL until a re-run.
         add_column_if_missing(&conn, "token_conditions", "outcome_index", "INTEGER NULL")?;
-        // Add `source` provenance to `market_price_history` so CLOB-derived points remain
-        // distinguishable from any other price series. Existing rows keep `DEFAULT 'clob'`
-        // because the CLOB `/prices-history` backfill is the only writer.
-        add_column_if_missing(
-            &conn,
-            "market_price_history",
-            "source",
-            "TEXT NOT NULL DEFAULT 'clob'",
-        )?;
         // `CREATE TABLE IF NOT EXISTS` cannot widen existing CLOB payout evidence tables.
         // Both need `end_date_unix` or committing payout evidence can fail fatally during
         // resolution collection. A v1 open bypasses the v1→v2 schema migration, so it must
@@ -1411,28 +1346,6 @@ impl WalletCache {
         }
     }
 
-    /// Resolved markets with a **decided** outcome (`winning_outcome_id IS NOT NULL`) — i.e.
-    /// excluding rows without an explicit winner. This is the universe the createdAt
-    /// backfill (pass 1) scopes to, so it matches the price-series backfill (pass 2, which filters
-    /// the same way in [`Self::price_history_backfill_targets`]): a voided market yields no
-    /// qualifying first-buy positions, so its `start_date_unix` would never be consumed.
-    ///
-    /// # Precondition
-    /// Returns an empty set when no resolutions have been fetched.
-    pub fn resolved_market_ids_with_winner(&self) -> HashSet<String> {
-        let mut stmt = match self.conn.prepare(
-            "SELECT market_id FROM market_resolutions WHERE winning_outcome_id IS NOT NULL",
-        ) {
-            Ok(s) => s,
-            Err(_) => return HashSet::new(),
-        };
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0));
-        match rows {
-            Ok(iter) => iter.filter_map(Result::ok).collect(),
-            Err(_) => HashSet::new(),
-        }
-    }
-
     // ── market_schedules ──────────────────────────────────────────────────────
 
     /// Insert a scheduled endDate for a market. Idempotent: `INSERT OR IGNORE` silently
@@ -1547,50 +1460,6 @@ impl WalletCache {
         Ok(changes > 0)
     }
 
-    /// Set `start_date_unix` (Gamma `createdAt`) on an existing schedule row only if it was NULL.
-    /// The `WHERE start_date_unix IS NULL` guard makes the createdAt backfill
-    /// idempotent and never overwrites a populated value — the same hard guard as
-    /// [`Self::update_schedule_end_date`]. Returns `Ok(true)` when a row was updated, `Ok(false)`
-    /// when none matched (market absent from `market_schedules`, or its `start_date_unix` already
-    /// populated). `fetched_at_unix` is left untouched — it tracks the endDate fetch, not this pass.
-    pub fn update_schedule_start_date(
-        &mut self,
-        market_id: &str,
-        start_date_unix: i64,
-    ) -> Result<bool, BootstrapError> {
-        let changes = self.conn.execute(
-            "UPDATE market_schedules \
-             SET start_date_unix = ?1 \
-             WHERE market_id = ?2 AND start_date_unix IS NULL",
-            params![start_date_unix, market_id],
-        )?;
-        Ok(changes > 0)
-    }
-
-    /// Market IDs in `market_schedules` whose `start_date_unix` is NULL — the candidate set for the
-    /// Gamma `createdAt` backfill. The caller scopes this to the decided-outcome
-    /// universe (∩ [`Self::resolved_market_ids_with_winner`]) before issuing network requests,
-    /// mirroring how the null-endDate rewrite scopes [`Self::null_schedule_market_ids`] to the
-    /// trade-set. Markets with no schedule row at all are not covered (they also lack
-    /// `end_date_unix`), consistent with the endDate handling.
-    ///
-    /// # Precondition
-    /// Returns an empty set when no schedules have been fetched.
-    pub fn market_ids_missing_start_date(&self) -> HashSet<String> {
-        let mut stmt = match self
-            .conn
-            .prepare("SELECT market_id FROM market_schedules WHERE start_date_unix IS NULL")
-        {
-            Ok(s) => s,
-            Err(_) => return HashSet::new(),
-        };
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0));
-        match rows {
-            Ok(iter) => iter.filter_map(Result::ok).collect(),
-            Err(_) => HashSet::new(),
-        }
-    }
-
     /// Load all schedule rows into a [`ScheduleIndex`] keyed by [`MarketId`].
     ///
     /// Includes rows where `end_date_unix IS NULL` (no usable end date was found), so presence
@@ -1616,100 +1485,6 @@ impl WalletCache {
             );
         }
         Ok(index)
-    }
-
-    // ── market_price_history ───────────────────────────────────────────────────
-
-    /// Insert a batch of coarse pre-resolution price points into `market_price_history` in one
-    /// transaction, all tagged with the same `source` provenance (`'clob'` for the
-    /// CLOB `/prices-history` backfill — the only writer today). Rows are
-    /// `(market_id, token_id, t, price_str)` where `price_str` is the decimal mid as produced by
-    /// [`Decimal::to_string`] (TEXT — no `f64` round-trip). `INSERT OR IGNORE` on the
-    /// `(market_id, token_id, t)` PK makes re-runs idempotent, the backfill resumable, and the write
-    /// **write-once**: a re-run, or a future second `source`, never overwrites a captured point, so a
-    /// later `purge` (which hard-deletes `trades` by wallet) cannot shift an already-written series.
-    ///
-    /// # Precondition
-    /// Returns immediately without writing when `rows` is empty.
-    pub fn insert_price_history_batch(
-        &mut self,
-        rows: &[(String, String, i64, String)],
-        source: &str,
-    ) -> Result<(), BootstrapError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO market_price_history \
-                 (market_id, token_id, t, price, source) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for (market_id, token_id, t, price) in rows {
-                stmt.execute(params![market_id, token_id, t, price, source])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// The `(market, token)` price-history backfill targets are each decided, non-Polygon
-    /// market's mapped CLOB tokens that have no `market_price_history` row yet, paired with the
-    /// per-market close reference (`end_date_unix` when known, else `resolved_at_unix`). The
-    /// `NOT EXISTS` guard keys on the `(market_id, token_id)` PK prefix, so a re-run after a partial
-    /// backfill cheaply skips already-fetched tokens (resumable). `limit = 0` means unbounded; a
-    /// positive `limit` bounds one run's memory/time (re-run to continue).
-    ///
-    /// Only markets present in `token_conditions` (the token→condition map written by the CLOB
-    /// closed-markets sweep over the full resolved universe, and the Gamma `events` sweep over its
-    /// curated slice) are returned — a token id is required to query CLOB
-    /// `/prices-history`.
-    ///
-    /// Legacy `source = 'polygon'` resolutions are **excluded**: those markets predate the CLOB and
-    /// never list on `/prices-history`. Probes returned empty series for these markets,
-    /// so fetching the large legacy population would waste requests.
-    /// Targets are ordered by `resolved_at_unix DESC` (most-recently-
-    /// resolved first) so a bounded or interrupted run covers the recent markets — the ones the
-    /// bake-off candidate wallets actually trade — first, and `market_price_history` grows from the
-    /// start of the run rather than after the long non-listing tail.
-    ///
-    /// # Precondition
-    /// Returns an empty vec when no resolved markets have mapped tokens.
-    pub fn price_history_backfill_targets(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<PriceBackfillTarget>, BootstrapError> {
-        let base = "SELECT tc.condition_id, tc.token_id, \
-                    COALESCE(ms.end_date_unix, mr.resolved_at_unix) AS close_ref \
-             FROM token_conditions tc \
-             JOIN market_resolutions mr ON mr.market_id = tc.condition_id \
-             LEFT JOIN market_schedules ms ON ms.market_id = tc.condition_id \
-             WHERE mr.winning_outcome_id IS NOT NULL \
-               AND mr.source <> 'polygon' \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM market_price_history mph \
-                   WHERE mph.market_id = tc.condition_id AND mph.token_id = tc.token_id \
-               ) \
-             ORDER BY mr.resolved_at_unix DESC";
-        let sql = if limit > 0 {
-            format!("{base} LIMIT {limit}")
-        } else {
-            base.to_owned()
-        };
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |r| {
-            Ok(PriceBackfillTarget {
-                market_id: r.get::<_, String>(0)?,
-                token_id: r.get::<_, String>(1)?,
-                close_ref_unix: r.get::<_, i64>(2)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
     }
 
     // ── market_liquidity ───────────────────────────────────────────────────────
@@ -1880,11 +1655,7 @@ impl WalletCache {
 
     /// Coverage of the CLOB token→condition map over resolved-with-winner markets
     /// as `(resolved_with_winner, mapped)` where `mapped` counts those
-    /// markets carrying at least one `token_conditions` row. The downstream
-    /// `price_history_backfill_targets` join requires a winner and a token map, and
-    /// excludes legacy `source='polygon'` markets, so `mapped` is an *upper*
-    /// bound on that backfill's reach — the realistic ceiling is its non-`polygon`
-    /// subset.
+    /// markets carrying at least one `token_conditions` row.
     ///
     /// # Precondition
     /// Returns `(0, 0)` on an empty cache.
@@ -1957,63 +1728,6 @@ impl WalletCache {
             market_ids,
             clipped,
         })
-    }
-
-    /// Coverage of the CLOB price series over the resolved-with-winner universe —
-    /// the operator health metric logged after a `prices-history` backfill, analogous to
-    /// [`token_coverage_report`](Self::token_coverage_report). `total` = resolved-with-winner
-    /// markets; `with_series` = those with ≥1 `source='clob'` row; `usable` = those with ≥1 token
-    /// carrying ≥ `MIN_USABLE_SERIES_POINTS` `source='clob'` points. This threshold keeps
-    /// `usable / total` comparable to the measured ~63.6% CLOB ceiling. Both
-    /// counts filter `source = 'clob'` so the metric stays CLOB-specific even if a second source is
-    /// ever added. A market in the legacy-`polygon` gap (no CLOB token mapped → no series)
-    /// contributes 0, by design.
-    ///
-    /// # Precondition
-    /// Returns `PriceSeriesCoverage::default()` (all zero) before any resolution is ingested; the
-    /// caller skips the warn when `total == 0`.
-    pub fn price_series_coverage_report(&self) -> PriceSeriesCoverage {
-        let total: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM market_resolutions WHERE winning_outcome_id IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let with_series: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(DISTINCT mph.market_id) FROM market_price_history mph \
-                 JOIN market_resolutions mr ON mr.market_id = mph.market_id \
-                 WHERE mr.winning_outcome_id IS NOT NULL AND mph.source = 'clob'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        // A market is "usable" when ≥1 of its tokens carries ≥ MIN_USABLE_SERIES_POINTS CLOB points.
-        // The inner GROUP BY emits one row per qualifying (market, token); COUNT(DISTINCT market_id)
-        // then collapses a 2-token market to a single usable market.
-        let usable: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(DISTINCT market_id) FROM ( \
-                     SELECT mph.market_id AS market_id \
-                     FROM market_price_history mph \
-                     JOIN market_resolutions mr ON mr.market_id = mph.market_id \
-                     WHERE mr.winning_outcome_id IS NOT NULL AND mph.source = 'clob' \
-                     GROUP BY mph.market_id, mph.token_id \
-                     HAVING COUNT(*) >= ?1 \
-                 )",
-                params![MIN_USABLE_SERIES_POINTS],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        PriceSeriesCoverage {
-            total,
-            with_series,
-            usable,
-        }
     }
 
     /// Resolve a single ERC-1155 `token_id` (decimal string) to its `condition_id`.
@@ -4348,8 +4062,7 @@ fn insert_rows(
 /// SQLite has no `ADD COLUMN IF NOT EXISTS`, so existence is probed via `pragma_table_info`;
 /// `ALTER TABLE … ADD COLUMN` with a constant DEFAULT back-fills existing rows. Used for the additive
 /// migrations, including `source` on `market_resolutions` and `market_schedules`
-/// (legacy rows were Gamma-written, so `'gamma'` is the correct default) and
-/// `start_date_unix` on `market_schedules`.
+/// (legacy rows were Gamma-written, so `'gamma'` is the correct default).
 fn add_column_if_missing(
     conn: &Connection,
     table: &str,
@@ -4626,24 +4339,31 @@ mod tests {
     }
 
     #[test]
-    fn retired_ranker_price_tables_are_not_created_or_changed() {
+    fn retired_tables_and_columns_are_not_created_or_changed() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("installed.db");
         let cache = WalletCache::open(&path).unwrap();
         let count: i64 = cache.conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('ranker_price_points','ranker_price_pages')",
+            "SELECT (SELECT COUNT(*) FROM sqlite_schema WHERE name IN
+                 ('ranker_price_points','ranker_price_pages','market_price_history'))
+             + (SELECT COUNT(*) FROM pragma_table_info('market_schedules') WHERE name = 'start_date_unix')",
             [], |row| row.get(0),
         ).unwrap();
         assert_eq!(count, 0);
         cache.conn.execute_batch(
             "CREATE TABLE ranker_price_points (retained TEXT); INSERT INTO ranker_price_points VALUES ('old points');
-             CREATE TABLE ranker_price_pages (retained TEXT); INSERT INTO ranker_price_pages VALUES ('old pages');",
+             CREATE TABLE ranker_price_pages (retained TEXT); INSERT INTO ranker_price_pages VALUES ('old pages');
+             CREATE TABLE market_price_history (retained TEXT); INSERT INTO market_price_history VALUES ('old prices');
+             ALTER TABLE market_schedules ADD COLUMN start_date_unix INTEGER NULL;
+             INSERT INTO market_schedules (market_id, end_date_unix, fetched_at_unix, start_date_unix)
+                 VALUES ('0xold', 7, 8, 9);",
         ).unwrap();
         drop(cache);
-        let reopened = WalletCache::open(&path).unwrap();
+        let mut reopened = WalletCache::open(&path).unwrap();
         for (table, expected) in [
             ("ranker_price_points", "old points"),
             ("ranker_price_pages", "old pages"),
+            ("market_price_history", "old prices"),
         ] {
             let retained: String = reopened
                 .conn
@@ -4653,6 +4373,24 @@ mod tests {
                 .unwrap();
             assert_eq!(retained, expected);
         }
+        reopened.insert_schedule("0xnew", Some(10), 11).unwrap();
+        let schedules: Vec<(String, i64, Option<i64>)> = reopened
+            .conn
+            .prepare(
+                "SELECT market_id, end_date_unix, start_date_unix FROM market_schedules ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            schedules,
+            [
+                ("0xnew".to_owned(), 10, None),
+                ("0xold".to_owned(), 7, Some(9))
+            ]
+        );
         assert!(
             reopened
                 .reclamation_evidence()
@@ -4879,69 +4617,6 @@ mod tests {
             .upsert_token_conditions_batch(&[("t1".to_string(), "0xm1".to_string(), 0)], 9)
             .unwrap();
         assert_eq!(cache.token_coverage_report(), (2, 1));
-    }
-
-    #[test]
-    fn price_series_coverage_report_counts_total_with_series_and_usable() {
-        let dir = TempDir::new().unwrap();
-        let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();
-        assert_eq!(
-            cache.price_series_coverage_report(),
-            PriceSeriesCoverage::default(),
-            "empty cache → all zero"
-        );
-        // Two resolved-with-winner markets + one voided (excluded from the denominator).
-        cache.insert_resolution("0xm1", Some(0), 2000, 9).unwrap();
-        cache.insert_resolution("0xm2", Some(1), 2000, 9).unwrap();
-        cache.insert_resolution("0xvoid", None, 2000, 9).unwrap();
-        // 0xm1: one token with 3 points → usable. 0xm2: one token with 2 points → with_series, NOT usable.
-        cache
-            .insert_price_history_batch(
-                &[
-                    ("0xm1".to_owned(), "t1".to_owned(), 100, "0.4".to_owned()),
-                    ("0xm1".to_owned(), "t1".to_owned(), 200, "0.5".to_owned()),
-                    ("0xm1".to_owned(), "t1".to_owned(), 300, "0.6".to_owned()),
-                    ("0xm2".to_owned(), "t2".to_owned(), 100, "0.7".to_owned()),
-                    ("0xm2".to_owned(), "t2".to_owned(), 200, "0.8".to_owned()),
-                ],
-                "clob",
-            )
-            .unwrap();
-        let cov = cache.price_series_coverage_report();
-        assert_eq!(cov.total, 2, "two winner markets");
-        assert_eq!(cov.with_series, 2, "both have ≥1 point");
-        assert_eq!(cov.usable, 1, "only 0xm1 has a ≥3-point token");
-    }
-
-    #[test]
-    fn price_history_write_once_across_sources() {
-        let dir = TempDir::new().unwrap();
-        let mut cache = WalletCache::open(&dir.path().join("c.db")).unwrap();
-        cache
-            .insert_price_history_batch(
-                &[("0xm".to_owned(), "t".to_owned(), 100, "0.40".to_owned())],
-                "clob",
-            )
-            .unwrap();
-        // A later trades-sourced write at the SAME PK must be IGNORED (write-once): neither the price
-        // nor the source changes. This preserves captured prices across purges.
-        cache
-            .insert_price_history_batch(
-                &[("0xm".to_owned(), "t".to_owned(), 100, "0.99".to_owned())],
-                "trades",
-            )
-            .unwrap();
-        let (price, source): (String, String) = cache
-            .conn
-            .query_row(
-                "SELECT price, source FROM market_price_history \
-                 WHERE market_id = '0xm' AND token_id = 't' AND t = 100",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(price, "0.40", "the original clob price survives");
-        assert_eq!(source, "clob", "the original clob provenance survives");
     }
 
     #[test]
@@ -5844,71 +5519,6 @@ mod tests {
                 ("0xclob".to_owned(), "clob".to_owned()),
                 ("0xdune".to_owned(), "dune".to_owned()),
                 ("0xpoly".to_owned(), "polygon".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn price_history_backfill_targets_skips_polygon_and_orders_recent_first() {
-        let dir = TempDir::new().unwrap();
-        let mut cache = tmp_cache(&dir);
-        // Resolved markets with token mappings, distinct resolved_at + sources.
-        cache
-            .insert_resolution_with_source("0xclob-new", Some(0), 300, 301, "clob")
-            .unwrap(); // target — newest
-        cache
-            .insert_resolution_with_source("0xgamma-mid", Some(0), 200, 201, "gamma")
-            .unwrap(); // target — middle
-        cache
-            .insert_resolution_with_source("0xclob-old", Some(0), 100, 101, "clob")
-            .unwrap(); // target — oldest
-        cache
-            .insert_resolution_with_source("0xpoly", Some(0), 250, 251, "polygon")
-            .unwrap(); // EXCLUDED — legacy polygon never lists on CLOB
-        cache
-            .insert_resolution_with_source("0xvoid", None, 400, 401, "clob")
-            .unwrap(); // EXCLUDED — no winner (voided)
-        cache
-            .insert_resolution_with_source("0xhasseries", Some(0), 500, 501, "clob")
-            .unwrap(); // EXCLUDED — already has a series (NOT EXISTS)
-        cache
-            .upsert_token_conditions_batch(
-                &[
-                    ("t-clob-new".to_owned(), "0xclob-new".to_owned(), 0),
-                    ("t-gamma".to_owned(), "0xgamma-mid".to_owned(), 0),
-                    ("t-clob-old".to_owned(), "0xclob-old".to_owned(), 0),
-                    ("t-poly".to_owned(), "0xpoly".to_owned(), 0),
-                    ("t-void".to_owned(), "0xvoid".to_owned(), 0),
-                    ("t-has".to_owned(), "0xhasseries".to_owned(), 0),
-                ],
-                1,
-            )
-            .unwrap();
-        cache
-            .insert_price_history_batch(
-                &[(
-                    "0xhasseries".to_owned(),
-                    "t-has".to_owned(),
-                    499,
-                    "0.5".to_owned(),
-                )],
-                "clob",
-            )
-            .unwrap();
-
-        let targets = cache.price_history_backfill_targets(0).unwrap();
-        let got: Vec<(&str, &str, i64)> = targets
-            .iter()
-            .map(|t| (t.market_id.as_str(), t.token_id.as_str(), t.close_ref_unix))
-            .collect();
-        // Polygon, voided, and already-serialized markets are excluded; the rest are
-        // ordered most-recently-resolved first (close_ref falls back to resolved_at).
-        assert_eq!(
-            got,
-            vec![
-                ("0xclob-new", "t-clob-new", 300),
-                ("0xgamma-mid", "t-gamma", 200),
-                ("0xclob-old", "t-clob-old", 100),
             ]
         );
     }

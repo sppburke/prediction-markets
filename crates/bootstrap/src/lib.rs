@@ -17,7 +17,6 @@ pub mod lock;
 pub mod market_scope;
 pub mod migrate;
 pub mod pile;
-pub mod prices_history;
 pub mod purge;
 pub mod reclamation_evidence;
 pub mod wallet_discovery;

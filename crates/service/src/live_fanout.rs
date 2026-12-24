@@ -7424,8 +7424,7 @@ fn verify_mark_price(
         "{base_url}/prices-history?market={token_id}&startTs={start_unix}&endTs={cutoff_unix}&fidelity=1"
     );
     let fetcher = FixtureFetcher::new(HashMap::from([(url, payload.to_vec())]));
-    let client =
-        ClobPricesHistoryClient::new(base_url.to_owned(), fetcher).with_fidelity_minutes(1);
+    let client = ClobPricesHistoryClient::new(base_url.to_owned(), fetcher);
     let classified = futures::executor::block_on(client.fetch_prices_history_classified(
         token_id,
         start_unix,
