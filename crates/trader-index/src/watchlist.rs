@@ -1,4 +1,4 @@
-//! Output types for the walk-forward ranker.
+//! Watchlist types.
 
 use pe_core_types::{BasisPoints, ReconstructionQuality, SourceTimestamp, WalletAddress};
 use serde::{Deserialize, Serialize};
@@ -18,9 +18,10 @@ pub struct WatchlistEntry {
     /// Wallet address.
     pub wallet: WalletAddress,
     pub tier: WatchlistTier,
-    /// Primary ranking signal: LCB_5pct + bonus/penalty terms (in basis points).
+    /// Ranking signal in basis points: the scaled latency-shift t-statistic of the published
+    /// ranking, or the win rate in a bootstrap watchlist.
     pub leader_score_bps: BasisPoints,
-    /// Raw LCB at the 5th percentile of the daily-return distribution (basis points).
+    /// Lower confidence bound of the daily return (basis points). Current producers write 0.
     pub lcb_5pct_bps: BasisPoints,
     /// Empirical win rate: wins / closed_trades within the eligibility window (basis points, 0–10 000).
     /// Used as Kelly input `p`. Honest zero sentinel when no trade data is available.

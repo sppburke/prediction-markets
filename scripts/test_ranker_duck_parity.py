@@ -1830,6 +1830,14 @@ class DuckParityTest(unittest.TestCase):
             out_sql = str(Path(tmp) / "sql")
             out_duck = str(Path(tmp) / "duck")
             build_parity_cache(db)
+            with sqlite3.connect(db) as conn:
+                # Neither may count: a sell before the first buy, and a market that ended without a winner.
+                bought = ts(2026, 2, 5)
+                conn.executemany("INSERT INTO trades VALUES (?,?,?,?,?,?,?,?)", [
+                    (W("a"), "sell", "MA1", 1, "0.55", 100, bought - 60, tid()),
+                    (W("a"), "buy", "VOID", 1, "0.50", 100, bought, tid())])
+                conn.execute("INSERT INTO market_resolutions VALUES ('VOID', NULL, ?)", (bought + 7200,))
+                conn.execute("INSERT INTO market_schedules VALUES ('VOID', ?)", (bought + 3600,))
 
             self.assertEqual(run_pass1(db, out_sql, "sqlite", pq), 0)
             export(db, pq)
@@ -2064,10 +2072,7 @@ class BulkRootFence(unittest.TestCase):
         import clob_winner_outcome_id_check as winner_check
         import edge_persistence_walkforward
         import holdcheck_oos_72hr
-        import holdout_baseline
-        import pnl_decomposition
         import probe_gamma_ua
-        from ranker.clv_source_comparison import open_cache
 
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "bulk.db"
@@ -2080,18 +2085,14 @@ class BulkRootFence(unittest.TestCase):
             before = db.read_bytes()
             readers = (
                 ("edge persistence", lambda: edge_persistence_walkforward.load_positions(db)),
-                ("holdout", lambda: holdout_baseline.load_resolutions(db)),
                 ("anchor probe", lambda: probe_gamma_ua.load_anchor_ids(str(db), 1)),
                 ("reconciliation", lambda: reconciliation._open_ro(str(db))),
-                ("CLV comparison", lambda: open_cache(str(db))),
             )
             for name, read in readers:
                 with self.subTest(boundary=name), self.assertRaisesRegex(ValueError, "resume cache-populate-activity-v2 --bulk-root"):
                     read()
             with mock.patch.object(backfill_end_dates, "DB", str(db)), self.assertRaisesRegex(ValueError, "unfinished bulk root"):
                 backfill_end_dates.main()
-            with mock.patch.object(sys, "argv", ["pnl", str(empty), "unused.json", str(db)]), self.assertRaisesRegex(ValueError, "unfinished bulk root"):
-                pnl_decomposition.main()
             with mock.patch.object(sys, "argv", ["holdcheck", "--db", str(db), "--universe", str(empty)]), self.assertRaisesRegex(ValueError, "unfinished bulk root"):
                 holdcheck_oos_72hr.main()
             # The historical OOS script executes at import and has a fixed DB path.

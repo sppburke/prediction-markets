@@ -132,16 +132,14 @@ pub struct ServiceConfig {
 
     // ── Copy-entry gate (first-ever-entry; issues #290, #339) ─────────────────
     /// Maximum *current* market price at which a BUY copy will fill, as a decimal string.
-    /// Mirrors the issue-#142 backtest `max_signal_price` cap so live sizing matches
-    /// backtest: a BUY whose current price is `>=` this is skipped (catastrophic payoff
-    /// geometry near $1). Set to `"0"` to disable. See `docs/_GLOSSARY.md`: `max_fill_price`.
+    /// A BUY whose current price is `>=` this is skipped (catastrophic payoff geometry near
+    /// $1, issue #142). Set to `"0"` to disable. See `docs/_GLOSSARY.md`: `max_fill_price`.
     #[serde(default = "default_max_fill_price")]
     pub max_fill_price: String,
 
     /// Minimum *current* market price at which a BUY copy will fill, as a decimal string —
     /// the run28 entry-band lower bound (0.15), enforced at copy time so selection and
-    /// deployment share the filter (the #468 lesson). Mirrors the backtest
-    /// `min_signal_price` floor semantics exactly: a BUY whose current price is `<` this
+    /// deployment share the filter (the #468 lesson). A BUY whose current price is `<` this
     /// is skipped (the boundary value itself fills). Set to `"0"` to disable.
     /// See `docs/_GLOSSARY.md`: `min_fill_price`.
     #[serde(default = "default_min_fill_price")]
@@ -520,7 +518,7 @@ pub fn load(path: Option<&Path>) -> Result<ServiceConfig, ServiceConfigError> {
         fig = fig.merge(Toml::file(p));
     }
     // Only forward env vars that map to known ServiceConfig fields.
-    // PE_BACKTEST_*, PE_BOOTSTRAP_*, PE_DUNE_*, and per-account polygon variants
+    // PE_BOOTSTRAP_*, PE_DUNE_*, and per-account polygon variants
     // are set in .env for sibling binaries and must not reach the service config
     // (which uses deny_unknown_fields).
     let env = Env::prefixed("PE_").lowercase(true).only(&[

@@ -21,14 +21,13 @@
 
 use std::collections::HashSet;
 
-use pe_core_types::MarketId;
 use pe_source_polymarket_public::{
     GammaMarketsClient, GammaMarketsError, MarketFilter, PageFetcher,
 };
 use time::OffsetDateTime;
 use tracing::info;
 
-use crate::cache::{LiquidityIndex, ResolutionIndex, ScheduleIndex, WalletCache};
+use crate::cache::WalletCache;
 use crate::error::BootstrapError;
 
 // Canonical defaults in `docs/_GLOSSARY.md` "Bootstrap defaults" section.
@@ -382,40 +381,6 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
 }
 
 // ── Convenience: build indexes without running a full bootstrap ───────────────
-
-/// Load all resolutions from `cache` into a [`ResolutionIndex`].
-pub fn load_resolutions(cache: &WalletCache) -> Result<ResolutionIndex, BootstrapError> {
-    cache.load_all_resolutions()
-}
-
-/// Load all schedule rows from `cache` into a [`ScheduleIndex`].
-pub fn load_schedules(cache: &WalletCache) -> Result<ScheduleIndex, BootstrapError> {
-    cache.load_all_schedules()
-}
-
-/// Load all liquidity rows from `cache` into a [`LiquidityIndex`].
-pub fn load_liquidity(cache: &WalletCache) -> Result<LiquidityIndex, BootstrapError> {
-    cache.load_all_liquidity()
-}
-
-/// Load resolutions for only `markets` into a [`ResolutionIndex`] (the injected-set
-/// bake-off path, #453; bounded to the traded markets, mirroring the bounded CLOB-mark
-/// load). Identical to [`load_resolutions`] restricted to `markets`.
-pub fn load_resolutions_for_markets(
-    cache: &WalletCache,
-    markets: &HashSet<MarketId>,
-) -> Result<ResolutionIndex, BootstrapError> {
-    cache.load_resolutions_for_markets(markets)
-}
-
-/// Load schedules for only `markets` into a [`ScheduleIndex`] (the injected-set
-/// bake-off path, #453). Identical to [`load_schedules`] restricted to `markets`.
-pub fn load_schedules_for_markets(
-    cache: &WalletCache,
-    markets: &HashSet<MarketId>,
-) -> Result<ScheduleIndex, BootstrapError> {
-    cache.load_schedules_for_markets(markets)
-}
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 

@@ -3,9 +3,8 @@
 //! Fetches the historical price series for one CLOB token (asset id) via
 //! `GET {base}/prices-history?market={token}&startTs=&endTs=&fidelity=`. The
 //! `pe-bootstrap prices-history` subcommand uses it to materialize a coarse
-//! pre-resolution series per market into `market_price_history`, which the ranker
-//! bake-off's Closing-Line-Value estimator reads (the proxy-CLV axis runs off the
-//! trades parquet without it; this client backs the *true*-CLV axis).
+//! pre-resolution series per market into `market_price_history`, for the Closing-Line-Value
+//! estimator of the retired ranker bake-off.
 //!
 //! ## API contract (docs.polymarket.com OpenAPI, last checked 2026-06-23)
 //! - Host: `https://clob.polymarket.com` (the shared `clob_base_url`).
@@ -39,7 +38,7 @@ use crate::fetcher::PageFetcher;
 pub const CLOB_PRICES_HISTORY_MIN_INTERVAL_MS: u64 = 10;
 
 /// Default series granularity in MINUTES. 60 = hourly — the coarse pre-resolution series the CLV
-/// bake-off needs (testing CLV at 1h/6h/24h-before-close, not the final tick, defuses steam-chasing
+/// bake-off needed (testing CLV at 1h/6h/24h-before-close, not the final tick, defuses steam-chasing
 /// noise). Canonical `clob_prices_history_fidelity_minutes` in `docs/_GLOSSARY.md`.
 pub const CLOB_PRICES_HISTORY_FIDELITY_MINUTES: u32 = 60;
 

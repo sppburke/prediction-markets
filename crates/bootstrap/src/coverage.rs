@@ -1,8 +1,8 @@
-//! Read-only backtest-readiness probe (issue #208).
+//! Read-only cache-readiness probe (issue #208).
 //!
 //! The `coverage` subcommand opens `data/wallet_cache.db` **read-only** and
 //! reports three gap counts — `fetch_incomplete`, `missing_resolution`,
-//! `missing_schedule` — so an operator can gate the expensive backfill/backtest
+//! `missing_schedule` — so an operator can gate the expensive backfill
 //! steps on a cheap probe (every count `0` means
 //! the cache is ready). It never mutates the cache, never creates or migrates
 //! it, and never takes the `CacheMutationLock`; see
@@ -35,7 +35,7 @@ pub fn run_coverage(cache_path: &Path) -> Result<CoverageReport, BootstrapError>
         missing_resolution = report.missing_resolution,
         missing_schedule = report.missing_schedule,
         clean = report.is_clean(),
-        "coverage: backtest-readiness probe complete"
+        "coverage: cache-readiness probe complete"
     );
     println!(
         "coverage: fetch_incomplete={} missing_resolution={} missing_schedule={} -> {}",

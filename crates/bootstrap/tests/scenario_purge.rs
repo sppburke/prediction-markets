@@ -31,8 +31,7 @@ fn open_cache(dir: &TempDir) -> WalletCache {
     WalletCache::open(&dir.path().join("cache.db")).unwrap()
 }
 
-/// Names of every index on the `trades` table (issue #401), via the same PRAGMA
-/// family the `crypto-shadow` index-assertion precedent uses. Includes SQLite's
+/// Names of every index on the `trades` table (issue #401). Includes SQLite's
 /// auto-index for the `source_trade_id` PK, so assert presence/absence of named
 /// indexes rather than exact set equality.
 fn trades_index_names(cache: &WalletCache) -> HashSet<String> {

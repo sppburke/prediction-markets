@@ -1,8 +1,7 @@
-//! `pe-trader-index` — wallet-level ledger reconstruction, ranking, and watchlists.
+//! `pe-trader-index` — wallet-level ledger reconstruction and the watchlist types.
 //!
 //! Reconstructs trade histories from raw public event snapshots and produces
-//! [`TraderLedger`] records. The walk-forward ranker then scores each wallet
-//! with LCB_5pct and returns a [`Watchlist`] ready for `copy-signal-engine`.
+//! [`TraderLedger`] records.
 //!
 //! # Architecture constraints
 //! - All modules are pure: NO I/O, NO network, NO async.
@@ -13,19 +12,15 @@
 
 pub mod config;
 pub mod error;
-pub mod incremental;
 pub mod ledger;
-pub mod ranker;
 pub mod reconstruction;
 pub mod score;
 pub mod snapshot;
 pub mod watchlist;
 
-pub use config::{LedgerConfig, RankerConfig};
+pub use config::LedgerConfig;
 pub use error::TraderIndexError;
-pub use incremental::IncrementalLedger;
 pub use ledger::{ClosedTrade, OpenPosition, TraderLedger};
-pub use ranker::build_watchlist;
 pub use reconstruction::build_trader_ledgers;
 pub use snapshot::{RawTrade, TradeSnapshot};
 pub use watchlist::{Watchlist, WatchlistEntry, WatchlistTier};

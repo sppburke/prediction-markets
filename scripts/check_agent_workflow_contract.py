@@ -323,10 +323,7 @@ def validate_catalog() -> list[str]:
         require_all(
             "CI workflow",
             ci_text,
-            (
-                "bash scripts/check_skill_parity.sh",
-                "python3 scripts/check_agent_workflow_contract.py",
-            ),
+            ("python3 scripts/run_ci_suites.py contracts",),
             failures,
         )
 

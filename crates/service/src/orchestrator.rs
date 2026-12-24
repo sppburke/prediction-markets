@@ -271,11 +271,11 @@ pub struct OrchestratorConfig {
     /// Drop signals whose market resolves sooner than this many seconds from now.
     /// 0 disables the lower bound. Default: 60 s (docs/29 copy floor).
     pub min_resolution_horizon_secs: u64,
-    /// Maximum current price at which a BUY copy will fill (issue #142 parity).
+    /// Maximum current price at which a BUY copy will fill (issue #142).
     /// `Decimal::ZERO` disables the cap.
     pub max_fill_price: Decimal,
     /// Minimum current price at which a BUY copy will fill — the run28 entry-band
-    /// lower bound (#468 parity with the backtest `min_signal_price` floor).
+    /// lower bound (#468).
     /// `Decimal::ZERO` disables the floor.
     pub min_fill_price: Decimal,
     /// Mandatory price-impact ceiling in basis points (#544). Valid values are `1..=10_000`;
@@ -4261,9 +4261,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             signal.leader_price
         };
 
-        // max_fill_price safety rail (#142 parity): skip BUYs whose FILL price is at or
+        // max_fill_price safety rail (#142): skip BUYs whose FILL price is at or
         // above the cap (catastrophic payoff geometry near $1). ZERO disables. Gated on
-        // `fill_basis` (the price paid), matching the backtest's fill-price cap.
+        // `fill_basis` (the price paid).
         if !continuation_seven
             && signal.leader_side == Side::Buy
             && self.max_fill_price > Decimal::ZERO
@@ -4292,8 +4292,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
 
         // min_fill_price band floor (run28 cutover, #468 selection↔deployment parity):
         // skip BUYs whose FILL price is below the entry-band lower bound. Strictly `<` so
-        // the boundary value fills, mirroring the backtest `min_signal_price` floor (also
-        // gated on the fill price). ZERO disables.
+        // the boundary value fills. Also gated on the fill price. ZERO disables.
         if !continuation_seven
             && signal.leader_side == Side::Buy
             && self.min_fill_price > Decimal::ZERO

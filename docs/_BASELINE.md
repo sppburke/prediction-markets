@@ -21,7 +21,7 @@ All first-party production services, clients, parsers, models, replay tools, CLI
 
 ## Build profile
 
-Production-tier builds (`release`, `bench`, and the dedicated `profiling` profile) use thin LTO. Dev and test profiles keep Cargo defaults so incremental builds and the CI test gate stay fast.
+Production-tier builds (`release`, `bench`, and the dedicated `profiling` profile) use thin LTO. Dev and test profiles keep Cargo defaults so incremental builds stay fast; CI builds its tests without debug information.
 
 ```toml
 [profile.release]

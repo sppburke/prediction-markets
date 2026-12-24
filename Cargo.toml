@@ -16,12 +16,10 @@ members = [
     "crates/trader-index",
     "crates/venue-core",
     "crates/bootstrap",
-    "crates/backtest",
     "crates/venue-polymarket",
     "crates/execution-core",
     "crates/paper-state",
     "crates/paper-pnl",
-    "crates/crypto-shadow",
 ]
 exclude = [
     "third_party/polymarket_client_sdk_v2",
@@ -55,7 +53,6 @@ governor = "0.7"
 imbl = "7"
 insta = { version = "1", features = ["json"] }
 proptest = "1"
-rayon = "1"
 rust_decimal = { version = "1", features = ["serde", "maths"] }
 rust_decimal_macros = "1"
 schemars = "0.8"

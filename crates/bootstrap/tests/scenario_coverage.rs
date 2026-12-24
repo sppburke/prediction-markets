@@ -1,4 +1,4 @@
-//! Scenario tests for the read-only `coverage` backtest-readiness probe (issue #208).
+//! Scenario tests for the read-only `coverage` cache-readiness probe (issue #208).
 //!
 //! Each scenario has a single PASS/FAIL criterion written before the test body.
 //! No network calls; all data is constructed in-process. Clock is fixed via
