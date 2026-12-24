@@ -10,7 +10,7 @@ DOCUMENTS = [ROOT / "README.md", ROOT / "AGENTS.md", *ROOT.glob("docs/**/*.md"),
              *ROOT.glob("site/deploy/*.md"), *ROOT.glob("deploy/**/*.md"), *SKILLS.glob("**/*.md")]
 # A path starts with a top-level folder of the repository, in the text or in a command; `docs/26` is short for the
 # document with that number. Not checked: placeholders (<name>), shell variables, and what programs write under data/.
-NAMED = re.compile(r"(?<![\w./~}>-])(?<!\]\()((?:\.agents|\.claude|\.github|crates|deploy|docs|scripts|site|smoke-test|third_party)"
+NAMED = re.compile(r"(?<![\w./~}>-])(?<!\]\()(?:\./)?((?:\.agents|\.claude|\.github|crates|deploy|docs|scripts|site|smoke-test|third_party)"
                    r"/[\w./*@\[\]-]*)(?![\w<$({])")
 LINKED = re.compile(r"\]\((?!https?:|mailto:|#)([^)\s#]+)")
 

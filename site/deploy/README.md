@@ -16,7 +16,8 @@ It builds that commit on the server in a folder of its own (about a minute), swi
 `pe-site` (about a second without the site) and waits until this release answers. The last line is
 `serving ... (before: ...)`. If the release does not answer, the one that answered last
 (`/home/sean/pe-site-last-good`) is started again, as it was built, and the script fails. After an interruption run it
-again; a release that already serves is not restarted. It refuses a commit that does not contain the installed one: to
+again; a release that already serves is not restarted. If the last line says `THE WEBSITE IS DOWN`, neither release
+answers: tell the owner at once. It refuses a commit that does not contain the installed one: to
 go back, name the older commit and add `--back`.
 
 Then open the site, sign in and look at what you changed.
@@ -47,8 +48,10 @@ Google's settings. Change them together.
 4. Copy [`pe-site-run.sh`](pe-site-run.sh) to `/home/sean/`, executable, with the name of that folder in place of
    `<release>`. Then copy [`pe-site.service`](pe-site.service) to `/etc/systemd/system/` and run the command in its
    second line.
-5. Issue the certificate with acme.sh and install it as below.
-6. Install [`nginx-pe-site.conf`](nginx-pe-site.conf) as its first lines say.
+5. Install the units of `pe-service` and of the canary as well ([`deploy/systemd/`](../../deploy/systemd/README.md)),
+   then run `scripts/vps_grant_pe_service_sudo.sh` as its first lines say. It wants to see all three units.
+6. Issue the certificate with acme.sh and install it as below.
+7. Install [`nginx-pe-site.conf`](nginx-pe-site.conf) as its first lines say.
 
 ## Certificate
 

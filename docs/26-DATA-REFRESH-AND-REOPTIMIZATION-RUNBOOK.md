@@ -153,7 +153,23 @@ checkout of the merged commit. Build outside the repository in a folder reserved
   scp "$binary" "forge:/mnt/storage/tmp/pe-bootstrap.$revision"
 )
 ```
-After a successful copy use the printed commit and SHA-256 on Forge. Leave untracked files in place.
+After a successful copy use the printed commit and SHA-256 on Forge. Leave untracked files in place. Define two
+helpers, again in every new shell.
+```bash
+check_hash() { printf '%s  %s\n' "$1" "$2" | sha256sum -c -; }
+install_pair() (
+  set -e
+  changes=$(git status --porcelain --untracked-files=no); test -z "$changes"
+  git checkout --no-overwrite-ignore --detach "$1"
+  tmp=$(mktemp target/release/.pe-bootstrap.XXXXXXXX)
+  install -m 755 "$2" "$tmp"
+  check_hash "$3" "$tmp"
+  mv -T "$tmp" "$boot"
+  check_hash "$3" "$boot"
+  git rev-parse HEAD; git status --porcelain --untracked-files=no
+  "$boot" pipeline-versions
+)
+```
 ```bash
 revision='<full-commit>' sum='<build-sha256>'
 binary="/mnt/storage/tmp/pe-bootstrap.$revision"
@@ -161,7 +177,6 @@ old=$(git rev-parse HEAD) backup="$boot.bak-$(git rev-parse --short HEAD)"
 git status --porcelain --untracked-files=no
 uname -m && file "$boot" "$binary"
 echo "$old $backup" && sha256sum "$boot" "$binary"
-check_hash() { printf '%s  %s\n' "$1" "$2" | sha256sum -c -; }
 "$boot" pipeline-versions
 check_hash "$sum" "$binary" && "$binary" pipeline-versions
 ```
@@ -183,24 +198,13 @@ oldsum='<recorded-installed-sha256>'
 ```
 Require success. Install both parts. Check both hashes, commit, empty status and versions.
 ```bash
-install_pair() (
-  set -e
-  changes=$(git status --porcelain --untracked-files=no); test -z "$changes"
-  git checkout --no-overwrite-ignore --detach "$1"
-  tmp=$(mktemp target/release/.pe-bootstrap.XXXXXXXX)
-  install -m 755 "$2" "$tmp"
-  check_hash "$3" "$tmp"
-  mv -T "$tmp" "$boot"
-  check_hash "$3" "$boot"
-  git rev-parse HEAD; git status --porcelain --untracked-files=no
-  "$boot" pipeline-versions
-)
 install_pair "$revision" "$binary" "$sum"
 ```
 Stay paused on error. Resume from the last verified step with the recorded values. Keep the backup.
 To revert, drain, resolve work and pause if running. Check the saved release can read the current cache and
 loses no infrastructure mark: if the comparison prints one, the block installs nothing; ship a correction instead.
 ```bash
+old='<recorded-old-commit>' backup='<recorded-backup-path>' oldsum='<recorded-installed-sha256>'
 git diff --exit-code "$old" HEAD -- deploy/forge/ever-infra-wallets.txt && install_pair "$old" "$backup" "$oldsum"
 ```
 Check the saved pair on rollback. Keep the cache and batches. After either verified install restore

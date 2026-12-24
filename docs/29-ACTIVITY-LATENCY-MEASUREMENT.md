@@ -1,18 +1,17 @@
 # Measuring how fast and how completely we copy
 
-Two recipes for a person who wants numbers beyond the daily missed-copy check (`scripts/missed_copy_check.py`), which
-only says whether first buys were copied or refused:
+The daily check (`scripts/missed_copy_check.py`) only says whether first buys were copied or refused. This is for more:
 
-- the report on a group of paper copies: time per stage from the leader's trade to our fill, and coverage;
-- the complete audit made for one acceptance in October 2026: a census of every trade message the service received,
-  timing per stage, and the cases that one source second leaves open.
-
-Tests run the SQL and Python of the second recipe as it stands here (`crates/service/tests/scenario_paper_prepared_freshness.rs`).
+- a report on a group of paper copies: how long they took from the leader's trade to our fill, and how many records
+  came late (`scripts/copy_cohort_report.py`);
+- the audit made for one acceptance in October 2026: a census of every trade message the service received, timing per
+  stage, and the cases that one source second leaves open. Tests run its SQL and Python as they stand here
+  (`crates/service/tests/scenario_paper_prepared_freshness.rs`). It is a starting point for a new audit, not a complete
+  procedure: read all of it before the window opens, because some evidence exists only while it is open.
 
 ## V2 paper-copy rollout report
 
-Run `vps_v2_first_copies` from the reviewed release checkout. Set `evidence` to an
-off-server rollout evidence directory, `invocation` and `readiness` to the verified
+Work in a checkout of main. Set `evidence` to an off-server evidence directory, `invocation` and `readiness` to the verified
 systemd invocation ID and readiness Unix second, and `vps` and `paper_db` to the SSH
 target and installed serving SQLite path. Use your configured read-only Postgres client
 connection for the candidate query.
@@ -175,8 +174,7 @@ traded; a fill without that proof, a same-second-order ambiguity included, fails
 Inspect the next daily marks against recorded closure proof and available samples under the
 canonical closed-mark rule. A usable in-lookback sample with valid closure proof must not produce
 an invalid midnight mark; cases lacking that evidence retain their recorded fail-closed cause.
-Post the audit results to #730, then the final results to #588 and #530; issue closure waits for
-AC16. This recipe authorizes no production mutation or live order.
+This recipe authorizes no production mutation or live order.
 
 **Part 2 AC15/AC16.**
 
@@ -949,7 +947,12 @@ identities agree; otherwise it emits `incomplete` and the
 failing references and evidence errors. Use only records at or before S for AC-B judgments,
 including any earlier exclusion record selected by `<membership-from-paper-seq>`. This check
 establishes receipt completeness; the Rust verifier remains the authority for policy semantics.
-AC-B's live-wallet accounting and operator status/journal commands are in docs/35.
+
+S is the value of `live_wallets_at_unix_ms` in the last copy of `status.json` at or before the window's end. So copy
+`status.json` and read `SELECT max(batch_id) FROM ranking_batches`, with the times before and after each read, every ten
+seconds from two minutes before the end until the first copy after it. The closing batch is the one that the last read
+completed by S and the first read started after S agree on; if they differ, the evidence is incomplete.
+In the audit directory link `paper_state.db` to the captured database: the commands below open that name.
 
 ```bash
 sqlite3 -readonly -header -json paper_state.db <<'SQL'
@@ -1278,7 +1281,7 @@ a frame with no justified routing artifact is unexplained, never inferred from c
 Later-discovered earlier entries require `activity_groups` **and** recorded REST page rows, because
 late/raw-only `proof_json` can omit market and side. Read the candidate groups and a multi-leg
 control from the same captured snapshot. The following commands run in the audit directory
-containing `ac16-population.json`; point `paper_state.db` at that captured snapshot.
+containing `ac16-population.json`.
 Each command is an autocommit read scoped to the frozen window or decision receipts.
 
 List **every** continuation-7 complete-read first-entry decision in the window whose read commitment
@@ -1382,8 +1385,7 @@ BUYs whose verified identity differs from the admitted trade and whose REST epoc
 they do not change that frame decision. List homogeneous same-second pieces, mixed
 outcomes, both-outcome exposure and all routing/refusal causes for every first-entry BUY in recorded
 membership, including removed wallets and all prices. Unexplained misses, duplicate history or
-ledger effects or copy-ownership violations fail AC16. Post results to
-#588 and #530 and close #730 only after AC16.
+ledger effects or copy-ownership violations fail AC16.
 
 Admission captures contain only the admitting wallet's preceding unresolved frames, the frame
 market's consumption fact, compact ledger capture and append-only activity row boundary, that

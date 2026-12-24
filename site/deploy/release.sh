@@ -6,7 +6,7 @@
 # again after an interruption. --back allows a commit that does not contain the installed one, to go back.
 set -euo pipefail
 : "${1:?usage: release.sh <commit on main> [--back]}"
-[[ "${2-}" =~ ^(--back)?$ ]] || { echo "unknown option: $2" >&2; exit 2; }
+[[ $# -le 2 && "${2-}" =~ ^(--back)?$ ]] || { echo "one option at most, --back" >&2; exit 2; }
 cd "$(dirname "$0")/../.."
 git fetch --quiet origin main
 commit=$(git rev-parse --verify --quiet "$1^{commit}") || { echo "unknown commit: $1" >&2; exit 1; }

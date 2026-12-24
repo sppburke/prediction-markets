@@ -27,11 +27,12 @@ accounts the owner has armed, with real money.
 ## Set up a development machine
 
 You need Linux, a clone with the full history (one test reads an old commit), Docker, `rustup`, `psql`,
-`sqlite3`, `jq`, Python 3.11 and, for the website, Node 24. Then:
+`sqlite3`, `jq`, Python 3.11, `gh` for pull requests and, for the website, Node 24. Then:
 
 ```bash
 rustup toolchain install 1.95.0 --component rustfmt,clippy
 cargo install cargo-nextest cargo-deny cargo-audit
+cargo install cross b3sum     # only to build for Forge, and for the live test program
 python3.11 -m venv .venv-analysis
 .venv-analysis/bin/pip install -r scripts/requirements.txt
 .venv-analysis/bin/python -c "import duckdb; duckdb.connect().execute('INSTALL sqlite_scanner')"

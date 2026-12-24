@@ -10,7 +10,7 @@
 set -euo pipefail
 binary=$(realpath "${1:?usage: release_pe_service.sh <release build of pe-service> [--check | --back]}")
 option=${2-}
-[[ "$option" =~ ^(--check|--back)?$ ]] || { echo "unknown option: $option" >&2; exit 2; }
+[[ $# -le 2 && "$option" =~ ^(--check|--back)?$ ]] || { echo "one option at most, --check or --back" >&2; exit 2; }
 cd "$(dirname "$0")/../.."
 server=sean@82.22.32.225
 ssh_options=(-i "$HOME/.ssh/id_personal" -o BatchMode=yes -o ConnectTimeout=12)
@@ -24,10 +24,11 @@ identity=' revision=([0-9a-f]{40}) .* artifact_blake3=([0-9a-f]{64})'
 [[ "$("$binary" --verify-staged-identity)" =~ $identity ]] || { echo "$binary does not say which build it is" >&2; exit 1; }
 revision=${BASH_REMATCH[1]} blake3=${BASH_REMATCH[2]}
 on_main "$revision"
-[[ "$(on_server <<< '/home/sean/prediction-markets/target/release/pe-service --verify-staged-identity')" =~ $identity ]] ||
-  { echo "the installed build could not be read" >&2; exit 1; }
+# Under the deploy lock: a running deployment would take this second copy of the program for a foreign one.
+[[ "$(on_server <<< 'flock -n /home/sean/.pe-deploy.lock /home/sean/prediction-markets/target/release/pe-service --verify-staged-identity')" =~ $identity ]] ||
+  { echo "another deployment is running, or the installed build does not say which it is" >&2; exit 1; }
 installed=${BASH_REMATCH[1]} found=${BASH_REMATCH[2]}
-[[ "$option" == --back ]] || git merge-base --is-ancestor "$installed" "$revision" ||
+[[ -n "$option" ]] || git merge-base --is-ancestor "$installed" "$revision" ||
   { echo "the server has $installed, which $revision does not contain; --back installs it anyway" >&2; exit 1; }
 
 folder=/home/sean/pe-deploy/$(date -u +%Y%m%dT%H%M%SZ)-${revision:0:12}

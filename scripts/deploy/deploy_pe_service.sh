@@ -71,7 +71,7 @@ backup() {
     cp -p target/release/pe-service "$bak.tmp" 2>/dev/null && mv -T "$bak.tmp" "$bak" || fail "backup copy failed"
   fi
   [ "$(hash "$bak")" = "$installed" ] || fail "backup is not the installed binary"
-  say "kept the installed build as $bak"
+  [ -e "$here/replaces" ] || echo "$PWD/$bak" | publish replaces || fail "receipt replaces failed" # taken over: what served before it all began
 }
 open_attempt() { # $1 what: this attempt's own latch entry, recorded before enable or verification
   date +%s%6N | publish attempt.t0us && sync -f "$here/attempt.t0us" || fail "receipt attempt.t0us failed" 38
@@ -113,7 +113,7 @@ verified_clear() { # immediately before clearing: the same active invocation sti
   clear_attempt_latch || fail "activation verified, but $here/recovery-required holds other entries (the unit keeps running; inspect them)" 39
 }
 
-exec 9</home/sean/.pe-deploy.lock && flock -n 9 || fail "another deployment is running"
+exec 9</home/sean/.pe-deploy.lock && flock -w 5 9 || fail "another deployment is running" # a launcher holds it for an instant
 find /home/sean/pe-deploy -mindepth 2 -maxdepth 2 -name pe-service -mmin +60 -delete # copies that interrupted launches left
 cd /home/sean/prediction-markets || exit 1
 umask 077
@@ -172,7 +172,7 @@ target/release/pe-service --verify-staged-identity 2>/dev/null | grep -q " artif
 if [ -e "$unfinished" ]; then
   [ -z "$CHECK" ] || fail "--check needs a finished deployment; this one is not: $(realpath "$unfinished")"
   before=$(realpath "$unfinished")
-  for receipt in unit.preflight config.sha status.before.json stop.t0 start.t2 attempt.t0us recovery-required; do
+  for receipt in unit.preflight config.sha replaces status.before.json stop.t0 start.t2 attempt.t0us recovery-required; do
     [ ! -e "$before/$receipt" ] || cp -p "$before/$receipt" "$here/" || fail "the receipts of $before could not be copied"
   done
   begin

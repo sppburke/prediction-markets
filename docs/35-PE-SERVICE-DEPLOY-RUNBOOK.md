@@ -86,11 +86,9 @@ With `status_error`, cash, positions, fills, settlements, anchor age and `last_e
 Fix the SQLite read first. `disk_low` warns independently of readiness.
 
 ## Deploy a release
-[Production rules](../AGENTS.md#production) allow light checks, one restart after merge and installs
-on Forge between cycles. Get the owner's explicit words for each extra manual stop, disable or kill,
-settings change, data deletion, paper reset, live action or ranking published with missing wallets or trades.
-Keep evidence private. Never print secrets. Look at the [account modes](#live-trading) first: a pending request
-can take effect at any successful account poll, also right after the start.
+[AGENTS.md](../AGENTS.md#production) says what needs the owner's words. Keep evidence private. Look at the
+[account modes](#live-trading) first: a pending request can take effect at any successful account poll, also right
+after the start.
 
 Require [readiness](#is-it-healthy), at least two live activity readers and status updates well under two minutes
 apart. Apply approved settings before the deployment. The script asks `localhost:8080/health/ready` and expects
@@ -105,8 +103,9 @@ cargo build --release -p pe-service &&
 The launcher reads the revision from the build and requires it on main. It refuses a build that does not contain
 the installed one, unless you add `--back`. It makes a folder on the server, `~/pe-deploy/<UTC time>-<revision>/`,
 puts the build and the scripts there, starts `deploy_pe_service.sh` detached and follows its `log`, whose path it
-prints. Expect `DEPLOY_DONE` and `EXIT=0`. With `--check` it ends at `CHECK_DONE`, before the checkpoint
-preparation, and leaves the service alone. The preparation and everything after it can still refuse the build.
+prints. Expect `DEPLOY_DONE` and `EXIT=0`. With `--check` instead, for any build, it ends at `CHECK_DONE`, before the
+checkpoint preparation, and leaves the service alone. The preparation and everything after it can still refuse the
+build.
 
 After a disconnect read that log on the server. Wait for `EXIT`, or prove that the script ended.
 ```bash
@@ -126,9 +125,9 @@ The server script holds `~/.pe-deploy.lock` through verification.
    about the new build.
 2. The process census matches paths, hashes and arguments. Only the unit PID may match while serving.
    It can miss unknown writers. See `census.*.jsonl` and `census.*.stderr`.
-3. It saves `status.before.json`, keeps the old build as `target/release/pe-service.bak-<old-sha12>`, sets
-   `unfinished`, records `stop.t0` and disables and stops the unit. Inactivity, zero PID, process exit and a clear census
-   precede the swap.
+3. It saves `status.before.json`, keeps the old build as `target/release/pe-service.bak-<old-sha12>` and its path in
+   `replaces`, sets `unfinished`, records `stop.t0` and disables and stops the unit. Inactivity, zero PID, process
+   exit and a clear census precede the swap.
 4. It checks installed identity, settings, policy and census, records `start.t2` and the attempt, enables
    and starts. It checks `unit.after`, invocation, running bytes, arguments, directory and environment.
 5. Two consecutive status and readiness samples must show the revision, equal applied hashes, running
@@ -204,8 +203,9 @@ no rejection, pending change or watchlist error. The hashes share one snapshot. 
 Turning off `polymarket_activity_ws_enabled` also removes the age check for polls. First publish a ranking for
 slower copies: with approval add `LATENCY_SHIFT_SECS=20` to `.env` in the checkout of the
 [ranking on Forge](26-DATA-REFRESH-AND-REOPTIMIZATION-RUNBOOK.md), between two cycles with no pointer left, and let
-the next cycle publish. Require `latency_shift_secs=20` on the newest Supabase `ranking_batches` row. Match its `batch_id` to `applied_batch_id` in the service's `maintenance admission budget completed` journal
-entry. Keep that line while polling alone. The release script needs readers.
+the next cycle publish. Require `latency_shift_secs=20` on the newest Supabase `ranking_batches` row. Match its
+`batch_id` to `applied_batch_id` in the service's `maintenance admission budget completed` journal entry. Keep that
+line while polling alone. The release script needs readers.
 
 Edit startup settings in `smoke-test/service.toml` or overriding `PE_*` values in `.env` (`load` in
 `crates/service/src/config.rs`). Verify a new invocation, effect and health after the authorized restart.
@@ -213,10 +213,10 @@ Keep `bankroll_usd` at the era baseline. A financial era needs effective Supabas
 a URL and service-role access. The activation driver needs `PE_SUPABASE_SECRET_KEY` in the target environment.
 
 ## Undo a deployment
-Launch the replaced build with `--back`. The server keeps it as `target/release/pe-service.bak-<first 12 digits
-of its SHA-256>`. `grep -h 'kept the\|swapped:' ~/pe-deploy/2*/deploy.log | tail` shows its name in the line before the
-last `swapped:`. Copy that file to the development machine instead of building the commit again, so that you install
-what ran before. Never use `scripts/deploy/rollback_generation.sh` here. It restores data and settings too.
+Launch the build that served before with `--back`. The server keeps it. While the deployment is unfinished,
+`cat ~/pe-deploy/unfinished/replaces` names the file; afterwards the same receipt in the folder of that deployment
+does. Copy the file to the development machine instead of building the commit again, so that you install what ran
+before. Never use `scripts/deploy/rollback_generation.sh` here. It restores data and settings too.
 Test the older build with today's checkout first.
 ```bash
 prior='<absolute-path-to-older-build>'
@@ -265,7 +265,11 @@ pe_census() {
 }
 exec 9< ~/.pe-deploy.lock && flock -n 9
 ```
-For an authorized stop finish checkpoint preparation first. Only the unit process may match before stop.
+Before an authorized stop let the running build prepare its checkpoint, and require exit zero and
+`source checkpoint published`. Then stop. Only the unit process may match before.
+```bash
+target/release/pe-service --prepare-source-checkpoint --paper-state "$db"
+```
 ```bash
 pid=$(systemctl show pe-service -p MainPID --value) &&
   if [[ $pid == 0 ]]; then pe_census; else pe_owner && pe_census --allow "$pid"; fi &&
@@ -276,8 +280,8 @@ pid=$(systemctl show pe-service -p MainPID --value) &&
 Require inactive, disabled, zero main PID, no matches and exit zero. If the unit says `failed`, note
 `ExecMainStatus`, then run `sudo -n systemctl reset-failed pe-service`. Check the drain. After a disconnect take
 the lock again. If the unit is already disabled and the same PID still runs, `pe_owner` refuses: run
-`pe_census --allow "$pid"` and continue with the stop. For capture return
-to the reset steps. For exit 78 use the compatible installed build. It finds the log in the migration record.
+`pe_census --allow "$pid"` and continue with the stop. For capture return to the reset steps. For exit 78 use the
+compatible installed build. It finds the log in the migration record.
 ```bash
 target/release/pe-service --recover-source-checkpoint --paper-state "$db" &&
   target/release/pe-service --prepare-source-checkpoint --paper-state "$db"

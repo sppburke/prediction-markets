@@ -142,10 +142,10 @@ If the owner names one of these, or the request fits one, read its `SKILL.md` co
 
 | Skill | Use it to |
 |---|---|
-| `feature-dev` | turn a request into a reviewed plan in a GitHub issue |
-| `plan-review` | judge and improve a plan before anything is built |
-| `dev-cycle` | take a change through code, review, merge and deployment |
-| `operate` | check, deploy, restart or repair anything in production |
+| [`feature-dev`](.agents/skills/feature-dev/SKILL.md) | turn a request into a reviewed plan in a GitHub issue |
+| [`plan-review`](.agents/skills/plan-review/SKILL.md) | judge and improve a plan before anything is built |
+| [`dev-cycle`](.agents/skills/dev-cycle/SKILL.md) | take a change through code, review, merge and deployment |
+| [`operate`](.agents/skills/operate/SKILL.md) | check, deploy, restart or repair anything in production |
 
 They live in `.agents/skills`. `.claude/skills` holds links to them, made by
 `bash scripts/check_skill_parity.sh --sync`. Keep them free of any one tool's names.
@@ -165,4 +165,4 @@ They live in `.agents/skills`. `.claude/skills` holds links to them, made by
 
 A document says what the repository does now. It holds no plans and no history, and it changes in the
 same pull request as the code. A default lives in the code with its reason beside it; documents name it
-instead of copying it.
+instead of copying it. Only `docs/19` also states the numbers of the strategy, each with the name of its setting.

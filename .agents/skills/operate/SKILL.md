@@ -18,7 +18,8 @@ alerts the owner.
 2. Say the answer first, in plain words: "Yes. The last copy was at 1:30 AM." Then the one or two facts
    behind it, and what you are doing if something is wrong.
 3. "No trades" has several causes. Check in this order: the service is up and ready; the ranking is
-   recent; the followed wallets traded at all; their buys were refused, and with which recorded reason.
+   recent; the followed wallets traded at all; their buys were refused, and with which recorded reason. The block
+   below the table answers the last two for today.
 
 | Question | Command (all read-only) | Good answer |
 |---|---|---|
@@ -37,6 +38,21 @@ stays out of the process list:
 ( set -a; . ./.env; set +a; . scripts/deploy/generation_common.sh
 psql_service_db -X -c "SET default_transaction_read_only = on" -c "SET statement_timeout = '15s'" -c "<query>" )
 ```
+
+What the service did with the trades of the followed wallets since midnight Central, counted by reason:
+
+```bash
+ssh -i ~/.ssh/id_personal sean@82.22.32.225 'bash -s' <<'E'
+cd prediction-markets; db=$(sed -n 's/^PE_PAPER_STATE_DB_PATH=//p' .env); since=$(date -d 'TZ="America/Chicago" 00:00' +%s)
+sqlite3 -readonly "$db" "SELECT count(*), reason FROM (SELECT * FROM no_copy_dispositions ORDER BY rowid DESC LIMIT 20000)
+ WHERE recorded_at_unix >= $since GROUP BY 2 UNION ALL SELECT count(*), coalesce(json_extract(post_commit_inputs_json,
+ '$.terminal.reason'), state) FROM (SELECT * FROM decision_pending ORDER BY rowid DESC LIMIT 5000)
+ WHERE updated_at_unix >= $since GROUP BY 2 ORDER BY 1 DESC"
+E
+```
+
+`paper_fill_committed` are our copies. `not_an_entry` and `not_first_entry` are later trades in a market the wallet is
+already in, `series_recurrence:5m` a market of another length: all normal. Look into any other reason that is frequent.
 
 ## Deploy a merged change
 

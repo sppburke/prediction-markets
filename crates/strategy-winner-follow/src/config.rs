@@ -79,8 +79,8 @@ pub struct WinnerFollowConfig {
     /// Per-trade size cap. Default: `ModeDefault` (25 bps LiveTiny / 100 bps Promoted).
     #[serde(default)]
     pub per_trade_cap: PerTradeCap,
-    /// Fractional BUY slippage rate, defaulting to 0.01 (100 bps). The planner multiplies
-    /// fee-inclusive unit cost by `1 + slippage_rate`.
+    /// Fractional BUY slippage rate, defaulting to 0.01 (100 bps). For Kelly sizing the planner
+    /// multiplies fee-inclusive unit cost by `1 + slippage_rate`.
     #[serde(default = "default_slippage_rate")]
     pub slippage_rate: Decimal,
     /// BUY sizing supports `Kelly`, fixed `Dollar`, fixed `Contract` and `CashFraction`.

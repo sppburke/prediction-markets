@@ -21,7 +21,7 @@ target
 #.idea/
 
 # Per-developer Claude Code project state (credentials, settings, plugins, MCP cache).
-# Track ONLY the shared, version-controlled agent skills (dev-cycle, feature-dev, plan-review).
+# Track ONLY the shared, version-controlled agent skills.
 .claude/*
 !.claude/skills/
 

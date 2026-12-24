@@ -6,14 +6,12 @@ command. If git answers `Permission denied (publickey)`, run `export SSH_AUTH_SO
 ## Start
 
 ```bash
-git fetch origin main
 gh pr list --state open --json number,title,headRefName
-gh issue view <issue> --comments
+gh issue view <issue> --comments                         # if there is one
 git branch --all --list '*feat/*'
 git worktree list                                        # for each one: git -C <folder> status --short
-git worktree add /mnt/data/pm-<name> -b feat/<name> origin/main
-cd /mnt/data/pm-<name>
-export CARGO_TARGET_DIR=/mnt/data/cargo-target/pm-<name>
+git fetch origin main && git worktree add /mnt/data/pm-<name> -b feat/<name> origin/main &&
+  cd /mnt/data/pm-<name> && export CARGO_TARGET_DIR=/mnt/data/cargo-target/pm-<name>
 ```
 
 ## Test and push

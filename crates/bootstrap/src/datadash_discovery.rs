@@ -18,7 +18,7 @@
 //!   `{"cohortId":"<id>","page":{"limit":<n>,"offset":<m>}}` →
 //!   `{"addresses":["0x… lowercase 42-char", …]}`.
 //!
-//! ## Compliance (CLAUDE.md CrowdIntel rule)
+//! ## Compliance
 //!
 //! datadash contributes wallet *addresses* only. Cohort labels/scores are never
 //! stored — provenance is the [`SRC_DATADASH`] source bit alone. Ingested wallets
