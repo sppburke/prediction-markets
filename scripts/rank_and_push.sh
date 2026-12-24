@@ -54,9 +54,10 @@
 #   --bootstrap-config T  supply BootstrapConfig TOML to bootstrap stages that accept it.
 #   --skip-discovery      use together with --skip-backfill to bypass refresh outside cutover.
 #   --skip-backfill       use together with --skip-discovery to bypass refresh outside cutover.
-#   --skip-rank           reuse the ranked CSV and bound oracle manifest in --out-dir. Publication
-#                         still checks activity and cache freshness. The default staleness limit
-#                         is 24h, overridable with --max-cache-staleness-hours.
+#   --skip-rank           reuse the ranked CSV, bound oracle manifest, and hash-bound
+#                         market_scope.json (required for oracle versions >= 9) in --out-dir.
+#                         Publication still checks activity and cache freshness. The default
+#                         staleness limit is 24h, overridable with --max-cache-staleness-hours.
 #   --engine E            auto (default), duck or sqlite. Schema-two cutover and pass two require
 #                         DuckDB. SQLite fallback applies only to supported schema-one reads.
 #   --skip-export         reuse an existing Parquet snapshot (skip the Step-0a rewrite).

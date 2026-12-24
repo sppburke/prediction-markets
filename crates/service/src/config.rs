@@ -147,7 +147,8 @@ pub struct ServiceConfig {
     pub min_fill_price: String,
 
     /// Watchlist membership owner between ranking batches:
-    /// `knockout` (legacy default — membership changes only via knockout + backfill) or
+    /// `knockout` (legacy default — membership changes via knockout, capacity transitions,
+    /// and incremental admission/backfill) or
     /// `full_rerank` (the newest ranking batch's configured top-N replaces the live set each batch
     /// transition). Boot-frozen: the maintenance loop is built once at startup, so a mode
     /// change needs a restart — deliberately NOT in `service_config` (that table carries
@@ -226,8 +227,9 @@ pub struct ServiceConfig {
     pub snapshot_channel_capacity: usize,
 
     // ── Watchlist maintenance ─────────────────────────────────
-    /// Seconds between maintenance ticks (inactivity + underperformance knockout + atomic
-    /// backfill). `0` disables the tick entirely (skipped, not a zero-duration loop).
+    /// Maximum seconds between maintenance ticks (inactivity/underperformance knockout,
+    /// capacity transitions, and incremental admission; early wakeups can also trigger a
+    /// pass). `0` disables the periodic tick (skipped, not a zero-duration loop).
     /// Default: 600. See `docs/_GLOSSARY.md`: `maintenance_interval_secs`.
     #[serde(default = "default_maintenance_interval_secs")]
     pub maintenance_interval_secs: u64,

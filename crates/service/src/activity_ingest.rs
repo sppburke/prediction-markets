@@ -6,8 +6,10 @@
 //! separately parses complete activity pages and retains supported row anomalies.
 //! A connection can stay open and acknowledged without delivering activity.
 //! Only an accepted unwatched row or a watched row delivered to fan-in proves
-//! liveness. After 30 s without one, the reader drops its socket and reconnects
-//! after its own backoff while the other readers keep delivering.
+//! liveness. While reading from the socket, 30 s without liveness causes the
+//! reader to drop and reconnect after its own backoff while the other readers
+//! keep delivering; a reader blocked on fan-in delivery does not trip this
+//! read-side timeout, while health tracks feed freshness independently.
 //!
 //! Watched rows travel `(slot, exact raw bytes, normalized trigger)` over ONE
 //! bounded fan-in channel (capacity = the trigger channel's) to the coordinator,

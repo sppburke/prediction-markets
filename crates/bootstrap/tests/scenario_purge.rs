@@ -289,7 +289,7 @@ fn activation_skips_tombstoned_wallet() {
 #[test]
 fn dead_weight_candidates_freshness_and_recency() {
     // PASS: only an active wallet with a fresh fetch and >14 days of dormancy qualifies.
-    // a stale-fetch (soft-failed backfill), recently-active, inactive, or
+    // A stale-fetch (soft-failed backfill), recently-active, inactive, or
     // zero-trade wallet is excluded.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);

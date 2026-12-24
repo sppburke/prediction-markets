@@ -13,9 +13,9 @@
 //! and `gamma_browser_ua` in `docs/_GLOSSARY.md`.
 //!
 //! Each loop reads its skip-set once, fetches the remainder in batches, then writes the cache serially
-//! as the demuxed map is iterated. An id Gamma does not return (an unknown market — Gamma answers
-//! `200 []`) receives a NULL schedule row on insert passes and is skipped
-//! by the liquidity pass.
+//! as the demuxed map is iterated. An id omitted by Gamma under the selected filter
+//! (e.g. `200 []` under `OpenOnly`, which may still be recovered under `ClosedOnly`)
+//! receives a NULL schedule row on insert passes and is skipped by the liquidity pass.
 
 use std::collections::HashSet;
 
@@ -93,7 +93,7 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
         let mut inserted = 0usize;
         for id in &to_fetch {
             // Leave skipped 4xx chunks untouched for retry. An ID omitted from a
-            // successful response represents an unknown market and gets a NULL row.
+            // successful response under the active filter gets a NULL row.
             if unfetched.contains(id.as_str()) {
                 continue;
             }

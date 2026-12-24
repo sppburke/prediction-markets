@@ -1040,10 +1040,11 @@ impl WalletCache {
         }
     }
 
-    /// Open the cache **read-only**, skipping schema creation and migrations.
+    /// Open the cache **read-only**, unlike [`Self::open`] skipping schema creation and migrations.
     ///
     /// The `coverage` probe must neither create the file, run DDL, nor take
     /// the `CacheMutationLock`. This opener reads existing tables and views
+    /// without invoking [`Self::open`]'s write-side migrations.
     ///
     /// # Precondition
     /// The database at `path` must already exist. Read-only coverage also

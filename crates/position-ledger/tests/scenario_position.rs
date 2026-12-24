@@ -99,7 +99,6 @@ fn scenario_position_evolution() {
         "t=1001 after sell 3"
     );
 
-    // t=1002: wallet A sells more than long — flips to short
     ledger
         .ingest(&make_trade(a, Side::Sell, 10, 1_002))
         .unwrap();
@@ -109,7 +108,6 @@ fn scenario_position_evolution() {
         "t=1002 after sell 10 (flip)"
     );
 
-    // t=1003: wallet A covers 1 contract of short
     ledger.ingest(&make_trade(a, Side::Buy, 1, 1_003)).unwrap();
     assert_eq!(
         state(&ledger, &a),
@@ -117,7 +115,6 @@ fn scenario_position_evolution() {
         "t=1003 after buy 1 (cover 1)"
     );
 
-    // t=1004: wallet A buys 5 — covers remaining 2 shorts and opens 3 long
     ledger.ingest(&make_trade(a, Side::Buy, 5, 1_004)).unwrap();
     assert_eq!(
         state(&ledger, &a),
@@ -131,7 +128,6 @@ fn scenario_position_evolution() {
         (ShareAmount::from_whole(5).unwrap(), ShareAmount::ZERO),
         "wallet B long=5"
     );
-    // wallet A state unchanged by wallet B
     assert_eq!(
         state(&ledger, &a),
         (ShareAmount::from_whole(3).unwrap(), ShareAmount::ZERO),

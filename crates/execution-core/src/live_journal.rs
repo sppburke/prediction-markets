@@ -2214,7 +2214,8 @@ pub fn recovery_inventory(
 /// Classify recovery work from the verified journal without evaluating admission evidence.
 ///
 /// This inventory is an idle-work hint only. Recovery consumption requires admission
-/// verification through a consuming inventory or a verified [`LiveRecoveryFold`].
+/// verification through [`recovery_inventory`], [`recovery_inventory_with_admission_verifier`],
+/// or a verified [`LiveRecoveryFold`].
 pub fn structural_recovery_inventory(
     path: impl AsRef<Path>,
     era_live_prefix: Option<&LogTailBinding>,

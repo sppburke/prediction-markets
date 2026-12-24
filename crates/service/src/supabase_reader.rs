@@ -2,8 +2,9 @@
 //!
 //! The local ranker publishes append-only batches through
 //! `scripts/push_ranking_to_supabase.py`. Ordinary reads pin a batch and page
-//! through `ranking_entries`. The strict canary reads `latest_ranking`.
-//! Mapping a valid row to a [`WatchlistEntry`] is pure.
+//! through `ranking_entries`; the strict canary reads `latest_ranking`.
+//! Mapping a valid row to a [`WatchlistEntry`] is pure, while [`fetch`] and its
+//! paginated/canary helpers perform the I/O.
 //!
 //! Numeric columns are decoded exactly through the query-level `::text` aliases
 //! (`hit_rate_text`/`ls_tstat_text`, [`RANKING_EXACT_SELECT`]): PostgREST serializes an

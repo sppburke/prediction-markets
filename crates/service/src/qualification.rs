@@ -334,9 +334,11 @@ impl QualificationReport {
 
 /// Run the sealed verifier and atomically replace the requested report file.
 ///
-/// Ordinary verification failures produce an `InsufficientEvidence` report. An unavailable
-/// complete source prefix, retired evidence, or an incompatible Start returns an error before
-/// report replacement. Encoding and write failures also propagate.
+/// Retention-sidecar preflight failures (`require_complete_source_prefix`),
+/// `LogError::Retired`, and incompatible-Start errors return before report
+/// replacement; encoding and write failures also propagate. Other verification
+/// failures (including missing or truncated logs without a retention sidecar)
+/// replace the report file with an `InsufficientEvidence` report.
 pub async fn run_qualify(
     options: &QualifyOptions,
 ) -> Result<(QualificationVerdict, String), QualificationError> {

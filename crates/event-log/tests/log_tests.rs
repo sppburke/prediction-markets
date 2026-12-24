@@ -1720,7 +1720,7 @@ fn generate_fixture(path: &std::path::Path) {
 #[test]
 fn write_rejects_frame_its_scanner_would_refuse() {
     // The writer must never append a frame the reopen scan rejects.
-    // an incompressible payload past MAX_FRAME_BYTES fails the append with
+    // An incompressible payload past MAX_FRAME_BYTES fails the append with
     // FrameTooLarge instead of succeeding and making the log unopenable.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("big.log");

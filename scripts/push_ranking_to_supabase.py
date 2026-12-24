@@ -361,8 +361,9 @@ def build_entries(top, last_trade_map):
 
     Each entry carries the wallet's real last-trade timestamp from ``last_trade_map``
     (lowercased ``wallet_hex`` -> ``timestamp_unix``); ``None`` when no cache was supplied or
-    the wallet had no cached trade. The VPS seeds each admitted wallet's poll cursor — the
-    inactivity clock — from this value, so it must be keyed by the lowercased wallet."""
+    the wallet had no cached trade. The VPS uses this timestamp to seed initial poll cursors
+    for newly admitted wallets (existing delivery cursors are preserved, and activity clocks
+    advance independently), so it must be keyed by the lowercased wallet."""
     entries = []
     for i, r in enumerate(top, start=1):
         entries.append({
@@ -639,7 +640,7 @@ def prepare_publish_request(a: argparse.Namespace, process_now: int) -> dict:
     universe_count = len(rows)  # full ranked universe, recorded before the active filter
 
     # When a cache is provided, the active-only upload filter drops ranked
-    # wallets with no trade in the last --active-window-hours and abort outright if the
+    # wallets with no trade in the last --active-window-hours and aborts outright if the
     # cache itself is stale (a stale cache would otherwise filter out *everyone*). Runs
     # before the Supabase write so a stale cache never creates an orphaned batch. Filtering
     # before the top-N cut fills the uploaded bench with active wallets rather than padding

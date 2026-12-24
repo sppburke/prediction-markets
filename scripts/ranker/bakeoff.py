@@ -118,7 +118,7 @@ RANKER_GRID_DSR_MIN = 0.95   # ranker_grid_dsr_min — leaderboard grid-DSR advi
 # the winner gate emits an EXPLICIT "insufficient periods" verdict and `--steps` defaults to it.
 RANKER_MIN_PERIODS = 24      # ranker_min_periods — min as_of points for a trustworthy verdict [GATE]
 # The per-admission copy cost approximates the cost of opening a position.
-# the copy-trader is a TAKER on entry and holds to resolution (no exit), so per new $25 position the
+# The copy-trader is a TAKER on entry and holds to resolution (no exit), so per new $25 position the
 # cost ≈ the Polymarket taker fee `25·feeRate·(1−p̄)` ≈ $0.625 at a blended ~0.05 rate and band-center
 # p̄≈0.5, plus ~$0.12 slippage ≈ $0.75 (docs/reference; swept {0, this} for sensitivity, glossary-
 # tunable). The compute ceiling bounds the search surface. `n_grid_full × steps`
@@ -1545,11 +1545,12 @@ def _followed_frame(follow: FollowSet, scores: WalletScores) -> pd.DataFrame:
 
 def crosscheck_deliverable(follow: FollowSet, scores: WalletScores,
                            realized_pnl: pd.DataFrame) -> "tuple[pd.DataFrame, dict]":
-    """Cross-check the deliverable's followed set against the live cohort's realized P&L.
-    Wallet identity comes from ``follow.wallet`` with ``scores``
-    metadata left-joined, so a held incumbent missing from the fresh scores still appears in the
-    check. Returns ``(crosscheck, summary)`` with ``overlap_count`` / ``overlap_fraction`` (vs
-    ``len(follow)``) / ``n_follow`` / ``live_loser_flags``.
+    """Cross-check the deliverable's followed set against deployed paper realized P&L.
+    By default ``realized_pnl`` comes from Supabase ``wallet_live_stats`` (settled paper fills,
+    full-outer-joined with rank-only wallets that may have zero fills). Wallet identity comes
+    from ``follow.wallet`` with ``scores`` metadata left-joined, so a held incumbent missing
+    from the fresh scores still appears in the check. Returns ``(crosscheck, summary)`` with
+    ``overlap_count`` / ``overlap_fraction`` (vs ``len(follow)``) / ``n_follow`` / ``live_loser_flags``.
 
     HARD FAIL (raises ``ValueError``): a SUCCESSFUL live fetch (``realized_pnl`` already in hand) with
     a non-empty followed set but ZERO overlap is a verification failure — the deliverable wallets are
@@ -2143,7 +2144,8 @@ def main() -> None:  # pragma: no cover (operator entry; CI exercises the stage 
     print(f"resolution lag (winner, open-at-horizon): open frac {of_str}; "
           f"median {p50_str}, p90 {p90_str}, censored {cens_str} — advisory, in mtm_coverage.json")
 
-    # Cross-check the frozen final followed set against live realized P&L, using the baseline
+    # Cross-check the frozen final followed set against deployed paper realized P&L
+    # (`wallet_live_stats`, which includes rank-only zero-fill wallets), using the baseline
     # on NO-GO. This retains incumbents missing from fresh scores. Any fetch or conversion
     # exception skips the check. After a successful fetch, zero overlap with a nonempty
     # followed set propagates as a verification failure.

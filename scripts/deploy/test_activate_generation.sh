@@ -2193,8 +2193,8 @@ done
 fi
 
 if shard_owns 2; then
-# The census reports a known pe-service binary (by path), a renamed copy (by size and hash) and a process
-# whose argv names the generation config (relative to its cwd) are reported with their identity; a program merely
+# The census reports a known pe-service binary (by path), a renamed copy (by size and hash), and a process
+# whose argv names the generation config (relative to its cwd) with their identity; a program merely
 # named like pe-service is not; an allowed PID is listed but never counted; killed processes disappear.
 # Assertions use only this test's own PIDs.
 census_dir="$TEST_TMP/census"

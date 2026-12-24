@@ -384,12 +384,13 @@ def brown_goetzmann_cpr(period1: pd.Series, period2: pd.Series) -> dict:
 
 def paper_fills_crosscheck(leaderboard: pd.DataFrame, realized_pnl: pd.DataFrame, *,
                            wallet_col: str = "wallet", pnl_col: str = "realized_pnl") -> pd.DataFrame:
-    """Cross-check a harness leaderboard against the live deployed cohort's realized P&L.
+    """Cross-check a harness leaderboard against deployed paper realized P&L.
 
-    For each leaderboard wallet the live cohort actually traded, report its live realized P&L and
-    flag a disagreement when it is negative (a candidate winner's-curse the harness should have
-    caught). The caller supplies realized P&L, fetched by default from Supabase
-    ``wallet_live_stats``. Returns one row per overlapping wallet.
+    For each overlapping leaderboard wallet in ``realized_pnl``, report its paper realized P&L
+    and flag a disagreement when it is negative (a candidate winner's-curse the harness should
+    have caught). By default ``realized_pnl`` is fetched from Supabase ``wallet_live_stats``,
+    which derives realized P&L from settled paper fills and includes rank-only zero-fill
+    wallets via a full outer join. Returns one row per overlapping wallet.
     """
     lb = leaderboard.set_index(wallet_col) if wallet_col in leaderboard.columns else leaderboard
     live = realized_pnl.set_index(wallet_col)[pnl_col]

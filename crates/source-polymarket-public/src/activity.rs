@@ -501,8 +501,9 @@ pub fn parse_activity_response_with_acceptance(
 }
 
 /// Parse one complete activity row with optional wallet binding. Push payloads
-/// use [`parse_activity_trade_observation`]. REST reconciliation uses
-/// [`parse_activity_response`].
+/// use [`parse_activity_trade_observation`], legacy array payloads use
+/// [`parse_activity_response`], and current v2 REST reconciliation uses
+/// [`parse_v2_activity_page_with_mode`] with `StrictWithAnomalies`.
 pub fn parse_activity_row(
     raw: &[u8],
     requested_wallet: Option<WalletAddress>,
