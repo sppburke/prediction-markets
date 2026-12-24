@@ -28,7 +28,7 @@ use crate::{
 /// Build wallet-level [`TraderLedger`]s from a trade slice.
 ///
 /// - `trades` — all raw trades to reconstruct; may be any order (sorted per-wallet internally).
-/// - `audit_window_days` — audit metadata copied to each ledger. Ranking windows come from `RankerConfig`.
+/// - `audit_window_days` — audit metadata copied to each ledger.
 /// - `wallet_filter` — when `Some`, only builds ledgers for wallets in the set; when `None`,
 ///   builds for every wallet present in `trades`.
 ///

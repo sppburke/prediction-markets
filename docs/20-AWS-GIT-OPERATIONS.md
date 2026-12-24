@@ -32,13 +32,12 @@ No direct pushes to `main`. Every change must pass CI and review.
 
 ## CI gates
 
-Every pull request runs:
+Every pull request to `main` that can affect Rust runs:
 
 ```bash
 rustc --version              # must contain 1.95.0
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --doc --workspace --all-features
 cargo nextest run --workspace --all-features
 cargo deny check
 cargo audit

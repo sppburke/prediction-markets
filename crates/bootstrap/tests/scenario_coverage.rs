@@ -1,4 +1,4 @@
-//! Scenario tests for the read-only `coverage` backtest-readiness probe.
+//! Scenario tests for the read-only `coverage` cache-readiness probe.
 //!
 //! Fixtures use fixed timestamps and in-process data without network calls
 //! or RNG. End-to-end cases call `run_coverage`. The concurrency scenario

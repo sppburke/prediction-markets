@@ -75,10 +75,10 @@ const CLOB_RATE_LIMIT_MIN_WAIT_SECS: u64 = 1;
 /// this run, not rows changed; idempotent inserts and identical conditional
 /// token upserts can leave the database unchanged.
 /// A market whose CLOB tokens conflict with a stored condition or known outcome
-/// index is **quarantined**. Its token rows are skipped and the market is
-/// counted in `order_mismatches` so a real divergence cannot
-/// silently misprice the downstream `true_clv` outcome→token join. Counts reflect
-/// only this run's newly-processed pages.
+/// index is **quarantined**. Its token rows are skipped (never written) and the
+/// market is counted in `order_mismatches` so a real divergence cannot silently
+/// store a wrong outcome→token map. Counts reflect only this run's newly-processed
+/// pages.
 #[derive(Debug, Default, Clone)]
 pub struct ClobReport {
     pub schedules: usize,
@@ -400,7 +400,7 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
                     // differs from the CLOB array position signals a conflict, regardless
                     // of the prior mapping's source. Quarantine the whole market (write none
                     // of its tokens) so a real divergence fails loudly instead of
-                    // silently mispricing the true_clv join. Checked against the prior
+                    // silently storing a wrong map. Checked against the prior
                     // stored row before the batch's conditional upsert runs.
                     let mut market_tokens: Vec<(String, String, u16)> = Vec::new();
                     let mut quarantined = false;
@@ -431,8 +431,8 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
                                     stored_condition = stored_cond.as_str(),
                                     stored_outcome_index = ?stored_idx,
                                     "clob: token order/condition divergence vs stored Gamma map — \
-                                     quarantining market (token rows skipped to avoid mispricing the \
-                                     true_clv join, issue #429)"
+                                     quarantining market (token rows skipped so no wrong map is \
+                                     stored, issue #429)"
                                 );
                                 quarantined = true;
                                 break;

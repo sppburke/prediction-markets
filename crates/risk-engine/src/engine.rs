@@ -51,7 +51,7 @@ pub fn evaluate_risk(s: &RiskSnapshot) -> RiskDecision {
 
     // 6. Concentration caps (add proposed trade to existing exposure). Enforced only when the
     //    snapshot carries caps. Production copy uses `None` to disable enforcement.
-    //    Backtest and tests retain `ConcentrationCaps::CANONICAL`.
+    //    Tests retain `ConcentrationCaps::CANONICAL`.
     if let Some(caps) = s.concentration_caps {
         let proposed = s.proposed_trade_bps.0;
 

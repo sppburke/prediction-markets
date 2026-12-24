@@ -230,3 +230,36 @@ fn wallet_filter_matches_post_filter() {
     }
     println!("PASS: wallet_filter pre-filter matches post-filter for wallets w1 and w2");
 }
+
+// ─── Scenario 4: partial close beside a second open market ───────────────────
+
+/// PASS: both positions stay open and only the sold contracts close, at their own profit.
+#[test]
+fn partial_close_keeps_a_second_market_open() {
+    let w = wallet(0x03);
+    let (ma, mb) = (market("mkt-A"), market("mkt-B"));
+    let trades = vec![
+        raw_trade(w, ma.clone(), 1, Side::Buy, dec!(0.20), 20, 40, "buy-1"),
+        raw_trade(w, ma, 1, Side::Sell, dec!(0.90), 10, 60, "sell-1"),
+        raw_trade(w, mb, 0, Side::Buy, dec!(0.45), 6, 70, "buy-2"),
+    ];
+
+    let ledgers = build_trader_ledgers(&trades, 90, None);
+    assert_eq!(ledgers.len(), 1);
+
+    let open = ledgers[0].open_positions.iter().map(|o| o.contracts.0);
+    let mut open: Vec<u64> = open.collect();
+    open.sort_unstable();
+    assert_eq!(open, [6, 10]);
+
+    let closed: u64 = ledgers[0].closed_trades.iter().map(|c| c.contracts.0).sum();
+    let pnl: rust_decimal::Decimal = ledgers[0]
+        .closed_trades
+        .iter()
+        .map(|c| c.realized_pnl_usd)
+        .sum();
+    assert_eq!((closed, pnl), (10, dec!(7)));
+    assert_eq!(ledgers[0].closed_trades.len(), 1);
+    // 10 of the 26 contracts bought are closed.
+    assert_eq!(ledgers[0].reconstruction_quality.get(), 38);
+}

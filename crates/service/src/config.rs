@@ -132,16 +132,14 @@ pub struct ServiceConfig {
 
     // ── Copy-entry gate (first-ever-entry) ─────────────────
     /// Exclusive BUY fill-price ceiling as a decimal string. A fill basis at or above
-    /// the ceiling is rejected to avoid catastrophic payoff geometry near $1. This
-    /// mirrors the backtest `max_signal_price` cap. Set to `"0"` to disable.
-    /// See `docs/_GLOSSARY.md`: `max_fill_price`.
+    /// the ceiling is rejected to avoid catastrophic payoff geometry near $1. Set to
+    /// `"0"` to disable. See `docs/_GLOSSARY.md`: `max_fill_price`.
     #[serde(default = "default_max_fill_price")]
     pub max_fill_price: String,
 
-    /// Inclusive BUY fill-price floor as a decimal string. The copy gate shares the
-    /// backtest `min_signal_price` lower-bound semantics so selection and deployment
-    /// use the same filter. A fill basis below the floor is rejected. Equality passes
-    /// this gate. Set to `"0"` to disable.
+    /// Inclusive BUY fill-price floor as a decimal string (0.15 entry-band lower bound,
+    /// enforced at copy time so selection and deployment share the filter). A fill basis
+    /// below the floor is rejected; equality passes this gate. Set to `"0"` to disable.
     /// See `docs/_GLOSSARY.md`: `min_fill_price`.
     #[serde(default = "default_min_fill_price")]
     pub min_fill_price: String,
@@ -524,7 +522,7 @@ pub fn load(path: Option<&Path>) -> Result<ServiceConfig, ServiceConfigError> {
         fig = fig.merge(Toml::file(p));
     }
     // Only forward env vars that map to known ServiceConfig fields.
-    // PE_BACKTEST_*, PE_BOOTSTRAP_*, PE_DUNE_*, and per-account polygon variants
+    // PE_BOOTSTRAP_*, PE_DUNE_*, and per-account polygon variants
     // are set in .env for sibling binaries and must not reach the service config
     // (which uses deny_unknown_fields).
     let env = Env::prefixed("PE_").lowercase(true).only(&[

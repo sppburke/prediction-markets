@@ -25,10 +25,7 @@ cp .env.example .env
 # 3. Provision a seeded schema-two cache using docs/26 (linked below).
 #    Requires a verified finalized format-three drops source and a complete seed-wallet file.
 
-# 4a. Run backtest (requires a completed seeded cache)
-cargo run --release --bin pe-backtest
-
-# 4b. Or run the acceptance gate
+# 4. Run the Rust tests
 cargo nextest run --workspace --all-features
 ```
 
@@ -37,7 +34,7 @@ including its seed, carried-drop and capacity prerequisites. Legacy `fetch`, `ba
 no-argument and positional-TOML bootstrap invocations refuse before cache creation (#842).
 `cache-init` retains its seed and finalized format-three drops-source requirements.
 
-See [`docs/22-ONBOARDING.md`](docs/22-ONBOARDING.md) for the full environment-variable catalogue, startup sequence, and first-run recipes (backtest-only, paper trading, live-tiny).
+See [`docs/22-ONBOARDING.md`](docs/22-ONBOARDING.md) for the environment-variable catalogue.
 
 ## Toolchain
 

@@ -272,7 +272,7 @@ pub struct OrchestratorConfig {
     /// Exclusive upper bound on the BUY fill price.
     /// `Decimal::ZERO` disables the cap.
     pub max_fill_price: Decimal,
-    /// Inclusive BUY fill-price floor, matching the backtest `min_signal_price` floor.
+    /// Inclusive lower bound on the BUY fill price.
     /// `Decimal::ZERO` disables the floor.
     pub min_fill_price: Decimal,
     /// Mandatory price-impact ceiling in basis points. Valid values are `1..=10_000`;
@@ -4244,9 +4244,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             signal.leader_price
         };
 
-        // Earlier continuations reject a BUY fill basis at or above the cap, matching
-        // the backtest and avoiding extreme payoff geometry near $1. Zero disables
-        // the cap. Continuation seven applies the band during planning.
+        // Earlier continuations reject a BUY fill basis at or above the cap to avoid
+        // extreme payoff geometry near $1. Zero disables the cap. Continuation seven
+        // applies the band during planning.
         if !continuation_seven
             && signal.leader_side == Side::Buy
             && self.max_fill_price > Decimal::ZERO
@@ -4274,8 +4274,8 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         }
 
         // Earlier continuations reject BUY fill prices strictly below the floor,
-        // allowing equality as in the backtest `min_signal_price` check. Zero disables
-        // the floor. Continuation seven applies the band during planning.
+        // allowing equality. Zero disables the floor. Continuation seven applies
+        // the band during planning.
         if !continuation_seven
             && signal.leader_side == Side::Buy
             && self.min_fill_price > Decimal::ZERO

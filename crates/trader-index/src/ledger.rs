@@ -48,8 +48,6 @@ pub struct OpenPosition {
 pub struct TraderLedger {
     pub wallet: WalletAddress,
     /// 0–100: fraction of entry contracts that were matched to exit fills.
-    /// The walk-forward ranker excludes wallets below `RankerConfig::min_reconstruction_quality`
-    /// before evaluating either watchlist tier.
     pub reconstruction_quality: ReconstructionQuality,
     pub closed_trades: Vec<ClosedTrade>,
     pub open_positions: Vec<OpenPosition>,

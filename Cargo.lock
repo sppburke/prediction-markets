@@ -3551,36 +3551,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pe-backtest"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "figment",
- "pe-bootstrap",
- "pe-copy-signal-engine",
- "pe-core-types",
- "pe-kelly-sizer",
- "pe-risk-engine",
- "pe-source-core",
- "pe-strategy-winner-follow",
- "pe-trader-index",
- "pe-venue-polymarket",
- "rayon",
- "reqwest 0.12.28",
- "rust_decimal",
- "rust_decimal_macros",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "time",
- "tokio",
- "toml 0.8.23",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "pe-bootstrap"
 version = "0.1.0"
 dependencies = [
@@ -3647,32 +3617,6 @@ dependencies = [
  "time",
  "trybuild",
  "uuid",
-]
-
-[[package]]
-name = "pe-crypto-shadow"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "figment",
- "futures",
- "pe-core-types",
- "pe-source-core",
- "pe-source-polymarket-public",
- "reqwest 0.12.28",
- "rusqlite",
- "rust_decimal",
- "rust_decimal_macros",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "time",
- "tokio",
- "tokio-tungstenite",
- "toml 0.8.23",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

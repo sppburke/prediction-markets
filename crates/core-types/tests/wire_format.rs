@@ -310,6 +310,7 @@ fn basis_points_to_decimal_roundtrip() {
     assert_eq!(d, dec!(0.01));
     let back = BasisPoints::from_decimal(d);
     assert_eq!(back.0, 100);
+    assert_eq!(BasisPoints::from_decimal(dec!(2) / dec!(3)).0, 6_667);
 }
 
 // ── Identifier round-trips ────────────────────────────────────────────────────

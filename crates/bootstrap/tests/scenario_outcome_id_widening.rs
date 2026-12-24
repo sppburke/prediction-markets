@@ -1,9 +1,8 @@
 //! Scenario tests for `u16`-sized `OutcomeId` values.
 //!
-//! Exercises the cache write/read pipeline and the simulation-style
-//! resolution-match path for Polymarket multi-outcome markets with
-//! `outcomeIndex > 255`. These scenarios cover cache idempotency, voided
-//! multi-outcome semantics and typed resolution-match equality.
+//! Exercises the cache write/read pipeline for Polymarket multi-outcome markets
+//! with `outcomeIndex > 255`: cache idempotency and voided-multi-outcome semantics.
+//! `service::trade_parser` covers its parse path in inline unit tests.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -98,21 +97,7 @@ fn voided_multi_outcome_market_excluded_from_index() {
     );
 }
 
-// ── Scenario 4: simulation-style match against OutcomeId(999) ────────────────
-//
-// Both operands are `OutcomeId`. Equal values above 255 must compare equal
-// without narrowing either operand.
-
-#[test]
-fn outcome_id_equality_match_at_resolution_path() {
-    let resolved_winner = OutcomeId(999);
-    let position_outcome_match = OutcomeId(999);
-    let position_outcome_mismatch = OutcomeId(0);
-    assert_eq!(resolved_winner, position_outcome_match);
-    assert_ne!(resolved_winner, position_outcome_mismatch);
-}
-
-// ── Scenario 5: first-fetch-wins idempotency holds for large outcomes ────────
+// ── Scenario 4: first-fetch-wins idempotency holds for large outcomes ────────
 //
 // PASS: second insert (different winner) is a no-op; first winner sticks.
 // FAIL: idempotency lost when the winner index is in the widened range.

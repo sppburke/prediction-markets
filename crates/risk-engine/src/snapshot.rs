@@ -17,8 +17,8 @@ pub enum TradingMode {
 /// Concentration caps in basis points of bankroll, applied to `existing exposure +
 /// proposed trade` per dimension.
 ///
-/// Carried on [`RiskSnapshot`] as an `Option`: `Some(caps)` enforces the ladder (backtest
-/// and tests keep the canonical `docs/19-` values via [`ConcentrationCaps::CANONICAL`]);
+/// Carried on [`RiskSnapshot`] as an `Option`: `Some(caps)` enforces the ladder (tests
+/// keep the canonical `docs/19-` values via [`ConcentrationCaps::CANONICAL`]);
 /// `None` disables enforcement on the production copy path, as documented in
 /// `docs/19-WINNER-FOLLOW-STRATEGY.md`. Carrying this policy in the snapshot, like
 /// `per_trade_cap_bps`, keeps the engine pure and makes enforcement explicit.
@@ -36,7 +36,7 @@ pub struct ConcentrationCaps {
 
 impl ConcentrationCaps {
     /// The canonical `docs/19-WINNER-FOLLOW-STRATEGY.md` ladder (300/200/800/2500 bps),
-    /// used wherever enforcement is kept (backtest, risk tests).
+    /// used wherever enforcement is kept (risk tests).
     pub const CANONICAL: Self = Self {
         max_leader_bps: 300,
         max_market_bps: 200,

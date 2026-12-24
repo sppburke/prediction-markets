@@ -13,7 +13,6 @@ ROLLBACK="$REPO_ROOT/scripts/deploy/rollback_generation.sh"
 RUNBOOK="$REPO_ROOT/docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md"
 REHEARSAL="$REPO_ROOT/scripts/deploy/rehearsal545.sh"
 REHEARSAL_PREFLIGHT="$REPO_ROOT/scripts/deploy/rehearsal_preflight.sh"
-CI_WORKFLOW="$REPO_ROOT/.github/workflows/ci.yml"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -73,31 +72,8 @@ require_text "$REHEARSAL" 'atomic_adopt "$copy_manifest_stage" "$copy_stage/copi
 require_text "$REHEARSAL" 'atomic_adopt "$manifest_stage" "$manifest"'
 require_text "$REHEARSAL" 'atomic_adopt "$evidence_stage" "$evidence_hash_file"'
 
-# Execute the exact logical rehearsal dry-run command committed in CI. Extracting it at test time
-# makes target-flag requirements and caller syntax one contract rather than two copied commands.
-ci_rehearsal_dry_run=$(python3 - "$CI_WORKFLOW" <<'PY'
-import sys
-
-lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
-starts = [index for index, line in enumerate(lines)
-          if line.strip().startswith("bash scripts/deploy/rehearsal545.sh --dry-run")]
-if len(starts) != 1:
-    raise SystemExit(f"expected one rehearsal dry-run in CI, found {len(starts)}")
-command = []
-index = starts[0]
-while True:
-    line = lines[index].strip()
-    command.append(line)
-    if not line.endswith("\\"):
-        break
-    index += 1
-    if index >= len(lines):
-        raise SystemExit("unterminated rehearsal dry-run command in CI")
-print("\n".join(command))
-PY
-) || fail "could not extract the CI rehearsal dry-run command"
-(cd "$REPO_ROOT" && /bin/bash -c "$ci_rehearsal_dry_run") ||
-  fail "the exact CI rehearsal dry-run command failed"
+bash "$REHEARSAL" --dry-run 0000000000000000000000000000000000000000 >/dev/null ||
+  fail "the rehearsal dry run failed"
 set +e
 "$REHEARSAL" --dry-run --target-config unused \
   0000000000000000000000000000000000000000 >/dev/null 2>&1
@@ -189,6 +165,8 @@ require_text "$DRIVER" 'activation_archive_matches_live()'
 
 TEST_TMP=$(mktemp -d)
 trap 'rm -rf "$TEST_TMP"' EXIT
+# `output=$(...)` hides the error text of a run that ends the suite through `set -e`: print it.
+trap '[[ $- != *e* ]] || echo "FAIL: line $LINENO: ${output-}" >&2' ERR
 
 write_shims() {
   local root=$1
@@ -555,7 +533,8 @@ if [[ -f "$state/slow-sqlite" ]]; then
   echo $$ > "$state/slow-sqlite.pid"
   sleep 20
 fi
-exec /usr/bin/sqlite3 "$@"
+# Wait for the fake service's write lock; the real service's WAL database never blocks a reader.
+exec /usr/bin/sqlite3 -cmd '.timeout 5000' "$@"
 SH
   chmod +x "$bin/python3" "$bin/systemctl" "$bin/psql" "$bin/curl" "$bin/sqlite3"
 }
@@ -2012,7 +1991,8 @@ if [[ "$*" == *"$generation/paper_state.db"* && "$*" == *'.backup '* ]]; then
   fi
   : > "$PE_ACTIVATION_TEST_ROOT/test-state/capture-backup-lock-checked"
 fi
-exec /usr/bin/sqlite3 "$@"
+# Wait for the fake service's write lock; the real service's WAL database never blocks a reader.
+exec /usr/bin/sqlite3 -cmd '.timeout 5000' "$@"
 SH
 cat > "$root/bin/sha256sum" <<'SH'
 #!/usr/bin/env bash

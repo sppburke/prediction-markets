@@ -13,10 +13,8 @@
 //!
 //! The bounds consume the per-fill **dollar** realized edge, with the **observed
 //! range** `R̂ = max − min` as the bounded-support proxy (Maurer-Pontil empirical
-//! variant) — the same series/constant scheme as the CI-tested ranker-harness
-//! template (`scripts/ranker/demotion.py`), keeping the live gate and the harness
-//! in formula parity. The observed dollar range avoids a small-sample limitation
-//! of a fixed per-share range `R = 2`. At α = 0.10,
+//! variant). The observed dollar range avoids a small-sample limitation
+//! of a fixed per-share range `R = 2`: at α = 0.10,
 //! `7·2·ln(2/α)/(3·(n−1)) > 1` for `2 ≤ n ≤ 14`, exceeding the entire
 //! per-share support and preventing a negative upper bound.
 //!
@@ -171,8 +169,7 @@ fn stats_from_series(edges: &[SettledEdge], alpha: Decimal, cutoff: i64) -> Wall
 /// unbiased sample variance is undefined) or any `rust_decimal` step overflows.
 ///
 /// `half_width = sqrt(2·V·L / n) + 3·R̂·L / n`, where `V` is the unbiased sample
-/// variance and `L = ln(2/α)` — the exact formula of the CI-tested harness template
-/// (`scripts/ranker/demotion.py`, `_demote_from_pnl`); harness↔live formula parity.
+/// variance and `L = ln(2/α)`.
 /// `mean + half_width` is an upper CB on the true mean; `mean − half_width` a lower CB.
 fn empirical_bernstein_half_width(
     sample: &[Decimal],
@@ -309,8 +306,8 @@ mod tests {
         assert!(empirical_bernstein_half_width(&[dec!(-12.5)], ALPHA).is_none());
     }
 
-    /// Template-parity vector (mixed, n = 8): the Python template
-    /// (`scripts/ranker/demotion.py`, δ = 0.10) computes mean = −9.125,
+    /// Reference vector (mixed, n = 8): the retired Python harness (#421),
+    /// at δ = 0.10, computes mean = −9.125,
     /// deviation = 31.841723, upper = +22.716723 → NOT demotable. The Rust port must
     /// agree to 1e-4 (Decimal vs binary-float sqrt/ln rounding).
     #[test]

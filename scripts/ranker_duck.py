@@ -37,15 +37,7 @@ TRADES_PARQUET = "trades.parquet"
 RESOLUTIONS_PARQUET = "market_resolutions.parquet"
 SCHEDULES_PARQUET = "market_schedules.parquet"
 REQUIRED_PARQUET = (TRADES_PARQUET, RESOLUTIONS_PARQUET, SCHEDULES_PARQUET)
-# Optional snapshots contain the CLV price series and its token-to-outcome map.
-# Absent until the prices-history backfill + export run, so deliberately NOT in REQUIRED_PARQUET:
-# the proxy-CLV and non-CLV bake-off axes must run without them. Registered as views only when
-# their parquet is present. `true_clv` needs BOTH (it joins the series to the bought outcome via
-# token_conditions.outcome_index).
-MARKET_PRICE_HISTORY_PARQUET = "market_price_history.parquet"
-TOKEN_CONDITIONS_PARQUET = "token_conditions.parquet"
-# Schema-two ranking requires v2 payout evidence to validate resolutions and extract
-# the payoff for the purchased outcome.
+# Optional stored v2 payout evidence; schema-two ranking requires it to validate resolutions.
 CLOB_PAYOUT_EVIDENCE_V2_PARQUET = "clob_payout_evidence_v2.parquet"
 RANKER_ENTRIES_V2_PARQUET = "ranker_entries_v2.parquet"
 ACTIVITY_GROUPS_V2_PARQUET = "activity_groups_v2.parquet"
@@ -420,22 +412,6 @@ def get_engine(force: str | None = None,
                 ).fetchone()[0]
                 if latest != generation or bad:
                     raise SchemaTwoEngineError("schema-two certified activity generation/rows mismatch")
-    # Register the optional CLV view only when its Parquet file exists, so the engine
-    # stays usable for proxy-CLV / non-CLV runs before the prices-history backfill has run.
-    mph_path = os.path.join(parquet_dir, MARKET_PRICE_HISTORY_PARQUET)
-    if os.path.exists(mph_path):
-        con.execute(
-            f"CREATE VIEW market_price_history AS SELECT * FROM read_parquet('{_q(mph_path)}');"
-        )
-        log(f"registered optional view market_price_history ({MARKET_PRICE_HISTORY_PARQUET})")
-    # The optional token-to-outcome map lets the true_clv join map the bought outcome_id to
-    # a CLOB token_id via token_conditions.outcome_index. Registered only when its parquet exists.
-    tc_path = os.path.join(parquet_dir, TOKEN_CONDITIONS_PARQUET)
-    if os.path.exists(tc_path):
-        con.execute(
-            f"CREATE VIEW token_conditions AS SELECT * FROM read_parquet('{_q(tc_path)}');"
-        )
-        log(f"registered optional view token_conditions ({TOKEN_CONDITIONS_PARQUET})")
     payout_path = os.path.join(parquet_dir, CLOB_PAYOUT_EVIDENCE_V2_PARQUET)
     if not schema_two and os.path.exists(payout_path):
         con.execute(
@@ -578,7 +554,7 @@ def _assert_slice_key_premise(con) -> None:
 
 
 def duck_extract_positions(con, wallets, win_start, win_end, ttr_lo, ttr_secs,
-                           scheduled_only, price_min, price_max, *, materialize_as=None):
+                           scheduled_only, price_min, price_max):
     """Return a pandas DataFrame of QUALIFYING first-buy positions across `wallets` —
     the same SET the SQLite per-wallet scan+filter produces — with the 9 raw columns
     `wallet, market_id, outcome_id, entry_ts, ttr_secs, price, contracts, payoff,
@@ -602,11 +578,6 @@ def duck_extract_positions(con, wallets, win_start, win_end, ttr_lo, ttr_secs,
     encoded as four fixed-width UBIGINT hex slices — see the fb0 comment for why — which
     requires every id to be `0x` + 64 lowercase hex; `_assert_slice_key_premise` fails
     the extract loudly if the tape ever violates that.
-
-    When `materialize_as` is set (a bare SQL identifier), the result is written to a DuckDB temp
-    TABLE of that name and the function returns `None`. This out-of-core path lets callers
-    join additional columns in DuckDB before transferring the frame to pandas once.
-    With `materialize_as=None`, the function returns a pandas DataFrame.
     """
     import pandas as pd
 
@@ -679,17 +650,7 @@ def duck_extract_positions(con, wallets, win_start, win_end, ttr_lo, ttr_secs,
           AND TRY_CAST(fb.price_str AS DOUBLE) >= ? AND TRY_CAST(fb.price_str AS DOUBLE) <= ?
         """
         params = [win_start, win_end, ttr_lo, ttr_secs, price_min, price_max]
-        if materialize_as is not None:
-            # The out-of-core path creates the result as a DuckDB temporary table instead of
-            # pulling it into pandas. DuckDB spills to disk under its `memory_limit`, so the
-            # full-universe extract never builds a multi-GB pandas frame here; the caller then joins
-            # the CLV close columns in DuckDB and `.df()`s the finished frame ONCE. Returns None.
-            if not materialize_as.isidentifier():
-                raise ValueError(f"materialize_as must be a bare identifier, got {materialize_as!r}")
-            con.execute(f"CREATE OR REPLACE TEMP TABLE {materialize_as} AS {sql}", params)
-            df = None
-        else:
-            df = con.execute(sql, params).df()
+        df = con.execute(sql, params).df()
     finally:
         con.unregister("universe")
     return df
