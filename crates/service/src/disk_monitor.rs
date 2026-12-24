@@ -1,7 +1,7 @@
 //! Free-space guard for the filesystems holding ordinary-service durable state, and the paper-state
 //! WAL checkpointer: the service's shared paper-state connection never checkpoints inside its commits,
 //! so this owner checkpoints it every `PAPER_CHECKPOINT_SECS`, on the paper-state handle's own
-//! checkpoint connection (#813, #754).
+//! checkpoint connection.
 
 use std::collections::HashSet;
 use std::io;

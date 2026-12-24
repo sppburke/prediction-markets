@@ -1,6 +1,6 @@
-//! Read-only cache-readiness probe (issue #208).
+//! Read-only cache-readiness probe.
 //!
-//! The `coverage` subcommand opens `data/wallet_cache.db` **read-only** and
+//! The `coverage` subcommand opens the configured cache **read-only** and
 //! reports three gap counts — `fetch_incomplete`, `missing_resolution`,
 //! `missing_schedule` — so an operator can gate the expensive backfill
 //! steps on a cheap probe (every count `0` means
@@ -8,10 +8,9 @@
 //! it, and never takes the `CacheMutationLock`; see
 //! [`crate::cache::WalletCache::open_read_only`].
 //!
-//! The probe reports raw counts only. Interpreting a non-zero `missing_schedule`
-//! (a still-open market with a future `end_date_unix` is an expected non-gap,
-//! not a genuine gap) is the operator's job in the Phase 2 runbook, not this
-//! tool's.
+//! The probe reports raw counts. `missing_schedule` counts traded markets
+//! without a schedule row. A row with a future or NULL end date counts as
+//! present. Operators interpret the remaining gaps.
 
 use std::path::Path;
 
@@ -22,7 +21,7 @@ use crate::error::BootstrapError;
 
 /// Open the cache read-only and compute the coverage gap counts.
 ///
-/// Emits both a structured log line (AC1) and a human-readable stdout summary,
+/// Emits both a structured log line and a human-readable stdout summary,
 /// then returns the [`CoverageReport`]. The caller maps the report to the
 /// process exit code: `0` when [`CoverageReport::is_clean`], `2` when any gap
 /// is non-zero; an `Err` here is the only `1` (fatal) path.

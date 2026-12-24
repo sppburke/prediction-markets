@@ -136,6 +136,14 @@ Apply these principles together and in order:
 9. **Reject over-engineering and under-engineering equally.** Avoid speculative abstraction, but do
    not omit correctness, financial safety, replay, compatibility, recovery, operations, or proof.
 
+### Code style and comments
+
+Encode contracts, units, and invariants in types, names, and tests first. Keep code comments sparse
+and high-signal: document only non-obvious *why* constraints, external/broker/API quirks, subtle
+failure modes, or unencoded units/invariants—never line-by-line *what* narration or changelog prose.
+Never leave commented-out dead code, and treat updating or deleting stale comments adjacent to
+changed code as mandatory in the same diff.
+
 ## Architecture and domain invariants
 
 The workspace uses small crates and strict dependency direction:

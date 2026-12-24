@@ -1,14 +1,12 @@
-//! Live-Postgres parity + concurrency harness for the authoritative RPCs (issue #397).
+//! Live-Postgres accounting and concurrency harness for the authoritative RPCs.
 //!
-//! Executes the real PL/pgSQL `commit_fill` / `apply_resolution` (from
-//! `scripts/supabase_paper_state_schema.sql`) against a Postgres and checks the properties
-//! that the in-process fake in `scenario_supabase_state.rs` cannot: that the SQL *itself*
-//! matches the canonical Rust accounting, and that the self-referencing bankroll UPDATE
-//! actually prevents lost updates under concurrent transactions (the B-E fix).
+//! Executes `commit_fill_v2` and `apply_resolution_v2` from
+//! `scripts/supabase_paper_state_schema.sql` against Postgres. The scenarios check
+//! exact balances, idempotency, Start authorization, predecessor conflicts, and
+//! concurrent access to the bankroll singleton.
 //!
-//! **Self-skips when `PE_TEST_PG_URL` is unset**, so it never runs (and never fails) under
-//! the local `cargo nextest run --workspace --all-features` gate, which has no Postgres. CI
-//! sets `PE_TEST_PG_URL` to a schema-loaded template database. Each case clones that
+//! **Self-skips when `PE_TEST_PG_URL` is unset**. Local and CI runs can supply a
+//! schema-loaded template database through `PE_TEST_PG_URL`. Each case clones that
 //! template into its own database and drops the clone at the end, including on failure.
 //! Run locally:
 //!   docker run -d --name pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16
@@ -17,11 +15,9 @@
 //!   psql "$TEMPLATE_URL" -f scripts/supabase_schema.sql -f scripts/supabase_paper_state_schema.sql
 //!   PE_TEST_PG_URL="$TEMPLATE_URL" cargo nextest run -p pe-service --features scenario --test pg_parity
 //!
-//! Phases stay sequential within each isolated scenario:
-//!   PG-PARITY — SQL `commit_fill` bankroll + positions == `PaperStateDb::commit_fill`.
-//!   PG-AC2    — a duplicate `idempotency_key` debits once.
-//!   PG-AC8    — a duplicate `apply_resolution` market credits once.
-//!   PG-AC9    — concurrent debits + credits across many connections lose no update.
+//! Each isolated scenario checks the v2 authority directly. Exact retries debit or
+//! credit once. Concurrent fill and resolution requests sharing a predecessor
+//! serialize on the bankroll row, and the stale successor conflicts.
 
 #![cfg(feature = "scenario")]
 #![allow(
@@ -370,7 +366,7 @@ async fn pg_watchlist_replace_parity_and_concurrency() {
     assert_eq!(watchlist_rows(&client).await, stable_rows);
 
     // Score-only changes persist through the canonical column. A legacy reader selecting only
-    // the pre-#544 columns remains valid after the additive migration.
+    // the original watchlist columns remains valid after the additive migration.
     let rescored = r#"[{"wallet_hex":"0x2222222222222222222222222222222222222222","rank":1,"leader_score_bps":999},{"wallet_hex":"0x3333333333333333333333333333333333333333","rank":2,"leader_score_bps":888}]"#;
     let (score_token, score_count) = sql_replace_watchlist(&client, &two_token, rescored)
         .await
@@ -436,7 +432,7 @@ async fn pg_parity_and_concurrency() {
     println!("PASS: PG-PARITY — exact principal+fee debit and idempotent retry");
 }
 
-/// PG-545-START: neither authority RPC can mutate before Start is durably seeded.
+/// Neither authority RPC can mutate before Start is durably seeded.
 #[tokio::test]
 async fn pg_financial_rpcs_require_seeded_start_before_mutation() {
     let Ok(url) = std::env::var("PE_TEST_PG_URL") else {
@@ -517,9 +513,8 @@ async fn pg_financial_rpcs_require_seeded_start_before_mutation() {
     assert_eq!(row.get::<_, Option<i64>>(2), Some(9));
 }
 
-/// PG-CAS (#508 Phase A): rehearse the predicated compare-and-swap `service_config` UPDATE
-/// the A0–A4 operator steps rely on. Many agents push to prod, so every production config
-/// mutation is `UPDATE … WHERE key=… AND value=:prior AND updated_at=:prior_ts RETURNING …`:
+/// Rehearse a compare-and-swap `service_config` UPDATE. Concurrent operators must guard
+/// each mutation with `UPDATE … WHERE key=… AND value=:prior AND updated_at=:prior_ts RETURNING …`:
 /// a concurrent edit landing between token capture and the predicated UPDATE must make the
 /// UPDATE return **zero rows** (the operator aborts/reconciles), leaving the row intact.
 #[tokio::test]
@@ -544,7 +539,6 @@ async fn pg_cas_predicated_update_rehearsal() {
         .await
         .unwrap();
 
-    // A0: capture the predicate tokens.
     let row = client
         .query_one(
             "select value, updated_at from service_config where key = 'cas_rehearsal_key'",
@@ -555,7 +549,7 @@ async fn pg_cas_predicated_update_rehearsal() {
     let prior_value: String = row.get(0);
     let prior_ts: std::time::SystemTime = row.get(1);
 
-    // A3 happy path: the predicated UPDATE returns exactly one row and its tokens.
+    // A successful predicated UPDATE returns exactly one row and its tokens.
     let updated = client
         .query(
             "update service_config set value = '100', updated_by = 'cas-rehearsal', updated_at = now()
@@ -605,7 +599,6 @@ async fn pg_cas_predicated_update_rehearsal() {
         .get(0);
     assert_eq!(now_value, "250", "the concurrent edit must be left intact");
 
-    // Cleanup so re-runs start clean.
     client
         .execute(
             "delete from service_config where key = 'cas_rehearsal_key'",
@@ -631,9 +624,9 @@ async fn sql_commit_fill_v2(
     .await
 }
 
-/// PG-511-V2: v2 outcome protocol on live PL/pgSQL — applied parity with v1 arithmetic,
-/// `existing` returns the CANONICAL row (even after later settlement), `settled` refuses
-/// absent keys, and `apply_resolution_v2` computes the credit in-RPC from paper_positions.
+/// Exercise the v2 PL/pgSQL outcomes. Exact retries return `existing` and changed
+/// immutable inputs return `conflict`. `apply_resolution_v2` computes the credit
+/// from `paper_positions` under the bankroll lock.
 #[tokio::test]
 async fn pg_511_v2_outcomes_and_in_rpc_credit() {
     let Ok(url) = std::env::var("PE_TEST_PG_URL") else {
@@ -672,10 +665,10 @@ async fn pg_511_v2_outcomes_and_in_rpc_credit() {
     println!("PASS: PG-545 — immutable retries conflict and exact resolution credits once");
 }
 
-/// PG-511-CONC: genuinely OVERLAPPING fill and resolution transactions, both orders. The
-/// bankroll-row lock taken FIRST serializes admission: fill-first ⇒ its position is in the
-/// resolution's in-RPC read (credited); resolution-first ⇒ the settled row is visible to
-/// the fill's check (refused). Money is conserved in both interleavings.
+/// Overlap fill and resolution transactions in both orders. The bankroll lock serializes
+/// requests sharing a predecessor, so only the first succeeds. Fill-first debits the
+/// bankroll and the stale resolution conflicts. Resolution-first credits zero and the
+/// stale fill conflicts.
 #[tokio::test]
 async fn pg_511_concurrent_fill_vs_resolution_conserves_money() {
     let Ok(url) = std::env::var("PE_TEST_PG_URL") else {
@@ -754,7 +747,7 @@ async fn pg_511_concurrent_fill_vs_resolution_conserves_money() {
     }
 }
 
-/// PG-545-ACL: exact callable inventory and service-role-only execution.
+/// Verify the exact callable inventory and service-role-only execution.
 #[tokio::test]
 async fn pg_511_v2_acl_service_role_only() {
     let Ok(url) = std::env::var("PE_TEST_PG_URL") else {

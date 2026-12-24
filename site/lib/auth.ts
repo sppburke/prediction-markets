@@ -1,8 +1,8 @@
-// Authentication helpers for the Google-only site (#398 WS3, #508 Phase C).
+// Authentication helpers for the Google-only site.
 //
 // There is NO admin bypass backdoor: this constant is the ONLY source of admin identity (not the
-// DB), so lockout recovery is editing it + redeploying. Viewer login emails are normalized exactly
-// like account_set_login_email's lower(btrim(...)) contract.
+// DB), so lockout recovery requires editing it and redeploying. Viewer email lookup trims
+// JavaScript whitespace and lowercases the result. The SQL RPC trims ordinary spaces.
 export const ALLOWED_EMAIL = "sppburke@gmail.com";
 
 /** True iff `email` (any case) is the single allowed admin. */
@@ -10,7 +10,7 @@ export function isAllowedEmail(email: string | null | undefined): boolean {
   return typeof email === "string" && email.toLowerCase() === ALLOWED_EMAIL;
 }
 
-/** JavaScript equivalent of Postgres `lower(btrim(email))`; blank input has no identity. */
+/** Trim JavaScript whitespace and lowercase the email. Blank input has no identity. */
 export function normalizeLoginEmail(email: string | null | undefined): string | null {
   if (typeof email !== "string") return null;
   const normalized = email.trim().toLowerCase();

@@ -24,22 +24,22 @@ const DEFAULT_POLYMARKET_CONCURRENCY: usize = 16;
 const DEFAULT_POLYMARKET_WALLET_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CLOB_BASE_URL: &str = "https://clob.polymarket.com";
 const DEFAULT_CLOB_CONCURRENCY: usize = 8;
-// Issue #429: CLOB token→condition coverage warn floor (percent).
+// CLOB token→condition coverage warning floor (percent).
 const DEFAULT_CLOB_TOKEN_COVERAGE_WARN_PCT: u8 = 90;
-// Issue #429 PR3: usable CLOB price-series coverage warn floor (percent). 60 sits just under the
-// ~63.6% usable-series ceiling PR2's source-comparison memo measured, so a complete CLOB-only
+// The usable CLOB price-series coverage warning floor of 60% sits just below
+// the measured ~63.6% usable-series ceiling, so a complete CLOB-only
 // backfill clears it while a starved/partial run trips it.
 const DEFAULT_PRICES_HISTORY_COVERAGE_WARN_PCT: u8 = 60;
-// Issue #324: winner-discovery pipeline defaults.
+// Winner-discovery defaults.
 const DEFAULT_LEADERBOARD_REQUEST_INTERVAL_MS: u64 = 500;
 const DEFAULT_LEADERBOARD_TOP_N: u32 = 1_050;
-// Issue #365: datadash.xyz cohort-discovery defaults.
+// datadash.xyz cohort-discovery defaults.
 const DEFAULT_DATADASH_API_URL: &str = "https://api.datadash.xyz";
 const DEFAULT_DATADASH_REQUEST_INTERVAL_MS: u64 = 500;
 const DEFAULT_DATADASH_MAX_COHORT_WALLETS: u64 = 10_000;
-// Issues #800/#821: participant discovery coverage overlap.
+// Participant discovery coverage overlap.
 const DEFAULT_PARTICIPANT_LOOKBACK_SECS: u64 = 86_400;
-// Issue #385: `pe-bootstrap purge` defaults.
+// `pe-bootstrap purge` defaults.
 const DEFAULT_PURGE_INACTIVITY_SECS: i64 = 1_209_600; // 14 days
 const DEFAULT_PURGE_LOSER_TSTAT_MAX: f64 = -2.0;
 const DEFAULT_PURGE_LOSER_NEFF_MIN: f64 = 20.0;
@@ -49,7 +49,7 @@ const DEFAULT_PURGE_BULK_MIN_WALLETS: u64 = 5_000;
 ///
 /// ## Loading order (lowest → highest priority)
 /// 1. Struct defaults (`#[serde(default)]`).
-/// 2. TOML file (when a path is provided as the first CLI argument).
+/// 2. TOML file, when supplied after a supported subcommand.
 /// 3. `PE_*` environment variables.
 /// 4. `PE_BOOTSTRAP_*` environment variables (highest priority).
 ///
@@ -93,7 +93,7 @@ pub struct BootstrapConfig {
     )]
     pub wallet_set_path: PathBuf,
 
-    /// Trade lookback in days (`None` = unlimited).
+    /// Audit window recorded on reconstructed ledgers in days (`None` = unlimited).
     /// Env `PE_BOOTSTRAP_AUDIT_WINDOW_DAYS`: integer, `"unlimited"`, or `"none"`.
     #[serde(
         default,
@@ -125,7 +125,7 @@ pub struct BootstrapConfig {
     )]
     pub post_filter_active_window_days: u32,
 
-    /// Maximum average hours to resolution for post-filter.
+    /// Exclusive upper bound in hours on the mean positive-duration winning hold.
     /// `PE_BOOTSTRAP_POST_FILTER_MAX_AVG_HOURS` overrides.
     #[serde(
         default = "default_post_filter_max_avg_hours",
@@ -138,7 +138,7 @@ pub struct BootstrapConfig {
     #[serde(default = "default_polymarket_base_url")]
     pub polymarket_base_url: String,
 
-    /// Inert after Data API v1 pipeline retirement (#842); retained for config compatibility.
+    /// Inert Data API v1 setting retained for configuration compatibility.
     /// `PE_BOOTSTRAP_POLYMARKET_CONCURRENCY` and serialization/aliases retain their existing defaults.
     #[serde(
         default = "default_polymarket_concurrency",
@@ -147,10 +147,10 @@ pub struct BootstrapConfig {
     pub polymarket_concurrency: usize,
 
     /// Per-wallet acquisition budget for the schema-two collector.
-    /// The schema-two collector (`cache-populate-activity-v2`) applies the same
-    /// budget to each wallet's acquisition: recoverable read failures are
-    /// retried in place under it, and expiry records the wallet's exclusion
-    /// for the generation instead of holding the collection open (#681).
+    /// `cache-populate-activity-v2` retries recoverable reads within this budget.
+    /// Zero disables the deadline. Windowed acquisition checks the deadline
+    /// between windows and retries, allowing an in-flight window to finish.
+    /// An exhausted budget can exclude the wallet for the generation.
     /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults" section.
     /// `PE_BOOTSTRAP_POLYMARKET_WALLET_TIMEOUT_SECS` overrides.
     #[serde(
@@ -159,7 +159,7 @@ pub struct BootstrapConfig {
     )]
     pub polymarket_wallet_timeout_secs: u64,
 
-    /// Inert after Data API v1 pipeline retirement (#842); retained for config compatibility.
+    /// Inert Data API v1 setting retained for configuration compatibility.
     /// `PE_BOOTSTRAP_FETCH_RESOLUTIONS` and serialization/aliases retain their existing defaults.
     /// The standalone `resolutions` command runs independently of this setting.
     #[serde(
@@ -175,7 +175,7 @@ pub struct BootstrapConfig {
     /// re-populates the `'clob'` rows. Retained `source='polygon'` rows are NOT
     /// deleted — they keep their exact block-timestamp `resolved_at_unix`.
     ///
-    /// **Warning (issue #369):** with the on-chain Polygon scan removed, CLOB is
+    /// **Warning:** CLOB is
     /// the only source that re-derives `'clob'` rows — there is no precise
     /// on-chain backfill safety net, so a rebuild re-fetches them from CLOB with
     /// `end_date_iso`-approximate timestamps. Idempotent — safe to set on every run.
@@ -196,9 +196,8 @@ pub struct BootstrapConfig {
     #[serde(default = "default_clob_base_url")]
     pub clob_base_url: String,
 
-    /// Number of in-flight CLOB requests issued concurrently per fetch loop.
-    /// Mirrors the Gamma fetcher's `buffer_unordered` pattern. Set via
-    /// `PE_BOOTSTRAP_CLOB_CONCURRENCY`.
+    /// Maximum concurrent CLOB price-history fetches, with a minimum of one.
+    /// Set via `PE_BOOTSTRAP_CLOB_CONCURRENCY`.
     #[serde(
         default = "default_clob_concurrency",
         alias = "bootstrap_clob_concurrency"
@@ -206,7 +205,7 @@ pub struct BootstrapConfig {
     pub clob_concurrency: usize,
 
     /// Warn when the CLOB token→condition coverage of resolved-with-winner
-    /// markets falls below this percent after a `resolutions` run (issue #429).
+    /// markets falls below this percent after a `resolutions` run.
     /// Default 90: a full CLOB closed-markets re-walk maps ~94%+ of winner
     /// markets, so a value below 90 flags genuine token-map starvation; coverage
     /// self-heals on the next cycle's full walk. `0` disables the warn. Canonical
@@ -218,33 +217,33 @@ pub struct BootstrapConfig {
     )]
     pub clob_token_coverage_warn_pct: u8,
 
-    /// CLV price-history backfill (issue #421 PR4): the pre-resolution window fetched per market, in
+    /// CLV price-history backfill window fetched before each market's close, in
     /// seconds. The CLOB series is pulled over `[close_ref − this, close_ref]` so CLV can be measured
     /// at 1h/6h/24h before close. Default 72h. Env `PE_BOOTSTRAP_PRICES_HISTORY_WINDOW_SECS`.
     #[serde(default = "default_prices_history_window_secs")]
     pub prices_history_window_secs: i64,
 
-    /// CLV price-history series granularity in minutes (issue #421 PR4). Default 60 (hourly, coarse).
+    /// CLV price-history series granularity in minutes. Default 60 (hourly, coarse).
     /// Env `PE_BOOTSTRAP_PRICES_HISTORY_FIDELITY_MINUTES`.
     #[serde(default = "default_prices_history_fidelity_minutes")]
     pub prices_history_fidelity_minutes: u32,
 
-    /// Minimum interval (ms) between CLOB `/prices-history` requests for the dedicated fetcher
-    /// (issue #421 PR4). Default ~10ms (≈100 req/s, under the 1000 req/10s limit) — kept separate
+    /// Minimum interval (ms) between dedicated CLOB `/prices-history` requests.
+    /// Default ~10ms (≈100 req/s, at the 1000 req/10s limit) — kept separate
     /// from the 50ms Data-API gate. Env `PE_BOOTSTRAP_PRICES_HISTORY_MIN_INTERVAL_MS`.
     #[serde(default = "default_prices_history_min_interval_ms")]
     pub prices_history_min_interval_ms: u64,
 
-    /// Max `(market, token)` targets fetched in one `prices-history` run (issue #421 PR4); `0` =
+    /// Maximum `(market, token)` targets fetched in one `prices-history` run. `0` =
     /// unbounded. Bounds one run's memory/time on the ~1.4M-market universe; the backfill is
     /// resumable, so re-run to continue. Env `PE_BOOTSTRAP_PRICES_HISTORY_TOKEN_LIMIT`.
     #[serde(default = "default_prices_history_token_limit")]
     pub prices_history_token_limit: usize,
 
     /// Warn when the usable CLOB price-series coverage of resolved-with-winner markets falls below
-    /// this percent after a `prices-history` run (issue #429 PR3). "Usable" = ≥1 token with
-    /// ≥`MIN_USABLE_SERIES_POINTS` points. Default 60: just under the ~63.6% ceiling PR2's
-    /// source-comparison memo measured, so a complete CLOB-only backfill clears it and a
+    /// this percent after a `prices-history` run. "Usable" = ≥1 token with
+    /// ≥`MIN_USABLE_SERIES_POINTS` CLOB points. The default of 60 is just below the
+    /// measured ~63.6% ceiling, so a complete CLOB-only backfill clears it and a
     /// starved/partial one flags. `0` disables the warn. Canonical default in `docs/_GLOSSARY.md`
     /// "Bootstrap defaults". Env `PE_BOOTSTRAP_PRICES_HISTORY_COVERAGE_WARN_PCT`.
     #[serde(
@@ -253,7 +252,7 @@ pub struct BootstrapConfig {
     )]
     pub prices_history_coverage_warn_pct: u8,
 
-    /// Inert after Data API v1 pipeline retirement (#842); retained for config compatibility.
+    /// Inert Data API v1 setting retained for configuration compatibility.
     /// `PE_BOOTSTRAP_SKIP_TRADE_FETCH` and serialization/aliases retain their existing defaults.
     #[serde(
         default,
@@ -264,15 +263,12 @@ pub struct BootstrapConfig {
 
     /// Write a `leaderboard_snapshots` row at run time (off by default).
     ///
-    /// When `false` (default), the main bootstrap pipeline still builds the
-    /// watchlist for the current run but does **not** persist a row keyed at
-    /// `now`. Keeps ad-hoc bootstrap runs (retries from the resolutions
-    /// watchdog, dev shells) from polluting the snapshot timeline with
-    /// near-duplicate intra-day rows.
+    /// The `watchlist` command builds its output even when this is `false`
+    /// (the default). Skipping snapshot writes prevents ad-hoc runs from
+    /// adding near-duplicate intra-day rows to the timeline.
     ///
-    /// Set to `true` only in a deliberate snapshot-producing run, where a
-    /// single canonical `(snapshot_at_unix, wallet)` row-set is the intent.
-    /// Backwards-compatible callers that want the old behavior can opt in.
+    /// Enable only for a deliberate snapshot-producing run that should persist
+    /// one canonical `(snapshot_at_unix, wallet)` row-set.
     ///
     /// Env `PE_BOOTSTRAP_WRITE_SNAPSHOT`: `"1"` or `"true"` to enable.
     /// (Field is named `write_snapshot` rather than `write_live_snapshot` so
@@ -287,8 +283,8 @@ pub struct BootstrapConfig {
     )]
     pub write_snapshot: bool,
 
-    // ── Wallet pile (issue #166) ─────────────────────────────────────────────
-    /// Inert after Data API v1 pipeline retirement (#842); retained for config compatibility.
+    // ── Wallet pile ─────────────────────────────────────────────────────────
+    /// Inert Data API v1 setting retained for configuration compatibility.
     /// `PE_BOOTSTRAP_BACKFILL_LIMIT` and serialization/aliases retain their existing defaults.
     #[serde(default = "default_backfill_limit", alias = "bootstrap_backfill_limit")]
     pub backfill_limit: usize,
@@ -304,13 +300,13 @@ pub struct BootstrapConfig {
     )]
     pub activation_batch_wallets: usize,
 
-    // ── Winner-discovery (issue #324) ─────────────────────────────────────────
+    // ── Winner-discovery ─────────────────────────────────────────────────────
     /// Base URL for the Polymarket leaderboard endpoint. When absent, falls back
     /// to `polymarket_base_url`. `PE_BOOTSTRAP_LEADERBOARD_BASE_URL` overrides.
     #[serde(default)]
     pub leaderboard_base_url: Option<String>,
 
-    /// Retained spool/config setting; leaderboard HTTP acquisition is retired (#842).
+    /// Retained for spool and configuration compatibility. Leaderboard HTTP acquisition is disabled.
     /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
     /// `PE_BOOTSTRAP_LEADERBOARD_REQUEST_INTERVAL_MS` overrides.
     #[serde(
@@ -319,7 +315,7 @@ pub struct BootstrapConfig {
     )]
     pub leaderboard_request_interval_ms: u64,
 
-    /// Retained leaderboard depth: 0 disables; any positive value refuses acquisition (#842).
+    /// A leaderboard depth of 0 disables the source. Any positive value refuses acquisition.
     /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
     /// `PE_BOOTSTRAP_LEADERBOARD_TOP_N` overrides.
     #[serde(
@@ -328,7 +324,7 @@ pub struct BootstrapConfig {
     )]
     pub leaderboard_top_n: u32,
 
-    /// Retained leaderboard category settings for spool/config compatibility (#842).
+    /// Retained leaderboard category settings for spool/config compatibility.
     /// `PE_BOOTSTRAP_LEADERBOARD_CATEGORIES` remains a TOML array of category names.
     #[serde(
         default = "default_leaderboard_categories",
@@ -345,11 +341,7 @@ pub struct BootstrapConfig {
     )]
     pub market_recurrences: Vec<String>,
 
-    // (The Radion trader-analysis discovery source was retired once its upstream
-    // `traders/analysis` endpoint was removed; its `radion_*` config knobs and the
-    // `PE_BOOTSTRAP_RADION_*` env keys went with it.)
-
-    // ── datadash.xyz cohort discovery (issue #365) ────────────────────────────
+    // ── datadash.xyz cohort discovery ────────────────────────────────────────
     /// datadash cohort API base URL. Defaults to `https://api.datadash.xyz`
     /// (the source is **on by default**). Set to `""` (or null) to disable it.
     /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
@@ -401,7 +393,7 @@ pub struct BootstrapConfig {
     pub datadash_max_cohort_wallets: u64,
 
     /// Participant discovery overlap in seconds, subtracted from matching persisted
-    /// coverage's end, otherwise from now (#800/#821). Zero disables the source without
+    /// coverage's end, otherwise from now. Zero disables the source without
     /// HTTP or coverage change. Canonical default in `docs/_GLOSSARY.md`.
     /// `PE_BOOTSTRAP_PARTICIPANT_LOOKBACK_SECS` overrides.
     #[serde(
@@ -410,10 +402,10 @@ pub struct BootstrapConfig {
     )]
     pub participant_lookback_secs: u64,
 
-    // ── pe-bootstrap purge (issue #385) ───────────────────────────────────────
-    /// Arm the `pe-bootstrap purge` DELETE. Default `false` keeps the stage
-    /// report-only (a dry-run that deletes nothing); the would-purge report still
-    /// runs each cycle. Set `PE_BOOTSTRAP_PURGE_ENABLED=1` to arm. Canonical
+    // ── pe-bootstrap purge ───────────────────────────────────────────────────
+    /// Arm deletion for explicit `purge` and `purge-infra` commands. Both are
+    /// report-only by default, and `--dry-run` always prevents deletion.
+    /// Set `PE_BOOTSTRAP_PURGE_ENABLED=1` to arm. Canonical
     /// default in `docs/_GLOSSARY.md` "Bootstrap defaults".
     #[serde(
         default,
@@ -433,9 +425,9 @@ pub struct BootstrapConfig {
 
     /// Rule-A proven-loser net t-stat ceiling: an eligible wallet is a loser when
     /// `tstat_net <= this` (with `mean_net < 0` and `n_eff >= purge_loser_neff_min`).
-    /// Default -2.0. This is the first `f64` config field — a t-stat is a statistic,
-    /// outside the "no raw f64" money/price/probability rule; `f64` is the natural
-    /// type for comparing the CSV's float `tstat_net`. Canonical default in
+    /// Default -2.0. A t-statistic is outside the money, price and probability
+    /// restrictions on `f64`, which matches the CSV's floating-point `tstat_net`.
+    /// Canonical default in
     /// `docs/_GLOSSARY.md`. `PE_BOOTSTRAP_PURGE_LOSER_TSTAT_MAX`.
     #[serde(
         default = "default_purge_loser_tstat_max",
@@ -454,7 +446,7 @@ pub struct BootstrapConfig {
 
     /// Delete-set size (wallet count) at/above which an armed `pe-bootstrap purge`
     /// runs in **bulk mode** — drop the two non-lookup `trades` indexes, delete,
-    /// reclaim free pages, rebuild (issue #401; reclamation per #538 is
+    /// reclaim free pages, rebuild (reclamation uses
     /// `incremental_vacuum`, or the one-time conversion `VACUUM` on a legacy
     /// mode-0 db). Below it, an armed purge runs **subthreshold**: indexes stay
     /// live and no reclamation runs (unless `reclamation_pending` forces the
@@ -468,8 +460,8 @@ pub struct BootstrapConfig {
     pub purge_bulk_min_wallets: u64,
 
     /// Decision CSV (`ranked_72hr_buyandhold.csv`) for the purge verdict. When
-    /// unset, the newest `data/eval-results/cron-*/` run is resolved. The pipeline
-    /// passes the run's CSV explicitly via `PE_BOOTSTRAP_PURGE_DECISION_CSV`.
+    /// unset, use the newest `data/eval-results/cron-*/` run containing the CSV.
+    /// Override with `PE_BOOTSTRAP_PURGE_DECISION_CSV`.
     /// `""` (or null) collapses to `None`.
     #[serde(
         default,
@@ -478,9 +470,8 @@ pub struct BootstrapConfig {
     )]
     pub purge_decision_csv: Option<String>,
 
-    /// Archive-before-DELETE for the armed purge (item 3.7 of the 2026-07-01
-    /// decision record on issue #417): every doomed wallet's `trades` / `wallets` /
-    /// `leaderboard_snapshots` rows plus a both-rules `purge_manifest` census are
+    /// Archive before an armed purge. Each selected wallet's `trades`, `wallets`
+    /// and `leaderboard_snapshots` rows plus its `purge_manifest` census are
     /// copied into a sibling SQLite archive BEFORE any destructive step, and an
     /// archive failure ABORTS the purge (fail-closed). Default `true`; disable only
     /// on a disk-constrained box (the archive grows by the deleted volume).
@@ -553,7 +544,7 @@ fn default_gamma_base_url() -> String {
     crate::gamma::DEFAULT_GAMMA_BASE_URL.to_owned()
 }
 
-// ── Wallet pile (issue #166) ──────────────────────────────────────────────────
+// ── Wallet pile ──────────────────────────────────────────────────────────────
 
 /// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults". `0` = unlimited.
 const fn default_backfill_limit() -> usize {
@@ -573,7 +564,7 @@ const fn default_clob_concurrency() -> usize {
     DEFAULT_CLOB_CONCURRENCY
 }
 
-/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults" (issue #429).
+/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
 const fn default_clob_token_coverage_warn_pct() -> u8 {
     DEFAULT_CLOB_TOKEN_COVERAGE_WARN_PCT
 }
@@ -598,8 +589,8 @@ const fn default_prices_history_token_limit() -> usize {
     0
 }
 
-/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults" (issue #429 PR3): usable
-/// price-series coverage warn floor, just under PR2's measured ~63.6% CLOB ceiling.
+/// Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults". The usable
+/// price-series warning floor sits just below the measured ~63.6% CLOB ceiling.
 const fn default_prices_history_coverage_warn_pct() -> u8 {
     DEFAULT_PRICES_HISTORY_COVERAGE_WARN_PCT
 }
@@ -816,10 +807,8 @@ impl<P: Provider> Provider for CanonicalKeys<P> {
 /// When `path` is `None`, only env vars and struct defaults apply.
 ///
 /// `PE_BOOTSTRAP_*` env vars take priority over `PE_*` env vars; both are supported.
-/// Loads config from an optional TOML file plus the `PE_*` / `PE_BOOTSTRAP_*`
-/// env overlay. No API key is required to load config: wallet discovery now runs
-/// against the public Polymarket leaderboard (keyless) via
-/// `winner_discovery::run_winner_discovery`.
+/// Loading configuration requires no API key. Leaderboard HTTP acquisition
+/// is disabled and a positive leaderboard depth is rejected during discovery.
 ///
 /// Every layer's keys are rewritten by [`canonical_key`] before the layers merge, so a file that
 /// uses an alias and an env var that uses the canonical name (or vice versa) address one field
@@ -1138,7 +1127,7 @@ mod tests {
         });
     }
 
-    /// CLOB token-coverage warn floor defaults to 90% (issue #429) and round-trips
+    /// CLOB token-coverage warn floor defaults to 90% and round-trips
     /// from `PE_BOOTSTRAP_CLOB_TOKEN_COVERAGE_WARN_PCT`.
     #[test]
     fn clob_token_coverage_warn_pct_default_and_env() {
@@ -1153,7 +1142,7 @@ mod tests {
         });
     }
 
-    /// Price-series coverage warn floor defaults to 60% (issue #429 PR3) and round-trips from
+    /// Price-series coverage warn floor defaults to 60% and round-trips from
     /// `PE_BOOTSTRAP_PRICES_HISTORY_COVERAGE_WARN_PCT`.
     #[test]
     fn prices_history_coverage_warn_pct_default_and_env() {
@@ -1434,9 +1423,7 @@ mod tests {
         assert!(!cfg.write_snapshot);
     }
 
-    /// Backwards-compat alias `write_live_snapshot` (the field's pre-rename
-    /// name inside this PR) still parses. Guards against silently dropping
-    /// the alias on a future cleanup pass.
+    /// The compatibility alias `write_live_snapshot` must continue to parse.
     #[test]
     fn write_snapshot_accepts_legacy_alias() {
         let toml = r#"
@@ -1450,9 +1437,8 @@ mod tests {
     /// **Env-var integration**: `PE_BOOTSTRAP_WRITE_SNAPSHOT=1` flips the field
     /// through the same `load()` path production callers use. Guards against
     /// the class of bug where the loader's `PE_BOOTSTRAP_`-prefix strip leaves
-    /// a key that does not match the field name (the prior `write_live_snapshot`
-    /// field name in this PR was a silent no-op under this env var — caught in
-    /// code review on PR #158). Uses `figment::Jail` for deterministic
+    /// a key that does not match the field name and silently ignores the override.
+    /// Uses `figment::Jail` for deterministic
     /// env-var + cwd isolation.
     #[test]
     fn write_snapshot_set_via_env_var() {

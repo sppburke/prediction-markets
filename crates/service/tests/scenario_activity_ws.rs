@@ -1,37 +1,35 @@
-//! Scenario tests for websocket-primary ingestion (#530, #546).
+//! Scenario tests for websocket-primary ingestion.
 //!
 //! Reader-pool scenarios run three real readers over in-process pipes
 //! (`ActivityWsPeer`, scenario feature) with the PRODUCTION timing constants
 //! under a paused tokio clock: time moves only by explicit `advance`, one
-//! boundary at a time, after the runtime has settled. Health ages are wall
-//! clock, so derived-liveness assertions pass an explicit instant to the pure
-//! rule; the reader's own deadline is tokio-`Instant` based and is what the
-//! paused clock drives.
+//! boundary at a time, after the runtime has settled. Reader liveness and
+//! drop deadlines both use Tokio's monotonic `Instant`. Poll health also
+//! uses wall-clock timestamps.
 //!
 //!   R1  — acks, keepalive text, unrelated topics, envelope errors, missing
 //!         payloads, and parser-rejected payloads never refresh liveness; the
-//!         socket drops at exactly 30 s; re-dials follow the 1 s, 2 s backoff.
+//!         socket drops at exactly 30 s. A normalized row resets the next
+//!         reconnect delay to 1 s.
 //!   R2  — a mixed frame delivers the watched row once, uses a parser-accepted
 //!         unwatched row for liveness only, records only the watched row.
 //!   R4  — one permanently silent slot re-dials while the other two deliver a
 //!         watched row through the durable source log to ONE decision; a
 //!         distinct identifier is also delivered; no polling input exists.
 //!   R5  — each slot's reconnect backoff is independent.
-//!   R6  — three byte-identical reader copies with a one-shot staging fault on
-//!         the first copy: three raw envelopes, one seen row, one leader delta,
-//!         one fill, one dispatch seed, the frozen armed targets; then the
-//!         source log replays into a fresh orchestrator to the same result.
+//!   R6  — three byte-identical reader copies produce three raw envelopes,
+//!         one seen row, and one leader delta. Pre-Start classification produces
+//!         zero fills and dispatch seeds. Fresh replay reproduces those results.
 //!   R7  — full fan-in behind a delayed append: the reader retains its frame,
 //!         item, and socket beyond 30 s, then credits liveness from the fresh
 //!         post-delivery instant and continues on the same connection.
 //!   R8  — the early gate applies the strict `age > budget` rule to BOTH
 //!         provenances with a fixed clock; exact-boundary rows stay eligible.
-//!   R9  — fresh at the early gate, stale immediately before staging: no-copy
-//!         with the entry retained; a one-shot no-copy commit fault rolls the
-//!         admission back so a later trade stages exactly once.
+//!   R9  — an acknowledged stale bucket records no-copy at the initial
+//!         continuation check. Both trades update the leader ledger without
+//!         producing a fill or dispatch seed.
 //!   R10 — closed downstream ends the pool orderly; external abort stops every
 //!         reader; neither re-dials.
-//!   WS1–WS5 (#530) are retained unchanged in intent.
 //!
 //! Run with: cargo nextest run -p pe-service --features scenario
 
@@ -106,7 +104,7 @@ use tokio::time::Instant;
 
 mod support;
 
-// ── Helpers (mirrors scenario_paper_state.rs; scenario files are self-contained) ──
+// ── Reader and orchestrator fixture helpers ──
 
 const LEADER: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const STRANGER: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -537,10 +535,9 @@ async fn start_pool_with_gate(
         ingest = ingest.with_reader_append_gate(gate);
     }
     let replay_path = source_log.clone();
-    // Projection for the retained #546 reader-pool scenarios:
-    // production emits only reconciliation triggers, while these tests still
-    // exercise the old orchestrator seam. Reparse the row only after the source
-    // log proves it durable; no production path uses this projection.
+    // Production emits reconciliation triggers. These reader-pool scenarios project
+    // a row into the orchestrator only after the source log proves it durable.
+    // This projection is confined to the test harness.
     let task = tokio::spawn(async move {
         let _source_log_handle = source_log_handle;
         let ingest = ingest.run();
@@ -925,7 +922,7 @@ async fn r4_one_silent_reader_cannot_interrupt_delivery_to_one_decision() {
         settle_until(|| { paper_state.is_seen(&bucket_id("0xsame", market())).unwrap() }).await,
         "two reader copies reach one decision with no polling input"
     );
-    // A distinct identifier delivered by one reader only is also copied.
+    // A distinct identifier delivered by one reader is also marked seen before Start.
     s2.send_text(&activity_frame(&[payload(
         "0xother",
         LEADER,
@@ -1296,7 +1293,7 @@ async fn r8_early_gate_applies_the_strict_budget_to_both_provenances() {
     let paper_state = Arc::new(PaperStateDb::open(&dir.path().join("p.db")).unwrap());
     let t = OffsetDateTime::from_unix_timestamp(1_704_070_000).unwrap();
     let hooks = Arc::new(ScenarioHooks::default());
-    // Each acknowledged pending decision consumes one final staleness sample.
+    // Each pending decision samples initial staleness before the pre-Start financial guard.
     hooks.age_clock.lock().unwrap().extend([
         t - time::Duration::seconds(1),
         t,
@@ -1401,13 +1398,13 @@ async fn r8_early_gate_applies_the_strict_budget_to_both_provenances() {
     );
 }
 
-// ── R9: fresh early, stale before staging; commit fault rolls back cleanly ───
+// ── Stale acknowledged bucket records no-copy ───
 
 #[tokio::test]
 async fn r9_stale_acknowledged_bucket_commits_no_copy() {
     let t = OffsetDateTime::from_unix_timestamp(1_704_070_000).unwrap();
 
-    // A committed continuation that is stale at its final admission check records no-copy.
+    // A committed continuation already stale at the initial age check records no-copy.
     let dir = tempfile::tempdir().unwrap();
     let paper_state = Arc::new(PaperStateDb::open(&dir.path().join("p.db")).unwrap());
     let hooks = Arc::new(ScenarioHooks::default());
@@ -1459,8 +1456,8 @@ async fn r9_stale_acknowledged_bucket_commits_no_copy() {
         "no fill, no seed, no target"
     );
     assert!(paper_state.pending_dispatch_seeds().unwrap().is_empty());
-    // The same-session entry was retained: the second entry into this market is
-    // NotFirstEntry (seen, no disposition, no fill).
+    // The second trade is marked seen and contributes to the leader ledger.
+    // Neither trade produces a financial fill.
     assert!(
         paper_state
             .is_seen(&bucket_id("0xsecond", market()))
@@ -2240,7 +2237,7 @@ async fn ws2_stale_rest_fallback_and_fresh_ws_dispositions() {
                 now - time::Duration::seconds(60),
                 TradeProvenance::RestPoll,
             ),
-            // Fractional boundary (review F6): 2.5s old with a 2s budget IS stale —
+            // Fractional boundary: 2.5s old with a 2s budget IS stale —
             // whole-second truncation would have admitted it (2 > 2 false).
             trade_at(
                 "0xboundary",
@@ -2390,7 +2387,7 @@ async fn ws4_acknowledged_bucket_stays_financially_closed() {
     assert!(paper_state.is_seen(&id).unwrap());
 }
 
-// ── #544 decision_pending: boot resumes without reapplying bucket state ──────
+// ── decision_pending: boot resumes without reapplying bucket state ──────
 
 #[tokio::test]
 async fn decision_pending_boot_resume_is_terminal_exactly_once() {
@@ -2521,13 +2518,12 @@ fn ws5_source_log_replay_reconstructs_identical_trades() {
         }
     }
 
-    // Replay through the event-log Reader + the PRODUCTION parser.
     let replayed: Vec<IncomingTrade> = Reader::replay(&path)
         .unwrap()
         .map(|item| {
             let (_seq, env) = item.unwrap();
             assert_eq!(env.schema_version, ACTIVITY_WS_SCHEMA_VERSION);
-            // Review F7: replay injects the envelope's recorded receipt instant,
+            // Replay injects the envelope's recorded receipt instant,
             // reconstructing the EXACT original trade (received_at included).
             trade_parser::parse_ws_trade(&env.payload, env.received_at.0).unwrap()
         })

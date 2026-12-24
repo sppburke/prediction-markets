@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Real-PostgreSQL first and successor financial-era transition proofs (#545, #770).
+# Real-PostgreSQL first and successor financial-era transition proofs.
 
 set -euo pipefail
 
@@ -56,9 +56,8 @@ end $$;
 SQL
 }
 
-# Build the service once and run the binary: `cargo run` per call recompiled pe-service on every
-# one of this scenario's ten calls in CI, about 27 s each (#664). Select the service binary
-# because this package also owns the live canary.
+# Reuse one build across scenario calls to avoid repeated compilation. Select the service
+# binary explicitly because this package also owns the live canary.
 pe_service_binary="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/pe-service"
 (cd "$REPO_ROOT" && cargo build -p pe-service --all-features --bin pe-service)
 [[ -f "$pe_service_binary" ]] || die "cargo build did not produce $pe_service_binary"
@@ -425,7 +424,7 @@ psql_service_db -v ON_ERROR_STOP=1 -f "$REPO_ROOT/scripts/supabase_paper_state_s
 retry_manifest_patch authority-schema-installed '{"authority_schema_installed":true}'
 retry_manifest_patch live-schema-intent '{"live_schema_intent":true}'
 psql_service_db -v ON_ERROR_STOP=1 -f "$financial_multi_account_schema"
-# A retry from the intent receipt must accept the pre-545 bigint shape and the migrated shape.
+# A retry from the intent receipt must accept both legacy bigint and migrated numeric positions.
 psql_service_db -v ON_ERROR_STOP=1 -f "$financial_multi_account_schema"
 retry_manifest_patch live-schema-installed '{"live_schema_installed":true}'
 live_position_types=$(psql_service_db -v ON_ERROR_STOP=1 -F '|' -Atc \

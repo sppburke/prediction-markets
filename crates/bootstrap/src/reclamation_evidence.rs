@@ -1,4 +1,4 @@
-//! Read-only Forge reclamation evidence captured under the cache lock (#544).
+//! Read-only Forge reclamation evidence captured under the cache lock.
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use crate::cache::{REQUIRED_TRADES_INDEXES, WalletCache};
 use crate::error::BootstrapError;
 
-/// Resolve the Forge evidence directory beside the configured cache's parent.
+/// Use `eval-results` inside the cache's parent, falling back to `data/eval-results`.
 #[must_use]
 pub fn eval_results_dir_for_cache(cache_path: &Path) -> PathBuf {
     cache_path

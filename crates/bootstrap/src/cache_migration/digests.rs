@@ -3,7 +3,7 @@
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
-/// C3's commitment, shared by admission and finalization: every certificate, then a
+/// Admission and finalization commit to every certificate, followed by a
 /// seeded cache's carried drops. The stored drop array is a JSON string in this
 /// envelope, not a nested array.
 pub(super) fn certificate_digest(connection: &rusqlite::Connection) -> rusqlite::Result<String> {

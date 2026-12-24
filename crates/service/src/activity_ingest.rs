@@ -1,20 +1,19 @@
-//! #530/#546: websocket-primary trade ingest — three independent readers, one
-//! coordinator.
+//! Websocket-primary trade ingest — three independent readers, one coordinator.
 //!
 //! Each reader owns one live-data socket and one persistent reconnect backoff.
-//! It parses every frame's activity payloads, normalizes EACH payload exactly
-//! once through the same parser as the REST path
-//! (`parse_activity_trade_observation`), and only then filters on the normalized
-//! wallet against one watchlist snapshot per frame. A parser-accepted unwatched
-//! row, or a watched row delivered to fan-in, is the ONLY evidence a reader is
-//! alive: the 2026-08-31
-//! experiments (#546) showed a connection can stay open and acknowledged while
-//! delivering nothing, so 30 s without one drops the socket and the reader
-//! re-dials after its own backoff while the other readers keep delivering.
+//! Each payload is normalized once by `parse_activity_trade_observation` before
+//! filtering its wallet against one watchlist snapshot per frame. REST reconciliation
+//! separately parses complete activity pages and retains supported row anomalies.
+//! A connection can stay open and acknowledged without delivering activity.
+//! Only an accepted unwatched row or a watched row delivered to fan-in proves
+//! liveness. While reading from the socket, 30 s without liveness causes the
+//! reader to drop and reconnect after its own backoff while the other readers
+//! keep delivering; a reader blocked on fan-in delivery does not trip this
+//! read-side timeout, while health tracks feed freshness independently.
 //!
 //! Watched rows travel `(slot, exact raw bytes, normalized trigger)` over ONE
 //! bounded fan-in channel (capacity = the trigger channel's) to the coordinator,
-//! which keeps the pre-#546 order: durable source-log append+sync, then a
+//! which completes a durable source-log append and sync before a
 //! retained reconciliation-trigger enqueue. Public polling pages enter that
 //! same coordinator through a second bounded input and wait for the same durable
 //! acknowledgement. Reader copies are never coalesced before recording; the
@@ -27,14 +26,14 @@
 //!   liveness. Full control/trigger queues retain one synchronized frame while REST appends
 //!   continue to acknowledge. A closed receiver is orderly
 //!   shutdown. Owner abort or process failure may discard in-memory pre-log
-//!   work (the declared whole-process boundary; polling and #544 own recovery).
+//!   work. Polling and reconciliation recover across this process boundary.
 //! - source-log append/sync failure → the sink poisons and the coordinator
 //!   enters a bounded-backoff reopen/revalidate loop holding the current item,
-//!   blocking delivery from EVERY reader until it durably appends (#530 review
-//!   F4/F1: the observation is retained, never assumed onto REST).
-//! - payload rejected by the normalizer → counted and debug-logged once per frame;
-//!   the REST path parses the same shape with the same converter, so the
-//!   poller either delivers it or freezes the wallet cursor on it (#511).
+//!   blocking delivery from every reader while the observation is retained
+//!   for durable retry. Recovery cannot assume REST will reproduce it.
+//! - rejected payloads are counted and logged together once per frame.
+//!   REST reconciliation independently validates complete activity pages
+//!   and can retain supported anomalies as non-executable evidence.
 //! - reader silence → process any ready frame before checking the deadline,
 //!   then drop + backoff + re-dial if the deadline remains expired, per slot.
 //!   `ActivityIngest::run` owns every task in one `JoinSet`; no detached reader
@@ -83,7 +82,7 @@ pub struct ReconciliationTrigger {
 }
 
 /// Bounded producer handle for non-websocket source pages. The coordinator
-/// acknowledges only after append and synchronization complete (#544).
+/// acknowledges only after append and synchronization complete.
 #[derive(Clone)]
 pub struct SourceLogHandle {
     writer: SourceLogWriter,
@@ -626,9 +625,8 @@ impl Reader {
         );
     }
 
-    /// Parse one text frame received at `now`, normalize every payload once,
-    /// credit unwatched liveness immediately, and deliver watched rows in order
-    /// before crediting them from one fresh post-processing instant.
+    /// Normalize each payload once. Credit accepted unwatched rows immediately
+    /// and each watched row at a fresh instant after its ordered delivery.
     async fn on_frame(
         &mut self,
         text: &str,
@@ -665,10 +663,8 @@ impl Reader {
         let mut rejected: usize = 0;
         let mut last_rejection = None;
         for payload in payloads {
-            // Normalize FIRST — exactly once per payload, through the parser the
-            // REST path uses (the frame receipt is injected; replay passes the
-            // envelope's recorded instant instead, #530 review F7) — then filter
-            // on the normalized wallet and reuse that same value for delivery.
+            // Normalize once before filtering so lookup and delivery use the same wallet.
+            // The trigger carries the frame's receive time separately from the payload.
             let activity = match parse_activity_trade_observation(payload) {
                 Ok(activity) => activity,
                 Err(error) => {
@@ -768,8 +764,8 @@ struct Coordinator {
 }
 
 impl Coordinator {
-    /// Run until every producer is gone or the trigger channel closes — the latter
-    /// is noticed immediately, not only at the next delivery.
+    /// Stop when either input is exhausted or the trigger channel closes.
+    /// Trigger closure takes priority over buffered input.
     #[cfg(test)]
     async fn run(self) {
         self.run_with_source_drain(false).await;
@@ -915,10 +911,9 @@ impl Coordinator {
         }
     }
 
-    /// Durably append one watched payload, entering the poison-recovery loop on
-    /// failure: bounded-backoff reopen + full revalidation, retrying THIS
-    /// payload until it lands (#530 review F4/F1 — delivery from every reader
-    /// blocks while poisoned; the observation is retained, not assumed onto REST).
+    /// Retain the exact source envelope across append failures and retry after
+    /// bounded-backoff reopen and receipt-index catch-up. Delivery from all readers
+    /// blocks while poisoned. Failed index catch-up stops the coordinator.
     async fn append_with_recovery(
         &mut self,
         envelope: EnvelopeIn,

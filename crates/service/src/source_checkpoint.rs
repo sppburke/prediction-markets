@@ -90,7 +90,7 @@ enum ArtifactCheck {
     Valid(Box<HeaderView>),
 }
 
-/// The checkpoint path is unchanged from the original boot loader.
+/// The checkpoint uses the boot loader's `.boot-checkpoint` suffix for compatibility.
 #[must_use]
 pub fn checkpoint_path(source_log: &Path) -> PathBuf {
     suffixed(source_log, ".boot-checkpoint")
@@ -273,8 +273,8 @@ impl CheckpointLock {
     }
 }
 
-// One checksum/header/applicability check for both the full loader and publication. Only the
-// loader additionally requires the exact reducer version and decodes reducer bodies.
+// The loader and publisher share checksum, header, and applicability checks. Only the
+// loader decodes reducer bodies and checks for the current reducer or compatible version 2.
 fn check_artifact(
     path: &Path,
     activation: &LogTailBinding,

@@ -1,4 +1,4 @@
-//! Recorded-fixture proof for shared CLOB payout normalization (#544).
+//! Recorded-fixture proof for shared CLOB payout normalization.
 //!
 //! The two source rows were captured from the live CLOB API on 2026-09-01
 //! (fixture manifest SHA-256 values `a291...165f` and `5007...b613`). Fields

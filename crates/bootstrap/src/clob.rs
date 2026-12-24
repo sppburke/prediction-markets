@@ -1,12 +1,10 @@
 //! Polymarket CLOB paginated client — closed markets only.
 //!
-//! Issue #149 / #369: the CLOB `/markets?closed=true` endpoint exposes every
-//! closed Polymarket market with its `tokens[].winner` flag and `end_date_iso`.
-//! Unlike Gamma it does not purge resolved markets, so since #369 it is the
-//! **sole, primary** market-resolution source (the on-chain Polygon RPC scan was
-//! removed). Existing `source='polygon'` rows are retained — `INSERT OR IGNORE`
-//! never overwrites them — so CLOB is authoritative for markets polygon never
-//! resolved and for all new markets ("primary-for-new").
+//! CLOB `/markets?closed=true` supplies closed markets with `tokens[].winner`
+//! and `end_date_iso`. Its retained resolved markets make it the sole
+//! market-resolution source. An existing known winner is preserved, including
+//! a legacy `source='polygon'` winner. A newly available winner can replace
+//! a NULL winner together with its timestamps and source.
 //!
 //! Pagination is sequential because each page returns the cursor for the
 //! next; `buffer_unordered` does not apply. The walk requests the next page as
@@ -15,12 +13,12 @@
 //! request is in flight. The legacy `source_cursor.clob_closed`
 //! remains a sealed v1 resume cursor. Version-two payout evidence owns an
 //! independent staging cursor and is installed only with a complete coverage
-//! manifest from page one through a terminal response (#544).
+//! manifest from page one through a terminal response.
 //!
 //! **Approximation:** `resolved_at_unix` is set to the parsed `end_date_iso`
-//! because CLOB does not expose a block-timestamp resolution time. The retained
-//! legacy `source='polygon'` rows keep their exact block timestamps (and win on
-//! `INSERT OR IGNORE` ordering); only new markets carry the CLOB approximation.
+//! because CLOB does not expose a block-timestamp resolution time. Legacy
+//! `source='polygon'` rows with known winners retain their exact block timestamps.
+//! A NULL winner upgraded from CLOB receives the CLOB approximation.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,14 +39,6 @@ use crate::error::BootstrapError;
 /// or the empty string when no walk has started or the last walk completed.
 pub const CLOB_CLOSED_CURSOR_KEY: &str = "clob_closed";
 
-/// CLOB pagination terminator returned by `/markets` when the cursor has
-/// reached the end of the result set.
-///
-/// Documented by the CLOB API as the base64 encoding of `-1`. The exact
-/// string is verified at runtime: if the terminator semantics change, the
-/// next-page fetch will simply return an empty `data` array and the loop
-/// exits naturally (over-pagination is benign because every insert is
-/// `INSERT OR IGNORE`).
 pub(crate) use pe_source_polymarket_public::{
     ClobWinnerVerdict as WinnerVerdict, analyze_clob_winners as analyze_winners,
     parse_clob_end_date as parse_iso_8601,
@@ -59,7 +49,7 @@ pub(crate) use pe_source_polymarket_public::{
 const CLOB_PAGE_LIMIT: usize = 1000;
 
 /// Max page-level retries on a transient / rate-limited CLOB fetch error before
-/// aborting the walk (issue #429 follow-up). This sits *on top of*
+/// aborting the walk. This sits *on top of*
 /// [`pe_source_polymarket_public::ReqwestFetcher`]'s internal fast retries — it
 /// rides through *sustained* flakiness (e.g. a minute of `error decoding
 /// response body`) so one bad page does not abort a ~1,457-page walk. Canonical
@@ -83,12 +73,12 @@ const CLOB_RATE_LIMIT_MIN_WAIT_SECS: u64 = 1;
 ///
 /// `schedules`, `resolutions`, and `tokens_mapped` count candidates processed
 /// this run, not rows changed; idempotent inserts and identical conditional
-/// token upserts can leave the database unchanged (issue #519).
-/// A market whose CLOB `tokens[]` order diverges from the authoritative Gamma
-/// `clob_token_ids` order is **quarantined** — its token rows are skipped (never
-/// written) and counted in `order_mismatches` — so a real divergence cannot
-/// silently store a wrong outcome→token map. Counts reflect only this run's
-/// newly-processed pages.
+/// token upserts can leave the database unchanged.
+/// A market whose CLOB tokens conflict with a stored condition or known outcome
+/// index is **quarantined**. Its token rows are skipped (never written) and the
+/// market is counted in `order_mismatches` so a real divergence cannot silently
+/// store a wrong outcome→token map. Counts reflect only this run's newly-processed
+/// pages.
 #[derive(Debug, Default, Clone)]
 pub struct ClobReport {
     pub schedules: usize,
@@ -126,19 +116,18 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
     }
 
     /// Fetch one response, retrying transient / rate-limited errors with backoff
-    /// before giving up (issue #429 follow-up).
+    /// before giving up.
     ///
-    /// [`pe_source_polymarket_public::ReqwestFetcher`] already retries fast
-    /// transient blips internally; this rides through *sustained* flakiness so a
-    /// single bad page (e.g. a minute of `error decoding response body`) does not
-    /// abort a ~1,457-page walk. `Fatal` errors abort immediately (a 4xx is not
-    /// retryable); `Transient` backs off exponentially and `RateLimited` waits the
-    /// server's `retry_after` (floored at [`CLOB_RATE_LIMIT_MIN_WAIT_SECS`]). Both
+    /// Walk-level retries tolerate sustained flakiness across a ~1,457-page walk,
+    /// even when [`pe_source_polymarket_public::ReqwestFetcher`] has internal
+    /// retries disabled for payout requests. `Fatal` errors abort immediately.
+    /// `Transient` backs off exponentially and `RateLimited` waits the server's
+    /// `retry_after` (floored at [`CLOB_RATE_LIMIT_MIN_WAIT_SECS`]). Both
     /// retryable arms share one budget: after [`CLOB_PAGE_MAX_RETRIES`] the
     /// exhausted `Transient`/`RateLimited` error returns as
     /// [`BootstrapError::TransientSource`] — the typed temporary error whose
-    /// generic exit-code mapping is the tempfail 75 the loop supervisor retries
-    /// (#534; mirrors the events-walk precedent). Fatal fetch and response-parse
+    /// generic exit-code mapping is the tempfail 75 the loop supervisor retries.
+    /// Fatal fetch and response-parse
     /// failures remain [`BootstrapError::Clob`] (permanent, exit 1). It takes the
     /// page fetcher rather than `self`, so the walk's next-page request can run
     /// on its own task.
@@ -158,8 +147,7 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
                         // Exhausted transient/rate-limited retries: a sustained upstream
                         // outage, not a permanent contract failure. The typed temporary
                         // error carries exit 75 so the loop supervisor retries the cycle
-                        // instead of stopping (#534; the 2026-08-26 CLOB degradation
-                        // killed the loop through the old `Clob` mapping here).
+                        // instead of stopping on a sustained upstream outage.
                         return Err(BootstrapError::TransientSource {
                             source_name: "polymarket-clob",
                             message: format!("fetch {url}: {e} (after {attempt} page retries)"),
@@ -201,16 +189,15 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
     /// Paginate `/markets?closed=true` and process every market's schedule,
     /// resolution, and token mapping into `cache`.
     ///
-    /// A non-empty `source_cursor.clob_closed` resumes an interrupted walk. A
-    /// missing or empty cursor starts at page 1, including after a successfully
-    /// completed prior invocation. The cursor advances after each successful
-    /// non-terminal page; a crash mid-page replays that page on restart,
-    /// idempotent through the cache write contracts. Only the successful
-    /// terminal branch writes the empty completion marker.
+    /// An existing payout walk's cursor takes precedence. Otherwise a legacy
+    /// cache can resume from a nonempty, nonterminal `source_cursor.clob_closed`.
+    /// A fresh walk starts at page 1. Committed pages checkpoint progress and
+    /// an interrupted page can be replayed idempotently. Legacy completion
+    /// writes an empty cursor. Schema two skips legacy cursors and resolution writes.
     ///
     /// Also maps every market's CLOB `tokens[]` into `token_conditions`
     /// (`token_id → condition_id`, with the positional `outcome_index`) so the
-    /// trades / price-series join can resolve outcome → token (issue #429). The
+    /// trades / price-series join can resolve outcome → token. The
     /// closed-markets sweep is the only full-universe token source — Gamma
     /// `events` covers a curated slice — so this maps the universe at zero extra
     /// network cost. See [`ClobReport`] for the order-divergence quarantine.
@@ -326,7 +313,7 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
 
             let written = pe_event_log::run_blocking(|| -> Result<(), BootstrapError> {
                 // `(token_id, condition_id, outcome_index)` rows for this page,
-                // flushed in one transaction after the per-market loop (issue #429).
+                // flushed in one transaction after the per-market loop.
                 let mut page_token_rows: Vec<(String, String, u16)> = Vec::new();
 
                 for market in page.data {
@@ -335,7 +322,7 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
                         // absent) conditionId; skip them entirely — a non-market has no
                         // schedule, resolution, or token map. Mirrors events.rs's
                         // empty-cond skip; an empty id would otherwise write junk rows
-                        // and (issue #429) collide every empty token on the `""` PK.
+                        // and collide every empty token on the `""` PK.
                         continue;
                     };
                     let end_date_unix = market.end_date_iso.as_deref().and_then(parse_iso_8601);
@@ -355,11 +342,11 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
                     // time), so a malformed value would otherwise stamp the row
                     // with `resolved_at = now()`, lying about when the market
                     // actually settled. Skipping leaves the market unresolved until a
-                    // later run parses a clean `end_date_iso` (issue #369: CLOB is the
-                    // sole resolution source — there is no on-chain backfill).
+                    // later run parses a clean `end_date_iso`. CLOB is the sole
+                    // resolution source and there is no on-chain backfill.
                     //
                     // An identity-valid record with the `closed` field ABSENT warns
-                    // and suppresses only this resolution insertion (issue #523) —
+                    // and suppresses only this resolution insertion —
                     // the schedule insert above and the token mapping below proceed
                     // unchanged, preserving coverage.
                     if market.closed.is_none() {
@@ -395,23 +382,23 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
                             }
                             // Winner flags not posted yet, or a contradictory payload:
                             // record NOTHING so the market stays missing and the next
-                            // walk / audit pass retries it (issue #519 review — a
-                            // delayed flag must never be frozen as a terminal void).
+                            // walk / audit pass retries it. A delayed flag must
+                            // never be treated as a terminal void.
                             WinnerVerdict::Pending | WinnerVerdict::Invalid => pending_winners += 1,
                         }
                     }
 
                     // Map this market's CLOB tokens (token_id → condition_id, with the
                     // positional outcome_index) so the trades / price-series join can
-                    // resolve outcome → token (issue #429).
+                    // resolve outcome → token.
                     //
                     // Order cross-check: the join's correctness rests on CLOB
                     // `tokens[]` order matching the authoritative Gamma
                     // `clob_token_ids` order. `token_id` is the on-chain CTF
                     // positionId — a globally-unique (condition, outcome) anchor — so
-                    // if a token already mapped by the Gamma `events` sweep carries an
-                    // `outcome_index` that differs from its CLOB array position, the
-                    // two orderings disagree. Quarantine the whole market (write none
+                    // a different stored condition or a known `outcome_index` that
+                    // differs from the CLOB array position signals a conflict, regardless
+                    // of the prior mapping's source. Quarantine the whole market (write none
                     // of its tokens) so a real divergence fails loudly instead of
                     // silently storing a wrong map. Checked against the prior
                     // stored row before the batch's conditional upsert runs.
@@ -423,8 +410,7 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
                             // No usable token id — absent (≈5% of markets) or empty `""`
                             // (draft outcomes). Skip this outcome but keep `idx` so later
                             // outcomes stay aligned with the authoritative order, and so
-                            // empty ids never collide on the `""` PK / trip the cross-check
-                            // (issue #429 follow-up).
+                            // empty ids never collide on the `""` PK or trip the cross-check.
                             continue;
                         };
                         let Ok(pos) = u16::try_from(idx) else {
@@ -461,7 +447,6 @@ impl<F: PageFetcher + Send + Sync + 'static> ClobFetcher<F> {
                     }
                 }
 
-                // Flush this page's token map in one transaction (issue #429).
                 if !page_token_rows.is_empty() {
                     cache.upsert_token_conditions_batch(&page_token_rows, fetched_at)?;
                     tokens_mapped += page_token_rows.len();
@@ -633,9 +618,8 @@ mod tests {
 
     #[test]
     fn classify_absent_flag_is_pending_not_voided() {
-        // Issue #519 review: a closed market whose winner flags have not been
-        // posted yet must classify Pending — recording it as Voided would freeze
-        // a NULL row that INSERT-time idempotency could never upgrade.
+        // Missing winner flags must stay Pending so the unresolved-market audit
+        // can retry. A premature NULL row would remove the market from that audit.
         let tokens = vec![tok(None), tok(Some(false))];
         assert_eq!(analyze_winners(&tokens).verdict, WinnerVerdict::Pending);
         assert_eq!(analyze_winners(&[]).verdict, WinnerVerdict::Pending);
@@ -643,7 +627,7 @@ mod tests {
 
     #[test]
     fn classify_sole_winner_with_absent_flag_is_pending_never_resolved() {
-        // Issue #523: a partial vector must NOT resolve — a wrongly recorded
+        // A partial vector must NOT resolve — a wrongly recorded
         // winner is permanent (the resolution upsert upgrades only NULL
         // winners), so `[true, absent]` stays Pending and retries.
         let tokens = vec![tok(Some(true)), tok(None)];
@@ -654,7 +638,7 @@ mod tests {
 
     #[test]
     fn classify_two_winners_is_invalid_even_with_absent_flags() {
-        // Issue #523: contradiction detection runs BEFORE absent-flag handling,
+        // Contradiction detection runs BEFORE absent-flag handling,
         // so `[true, true, absent]` cannot hide behind Pending.
         let tokens = vec![tok(Some(true)), tok(Some(true))];
         assert_eq!(analyze_winners(&tokens).verdict, WinnerVerdict::Invalid);
@@ -667,8 +651,7 @@ mod tests {
 
     #[test]
     fn classify_sole_winner_beyond_u16_range_is_invalid() {
-        // Issue #523: the promised index-overflow branch, proved rather than
-        // assumed — a sole explicit winner whose position exceeds `u16` blocks.
+        // A sole explicit winner whose position exceeds `u16` blocks resolution.
         let mut tokens: Vec<ClobToken> = (0..usize::from(u16::MAX) + 2)
             .map(|_| tok(Some(false)))
             .collect();
@@ -793,7 +776,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn completed_walk_restarts_from_page_one_on_next_invocation() {
-        // Behavioral proof (issue #519 review): the second invocation must
+        // The second invocation must
         // actually REQUEST page 1 again — asserted by giving walk 2 a page-1
         // fixture whose market only exists there, then observing its row.
         let dir = tempfile::TempDir::new().unwrap();
@@ -836,7 +819,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_winner_flags_are_not_recorded_then_upgrade_on_next_walk() {
-        // Issue #519 review falsifier: a closed market whose winner flags are
+        // A closed market whose winner flags are
         // absent records NOTHING; a later walk with explicit flags records the
         // real winner. A voided-then-flagged market upgrades its NULL row.
         let dir = tempfile::TempDir::new().unwrap();
@@ -879,7 +862,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fetch_closed_markets_writes_token_conditions_with_outcome_index() {
-        // Parser/ingestion fixture (issue #429): a CLOB page carrying `token_id`s
+        // A CLOB page carrying `token_id`s
         // writes `token_conditions` rows with the correct positional
         // `outcome_index` for BOTH a binary and a multi-outcome market, and the
         // schedule/resolution rows still insert.
@@ -934,11 +917,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fetch_closed_markets_skips_empty_ids_without_quarantine() {
-        // Issue #429 PR1 follow-up: CLOB returns draft/undeployed entries with an
+        // CLOB returns draft/undeployed entries with an
         // empty condition_id and outcomes with an empty token_id. Empties must be
         // SKIPPED — never treated as valid ids that collide on the `""` PK and trip
-        // the order cross-check (which produced a spurious ~5.6% quarantine storm
-        // on the live re-walk before this fix).
+        // the order cross-check. Empty-id collisions can cause widespread false quarantines.
         let dir = tempfile::TempDir::new().unwrap();
         let mut cache = crate::cache::WalletCache::open(&dir.path().join("cache.db")).unwrap();
 
@@ -992,7 +974,6 @@ mod tests {
             None,
             "empty-condition market is skipped entirely"
         );
-        // The empty-condition market also writes no schedule.
         assert_eq!(
             report.schedules, 2,
             "only the two real markets insert schedules"

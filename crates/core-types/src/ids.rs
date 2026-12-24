@@ -100,10 +100,9 @@ impl FromStr for MarketId {
 
 /// Zero-based outcome index within a market.
 ///
-/// Widened to `u16` (issue #159) after Polymarket multi-outcome markets were
-/// observed emitting `outcomeIndex` > 255 (e.g. `999`). u16's 65,535 ceiling
-/// subsumes any realistic outcome cardinality; SQLite stores as `INTEGER`
-/// either way so the wire/storage cost is unchanged.
+/// Polymarket multi-outcome markets can emit `outcomeIndex` above 255,
+/// including `999`. A `u16` supports indices through 65,535 while retaining
+/// the SQLite `INTEGER` representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct OutcomeId(pub u16);
@@ -264,12 +263,12 @@ impl FromStr for OrderLocalId {
     }
 }
 
-/// Venue-assigned identifier for a trade record observed from an external source.
+/// Source trade identity, including legacy transaction hashes and derived `g2:` group keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SourceTradeId(pub String);
 
-/// Identity generation carried by a [`SourceTradeId`] (#544).
+/// Identity generation carried by a [`SourceTradeId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceTradeIdentityVersion {
     /// Version-one inputs retain their transaction-hash identity.
@@ -283,7 +282,7 @@ impl SourceTradeId {
     ///
     /// Only the fixed-width lowercase `g2:` encoding is version two. Every
     /// other historical shape remains version one and therefore cannot be
-    /// mistaken for a reconciled activity group during replay (#544).
+    /// mistaken for a reconciled activity group during replay.
     #[must_use]
     pub fn identity_version(&self) -> SourceTradeIdentityVersion {
         let bytes = self.0.as_bytes();
@@ -350,7 +349,7 @@ mod tests {
 
     #[test]
     fn outcome_id_round_trips_large_index_through_json() {
-        // Issue #159: Polymarket multi-outcome markets observed with outcomeIndex > 255.
+        // Polymarket multi-outcome markets can emit outcomeIndex > 255.
         let v = OutcomeId(999);
         let json = serde_json::to_string(&v).unwrap();
         assert_eq!(json, "999");

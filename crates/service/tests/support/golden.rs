@@ -1,4 +1,4 @@
-//! I16 golden future-stream source and economic replay scenario.
+//! Golden future-stream source and economic replay scenario.
 
 #![cfg(feature = "scenario")]
 #![allow(dead_code)]
@@ -2444,7 +2444,7 @@ pub(crate) async fn golden_source_stream_replays_exact_economic_core() {
                     change: change.clone(),
                     replacements,
                     // Bind to the structural set this change was planned against, as
-                    // production publication does (#595); it adds no wallet proofs.
+                    // production publication does. It adds no wallet proofs.
                     checks: Box::new(MembershipCommit {
                         binding: PublicationBinding {
                             structural: live.structural_membership(),
@@ -3555,7 +3555,8 @@ fn qualification_replays_source_age_and_seal_binds_policy_and_clock(
     }
 }
 
-// Use the existing golden corpus with a single runtime newcomer and distinct first-entry markets.
+// The scenario admits a trading newcomer and a background wallet. The newcomer's
+// trades use distinct first-entry markets.
 fn deployed_trade(index: usize, epoch: i64, corrected: bool) -> GoldenTradeBodies {
     let mut bodies = golden_trade_bodies(index, epoch);
     bodies.wallet = WalletAddress::from_hex(WALLET).unwrap();
@@ -3814,7 +3815,7 @@ impl BracketFinancialHarness {
         );
     }
 
-    // Reuse S1's held response barriers. The background slot stays occupied until the urgent
+    // Hold the background response until the urgent
     // wallet has a durable terminal; all source pages and commitments are authored by TradePoller.
     async fn deployed_poll(
         &self,
@@ -4023,7 +4024,7 @@ impl BracketFinancialHarness {
 }
 
 /// Composed recorded-policy proof: runtime full-history bracket validation/publication, stream
-/// observation through the real two-slot poller, orchestrator gates, fresh/corrected paper fills,
+/// observation through the real poller's urgent and backstop slots, orchestrator gates, fresh/corrected paper fills,
 /// cold-portfolio expiry with staged-target release, retained revisions without a fence,
 /// completed-state restart, anchor installation, and sealed CLI replay. An unexplained revision
 /// fails qualification even though the original admitted continuation remains intact.
@@ -4034,14 +4035,14 @@ impl BracketFinancialHarness {
 ///
 /// Related `scenario_execution_gates` fixtures run before Start with horizons disabled and zero
 /// book requests in the mandatory-cap case; they do not prove unchanged-policy horizon/impact
-/// admission. Pure horizon boundaries have `orchestrator::tests::{rejects_too_far_out,
-/// rejects_too_soon, bounds_are_inclusive_at_edges}` coverage. Real `LiveAdmissionBuilder` over
+/// admission. `orchestrator::tests::same_day_horizon_boundaries_for_midnight_noon_and_offset_markers`
+/// covers the pure horizon boundaries. Real `LiveAdmissionBuilder` over
 /// mocked HTTP is covered by `scenario_paper_prepared_freshness`'s
 /// `reverse_completion_admission_executes_and_qualifies_exactly` and `scenario_boot_order`'s
 /// `staged_recovery_records_admission_before_observation_producers_start`; released-target
 /// consumption by `live_fanout::tests::ordered_execution_is_primary_first_and_next_waits_for_terminal`.
-/// A naturally eligible production opportunity remains operator acceptance under issue #588 and
-/// the identifier-bound check in `docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md`, step 6.
+/// Operator acceptance still requires a naturally eligible production opportunity and
+/// the identifier-bound check in `docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md`.
 ///
 /// Terminal clocks are fixed and asserted for fills and expiry. Equality is same-run replay:
 /// `AdmissionPreparer::record_artifact` still stamps membership source envelopes with wall time,

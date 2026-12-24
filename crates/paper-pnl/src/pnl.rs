@@ -1,6 +1,6 @@
-//! Pure P&L ledger — derives a [`PortfolioSnapshot`] from paper-state + resolutions.
+//! P&L ledger deriving a [`PortfolioSnapshot`] from paper-state and resolutions.
 //!
-//! No I/O in this module. All DB reads happen via `PaperStateDb` and resolution data
+//! The ledger reads bankroll, positions and fills through `PaperStateDb`. Resolution data
 //! is supplied by `ResolutionStore`. The caller is responsible for applying resolution
 //! credits to the bankroll before calling `snapshot`.
 
@@ -38,9 +38,7 @@ impl PnlLedger {
         let positions = paper_state.paper_positions()?;
         let fills = paper_state.list_fills()?;
 
-        // One valuation pass derives realized/unrealized, the open-position count
-        // (settled markets excluded), and per-fill marks; the summary card and the
-        // per-trade table cannot drift because both read this single result.
+        // The report takes its P&L split and unsettled open-position count from one valuation.
         let valuation = value_portfolio(
             &fills,
             &positions,

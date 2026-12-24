@@ -18,7 +18,7 @@ import {
 export const dynamic = "force-dynamic";
 
 export default async function OverviewPage() {
-  // The four reads are independent: start them together, then await each in display order.
+  // Start the four independent reads together so their network waits overlap.
   const statsRead = fetchWalletStats();
   const watchedRead = fetchWatchedSet();
   // A failed read shows its message; it must never look like a calendar without P&L.
@@ -49,8 +49,8 @@ export default async function OverviewPage() {
   // The ranker's publication time of the list `latest_ranking` serves. It can lead the stats below (refreshed every
   // 20 s) and the service's watchlist, so it names the publication, not the table.
   const published = await publishedRead;
-  // One server render time for every relative date below, passed to the client components so their hydration renders
-  // the same text as the server HTML.
+  // Share the server render time with the wallet table so last-trade ages match during hydration.
+  // LocalTime computes publication age separately after mounting in the browser.
   const nowSec = Date.now() / 1000;
 
   return (

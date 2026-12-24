@@ -26,7 +26,7 @@ pub fn lcb_5pct_decimal(samples: &[Decimal]) -> Option<Decimal> {
     // stderr = sqrt(variance / n); sqrt requires the `maths` feature.
     let stderr = (variance / n_dec).sqrt().unwrap_or(Decimal::ZERO);
 
-    // z_{0.05} ≈ 1.645 (one-tailed 5th percentile of standard normal).
+    // Subtract the positive 95th-percentile normal quantile (≈1.645) for a one-sided 5% lower bound.
     Some(mean - dec!(1.645) * stderr)
 }
 

@@ -1,9 +1,5 @@
-//! Operator-level scenario tests for the decomposed pe-bootstrap phases (issue #195).
-//!
-//! Verifies the independent invocability and correctness of the phase functions
-//! `watchlist_phase`. No network calls; deterministic. (The Dune
-//! `enumerate` / `seed-historical` phases were removed in #335; their scenarios
-//! went with them.)
+//! Operator-level scenarios for running `watchlist_phase` independently.
+//! The fixtures are deterministic and require no network calls.
 //!
 //! PASS criteria are stated inline above each test.
 
@@ -52,7 +48,7 @@ fn config_with_dir(dir: &TempDir) -> BootstrapConfig {
         // Disable optional phases so tests stay local.
         fetch_resolutions: false,
         write_snapshot: false,
-        // Very loose post-filter so test fixtures pass through.
+        // Relax the configurable thresholds. The fixture still has no closed trades.
         min_closed_trades: 0,
         min_win_rate_pct: 0,
         post_filter_active_window_days: 36500,
@@ -75,7 +71,6 @@ async fn scenario_watchlist_standalone_reads_existing_cache_trades() {
 
     let w = wallet(0xAA);
 
-    // Register wallet in SRC_WALLET_SET_JSON so the phase includes it.
     cache
         .upsert_wallets_bulk(&[(
             w.to_string(),
@@ -110,7 +105,7 @@ async fn scenario_watchlist_standalone_reads_existing_cache_trades() {
 
 // ── Scenario 5: run_watchlist with empty wallet list ─────────────────────────
 //
-// PASS: Report has all zeros; watchlist.json written with empty entries array.
+// PASS: Ledger, trade and active counts are zero and the watchlist output file exists.
 // FAIL: panics or fails to write the output file.
 
 #[tokio::test]

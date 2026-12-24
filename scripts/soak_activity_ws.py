@@ -1,15 +1,14 @@
-"""Overnight soak of wss://ws-live-data.polymarket.com (#530 evidence).
+"""Overnight soak of wss://ws-live-data.polymarket.com.
 
 Usage: soak_activity_ws.py [out_dir] [hours] [bench_wallets.json]
-The optional bench file maps lowercased wallet hex -> bool (survivor); matching
-trades are logged in full as reaction-time evidence. Original 14h run (2026-08-24):
-stream live only ~113/840 min on ping-alive sockets - the zombie-subscription
-finding behind the resubscribe policy in source-polymarket-public/activity_ws.rs.
+The optional bench file maps lowercased wallet hex to survivor flags. Matching
+trades record selected fields for reaction-time analysis. A socket can answer
+pings while its trade subscription stays silent, motivating the resubscribe
+policy in source-polymarket-public/activity_ws.rs.
 
-Measures: connection stability (disconnects, reconnect time, silence gaps), schema drift
-(payload key-set changes), latency drift (per-minute aggregates of trade ts -> receipt),
-and REAL reaction-time capture: any trade by a batch-66 bench wallet is logged in full.
-JSONL heartbeat per minute; runs until killed or --hours elapse.
+Records connection events, silence gaps, newly observed payload keys and trade-to-receipt
+latency. Bench hits use the supplied wallet file. Minute summaries are emitted when a
+received frame crosses a minute boundary. The positional hours argument sets the duration.
 """
 import asyncio, json, sys, time
 from pathlib import Path

@@ -1,4 +1,4 @@
-//! Supabase `service_config` poll loop (issue #398 WS1).
+//! Supabase `service_config` poll loop.
 //!
 //! Every [`CONFIG_POLL_INTERVAL_SECS`] the coordinator fetches the KV table, parses it onto the
 //! last-known-good snapshot, and publishes ordinary runtime edits immediately. A watchlist-size
@@ -31,7 +31,7 @@ use crate::supabase_reader::{SupabaseError, auth_token};
 /// Canonical default lives in `docs/_GLOSSARY.md`: `config_poll_interval_secs`.
 pub const CONFIG_POLL_INTERVAL_SECS: u64 = 30;
 
-/// Non-economic incident control separated from one fetched config proposal (#545).
+/// Non-economic incident control separated from one fetched config proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionedConfigRows {
     pub economic_rows: Vec<ConfigRow>,
@@ -436,7 +436,8 @@ async fn fetch_with_timeout<F: ConfigFetcher>(
     }
 }
 
-/// One bounded poll cycle: fetch, parse, publish ordinary edits, and coalesce a capacity request.
+/// Bound the fetch, await required seal and incident-release acknowledgements,
+/// then publish ordinary edits and coalesce the capacity request.
 /// A potentially long capacity transition is never awaited here.
 #[allow(clippy::too_many_arguments)]
 pub async fn poll_once<F: ConfigFetcher>(

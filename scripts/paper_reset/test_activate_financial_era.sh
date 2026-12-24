@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Network-free contract checks for the schema-two financial-era driver (#545).
+# Network-free contract checks for the schema-two financial-era driver.
 
 set -euo pipefail
 
@@ -144,7 +144,7 @@ if documented != expected:
     raise SystemExit(f"financial driver/runbook flag drift: documented={sorted(documented)} expected={sorted(expected)}")' \
   "$DRIVER" "$RUNBOOK" || fail "documented financial driver command does not match usage"
 
-# Only the three process-proof functions moved, and both drivers source them.
+# Both drivers share the three process-proof functions defined in generation_common.sh.
 for function_name in process_runs_service read_service_process_snapshot verify_installed_unit_owner; do
   [[ $(grep -Ec "^${function_name}[(][)]" "$COMMON") -eq 1 ]] ||
     fail "$function_name is not defined exactly once in generation_common.sh"
@@ -519,7 +519,7 @@ case "$mode" in
   *) exit 95 ;;
 esac
 SH
-  # Issue #586 branch review: a sqlite3 wrapper that stalls the fence observer inside its helper when
+  # The sqlite3 wrapper stalls the fence observer inside its helper when
   # the slow-observer marker exists, recording its pid so the scenario can prove the observer's
   # process group was reaped before the child was signalled.
   cat > "$bin/sqlite3" <<'SH'
@@ -1023,7 +1023,7 @@ setup_hermetic_financial_driver() {
   edit_bound_manifest_row "$root" harness_bundle_sha256 replace "$HERMETIC_BUNDLE_SHA256"
 }
 
-# #618: a running production service always has a status file, and the preflight reads it. The fake
+# Preflight reads status.json from the running service. The fake
 # `systemctl start` writes one; fixtures that begin with the service already active must too, or the
 # driver would be asked to preflight a service whose status simply does not exist.
 write_clean_status() {
@@ -2034,7 +2034,8 @@ set -e
 
 # Scenario REHEARSAL-BINDINGS-01
 # Preconditions: authoritative reviewed config/environment and a clean copied generation.
-# PASS: outer and result evidence bind all C2/C3 identities plus the exact final scan.
+# PASS: outer and result evidence bind the activation, generation, artifacts, environments,
+# copied state, readiness response and exact final scan.
 # FAIL: a required identity is absent, mismatched, or the clean rehearsal does not pass.
 root=$TEST_TMP/rehearsal-bindings
 setup_rehearsal_fixture "$root" true none
@@ -2180,8 +2181,8 @@ for fence_cause in position_overflow unexpected_test_cause; do
   [[ "$output" != *REHEARSAL545_PASS* ]] || fail "unlisted fence cause $fence_cause passed"
 done
 
-# Scenario REHEARSAL-LEGACY-CONTINUATIONS-08D (#584)
-# Preconditions: the checkpoint source has three terminal pre-#545 version-2 continuations (one
+# Scenario REHEARSAL-LEGACY-CONTINUATIONS-08D
+# Preconditions: the checkpoint source has three terminal pre-financial-era version-2 continuations (one
 # compact, one with JSON whitespace, one whose decision inputs carry an unrelated "era") and three rows that must not count: an era-bearing version-3
 # row, a version-20 row, and a version-3 row whose nested decision inputs contain "version":2 and
 # "fill_mode". PASS: the copy census binds exactly the three legacy rows and the otherwise-clean
@@ -2276,7 +2277,7 @@ manifest_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[
   fail "legacy-continuation result-manifest row is missing or incorrect"
 
 # Scenario REHEARSAL-PATHS-UPDATE-01A
-# Preconditions: a clean copied generation whose migration path update fails (#570).
+# Preconditions: a clean copied generation whose migration path update fails.
 # PASS: the harness stops with the fatal line before any child starts and never passes.
 # FAIL: the child starts, the rehearsal passes, or the fatal line is missing.
 root=$TEST_TMP/rehearsal-paths-update
@@ -2385,7 +2386,7 @@ setup_rehearsal_fixture "$root" false none
 output=$(run_rehearsal_fixture "$root" 2>&1)
 [[ "$output" == *REHEARSAL545_PASS* ]] || fail "authoritative disabled-source rehearsal did not pass: $output"
 # This is an environment-identity fixture: its fake child emits source_health in both websocket
-# modes and deliberately does not model the real websocket-disabled status shape (#586).
+# modes and deliberately does not model the real websocket-disabled status shape.
 manifest_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_path"])' \
   "$root/rehearsal/evidence.json")
 grep -Eq '^final=.*credit_loss=0([[:space:]]|$)' "$manifest_path" ||
@@ -2419,7 +2420,7 @@ assert len(rows["service_log_prefix_sha256"])==64' "$root/rehearsal/evidence.jso
 done
 
 # Scenarios REHEARSAL-SOCKET-RECYCLE-09A (two socket paths),
-# REHEARSAL-WITHIN-RUN-LOSS-09E, and REHEARSAL-OBLIGATIONS-DROPPED-09B (#586).
+# REHEARSAL-WITHIN-RUN-LOSS-09E, and REHEARSAL-OBLIGATIONS-DROPPED-09B.
 for recycle_path in buffered_frame control_frame; do
   root="$TEST_TMP/rehearsal-recycle-$recycle_path"
   setup_rehearsal_fixture "$root" true recycle
@@ -2455,7 +2456,7 @@ for key in ("harness_bundle_sha256","final_status_sha256","unit_kill_signal",
 PY
 done
 
-# The high-bit row is a legal u64 above Bash's signed range (#586 review): the harness compares the
+# The high-bit row is a legal u64 above Bash's signed range. The harness compares the
 # canonical decimal text, so it must still refuse.
 for loss_case in "within_run_loss 1" "within_run_loss_highbit 9223372036854775808"; do
 set -- $loss_case; loss_injection=$1; loss_value=$2
@@ -2508,7 +2509,7 @@ fi
 
 if shard_owns 5; then
 # Scenario REHEARSAL-FINAL-STATUS-INVALID-09C: every malformed, stale, unsafe, or non-final shape
-# refuses PASS independently of the preserved-file digest (#586).
+# refuses PASS independently of the preserved-file digest.
 final_status_cases=(
   missing_file invalid_json stale_updated_at same_second_stale no_stopping_marker
   missing_source_health missing_counter negative_counter boolean_counter string_counter
@@ -2541,7 +2542,7 @@ PY
 done
 
 # Scenario REHEARSAL-SHUTDOWN-INCOMPLETE-09D: timeout, nonzero exit, and post-bound clean exit all
-# refuse before final-status validation, while cleanup leaves no child behind (#586).
+# refuse before final-status validation, while cleanup leaves no child behind.
 for shutdown_case in ignore_sigint exit_nonzero_on_sigint delayed_clean_exit delayed_clean_exit_just_over; do
   root="$TEST_TMP/rehearsal-shutdown-$shutdown_case"
   setup_rehearsal_fixture "$root" true "$shutdown_case"
@@ -2571,7 +2572,7 @@ PY
 done
 
 # Scenario REHEARSAL-SHUTDOWN-INSIDE-BOUND-09H: a clean exit just inside the unit timeout still passes,
-# and the recorded elapsed seconds are the floor of the measured shutdown (#586 branch review).
+# and the recorded elapsed seconds are the floor of the measured shutdown.
 root="$TEST_TMP/rehearsal-shutdown-inside-bound"
 setup_rehearsal_fixture "$root" true clean_exit_inside_bound
 output=$(run_rehearsal_fixture "$root" 2>&1)
@@ -2586,7 +2587,7 @@ PY
 
 # Scenario REHEARSAL-OBSERVER-JOIN-09I: an observer stalled inside its sqlite3 helper across quiescence
 # is reaped with its process group before SIGINT, and its state file is not written after the signal
-# instant (#586 branch review).
+# instant.
 root="$TEST_TMP/rehearsal-observer-join"
 setup_rehearsal_fixture "$root" true slow_observer
 output=$(run_rehearsal_fixture "$root" 2>&1)
@@ -2609,7 +2610,7 @@ fi
 
 if shard_owns 1; then
 # Scenario REHEARSAL-STALE-QUIESCE-FLAG-09J: a quiesce flag left by an earlier run in the same root is
-# cleared at startup, so a same-revision rerun still reaches PASS (#586 branch review).
+# cleared at startup, so a same-revision rerun still reaches PASS.
 root="$TEST_TMP/rehearsal-stale-quiesce-flag"
 setup_rehearsal_fixture "$root" true none
 mkdir -p "$root/rehearsal"; : > "$root/rehearsal/quiesce-1111111.flag"
@@ -2648,7 +2649,7 @@ PY
 done
 
 # Scenario REHEARSAL-RELEASE-ROOT-09G: production evidence is tree-local, while dry-run remains
-# deliberately path-independent (#586).
+# deliberately path-independent.
 root=$TEST_TMP/rehearsal-release-root
 mkdir -p "$root/divergent-release"
 set +e
@@ -2761,14 +2762,13 @@ set -e
 [[ ! -e "$root/pe-financial-era.json" && ! -e "$root/test-state/stop-count" ]] ||
   fail "LD_AUDIT target assignment crossed the pre-manifest mutation boundary"
 
-# Scenario FE-PREFLIGHT-65 — a status that is already dirty costs no downtime (#618).
+# Scenario FE-PREFLIGHT-65 — a status that is already dirty costs no downtime.
 # Preconditions: `live.stale` is true before the driver runs.
 # PASS: the pre-stop preflight refuses; the service was never stopped and no stop intent was
 #       recorded, so production is exactly where it started.
 # FAIL: the driver stops the service to discover what it could have read first.
-# Scope: the harness rollback-check at driver:724 does not read status.json, so this isolates the
-# new pre-stop preflight. Protection against a status that goes bad AFTER that earlier check is
-# what FE-PREFLIGHT-66 proves.
+# The rollback-check shim does not read status.json, isolating the pre-stop preflight.
+# FE-PREFLIGHT-66 covers a shutdown write that invalidates an initially clean status.
 root=$TEST_TMP/preflight-dirty-before-stop
 setup_fixture "$root"
 python3 -c 'import json,sys
@@ -2792,18 +2792,15 @@ raise SystemExit(0 if not v.get("service_stop_intent") and not v.get("stop_invok
   fail "a pre-stop preflight refusal recorded a stop boundary"
 echo "PASS: FE-PREFLIGHT-65"
 
-# Scenario FE-SEAM-68 — a production-shaped preparation crosses the driver plumbing AND converges
-#       (#626, #628).
+# Scenario FE-SEAM-68 — a production-shaped preparation reaches verified without data loss.
 # Preconditions: the prepare shim emits the PRODUCTION shape — a serialized MembershipProofBinding
 #       carrying each member proof document — instead of the miniature fixture the other scenarios
 #       use. Sizes come from the measured live generation (mean validation proof 341,056 B); the
 #       live 26-member binding was 21,711,795 B against a 131,072-byte MAX_ARG_STRLEN.
 # PASS: the run reaches `verified`, and the preparation the manifest carries is EXACTLY the one the
-#       generator emitted. Before the stdin transport the whole payload went as one argv element
-#       and failed E2BIG at activate_financial_era.sh:945 — immediately after the ~95-minute
-#       post-stop prepare had succeeded, with production already stopped and rollback forbidden.
-#       Before the membership-proof regex was deleted, the recorded preparation was then refused
-#       for not being a 64-hex digest, which a "was it recorded" check could not see.
+#       generator emitted. The full binding exceeds the single-argument limit and must travel
+#       on stdin. It contains structured membership proofs, so checking only for a recorded
+#       value or a 64-hex digest cannot establish successful transport and verification.
 # FAIL: the run stops short of `verified`, dies with "Argument list too long", or the recorded
 #       preparation differs from the emitted one (a truncating or re-encoding transport — a whole
 #       missing member proof still clears any plausible size threshold).
@@ -2827,7 +2824,7 @@ raise SystemExit(0 if recorded == emitted else 1)' "$root/pe-financial-era.json"
   fail "the recorded preparation differs from the one the generator emitted"
 carried=$(wc -c < "$emitted")
 
-# Control: the SAME generator at a size UNDER the old limit must also converge, so the oversized
+# Control: the same generator below MAX_ARG_STRLEN must also converge, so the oversized
 # case is evidence about SIZE rather than about the generator working at all.
 control=$TEST_TMP/seam-undersized-control
 setup_fixture "$control"
@@ -2838,13 +2835,12 @@ drive_to_verified "$control" >/dev/null 2>&1 ||
 about SIZE"
 echo "PASS: FE-SEAM-68 (production-shaped preparation verified, $carried bytes carried via stdin)"
 
-# Scenario FE-VERIFY-70 — a financial era that has TRADED reaches `verified` (#628, #627).
+# Scenario FE-VERIFY-70 — a financial era that has traded reaches `verified`.
 # Preconditions: all three observations report a post-fill, post-settlement era -- status
 #   fills_total=1/settled_total=1/bankroll 10000.99, SQLite with all four tables populated, an
 #   advanced financial version and moved cash, and the authority reporting the same.
-# PASS: the driver converges to `verified`. This is the state the whole rewrite exists to permit:
-#   verification runs with producers ALREADY RUNNING, so demanding zero fills left exactly one
-#   passing instant and the first fill closed it forever.
+# PASS: the driver converges to `verified`. Producers are already running during verification,
+#   so requiring zero fills would permanently block verification after the first fill.
 # FAIL: any of the three blocks still demands a frozen world.
 root=$TEST_TMP/verify-traded-era
 setup_fixture "$root"
@@ -2867,15 +2863,14 @@ fi
 
 if shard_owns 4; then
 # Scenario FE-VERIFY-71 — while nothing has traded, the balance is still pinned, in every store.
-# Preconditions: an UNTRADED era (fills zero everywhere) whose cash is wrong in exactly one store.
-# PASS: each store refuses with its own diagnostic. The #628 relaxation made the bankroll assertion
-#   conditional on that store having no fill; if a condition were inverted, every positive scenario
-#   above would still pass and nothing would notice. These are the controls that see it.
+# Preconditions: an untraded era with one injected defect per case. The first three cases
+#   corrupt cash in one store each. The others vary Start identity, membership, ranking or producers.
+# PASS: each defect triggers its own diagnostic. The cash controls detect an inverted zero-fill
+#   condition that positive scenarios alone would miss.
 # FAIL: a wrong balance on a pristine era converges.
 # Each row is one injected defect and the ONE diagnostic that must name it. Requiring the exact
-# message stops an unrelated refusal upstream from satisfying a control -- the trap that let a whole
-# verification block go untested. Rows cover every assertion inside the blocks #628 edited; the
-# readiness checks sit in a block this change never touched, so they get no control here.
+# message prevents an unrelated upstream refusal from satisfying a control. Readiness failures
+# are exercised separately in FE-VERIFY-READINESS-07A.
 for case in \
   "status-wrong-bankroll|status bankroll differs from the fresh baseline" \
   "sqlite-wrong-bankroll|local bankroll differs" \
@@ -2908,15 +2903,15 @@ echo "PASS: FE-VERIFY-71"
 fi
 
 if shard_owns 1; then
-# Scenario FE-VERIFY-72 — an installed bind on the unspecified address is probed on loopback (#545).
-# Preconditions: the adopted target environment binds `0.0.0.0:18080`, the production shape
-#   (`PE_BIND=0.0.0.0:8080`), which every earlier proof of this step sidestepped: the rehearsal
-#   overrides the bind to loopback and this fixture wrote `127.0.0.1` outright.
+# Scenario FE-VERIFY-72 — an installed bind on the unspecified address is probed on loopback.
+# Preconditions: the adopted target environment binds `0.0.0.0:18080`, exercising the same
+#   unspecified-address behavior as `PE_BIND=0.0.0.0:8080`. The rehearsal overrides its bind
+#   to loopback, so this case must exercise the installed environment directly.
 # PASS: the driver converges to `verified`. The curl shim answers ONLY
 #   `http://127.0.0.1:18080/health/ready` (exit 96 for any other URL), so convergence proves the
 #   readiness URL was derived on loopback with the installed port.
 # FAIL: `installed_readiness_url` refuses the unspecified address ("installed readiness endpoint is
-#   invalid"), which is exactly what the pre-fix driver did.
+#   invalid").
 # Control: a SPECIFIC non-loopback address is still refused, so only the unspecified address is admitted.
 for case in "0.0.0.0|verified" "10.0.0.5|refused"; do
   bind=${case%%|*}; want=${case#*|}
@@ -2950,9 +2945,9 @@ echo "PASS: FE-VERIFY-72"
 fi
 
 if shard_owns 3; then
-# Scenario FE-VERIFY-73 — membership is continuity, not stasis (#545 attempt 17). The service's own
-# #350 knockout evicted a prepared member 3.5 h after Start, audited in wallet_lifecycle_events, and
-# the frozen equality refused a healthy era for good.
+# Scenario FE-VERIFY-73 — an audited knockout may reduce the prepared membership after Start.
+# Requiring exact equality would permanently reject a healthy era after a legitimate demotion
+# recorded in wallet_lifecycle_events.
 # Preconditions: the authority reports the prepared member gone and audited as `demote` after
 #   started_unix; the status agrees (live size 0, projection 0).
 # PASS: the driver converges to `verified`.
@@ -2993,11 +2988,10 @@ echo "PASS: FE-VERIFY-73"
 fi
 
 if shard_owns 1; then
-# Scenario FE-PREFLIGHT-66 — the decisive one: clean before the stop, dirty because of it (#618).
-# Preconditions: the status is clean when the earlier rollback-check and the pre-stop preflight read
-#   it; the shutdown write then records `stale: true` — the #545 attempt-15 shape.
-# PASS: the post-stop preflight refuses immediately; the stop receipts stand, but no legacy contract
-#       check, no backup and no integrity check ever ran.
+# Scenario FE-PREFLIGHT-66 — shutdown invalidates a clean pre-stop status.
+# Preconditions: the pre-stop preflight reads a clean status. Shutdown writes `stale: true`.
+# PASS: the post-stop preflight refuses immediately and preserves the stop receipts. Only the
+#   pre-stop legacy contract check ran. No backup or integrity check began.
 # FAIL: the refusal waits until preparation, an hour of downtime later.
 root=$TEST_TMP/preflight-dirtied-by-shutdown
 setup_fixture "$root"
@@ -3013,7 +3007,7 @@ set -e
   fail "the pre-stop observation should have passed on a clean status"
 [[ $(<"$root/test-state/preflight-count") == 2 ]] ||
   fail "expected a pre-stop and a post-stop observation"
-# #628: the post-stop preflight must answer from the rows the pre-stop one already exported. A second
+# The post-stop preflight must reuse the rows exported before stopping the service. A second
 # export here is a remote `psql` call with no deadline, sitting exactly where the immediate local
 # refusal is supposed to happen.
 [[ $(<"$root/test-state/rows-export-count") == 1 ]] ||
@@ -3036,13 +3030,12 @@ if v.get("backup"): raise SystemExit("a backup receipt was recorded")' \
   fail "the post-stop refusal left the wrong manifest state"
 echo "PASS: FE-PREFLIGHT-66"
 
-# Scenario FE-PREFLIGHT-67 — an already-stopped entry is gated exactly like a forward one (#628).
-# Preconditions: the service is already inactive at entry, so the pre-stop arm never runs. Under
-#   #618 this invocation performed NO preflight at all and walked into the backup ungated; the rows
-#   export was the only reason, and it is idempotent, so it is recreated instead.
+# Scenario FE-PREFLIGHT-67 — an already-stopped entry still requires post-stop preflight.
+# Preconditions: the service is inactive at entry, so the pre-stop branch never runs. Recreate
+#   the idempotent rows export before validating the stopped service and starting the backup.
 # PASS: the run converges having performed exactly ONE preflight — the post-stop one — before the
 #   backup, and without stopping a service that was already inactive.
-# FAIL: no preflight (the #618 hole), or a stop of an already-inert service.
+# FAIL: no preflight, or a stop of an already-inert service.
 root=$TEST_TMP/preflight-inactive-entry
 setup_fixture "$root"
 echo false > "$root/test-state/service.active"
@@ -3151,9 +3144,9 @@ run_with_proc_sweep "$output" "$trace" run_driver_traced "$root" ||
 assert_trace_has_no_sentinels "$trace"
 
 # Scenario FE-DERIVED-IDENTITIES-00
-# Preconditions: a production-schema #557 manifest and otherwise-valid driver arguments.
-# PASS: the removed digest assertions are rejected during parsing before any durable mutation.
-# FAIL: a caller can still supply either derived Start identity.
+# Preconditions: a production-schema generation manifest and otherwise-valid driver arguments.
+# PASS: parsing rejects a caller-supplied --hot-config-hash before any durable mutation.
+# FAIL: the caller can override the derived hot configuration identity.
 root=$TEST_TMP/derived-identities
 setup_fixture "$root"
 driver_args "$root"
@@ -3165,9 +3158,9 @@ set -e
   fail "removed hot-config assertion was not rejected before mutation"
 
 # Scenario FE-SEPARATE-GENERATION-TARGET-00C
-# Preconditions: the authentic #557 staged paths/commit differ from the reviewed #545 target.
-# PASS: prepared binds the old installed bytes to #557 and records the target independently.
-# FAIL: the target must equal #557, or the installed old files are not proven from #557.
+# Preconditions: the verified generation's staged paths and commit differ from the reviewed target.
+# PASS: prepared binds the installed bytes to the generation manifest and records the target independently.
+# FAIL: the target must match the old generation, or its manifest fails to prove the installed files.
 root=$TEST_TMP/separate-identities
 setup_fixture "$root"
 driver_args "$root"
@@ -3208,7 +3201,7 @@ set -e
   fail "publishable production secret slot crossed the pre-Start boundary"
 
 # Scenario FE-OLD-GENERATION-DRIFT-00D
-# Preconditions: the installed old binary differs from the verified #557 artifact inventory.
+# Preconditions: the installed old binary differs from the verified generation's artifact inventory.
 # PASS: refusal occurs before the financial manifest or a stop intent.
 # FAIL: unverified old bytes become rollback authority.
 root=$TEST_TMP/old-generation-drift
@@ -3392,7 +3385,7 @@ set -e
 [[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$root/pe-financial-era.json") == prepared ]] ||
   fail "unbound rehearsal evidence advanced the prepared manifest"
 
-# Scenarios FE-REHEARSAL-LEGACY-MISSING-01A and FE-REHEARSAL-LEGACY-MALFORMED-01B (#584)
+# Scenarios FE-REHEARSAL-LEGACY-MISSING-01A and FE-REHEARSAL-LEGACY-MALFORMED-01B
 # Preconditions: PASS evidence remains hash-consistent after its legacy-continuation row is removed
 # or malformed. PASS: each form receives its exact typed refusal before any durable mutation.
 # FAIL: the driver reports another refusal or crosses the prepared boundary.
@@ -3438,7 +3431,7 @@ PY
 done
 
 # Scenarios FE-REHEARSAL-HARNESS-MISSING-01C through FE-REHEARSAL-HARNESS-DUPLICATE-01F
-# and FE-REHEARSAL-UNIT-POLICY-ROWS-01I (#586).
+# and FE-REHEARSAL-UNIT-POLICY-ROWS-01I.
 for harness_case in missing malformed mismatch duplicate; do
   root="$TEST_TMP/rehearsal-harness-$harness_case"
   setup_fixture "$root"
@@ -3583,7 +3576,7 @@ done
 # Scenario FE-REHEARSAL-DURABLE-BINDINGS-05
 # Preconditions: copied-state/readiness/sanitized-environment identities were bound in prepared,
 # then coherently replaced in both evidence layers with a new result-manifest digest.
-# PASS: guarded revalidation refuses the substituted evidence before stop intent.
+# PASS: revalidation in prepared refuses the substituted evidence before stop intent.
 # FAIL: a different copied checkpoint, readiness response, or sanitized environment authorizes guarded.
 for field in copy_manifest_sha256 readiness_sha256 rehearsal_environment_sha256; do
   root="$TEST_TMP/rehearsal-binding-$field"
@@ -3637,7 +3630,7 @@ set -e
   fail "hash-unbound harness-bundle substitution crossed the prepared boundary"
 
 # Scenario FE-REHEARSAL-UNIT-POLICY-DRIFT-01G: every pre-stop, guarded-entry, and pre-start
-# observation refuses drift from the stop policy bound at Prepared (#586).
+# observation refuses drift from the stop policy bound at Prepared.
 for drift_case in prepared_signal prepared_timeout stop_intent stopped_unreceipted \
   guarded_entry qualification_started service_start_intent; do
   root="$TEST_TMP/unit-policy-drift-$drift_case"
@@ -3718,7 +3711,7 @@ for drift_case in prepared_signal prepared_timeout stop_intent stopped_unreceipt
 done
 
 # Scenario FE-REHEARSAL-BUNDLE-RESUME-01H: pre-Start guarded resumes rebind only to the persisted
-# hermetic closure, while a completed Start preserves forced roll-forward (#586).
+# hermetic closure, while a completed Start preserves forced roll-forward.
 root=$TEST_TMP/rehearsal-bundle-resume-pre-start
 setup_fixture "$root"
 setup_hermetic_financial_driver "$root"
@@ -3790,7 +3783,7 @@ after=$(sha256sum "$root/prediction-markets/gen/g557/"{paper.log,source_events.l
 # Scenario FE-PREP-APPROVED-01A
 # Preconditions: each fresh fixture contains an Approved-only live admission marker.
 # Injected boundaries: preparation and representative later forward crash seams.
-# PASS: every invocation refuses at the real offline preparation call before archive or Start.
+# PASS: every invocation reaches the offline preparation shim and refuses before archive or Start.
 # FAIL: a requested later crash seam bypasses preparation, mutates a durable input, or starts.
 for boundary in preparation guarded qualification-started; do
   root="$TEST_TMP/prepare-approved-$boundary"
@@ -4007,7 +4000,7 @@ run_driver "$root" >/dev/null
 [[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$root/pe-financial-era.json") == started ]] ||
   fail "Start recovery did not durably roll forward to started"
 
-# Scenario FE-SERVICE-START-69 — a resumed activation accepts an era that has already traded (#628).
+# Scenario FE-SERVICE-START-69 — a resumed activation accepts an era that has already traded.
 # Preconditions: complete Start, service started, then an interruption before `started` is recorded.
 #   Before the retry the AUTHORITY reports a progressed era: `last_prepared_seq` set and cash moved.
 # PASS: the retry rolls forward to `started`, proving Start identity without re-proving pristineness,
@@ -4026,7 +4019,6 @@ set -e
 archive_before=$(<"$root/test-state/archive-count")
 start_before=$(<"$root/test-state/start-count")
 
-# The service is up and has traded: the authority has advanced past the pristine baseline.
 touch "$root/test-state/authority-has-traded"
 set +e
 output=$(run_driver "$root" 2>&1)
@@ -4149,7 +4141,7 @@ fi
 
 # Scenario FE-FORWARD-MATRIX-08
 # Preconditions: fresh fixture at each case; exact staged/environment and Legacy17 guard pass.
-# Injected boundaries: before, at, and after every durable manifest receipt, plus each atomic
+# Injected boundaries: before, at, and after each listed forward manifest receipt, plus each atomic
 # adoption action after rename and before its manifest receipt.
 # PASS: each case converges with one stop, archive, and start. FAIL: duplicate or stranded action.
 forward_manifest_boundaries=(
@@ -4197,8 +4189,8 @@ done
 
 # Scenario FE-ROLLBACK-MATRIX-09
 # Preconditions: stamped archive, deliberately changed local database, inert old service.
-# Injected boundaries: before, at, and after every rollback receipt.
-# PASS: catalog-equal remote restore, byte-equal local restore, and old start each occur once.
+# Injected boundaries: before, at, and after each listed rollback receipt.
+# PASS: the simulated remote restore, byte-equal local restore and old service start each occur once.
 # FAIL: retry restores while active, repeats a transition, or loses an equality proof.
 rollback_manifest_boundaries=(
   rollback-service-stopped rolling_back rollback-archive-restore-intent archive-restored
@@ -4448,8 +4440,8 @@ echo 'PASS: FE-ROLLBACK-RESUMED-WRITES-13'
 
 
 # ── FE-STREAMHASH-63: the three embedded Python hashes must not allocate per file size ──────────
-# #545 attempt 14 aborted AFTER stopping production and taking the backup, with MemoryError, because
-# each of these blocks read a whole file (the source log is 13.76 GB on a 1,967 MB host). Both the
+# Whole-file hashing can exhaust memory after shutdown and backup when the source log exceeds
+# host memory. The constrained subprocess must exercise bounded reads for both hashes. Both the
 # file length AND the recorded prefix length exceed the address-space limit below, so the prefix
 # verifier's allocation — which is driven by the recorded `bytes` — is genuinely exercised.
 sh63_root=$TEST_TMP/streamhash
@@ -4544,8 +4536,8 @@ echo "PASS: FE-STREAMHASH-63"
 # through any cursor — so the assertion does not depend on enumerating Python execution APIs. At
 # each `integrity_check` the effective `cache_size` is read back from that same connection, so a
 # later reset, a reset inside a script, or a second untuned check cannot pass. Whether the raised
-# cache actually shortens the check is an operational measurement against the real 4.28 GB copy,
-# recorded in the PR — never asserted here.
+# cache actually shortens the check requires a separate operational measurement against a
+# representative database.
 sh64_root=$TEST_TMP/backupcache
 mkdir -p "$sh64_root/tracer"
 cat > "$sh64_root/tracer/sitecustomize.py" <<'TRACER'
@@ -4862,7 +4854,7 @@ echo conflicting > "$root/pe-financial-era.act-545.verified.json"
 successor_expect_refusal "$root" 'conflicting retired manifest'
 fi
 
-# Current installed tuple, rather than #557 bytes, is the rollback authority.
+# Rollback must use the current installed tuple even when the original generation artifacts differ.
 if matrix_row_selected; then
 root=$TEST_TMP/successor-redeployed; setup_successor_fixture "$root"
 echo redeployed-binary >> "$root/prediction-markets/target/release/pe-service"

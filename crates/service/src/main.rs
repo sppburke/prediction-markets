@@ -501,7 +501,6 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
-    // --report: load config, compute P&L snapshot, print, exit.
     if env::args().any(|a| a == "--report") {
         return run_report();
     }
@@ -509,8 +508,8 @@ async fn run() -> Result<()> {
     if env::args().any(|a| a == "--rebuild-state") {
         return run_rebuild_state();
     }
-    // --backfill-supabase: one-time SQLite → Supabase push for the authoritative cutover
-    // (issue #397). Run once with the service stopped, before flipping the flag. Exits.
+    // Run the one-time SQLite → Supabase backfill with the service stopped,
+    // before enabling authoritative mode.
     if env::args().any(|a| a == "--backfill-supabase") {
         return run_backfill_supabase().await;
     }
@@ -596,7 +595,7 @@ async fn run() -> Result<()> {
     let disk_monitor = pe_service::disk_monitor::DiskMonitor::from_config(&cfg)?;
     disk_monitor.check_startup()?;
 
-    // Derive the financial era exactly once, from the verified paper log, before constructing
+    // Derive the financial era from the verified paper log before constructing
     // any HTTP client. A Start has no local-authority interpretation: credentials and the
     // Start-bound Supabase protocol are mandatory for every subsequent boot.
     let paper_frames = if cfg.event_log_path.exists() {
@@ -660,9 +659,9 @@ async fn run() -> Result<()> {
         "active paper risk causes rebuilt from the verified prefix"
     );
 
-    // #572: an installed generation's source log is verified once, under the writer lock, and
-    // every boot projection below is built from that walk. Any other migration phase keeps the
-    // established per-owner scans.
+    // An installed generation shares one locked source-log walk across boot projections.
+    // A loaded checkpoint defers raw prefix verification to the runtime owner.
+    // Other migration phases retain their per-owner scans.
     let migration_paths = PaperMigrationPaths {
         fixed_main: cfg.paper_state_db_path.clone(),
         source_log: cfg.source_event_log_path.clone(),
@@ -705,20 +704,19 @@ async fn run() -> Result<()> {
             "configured bankroll {configured_bankroll} differs from QualificationStarted baseline {starting_bankroll}"
         );
     }
-    // (#398 step 8) The boot-time Kelly approval guard was removed: its invariant now lives in
-    // `runtime_config::parse_config` and is re-enforced on every poll (and at boot via
-    // `load_initial_runtime_config`), so a runtime override change is governed too — not just the
-    // boot value. An above-ceiling override without the approval flag rejects the whole proposal.
+    // `runtime_config::parse_config` enforces Kelly approval at boot through
+    // `load_initial_runtime_config` and on every poll. An above-ceiling override
+    // without the approval flag rejects the whole proposal.
 
-    // Copy-entry gate posture. The leader-price band was removed in #339 — live sizing
-    // is re-based on the current market price instead (see the orchestrator copy path).
+    // The entry gate checks first-entry eligibility. The copy path uses current
+    // market pricing for sizing.
     let entry_gate_config = CopyEntryGateConfig;
 
-    // #398 WS1: Supabase `service_config` is authoritative for the non-secret runtime knobs.
+    // Supabase `service_config` is authoritative for the non-secret runtime knobs.
     // Fetch and validate it once at boot inside the existing twenty-second request envelope.
-    // No listener or producer starts without one complete valid hot snapshot (#544).
-    // The ordinary paper service has no credentialed construction path. Supabase therefore cannot
-    // promote it into live execution; the isolated canary binary owns separate credentials/state.
+    // No listener or producer starts without one complete valid hot snapshot.
+    // Runtime mode validation rejects live promotion. Ordinary live fan-out loads
+    // its own identity, and the isolated canary owns separate credentials and state.
     let clob_creds_present = false;
     anyhow::ensure!(
         !cfg.supabase_url.is_empty(),
@@ -770,7 +768,7 @@ async fn run() -> Result<()> {
     let (projection_dirty, projection_dirty_rx) = projection_dirty_channel();
     let projection_status = WatchlistProjectionStatus::default();
 
-    // Shared writer mutex (#350 WS1 PR-D): serializes the score-update refresh loop and the
+    // The shared writer mutex serializes the score-update refresh loop and the
     // maintenance tick's evict+backfill on the live watchlist's ArcSwap (readers stay lock-free).
     let watchlist_writer_lock = Arc::new(tokio::sync::Mutex::new(()));
     let applied_watchlist_capacity = AppliedWatchlistCapacity::new(initial_watchlist_size);
@@ -780,7 +778,7 @@ async fn run() -> Result<()> {
     validate_migration_authority(paper_schema_version, cfg.supabase_authoritative)
         .context("validate paper migration authority mode")?;
     if paper_schema_version == 1 {
-        // #544 activation prerequisites apply only to the one-time v1->v2 boot:
+        // Activation prerequisites apply only to the one-time v1->v2 boot:
         // a later ordinary boot must accept any VALID applied snapshot (cap edits
         // in 1..=10_000 are legitimate after activation).
         validate_initial_configuration(&live_runtime_config.snapshot())
@@ -810,7 +808,7 @@ async fn run() -> Result<()> {
     paper_state
         .init_bankroll(starting_bankroll)
         .context("initialise paper-state bankroll")?;
-    // #628: the Start-baseline gate (`check_start_baseline_bankroll` documents why it binds only
+    // The Start-baseline gate (`check_start_baseline_bankroll` documents why it binds only
     // while a store is untraded). The progress marker is per-store on purpose: the authority can
     // apply a fill before the local projection catches up, so one shared predicate would wrongly
     // refuse one side or excuse the other. It is deliberately NOT "has a Start been recorded" —
@@ -829,10 +827,9 @@ async fn run() -> Result<()> {
             starting_bankroll,
         )?;
     }
-    // #511: LEGACY-ONLY blind frame replay. In authoritative mode the boot frame-walk
-    // below owns local application — every unresolved frame is decided by the authority
-    // (`commit_fill_v2`), so a refused frame can never resurrect locally. The blind
-    // replay would apply such frames unconditionally.
+    // Blind replay is limited to local pre-Start state. Authoritative recovery must
+    // establish each frame's disposition before local application, or a refused
+    // frame could resurrect locally.
     if !cfg.supabase_authoritative && financial_start.is_none() {
         let reconciled = reconcile_paper_state(&cfg.event_log_path, &paper_state)
             .context("reconcile paper-state from event log")?;
@@ -844,11 +841,10 @@ async fn run() -> Result<()> {
         }
     }
 
-    // Supabase authoritative client (issue #397): built only when the flag is set. It is the
-    // sole writer of `paper_fills`/`settled_markets` (the best-effort `run_sink` is not spawned
-    // below), and runs the boot frame-walk-then-pull so the bankroll/positions read just after
-    // reflect the Supabase source of truth. Fail-closed: requires the service-role secret, and
-    // a walk/pull error aborts boot (refuse to run authoritative without the authority).
+    // Authoritative mode requires the service-role secret and excludes the best-effort
+    // sink from `paper_fills` and `settled_markets`. Pre-Start boot walks frames and
+    // pulls authority state. After Start, boot checks authoritative progress before
+    // converging the financial prefix. Authority failures abort boot.
     let supabase_state = if cfg.supabase_authoritative {
         anyhow::ensure!(
             !cfg.supabase_url.is_empty(),
@@ -866,7 +862,7 @@ async fn run() -> Result<()> {
             &cfg.supabase_secret_key,
         );
         if financial_start.is_some() {
-            // #628: one observation, so the balance and the progress marker cannot straddle a
+            // Read both in one observation so the balance and progress marker cannot straddle a
             // concurrent fill and make a legitimate first fill look like a corrupt balance.
             let authoritative = client
                 .fetch_bankroll_progress()
@@ -982,7 +978,7 @@ async fn run() -> Result<()> {
         }
     }
 
-    // #508 Decision 10 (#511: AFTER frame dispositions exist in either mode): resume staged
+    // Once frame dispositions exist in either mode, resume staged
     // dispatch aggregates — flip seeds whose fill frame reached a disposition, finalize
     // stuck seeds, leave redeliverable seeds pending. Never reconstructs targets.
     if financial_start.is_none() {
@@ -1008,8 +1004,8 @@ async fn run() -> Result<()> {
     // history completeness filters AFTER it — the bracket's complete fixed-end
     // activity catch-up is the reconciliation that promotes the one-time
     // conservative sidecar seed, so at the first v2 boot nothing is complete
-    // until the bracket has run (#544 activation fix: the previous pre-bracket
-    // non-empty assertion made the first migration boot fail closed forever).
+    // until the bracket has run. Requiring a nonempty complete set earlier
+    // would prevent the first migration boot from succeeding.
     let fenced: std::collections::HashSet<_> = paper_state
         .wallet_fences()
         .context("load durable wallet fences")?
@@ -1048,7 +1044,7 @@ async fn run() -> Result<()> {
     }))
     .context("encode source-log generation for position validation")?;
     // One fetcher owns the documented public-API rate gate for boot brackets
-    // and runtime reconciliation (#544).
+    // and runtime reconciliation.
     let position_fetcher: Arc<dyn ReconciliationFetcher> = Arc::new(
         ReqwestFetcher::new(reqwest::Client::new()).with_rate_limit_retry_max_secs(
             pe_source_polymarket_public::RECONCILIATION_RATE_LIMIT_RETRY_SECS,
@@ -1350,8 +1346,8 @@ async fn run() -> Result<()> {
         .await
         .with_context(|| format!("bind {}", cfg.bind))?;
 
-    // Seed the delivery cursor without mutating the ordered activity ledger. The positions API
-    // is no longer an overwrite authority (#544).
+    // Seed the delivery cursor without mutating the ordered activity ledger.
+    // Positions API reads cannot overwrite ordered activity.
     let mut cursor_seeded = 0usize;
     for (wallet, last_trade_unix) in &bootstrap_last_trade {
         if let Err(e) = paper_state.seed_cursor_if_absent(wallet, *last_trade_unix) {
@@ -1362,7 +1358,7 @@ async fn run() -> Result<()> {
     }
     info!(cursor_seeded, "startup delivery cursors seeded");
 
-    // Bounded service-side activity-bucket/admission control channel (#544).
+    // Bounded service-side activity-bucket/admission control channel.
     let (control_tx, control_rx) = mpsc::channel(2);
     let source_receipts = match source_log_boot.as_ref() {
         Some(boot) => boot.receipt_index(),
@@ -1394,7 +1390,7 @@ async fn run() -> Result<()> {
     let (producer_start_tx, producer_start_rx) = watch::channel(false);
 
     // Runtime admissions prove durable history and recheck the fence under the shared
-    // watchlist-writer lock before publication. Lane D adds the causal positions bracket.
+    // watchlist-writer lock before publication. Admission also requires a causal positions bracket.
     let admission_preparer = AdmissionPreparer::with_validator(
         control_tx.clone(),
         paper_state.clone(),
@@ -1403,8 +1399,8 @@ async fn run() -> Result<()> {
     .with_source_log(orchestrator_source_log.clone());
 
     // Rebuild durable reader obligations before either source producer starts.
-    // The existing source log plus aggregate records are sufficient, so #544
-    // adds no second database or obligation table.
+    // The source log and aggregate records suffice to reconstruct obligations
+    // without a separate database or obligation table.
     let obligations = match source_log_boot.as_mut() {
         Some(boot) => boot
             .obligations(&paper_state, &cfg.event_log_path)
@@ -1526,7 +1522,7 @@ async fn run() -> Result<()> {
         }
     });
 
-    // Polymarket trade poller task. Reads the live wallet set per poll round (#339).
+    // The Polymarket trade poller reads the live wallet set each round.
     let mut poller_start = producer_start_rx;
     let poller_watchlist = live_watchlist.clone();
     let poller_paper_state = paper_state.clone();
@@ -1575,21 +1571,20 @@ async fn run() -> Result<()> {
         .map_err(TaskFailure::typed)
     });
 
-    // Orchestrator.
     // Dashboard-only end-time projection; active economics uses admission evidence directly.
     let market_end_cache = MarketEndCache::new(cfg.gamma_base_url.clone());
     // Mid-price cache for marking open dashboard positions to market (own rate gate).
     let mid_price_cache = MidPriceCache::new(cfg.gamma_base_url.clone())
         .with_source_log(orchestrator_source_log.clone());
 
-    // Supabase analytics sink (issue #343): best-effort dual-write of fills + settlements.
+    // The Supabase analytics sink mirrors fills and settlements on a best-effort basis.
     // Spawned only when enabled and a Supabase URL is configured; otherwise `None` (no-op).
-    // Not spawned in authoritative mode (issue #397): the Prepared-sequenced
+    // Authoritative mode excludes this sink because the Prepared-sequenced
     // `commit_fill_v2`/`apply_resolution_v2` paths own `paper_fills`/`settled_markets`, so a
     // best-effort `merge-duplicates` upsert from `run_sink` must not race them. With
     // `sink_handle = None`
     // the active financial protocol remains the only paper-state writer; the liquidity-snapshot
-    // worker (#350) keeps its own gate and stays alive.
+    // worker keeps its own gate and stays alive.
     let sink_handle =
         if cfg.supabase_sink_enabled && !cfg.supabase_url.is_empty() && !cfg.supabase_authoritative
         {
@@ -1619,17 +1614,12 @@ async fn run() -> Result<()> {
             None
         };
 
-    // Liquidity-at-fill capture (issue #350 WS2 PR-H): off-hot-path Gamma + CLOB /book snapshot
-    // per BUY fill, written to SQLite (canonical) + a best-effort Supabase mirror. Spawned under
-    // the same gate as the sink (the mirror reuses the Supabase writer); the worker shares the
-    // orchestrator's mid-price cache so a fill rarely incurs an extra Gamma fetch. The
-    // empty-secret-key warning is emitted once by the sink block above (identical gate) and
-    // covers this writer too — keep the blocks ordered so it is not duplicated.
-    // One shared CLOB /book fetcher (#398 WS2, now also the #486 paper best-ask hot path): its 5
-    // rps rate gate is global across the snapshot worker, the price-impact gate, and the best-ask
-    // fill basis. Built unconditionally so the orchestrator always has it; the worker clones it
-    // only when the snapshot block runs. `with_base_url` is override-only parity with the order
-    // adapter (no prod change at the default) — the book is now on the paper fill path (#486).
+    // Off-path BUY snapshots combine Gamma and CLOB `/book` evidence in SQLite
+    // with a best-effort Supabase mirror. Snapshot capture requires the sink flag
+    // and URL, including in authoritative mode where the analytics sink is disabled.
+    // The worker shares the orchestrator's mid-price cache and the paper `/book`
+    // fetcher's rate gate. The orchestrator always needs that fetcher for ladder
+    // pricing. Ordinary live fan-out constructs a separate fetcher.
     let book_http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
@@ -1687,10 +1677,9 @@ async fn run() -> Result<()> {
         None
     };
 
-    // #508: live account contexts — one boot fetch (best-effort; empty on failure) plus a
-    // 30 s refresh loop, mirroring the config poller's last-known-good posture. With no
-    // Supabase (or no armed accounts) the snapshot is empty and the copy path is the
-    // Phase-A baseline (no dispatch seeds are staged).
+    // Live accounts start with a best-effort boot fetch and refresh every 30 s.
+    // Boot failure yields an empty snapshot. Unarmed accounts can remain present,
+    // but unavailable or stale snapshots and empty armed-target sets stage no new seeds.
     let live_accounts = if cfg.supabase_url.is_empty() {
         None
     } else {
@@ -1948,8 +1937,7 @@ async fn run() -> Result<()> {
     .await
     .context("establish current boot watchlist scores before releasing producers")?;
 
-    // Cumulative authoritative-RPC counter for status.json — grabbed before `supabase_state`
-    // is moved into the resolution task below; `None` when not in authoritative mode.
+    // `status.json` exposes the cumulative RPC count only in authoritative mode.
     let supabase_rpc_calls = supabase_state.as_ref().map(|c| c.call_counter());
 
     if financial_start.is_some() {
@@ -1965,8 +1953,8 @@ async fn run() -> Result<()> {
         supervisor.spawn(TaskName::ResolutionPoller, resolution_poller);
     }
 
-    // Live-watchlist refresh task (#339): poll Supabase on the configured interval and refresh
-    // the scores of the live set (score-update-only, #350 WS1). Spawned only when configured.
+    // The refresh owner also publishes the effective projection when periodic score
+    // refresh is disabled. Score refresh alone does not change membership.
     let refresh = run_supabase_refresh_loop(
         live_watchlist.clone(),
         paper_state.clone(),
@@ -1985,8 +1973,8 @@ async fn run() -> Result<()> {
         cancel_at(refresh, shutdown.subscribe(), ShutdownPhase::StopProducers),
     );
 
-    // Watchlist maintenance tick (#350 WS1 PR-D): inactivity + underperformance knockout +
-    // atomic backfill. Spawned only when Supabase is configured and the interval is non-zero.
+    // Maintenance requires Supabase and a nonzero interval. It publishes prepared
+    // backfills incrementally and applies inactivity only in knockout mode.
     if !cfg.supabase_url.is_empty() && cfg.maintenance_interval_secs > 0 {
         let demotion_cb_alpha = Decimal::from_str(&cfg.demotion_cb_alpha)
             .with_context(|| format!("parse demotion_cb_alpha '{}'", cfg.demotion_cb_alpha))?;
@@ -2095,7 +2083,7 @@ async fn run() -> Result<()> {
     }
 
     // A zero interval disables periodic writes but retains the critical owner so coordinated
-    // shutdown still publishes one final identity/task snapshot (#544).
+    // shutdown still publishes one final identity/task snapshot.
     let status_interval =
         (cfg.status_interval_secs > 0).then(|| Duration::from_secs(cfg.status_interval_secs));
     // Register the final two owners before the status writer's immediate first tick.
@@ -2127,7 +2115,6 @@ async fn run() -> Result<()> {
             .map_err(TaskFailure::typed)
     });
 
-    // Shared state for paper API handlers.
     let paper_api_state = Arc::new(PaperApiState {
         paper_state: paper_state.clone(),
         initial_bankroll: starting_bankroll,
@@ -2135,7 +2122,6 @@ async fn run() -> Result<()> {
         mid_price_cache,
     });
 
-    // HTTP server: health + paper API.
     let app = Router::new()
         .route("/health/live", get(pe_service::health::live))
         .route("/health/ready", get(pe_service::health::ready))
@@ -2213,8 +2199,8 @@ async fn run() -> Result<()> {
         }
     };
 
-    // One application-wide deadline bounds every drain and join. A timeout aborts only the named
-    // stragglers and immediately joins those abort completions; no task is detached (#544).
+    // Drain phases share a deadline. Named stragglers are aborted and joined on timeout.
+    // The final status write and checkpoint joins have additional bounded budgets.
     let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
     advance_shutdown(&shutdown, &task_status, ShutdownPhase::StopProducers);
     checkpoint_slot.cancel();
@@ -2237,7 +2223,7 @@ async fn run() -> Result<()> {
     drop(producer_start_tx);
     drop(admission_preparer);
     drop(control_tx);
-    // Issue #599: the orchestrator drains until every control sender is gone; the release and
+    // The orchestrator drains until every strong control sender is gone. The release and
     // seal handles below were cloned into producers that have joined, so main's originals go too.
     drop(risk_halt_release);
     drop(qualification_seal);
@@ -2264,7 +2250,7 @@ async fn run() -> Result<()> {
     task_status.advance_phase(ShutdownPhase::Complete);
     shutdown.advance(ShutdownPhase::FinalStatus);
     // The final status write gets its own minimum budget even when earlier
-    // phases exhausted the shared deadline (#544 review round 3): the last
+    // phases exhausted the shared deadline because the last
     // snapshot is the restart operator's primary evidence and must not be
     // aborted just because a producer overspent.
     let final_status_deadline =
@@ -2400,8 +2386,6 @@ fn build_identity() -> &'static str {
     pe_service::build_info::embedded().source_revision
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
 /// Wipe the paper-state DB (after backup) and replay all event-log fills from scratch.
 ///
 /// Reconstructs: `fills`, `positions`, `bankroll`, `last_applied_event_seq`.
@@ -2411,7 +2395,7 @@ fn build_identity() -> &'static str {
 fn run_rebuild_state() -> Result<()> {
     let cfg = load_config()?;
     ensure_pre_start_paper_log(&cfg.event_log_path, "--rebuild-state")?;
-    // #511: frame-only reconstruction cannot know authority dispositions (a refused or
+    // Frame-only reconstruction cannot know authority dispositions (a refused or
     // ambiguously-failed frame would resurrect locally and diverge from Supabase).
     // Rebuild is a LEGACY-mode tool.
     anyhow::ensure!(
@@ -2442,7 +2426,7 @@ fn run_rebuild_state() -> Result<()> {
         .init_bankroll(configured_bankroll)
         .context("init bankroll")?;
 
-    // #511: restore the settled-markets authority from the backup BEFORE replaying, so
+    // Restore the settled-markets authority from the backup before replaying, so
     // replay refuses fills into already-settled markets instead of resurrecting
     // never-creditable positions.
     if backup_path.exists() {
@@ -2493,7 +2477,7 @@ fn run_rollback_paper_v1() -> Result<()> {
 }
 
 /// Rebind the installed migration record of a generation that was moved as a whole (the
-/// rehearsal's private copy) to the configured paths, then exit (#570). A no-op for a moved copy
+/// rehearsal's private copy) to the configured paths, then exit. A no-op for a moved copy
 /// whose recorded paths already match; refused for a main still in its recorded origin directory
 /// (the production generation), whether or not its paths match.
 fn run_update_paper_migration_paths() -> Result<()> {
@@ -2513,7 +2497,7 @@ fn run_update_paper_migration_paths() -> Result<()> {
     Ok(())
 }
 
-/// One-time SQLite → Supabase backfill for the authoritative cutover (issue #397), then exit.
+/// One-time SQLite → Supabase backfill for the authoritative cutover, then exit.
 ///
 /// Reconciles the local paper-state from the event log (so its scalars are complete), then
 /// pushes `paper_bankroll` + `paper_positions`, completes the `paper_fills` tail, and seeds
@@ -2583,8 +2567,7 @@ fn run_report() -> Result<()> {
     let configured_bankroll = Decimal::from_str(&cfg.bankroll_usd)
         .with_context(|| format!("parse bankroll_usd '{}'", cfg.bankroll_usd))?;
     let store = ResolutionStore::load(Arc::clone(&paper_state)).context("load resolutions")?;
-    // `--report` is offline (no live mids): value open positions at $0, matching
-    // the prior report semantics.
+    // Offline `--report` has no live mids, so it values open positions at $0.
     let snapshot = PnlLedger::snapshot(
         &paper_state,
         &store,
@@ -2610,7 +2593,6 @@ fn load_config() -> Result<ServiceConfig> {
         }
     }
 
-    // First non-flag argument is the optional TOML config path.
     let config_path = args
         .iter()
         .find(|a| !a.starts_with("--"))

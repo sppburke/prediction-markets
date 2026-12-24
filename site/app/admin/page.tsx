@@ -1,4 +1,4 @@
-// Admin panel (#398 WS3, step 17): edit the Supabase-authoritative `service_config` knobs.
+// Admin panel for editing the Supabase-authoritative `service_config` knobs.
 // Server Component — re-resolves admin access on the request, reads rows via the anon client (RLS
 // allows anon SELECT), and hands them to the client table for editing.
 import Link from "next/link";

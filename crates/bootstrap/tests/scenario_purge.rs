@@ -1,11 +1,8 @@
-//! Scenario tests for `pe-bootstrap purge` (issue #385).
+//! Scenario tests for `pe-bootstrap purge`.
 //!
-//! Deterministic, no network. Cache-level invariants (override-by-source-bit,
-//! atomic tombstone, rule-B freshness/recency, the activation guard) use a fixed
-//! `now_unix`; the two `run_purge` end-to-end scenarios use the wall clock with a
-//! wide (24 h / 14 d) slack so the PASS/FAIL outcome is clock-independent.
-//!
-//! Each scenario states a single PASS criterion before the test body.
+//! Cache-level checks use fixed timestamps for source overrides, tombstones,
+//! freshness and activation. End-to-end purge cases use the wall clock with
+//! margins around the freshness and dormancy boundaries. No network calls.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -31,7 +28,7 @@ fn open_cache(dir: &TempDir) -> WalletCache {
     WalletCache::open(&dir.path().join("cache.db")).unwrap()
 }
 
-/// Names of every index on the `trades` table (issue #401). Includes SQLite's
+/// Names of every index on the `trades` table. Includes SQLite's
 /// auto-index for the `source_trade_id` PK, so assert presence/absence of named
 /// indexes rather than exact set equality.
 fn trades_index_names(cache: &WalletCache) -> HashSet<String> {
@@ -44,7 +41,7 @@ fn trades_index_names(cache: &WalletCache) -> HashSet<String> {
         .collect()
 }
 
-/// Key columns of `index`, in index order (issue #401). `PRAGMA index_info`
+/// Key columns of `index`, in index order. `PRAGMA index_info`
 /// returns one row per key column in `seqno` order; `name` is col 2.
 fn index_columns(cache: &WalletCache, index: &str) -> Vec<String> {
     let conn = cache.raw_conn_for_test();
@@ -57,7 +54,7 @@ fn index_columns(cache: &WalletCache, index: &str) -> Vec<String> {
         .collect()
 }
 
-/// `PRAGMA freelist_count` — free (unused) pages in the main DB file (issue #401).
+/// `PRAGMA freelist_count` — free (unused) pages in the main DB file.
 /// VACUUM drains this to 0; a plain DELETE (no `auto_vacuum`) only grows it.
 fn freelist_count(cache: &WalletCache) -> i64 {
     cache
@@ -66,8 +63,8 @@ fn freelist_count(cache: &WalletCache) -> i64 {
         .unwrap()
 }
 
-/// `PRAGMA page_count` — total pages in the main DB file (issue #401). Only
-/// free-page reclamation (conversion VACUUM / incremental_vacuum, #538) shrinks
+/// `PRAGMA page_count` — total pages in the main DB file. Only
+/// free-page reclamation (conversion VACUUM or incremental_vacuum) shrinks
 /// it; a plain DELETE leaves it unchanged (freed pages go to the freelist).
 fn page_count(cache: &WalletCache) -> i64 {
     cache
@@ -111,7 +108,6 @@ fn lift_outcome(bit: i64) -> (bool, bool) {
         !cache.conn_for_test_wallet_exists(&w),
         "setup: wallet row not deleted"
     );
-    // Re-discovery via the source under test.
     upsert(&mut cache, &w, bit);
     (
         cache.is_purged(&w).unwrap(),
@@ -131,9 +127,8 @@ fn leaderboard_rediscovery_lifts_tombstone() {
 
 #[test]
 fn retired_radion_bit_no_longer_lifts() {
-    // Regression guard for the Radion retirement: bit 32 was SRC_RADION and used to
-    // lift the tombstone. After retirement it is dropped from TOMBSTONE_OVERRIDE_SOURCES
-    // (48 → 16), so a legacy row carrying only bit 32 must NOT lift (32 & 16 == 0).
+    // The persisted legacy Radion bit 32 must never lift a tombstone.
+    // It does not overlap TOMBSTONE_OVERRIDE_SOURCES (32 & 16 == 0).
     let (still_purged, exists) = lift_outcome(0b0100000);
     assert!(
         still_purged && !exists,
@@ -177,9 +172,8 @@ fn migrate_trades_rediscovery_does_not_lift() {
 
 #[test]
 fn armed_purge_deletes_both_tombstones_proven_loser_only() {
-    // PASS: an armed purge removes both wallets from wallets+trades+snapshots and
-    // writes a tombstone for the proven loser ONLY — and the proven loser is never
-    // observed deleted-without-its-tombstone (atomicity postcondition).
+    // PASS: after the armed purge, both wallets and their trade and snapshot
+    // rows are gone. Only the proven loser has a tombstone.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
     let wa = wallet_hex(0xa);
@@ -194,9 +188,7 @@ fn armed_purge_deletes_both_tombstones_proven_loser_only() {
         .purge_wallets(&[proven(&wa), dead(&wb)], 5_000, false)
         .unwrap();
 
-    // Atomicity: proven loser deleted AND tombstoned (never one without the other).
     assert!(!cache.conn_for_test_wallet_exists(&wa) && cache.is_purged(&wa).unwrap());
-    // Dead weight deleted, NOT tombstoned.
     assert!(!cache.conn_for_test_wallet_exists(&wb) && !cache.is_purged(&wb).unwrap());
     assert!(cache.trades_for(&wa).is_empty() && cache.trades_for(&wb).is_empty());
     assert_eq!(report.proven_losers_deleted, 1);
@@ -256,7 +248,6 @@ fn activation_skips_tombstoned_wallet() {
         let mut cache = open_cache(&dir);
         let w = wallet_hex(0x1);
         let c = wallet_hex(0x2);
-        // Tombstone w (create + armed-purge).
         upsert(&mut cache, &w, SRC_LEADERBOARD);
         cache.conn_for_test_insert_trade(&w, "t", 1_000);
         cache.purge_wallets(&[proven(&w)], 2_000, false).unwrap();
@@ -297,8 +288,8 @@ fn activation_skips_tombstoned_wallet() {
 
 #[test]
 fn dead_weight_candidates_freshness_and_recency() {
-    // PASS: only an active, refreshed-this-run, dormant>14d wallet is a candidate;
-    // a stale-fetch (soft-failed backfill), recently-active, inactive, or
+    // PASS: only an active wallet with a fresh fetch and >14 days of dormancy qualifies.
+    // A stale-fetch (soft-failed backfill), recently-active, inactive, or
     // zero-trade wallet is excluded.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
@@ -361,8 +352,8 @@ fn cfg(csv: String, enabled: bool) -> BootstrapConfig {
     }
 }
 
-/// Like [`cfg`] but pins `purge_bulk_min_wallets` (issue #401) so a scenario can
-/// force the bulk path (low threshold) or the incremental path (huge threshold)
+/// Like [`cfg`] but pins `purge_bulk_min_wallets` so a scenario can
+/// force the bulk path (low threshold) or the subthreshold path (high threshold)
 /// regardless of the small delete-set sizes these deterministic fixtures use.
 fn cfg_with_bulk_min(csv: String, enabled: bool, bulk_min: u64) -> BootstrapConfig {
     BootstrapConfig {
@@ -379,9 +370,9 @@ fn active_with_trade(cache: &mut WalletCache, w: &str, fetch_ts: i64, trade_ts: 
     cache.conn_for_test_insert_trade(w, &format!("{w}-t"), trade_ts);
 }
 
-/// An active, freshly-fetched, dormant (rule-B) wallet carrying `n` trades (issue
-/// #401). Sized so its delete frees ≥1 full page (page_size 4096, `auto_vacuum`
-/// OFF) — otherwise the freelist/page-count assertions would be vacuous.
+/// An active, freshly fetched, dormant rule-B wallet carrying `n` trades.
+/// Reclamation scenarios must choose enough trades to free whole pages so
+/// freelist and page-count assertions are meaningful.
 fn dead_weight_with_n_trades(
     cache: &mut WalletCache,
     w: &str,
@@ -474,7 +465,7 @@ fn infra_purge_honors_shared_enable_flag_and_invalidates_wallet_derived_data() {
     // PASS: purge-infra is report-only with purge_enabled=false, then an armed
     // call deletes only infra wallet-keyed rows, writes a non-liftable
     // exclusion, clears the first-mover cache, and preserves activation audit.
-    // No source, a market participant included, removes an infra mark (#826).
+    // No source, including a market participant, removes an infrastructure mark.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
     let infra = wallet_hex(0x31);
@@ -592,7 +583,7 @@ fn infra_purge_honors_shared_enable_flag_and_invalidates_wallet_derived_data() {
     assert_eq!(reason, "infra");
 }
 
-// ── #401: bulk-delete index drop/rebuild + SCHEMA-on-open backstop ────────────
+// ── bulk-delete index drop/rebuild + SCHEMA-on-open backstop ──────────────────
 
 #[test]
 fn drop_then_create_trades_indexes_roundtrips() {
@@ -656,8 +647,8 @@ fn armed_run_purge_keeps_trades_indexes_intact() {
     // PASS: after a full armed run_purge in BULK mode (drop → delete → reclaim →
     // recreate) all three trades indexes are present and the covering index keeps
     // its 5-column order — the drop/rebuild dance leaves a correct schema. Forced
-    // bulk via threshold=1 (issue #401), since the 2-wallet delete-set would
-    // otherwise take the incremental path that never drops an index.
+    // bulk via threshold=1, since the two-wallet delete set would otherwise
+    // take the subthreshold path that keeps the indexes live.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -744,13 +735,13 @@ fn schema_on_open_heals_dropped_trades_indexes() {
     );
 }
 
-// ── #401: size-gated bulk vs incremental purge ───────────────────────────────
+// ── size-gated bulk vs subthreshold purge ────────────────────────────────────
 
 #[test]
 fn run_purge_bulk_mode_vacuums_and_reclaims() {
     // PASS: an armed purge whose delete-set >= purge_bulk_min_wallets runs in BULK
     // mode — the two non-lookup indexes are dropped+rebuilt (present afterward) AND
-    // free-page reclamation (#538: incremental_vacuum here — a fresh test db is
+    // free-page reclamation (incremental_vacuum here — a fresh test db is
     // born auto_vacuum=INCREMENTAL) drains the freelist and shrinks the file.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
@@ -780,14 +771,12 @@ fn run_purge_bulk_mode_vacuums_and_reclaims() {
         cache.conn_for_test_wallet_exists(&wfresh),
         "fresh winner spared"
     );
-    // Dropped-then-rebuilt: the two secondary indexes are present again.
     let idx = trades_index_names(&cache);
     assert!(idx.contains("idx_trades_market_id"), "market_id rebuilt");
     assert!(
         idx.contains("idx_trades_buy_market_outcome_wallet_ts"),
         "covering index rebuilt"
     );
-    // Reclamation ran: freelist drained to zero and the file shrank.
     assert_eq!(
         freelist_count(&cache),
         0,
@@ -807,8 +796,8 @@ fn run_purge_bulk_mode_vacuums_and_reclaims() {
 fn run_purge_subthreshold_mode_keeps_indexes_no_reclamation() {
     // PASS: an armed purge whose delete-set < purge_bulk_min_wallets runs in
     // SUBTHRESHOLD mode — the two secondary indexes are never dropped (present) and
-    // no reclamation runs (freelist_count > 0 and page_count unchanged; #538
-    // recovery reclamation fires here only when reclamation_pending is set).
+    // no reclamation runs (freelist_count > 0 and page_count unchanged).
+    // Recovery reclamation runs here only when reclamation_pending is set.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -836,14 +825,12 @@ fn run_purge_subthreshold_mode_keeps_indexes_no_reclamation() {
         !cache.conn_for_test_wallet_exists(&wd),
         "dead weight removed"
     );
-    // Indexes never dropped: incremental keeps them live.
     let idx = trades_index_names(&cache);
     assert!(idx.contains("idx_trades_market_id"), "market_id index live");
     assert!(
         idx.contains("idx_trades_buy_market_outcome_wallet_ts"),
         "covering index live"
     );
-    // No reclamation: freed pages sit on the freelist and the file does not shrink.
     assert!(
         freelist_count(&cache) > 0,
         "subthreshold delete frees pages to the freelist (no reclamation)"
@@ -858,7 +845,7 @@ fn run_purge_subthreshold_mode_keeps_indexes_no_reclamation() {
     );
 }
 
-// ── #538: incremental reclamation + pending-marker recovery ──────────────────
+// ── incremental reclamation + pending-marker recovery ────────────────────────
 
 #[test]
 fn legacy_mode0_db_converts_via_full_vacuum() {
@@ -918,7 +905,7 @@ fn bulk_error_ordering_recreates_then_propagates() {
     // PASS: an injected mid-delete failure (tombstone table dropped) makes the
     // bulk purge return Err, but the recreate-then-propagate contract still
     // rebuilds both indexes, reclamation is skipped, and reclamation_pending
-    // stays SET so the next purge recovers (#538 ordering contract).
+    // stays set so the next armed purge can recover.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -962,8 +949,8 @@ fn bulk_error_ordering_recreates_then_propagates() {
 
 #[test]
 fn infra_purge_never_services_pending_recovery() {
-    // #538 H-finding regression: direct purge-infra owns only infrastructure
-    // selection/deletion — a pending marker must NOT trigger reclamation there.
+    // A report-only infrastructure purge must leave the pending reclamation
+    // marker untouched.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
     cache.set_reclamation_pending().unwrap();
@@ -983,8 +970,8 @@ fn infra_purge_never_services_pending_recovery() {
 
 #[test]
 fn reclamation_pending_recovery_via_subthreshold_purge() {
-    // PASS (end-to-end shape of the #538 recovery; the no-DROP-INDEX proof is the
-    // in-crate trace test): with the marker set and an empty delete set, an armed
+    // PASS (the in-crate trace test separately verifies no DROP INDEX):
+    // with the marker set and an empty delete set, an armed
     // subthreshold purge reclaims, ensures indexes, and clears the marker.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
@@ -1040,7 +1027,7 @@ fn recovery_only_path_cannot_select_or_delete_wallets() {
     assert!(indexes.contains("idx_trades_buy_market_outcome_wallet_ts"));
 }
 
-// ── archive-before-DELETE (item 3.7, 2026-07-01 decision record / #417) ────────
+// ── archive-before-DELETE ────────────────────────────────────────────────────
 
 /// The derived archive path for a test tempdir cache (`cache.db` →
 /// `cache.purge-archive.db`).
@@ -1099,7 +1086,6 @@ fn armed_purge_archives_before_delete() {
         .unwrap();
     assert_eq!(reason_a, "proven_loser");
     assert_eq!(reason_c, "dead_weight");
-    // Spared winner is NOT archived.
     let wb_rows: i64 = arch
         .query_row(
             "SELECT COUNT(*) FROM wallets WHERE wallet_hex = ?1",
@@ -1108,7 +1094,6 @@ fn armed_purge_archives_before_delete() {
         )
         .unwrap();
     assert_eq!(wb_rows, 0);
-    // And the live side is actually purged (archive happened BEFORE delete).
     assert!(!cache.conn_for_test_wallet_exists(&wa));
     assert!(!cache.conn_for_test_wallet_exists(&wc));
     assert!(cache.conn_for_test_wallet_exists(&wb));
@@ -1130,7 +1115,6 @@ fn dry_run_and_disabled_archive_write_nothing() {
                 0x000000000000000000000000000000000000000a,-3.0,-0.5,50,True\n\
                 0x000000000000000000000000000000000000000b,5.0,0.2,40,True\n";
 
-    // Dry run: nothing deleted, nothing archived.
     let csv = write_csv(&dir, body);
     run_purge(&cfg(csv.clone(), true), &mut cache, true).unwrap();
     assert!(
@@ -1138,7 +1122,6 @@ fn dry_run_and_disabled_archive_write_nothing() {
         "dry-run must not write an archive"
     );
 
-    // Armed with archive disabled: purge proceeds, no archive artifact.
     let cfg_off = BootstrapConfig {
         purge_archive_enabled: false,
         ..cfg(csv, true)
@@ -1157,10 +1140,9 @@ fn dry_run_and_disabled_archive_write_nothing() {
 
 #[test]
 fn archive_rerun_is_idempotent_and_repurge_unions() {
-    // PASS: a crash-rerun over the same delete-set inserts nothing new (OR IGNORE
-    // under the unique row identities), and a wallet re-discovered with NEW trades
-    // and purged again ADDS those rows without touching the originally archived
-    // ones — the archive is a union across purges.
+    // PASS: re-archiving identical rows inserts nothing under the unique row
+    // identities. After adding new trades to the live fixture, another archive
+    // adds only those trades and preserves all earlier rows.
     let dir = TempDir::new().unwrap();
     let mut cache = open_cache(&dir);
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -1182,7 +1164,7 @@ fn archive_rerun_is_idempotent_and_repurge_unions() {
         "rerun inserts nothing (OR IGNORE)"
     );
 
-    // Re-discovery: the wallet re-accumulates 2 NEW trades and is purged again.
+    // Two new trades simulate additional history before the next archive.
     cache.conn_for_test_insert_trade(&wa, &format!("{wa}-new-0"), now - DAY);
     cache.conn_for_test_insert_trade(&wa, &format!("{wa}-new-1"), now - DAY);
     let third = cache.archive_wallets(&rows, &apath, now + 60).unwrap();

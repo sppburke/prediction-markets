@@ -1,18 +1,15 @@
-//! Winner-discovery orchestrator: leaderboard, datadash and market participant ingest
-//! (issues #324, #365, #800).
+//! Winner discovery orchestrates datadash and market participant ingest.
+//! The leaderboard source is disabled at zero depth and otherwise rejects acquisition.
 //!
 //! `run_winner_discovery` runs all enabled discovery sources in sequence and
 //! returns aggregate counts. The binary owns one central cache mutation lock
-//! across the complete read-write command (#544).
+//! across the complete read-write command.
 //!
-//! Failure policy: the leaderboard source propagates errors (fatal to
-//! `pe-bootstrap all`). The **datadash** source **soft-fails** — a
-//! [`BootstrapError::Datadash`] is logged and treated as zero counts so a
-//! third-party outage never breaks the run (issue #365 AC9). Non-datadash errors
-//! (e.g. a broken cache) still propagate. Participant collection errors return temporary failure;
-//! participant cache and activation errors remain fatal.
-//! (The Radion source was retired once its upstream `traders/analysis` endpoint
-//! was removed.)
+//! Leaderboard configuration errors propagate. A [`BootstrapError::Datadash`]
+//! is logged and treated as zero counts so a third-party outage does not
+//! abort discovery. Other errors, including cache failures, propagate.
+//! Participant collection errors return temporary failure. Participant cache
+//! and activation errors remain fatal.
 //!
 use crate::cache::WalletCache;
 use crate::config::BootstrapConfig;
@@ -110,7 +107,7 @@ async fn run_winner_discovery_with_collector(
         Ok(result)
     };
     let lb = run_source(WalletDiscoverySource::Leaderboard).await?;
-    // Datadash soft-fails: a third-party outage must not break `pe-bootstrap all`.
+    // A datadash outage must not abort winner discovery.
     // Only `BootstrapError::Datadash` is swallowed; any other variant (e.g. a
     // shared-cache failure) still propagates as fatal.
     let dd = match run_source(WalletDiscoverySource::Datadash).await {
@@ -324,7 +321,7 @@ impl DiscoverySpool {
                                 .ok_or_else(|| refused("invalid participant lookback"))?;
                             let addition_lo =
                                 matching.map_or(lo, |prior| lo.min(prior.covered_from_unix));
-                            // The prior's series that gate F's slug rule keeps (#871), exactly as
+                            // Keep the prior series that pass the slug rule, exactly as
                             // collect_participants partitions them; its policy drops leave coverage.
                             let (covered, _) = crate::market_scope::partition_series(
                                 matching
@@ -455,8 +452,9 @@ async fn wait_not_before(
     }
 }
 
-/// Collect without a WalletCache opener or mutation lock. Only immutable local
-/// read and participant audit failures abort without a spool; source errors are replayed by application.
+/// Collect without a WalletCache opener or mutation lock. Application replays
+/// source errors. Local preflight, immutable reads, participant audit, validation
+/// and persistence can fail before a usable spool is available.
 pub async fn collect_winner_discovery(
     config: &BootstrapConfig,
     spool_path: &Path,
@@ -1483,7 +1481,7 @@ mod tests {
     async fn discovery_spool_participant_failure_preserves_earlier_commits() {
         parity("participant_75", 75, &[128, 128]).await;
     }
-    /// 2026-11-06: newly listed series with no markets join the coverage through the spool as in-process; an empty
+    /// Newly listed series with no markets join coverage through the spool as in-process. An empty
     /// covered sweep still fails the participant source with exit 75 and leaves the coverage alone.
     #[tokio::test]
     async fn discovery_spool_accepts_an_empty_addition_and_fails_an_empty_covered_sweep() {
@@ -1835,7 +1833,7 @@ mod tests {
                 let mut cache = WalletCache::open(&candidate).unwrap();
                 let mut prior = coverage();
                 prior.market_floor_unix = prior_floor;
-                // A covered test series (#871) leaves the collected coverage; apply accepts exactly that drop.
+                // A covered test series leaves the collected coverage. Apply accepts exactly that drop.
                 let mut prior_series = prior.scope.series.clone().unwrap();
                 prior_series.extend([
                     ScopeSeries {

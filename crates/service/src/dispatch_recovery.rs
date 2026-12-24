@@ -1,4 +1,4 @@
-//! Boot resume for staged live dispatch aggregates (#508 Decision 10).
+//! Boot resume for staged live dispatch aggregates.
 //!
 //! A crash can leave a seed `pending_paper` in three distinct situations, each with its own
 //! resume rule:
@@ -6,13 +6,13 @@
 //! An open decision continuation owns its paper outcome and seed flip; leave that seed
 //! pending for continuation resume before applying the legacy rules below.
 //!
-//! 1. **A durable paper fill frame exists** for the seed's `dispatch_id` (crash between the
-//!    event-log `sync()` and the local flip transaction): the paper outcome IS durable, so
-//!    the seed flips `ready` with outcome `fill`.
-//! 2. **No fill frame and no pending redelivery** (the leader's poll cursor advanced past
-//!    the frozen signal's observed time — `trade_poller` marks the cursor at fetch, so the
-//!    trade will never be re-delivered): the seed is finalized from its own frozen signal
-//!    with the typed outcome `no_fill:stuck_seed_boot_finalized`. A `pending_paper` seed
+//! 1. **A matching terminal frame exists**. An active-era `FinancialFinal` fill or
+//!    an applied legacy fill makes the seed `ready` with outcome `fill`. A legacy frame
+//!    without a fill row is a settled refusal at or below `last_applied` and remains
+//!    pending above it.
+//! 2. **No matching frame and no redelivery**. A cursor beyond the frozen observation
+//!    or an unparseable frozen signal finalizes the seed with the typed outcome
+//!    `no_fill:stuck_seed_boot_finalized`. A `pending_paper` seed
 //!    never blocks later `ready` seeds — "strictly in order" governs consumption of ready
 //!    seeds, not a global barrier.
 //! 3. **A redelivery is still possible** (cursor at/behind the observed time): the seed is
@@ -49,8 +49,7 @@ struct FrozenSignal {
     observed_at: time::OffsetDateTime,
 }
 
-/// `TraderId` serializes as the wallet address string; accept both the transparent string
-/// and a one-field tuple form defensively.
+/// The frozen `TraderId` is encoded as a wallet address string.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum FrozenLeader {
@@ -62,17 +61,19 @@ enum FrozenLeader {
 pub struct DispatchResume {
     /// Seeds flipped `ready` with outcome `fill` (durable fill frame found).
     pub flipped_fill: usize,
-    /// Stuck seeds finalized `ready` with the typed boot no-fill outcome.
+    /// Seeds finalized `ready` with a stuck-seed or settled-market no-fill outcome.
     pub finalized_stuck: usize,
-    /// Seeds left `pending_paper` awaiting continuation resume or a possible redelivery.
+    /// Seeds awaiting continuation resume, possible redelivery or an unresolved legacy disposition.
     pub left_pending: usize,
 }
 
 /// Typed outcome recorded on a stuck seed finalized at boot.
 pub const STUCK_SEED_OUTCOME: &str = "no_fill:stuck_seed_boot_finalized";
 
-/// Resume every `pending_paper` dispatch seed per the module rules. Call at boot AFTER
-/// [`crate::paper_recovery::reconcile_paper_state`] so fill accounting is already healed.
+/// Resume `pending_paper` seeds after boot fill-accounting recovery
+/// ([`crate::paper_recovery::reconcile_paper_state`], authoritative pre-`Start`
+/// reconciliation via `supabase_authoritative_boot` / `supabase_authoritative_boot_observed`,
+/// or financial-frame reconciliation for active financial eras).
 pub fn resume_dispatch_seeds(
     event_log_path: &Path,
     paper_state: &PaperStateDb,
@@ -150,8 +151,8 @@ pub fn resume_dispatch_seeds(
             continue;
         }
         if let Some(&frame_seq) = logged_keys.get(&seed.dispatch_id) {
-            // Rule 1 (#511 disposition-aware): the frame is durable — flip by its
-            // DISPOSITION, not by mere existence. A fills row = the fill applied; a
+            // A matching active-era Final proves a fill. For legacy frames, the
+            // SQLite disposition controls the flip. A fills row proves application, a
             // row-less frame at or below `last_applied` = the terminal settled refusal;
             // a row-less frame ABOVE `last_applied` has no disposition yet (the boot
             // frame-walk halted before it) — leave it pending for the next pass.

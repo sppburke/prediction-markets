@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use pe_core_types::EventSeq;
 use thiserror::Error;
 
-/// Operation whose uncertain effect permanently poisoned a writer (#544).
+/// Operation whose uncertain effect permanently poisoned a writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoisonReason {
     Append,

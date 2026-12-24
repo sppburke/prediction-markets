@@ -1,4 +1,4 @@
-// Single shared display formatter (issue #343 PR3, hard AC).
+// Shared display formatting for numeric values.
 //
 // `@supabase/supabase-js` returns Postgres NUMERIC columns as full-precision
 // *strings* (e.g. "1579.97989245199679481500", or ls_edge as "0.02342341…") to
@@ -51,7 +51,7 @@ export function formatUsd(v: Numeric, opts?: { sign?: boolean }): string {
 }
 
 /**
- * A USD-per-trade amount rendered in cents, e.g. `0.0436` → `"4.36¢"` (#398 WS3 overall edge).
+ * A USD-per-trade amount rendered in cents, e.g. `0.0436` → `"4.36¢"` for overall edge.
  * `opts.sign` prefixes a `+` on positive values.
  */
 export function formatCents(v: Numeric, opts?: { sign?: boolean }): string {
@@ -123,7 +123,7 @@ export function shortWallet(wallet: string): string {
 /**
  * Epoch *seconds* → absolute UTC calendar date "YYYY-MM-DD". Deterministic
  * (depends only on the input), so it is safe to assert directly in tests. The
- * wallet's real last on-chain trade time (#357 `last_trade_unix`) renders here.
+ * wallet's real last on-chain trade time (`last_trade_unix`) renders here.
  */
 export function formatDate(v: Numeric): string {
   const n = toNum(v);
@@ -135,7 +135,7 @@ export function formatDate(v: Numeric): string {
 
 /**
  * Epoch *seconds* → coarse relative age ("just now", "5m ago", "3h ago",
- * "8d ago") — the at-a-glance inactivity signal for #357. `nowSec` (epoch
+ * "8d ago") — the at-a-glance inactivity signal. `nowSec` (epoch
  * seconds) is the moment the age is measured from: a server-rendered age takes
  * the page's render time, so the browser's hydration prints the same text.
  * Future timestamps (clock skew) clamp to "just now".

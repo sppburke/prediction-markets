@@ -6,12 +6,12 @@ on the CLEAN, leak-free reference (TTR vs scheduled end_date only).
 For each wallet's FIRST buy into a market entered <72h before the SCHEDULED end_date
 (market resolved, valid price, in window), we compute:
   - hold_ret  = (payoff - eff)/eff, eff=min(price+slip,0.999)   [copy-and-hold edge = option 2]
-  - whether the wallet SOLD that outcome before resolution (exit_frac), and their realized return.
+  - the fraction sold after entry through the resolution second, and the realized return.
 
 (a) Compare hold_ret of HELD vs SOLD positions (per group). sold>=held => no adverse selection
     from the wallet's exit timing (safe to copy-and-hold their entries).
-(b) Train(entry month <= --train-end) select / Test(> ) measure: pick a cohort by train hold-edge
-    t-stat, report the cohort's copy-and-hold edge on the held-out test window.
+(b) Split by entry month at --train-end. Require minimum counts in both windows, then select
+    by training hold-edge and t-stat and report copy-and-hold edge in the test window.
 """
 from __future__ import annotations
 import argparse, math, time
@@ -70,7 +70,7 @@ def main():
             win,rat=r
             payoff=1.0 if oid0==int(win) else 0.0
             eff=min(p0+SLIP,0.999); hold=(payoff-eff)/eff
-            # sells of the SAME outcome after entry, before resolution
+            # Include same-outcome sales through the resolution second, excluding the entry second.
             sold_c=0; proceeds=0.0
             for ts,side,oid,ps,cc in trs:
                 if side=='sell' and oid==oid0 and ts0<ts<=rat:
@@ -112,11 +112,10 @@ def main():
                                     "t_tr":tstat(x.loc[~x.is_test,"hold"]),
                                     "n_te":x.is_test.sum(),"e_te":x.loc[x.is_test,"hold"].mean()}), include_groups=False).reset_index()
     elig=tr[(tr.n_tr>=a.min_n)&(tr.n_te>=a.min_split_n)].copy()
-    # cohort selected ON TRAIN: positive train edge & train t-stat>=2
+    # Both windows determine count eligibility. Only training returns determine the edge cut.
     cohort=elig[(elig.e_tr>0)&(elig.t_tr>=2.0)]
     print(f"  wallets with enough train&test: {len(elig)} | train-selected cohort (e_tr>0 & t_tr>=2): {len(cohort)}")
     if len(cohort):
-        # measure cohort's copy-and-hold edge on TEST positions
         te=band[band.wallet.isin(set(cohort.wallet))&band.is_test]
         print(f"  TRAIN-selected cohort on TEST: n_pos={len(te):,} wallets={te.wallet.nunique()} "
               f"hold_edge={te.hold.mean():+.4f} hit={te.payoff.mean():.3f} tstat={tstat(te.hold):+.2f}")

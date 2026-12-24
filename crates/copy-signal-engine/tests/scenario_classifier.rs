@@ -18,9 +18,6 @@ use pe_trader_index::{Watchlist, WatchlistEntry, WatchlistTier};
 use rust_decimal_macros::dec;
 use time::macros::datetime;
 
-// ─── helpers ─────────────────────────────────────────────────────────────────
-
-// Frozen observation: 2024-07-01 00:00:00 UTC
 const NOW: time::OffsetDateTime = datetime!(2024-07-01 00:00:00 UTC);
 
 fn wallet(b: u8) -> WalletAddress {
@@ -268,8 +265,7 @@ fn flip_side_reversal() {
 
 // ─── scenario 6 ──────────────────────────────────────────────────────────────
 
-/// Wallet is NOT on the active watchlist. The watchlist is now the sole eligibility
-/// gate, so the trade is suppressed.
+/// A wallet outside the active watchlist is rejected before action classification.
 ///
 /// PASS: `classify_trade` returns `None`.
 #[test]
@@ -366,7 +362,7 @@ fn add_low_confidence_suppressed() {
 // ─── proptest ────────────────────────────────────────────────────────────────
 
 proptest::proptest! {
-    /// classify_trade is deterministic: identical inputs always produce identical outputs.
+    /// Repeated classification preserves the action, confidence and source trade ID.
     #[test]
     fn idempotency_key_stable(quality_val in 1u8..=100u8) {
         let w = wallet(0x20);

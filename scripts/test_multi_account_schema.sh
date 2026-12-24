@@ -1,12 +1,12 @@
 #!/bin/bash
-# Multi-account live schema acceptance suite (#508 Phase B).
+# Multi-account live schema acceptance suite.
 #
 # Runs against a disposable Postgres that has loaded scripts/supabase_multi_account_live_schema.sql
 # (plus the Supabase roles). Verifies the SQL-layer contracts: slug grammar, at-most-one
 # primary, identity immutability, login_email normalization/uniqueness,
-# RPC atomicity (state + exactly one sanitized event per transaction),
-# retired review controls, credential sanitization, append-only account_events against
-# every runtime role including service_role, full anon/authenticated denial, the break-glass
+# RPC atomicity (one sanitized event per state transition, none for an unchanged effective mode),
+# retired review controls, credential sanitization, append-only account_events under service_role
+# and owner mutations, selected anon/authenticated denials, the break-glass
 # accounts DELETE (events survive; a ledgered account is RESTRICTed), and the live_fills
 # idempotent insert-only ledger.
 #
@@ -143,7 +143,7 @@ done
 expect_err "owner UPDATE on events denied by trigger" "update account_events set actor='x' where true"
 expect_err "owner DELETE on events denied by trigger" "delete from account_events where true"
 
-# 12. Break-glass DELETE: allowed for a never-armed account; events survive; ledgered account restricted
+# 12. Break-glass DELETE preserves events for a disarmed account without live rows and refuses a ledgered account.
 ev_before=$(psql "$URL" -Atc "select count(*) from account_events where account_id='partner-2'")
 expect_ok  "service_role break-glass DELETE"     "set role service_role; delete from accounts where account_id='partner-2'"
 ev_after=$(psql "$URL" -Atc "select count(*) from account_events where account_id='partner-2'")

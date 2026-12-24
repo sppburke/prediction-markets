@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""DuckDB read-layer for the 72hr ranker passes (issue #375).
+"""DuckDB read layer for the 72hr ranking passes.
 
-An OPTIONAL accelerator over the SQLite system-of-record. The two heavy ranker
-passes scan the ~269M-row `trades` table; this module runs that scan + first-buy
-dedup + the high-selectivity filters in DuckDB over a Parquet snapshot
-(`export_trades_parquet.py`), returning the SAME qualifying rows / price tapes the
-SQLite path would produce, so ALL scoring stays in shared Python — one
-`eff`/`gross`/`net` + `weighted_stats` code path, hence bit-parity.
+Schema one can accelerate first-buy deduplication and filtering with DuckDB over
+an exported Parquet snapshot. Its scoring path is shared with SQLite for parity.
+Schema two requires a verified projection for both ranking passes and uses
+certified first entries and payout evidence.
 
 `get_engine()` is the single decision point. Schema one retains the optional
 DuckDB/SQLite behavior. Schema two requires its count/hash-verified Parquet
 projection and refuses SQLite; there is no second schema-two extraction engine.
-connection ONLY when DuckDB is importable, the Parquet snapshot exists, and (unless
-forced) is fresh; otherwise it returns `None` and the caller runs the unchanged
-SQLite path. The fallback is logged, never silent. SQLite stays the
-system-of-record: this layer is read-only over an exported snapshot.
+For schema one, auto mode logs a SQLite fallback when DuckDB is unavailable or
+the snapshot is missing or stale. Forced DuckDB requires the files and skips the
+age check. SQLite remains the system of record for the exported snapshot.
 
 Engine selection (env, overridable by the caller):
   PE_RANKER_ENGINE               auto | duck | sqlite   (default auto)
@@ -23,7 +20,7 @@ Engine selection (env, overridable by the caller):
   PE_RANKER_DUCKDB_MEMORY_LIMIT  DuckDB memory cap       (default 8GB)
   PE_RANKER_DUCKDB_THREADS       DuckDB thread cap       (default 4; ''/0 = uncapped). Caps the
                                  first-buy hash-aggregate's peak memory so it fits the memory
-                                 cap at full-universe scale (#387).
+                                 cap at full-universe scale.
 """
 from __future__ import annotations
 
@@ -40,8 +37,7 @@ TRADES_PARQUET = "trades.parquet"
 RESOLUTIONS_PARQUET = "market_resolutions.parquet"
 SCHEDULES_PARQUET = "market_schedules.parquet"
 REQUIRED_PARQUET = (TRADES_PARQUET, RESOLUTIONS_PARQUET, SCHEDULES_PARQUET)
-# #544: stored-only v2 payout evidence. Registration never changes ranker
-# queries; #545 owns switching any economic consumer to this view.
+# Optional stored v2 payout evidence; schema-two ranking requires it to validate resolutions.
 CLOB_PAYOUT_EVIDENCE_V2_PARQUET = "clob_payout_evidence_v2.parquet"
 RANKER_ENTRIES_V2_PARQUET = "ranker_entries_v2.parquet"
 ACTIVITY_GROUPS_V2_PARQUET = "activity_groups_v2.parquet"
@@ -128,7 +124,7 @@ def _load_v2_export_manifest(parquet_dir: str) -> dict:
 
 
 
-# The market scope (#784): `pe-bootstrap market-scope` writes it into the cycle
+# `pe-bootstrap market-scope` writes the market scope into the cycle
 # directory; pass one scores only its markets and pass two re-checks it.
 MARKET_SCOPE_RECURRENCES = {"15m", "5m"}
 _SCOPE_SERIES_PAGE_ROWS = 50
@@ -222,7 +218,7 @@ def _validate_market_scope(path: str, value) -> tuple[frozenset[str], dict]:
 
 
 def require_scope_coverage(summary: dict, first_entry: int, last_entry: int) -> None:
-    """Entries in [first, last] are covered: the floor is a day before the first, acquired after the last."""
+    """Require a floor at least one day before the first entry and completion at or after the last."""
     if summary["end_date_min_unix"] > first_entry - 86_400 or summary["completed_at_unix"] < last_entry:
         raise MarketScopeError(
             f"market scope (floor {summary['end_date_min_unix']}, acquired {summary['completed_at_unix']}) "
@@ -231,7 +227,7 @@ def require_scope_coverage(summary: dict, first_entry: int, last_entry: int) -> 
 def _snapshot_state(parquet_dir: str, max_age_hours: float,
                     required=REQUIRED_PARQUET) -> tuple[bool, str]:
     """Return (usable, reason). Usable iff every required Parquet file exists and —
-    when `max_age_hours > 0` — the oldest is younger than that bound."""
+    when `max_age_hours > 0` — the oldest is no older than that bound."""
     now = time.time()
     for name in required:
         path = os.path.join(parquet_dir, name)
@@ -263,7 +259,7 @@ def limit_memory(con, spill_dir: str) -> str:
 
     Unconfigured, DuckDB takes 80% of physical RAM and spills to `.tmp`, which
     leaves Forge no room for anything else. `PE_RANKER_DUCKDB_MEMORY_LIMIT`
-    (default 8GB) is shared by the ranker and the Parquet export (#588).
+    (default 8GB) is shared by the ranker and the Parquet export.
     """
     mem = os.environ.get("PE_RANKER_DUCKDB_MEMORY_LIMIT", "8GB")
     con.execute(f"SET memory_limit='{_q(mem)}';")
@@ -276,12 +272,12 @@ def get_engine(force: str | None = None,
                parquet_dir: str | None = None,
                max_age_hours: float | None = None,
                *, schema_version: int = 1):
-    """Return a configured DuckDB connection over the Parquet snapshot, or `None` to
-    fall back to the SQLite path.
+    """Open the Parquet snapshot in DuckDB. Schema one returns None for forced SQLite
+    or when auto mode finds DuckDB unavailable or the snapshot missing or stale.
 
-    `force` (or `PE_RANKER_ENGINE`): "sqlite" -> always None; "duck" -> require the
-    snapshot (raise if absent, age ignored); "auto"/None -> use it only if duckdb is
-    importable and the snapshot is fresh, else None. Never raises on the auto path.
+    Schema two rejects SQLite and requires a verified export even in auto mode.
+    Forced DuckDB requires the files but skips the age limit. Connection and
+    verification failures can propagate.
     """
     force, parquet_dir, max_age_hours = engine_settings(force, parquet_dir, max_age_hours)
 
@@ -332,15 +328,14 @@ def get_engine(force: str | None = None,
 
     con = duckdb.connect()
     mem = limit_memory(con, os.path.join(parquet_dir, ".duckdb_tmp"))
-    # This read-layer never depends on DuckDB row order (results go straight to pandas; pass-2
-    # sorts tapes explicitly), so disable insertion-order preservation — it lets the big
-    # first-buy GROUP BY spill to disk instead of OOM-ing (#387).
+    # Extraction queries specify required ordering explicitly. Disabling insertion-order
+    # preservation lets the first-buy GROUP BY spill within the memory limit.
     con.execute("SET preserve_insertion_order=false;")
     # Cap threads: the full-universe first-buy hash aggregate's peak memory scales with thread
     # count, so DuckDB's default (all cores) OOMs the memory cap even when spilling is enabled.
     # Default 4 fits the 8GB cap at 496K-wallet scale; ''/0 leaves it uncapped (only safe with a
-    # much larger PE_RANKER_DUCKDB_MEMORY_LIMIT) (#387). A non-integer value (operator typo) falls
-    # back to the default rather than crashing the rank — this runs before any SQLite fallback.
+    # much larger PE_RANKER_DUCKDB_MEMORY_LIMIT). A non-integer setting falls back to
+    # the default thread count after DuckDB has been selected.
     threads = os.environ.get("PE_RANKER_DUCKDB_THREADS", "4").strip()
     if threads in ("", "0"):
         threads_desc = "uncapped"
@@ -431,7 +426,7 @@ def get_engine(force: str | None = None,
 
 @dataclass(frozen=True)
 class ClobPayoutEvidenceV2:
-    """Canonical #544 row returned identically by SQLite or DuckDB.
+    """Canonical v2 payout row returned identically by SQLite or DuckDB.
 
     The payout vector remains its canonical JSON bytes (an array of exact
     decimal strings); converting it to Python float would break reader parity.
@@ -485,8 +480,8 @@ def _canonical_payout_vector(value: str) -> str:
 def load_clob_payout_evidence_v2(con, market_id: str) -> ClobPayoutEvidenceV2 | None:
     """Read one v2 payout row from either sqlite3 or DuckDB.
 
-    This reader is intentionally unused by ranking/evaluation in #544. It
-    validates the stored canonical shape for replay and reader parity only.
+    This single-row reader validates the stored canonical shape for replay and
+    cross-reader parity. Ranking uses the bulk payout join.
     """
     row = con.execute(
         "SELECT market_id, is_50_50_outcome, payout_status, payout_vector_json, "
@@ -578,8 +573,8 @@ def duck_extract_positions(con, wallets, win_start, win_end, ttr_lo, ttr_secs,
     universe is identical to the SQLite `wallets` list by construction (case/validation
     quirks can't diverge). First-buy dedup is a hash `GROUP BY ... arg_min(struct_pack,
     <key>)` (NOT a `ROW_NUMBER` window) so it spills to disk instead of OOM-ing on
-    the full-universe scan (#387); `struct_pack` keeps the chosen row's columns atomic.
-    The arg_min key is `(timestamp_unix, source_trade_id)` (#530 Phase C) with the id
+    the full-universe scan. `struct_pack` keeps the chosen row's columns atomic.
+    The arg_min key is `(timestamp_unix, source_trade_id)` with the id
     encoded as four fixed-width UBIGINT hex slices — see the fb0 comment for why — which
     requires every id to be `0x` + 64 lowercase hex; `_assert_slice_key_premise` fails
     the extract loudly if the tape ever violates that.
@@ -700,13 +695,13 @@ def duck_extract_positions_v2(con, wallets, win_start, win_end, market_scope=Non
     The full projection is structurally validated even with a market scope.
     Scope filtering happens before staging, sorting and Python conversion: raw
     scorer inputs shrink, while its post-filter inputs stay identical.
-    No leader-price, scheduled-horizon, price-band, or statistical filter is
-    applied here. Those eligibility decisions belong to pass two after the
-    copy print price is selected. Rows arrive in (wallet, time,
+    This extraction applies no leader-price, horizon, price-band or statistical gate.
+    Pass two checks the horizon before finding prints and applies the price band
+    after matching. Rows arrive in (wallet, time,
     trade id) order as bounded DataFrame chunks: the full window is tens of
     millions of rows, several times the host's memory as one frame. The join
     is staged to Parquet in the spill directory and sorted from there, because
-    one query that joins and sorts 34 M rows exceeds the memory limit (#588).
+    one query that joins and sorts 34 M rows exceeds the memory limit.
     """
     import pandas as pd
 

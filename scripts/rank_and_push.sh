@@ -5,24 +5,19 @@
 #
 # THERE IS EXACTLY ONE RANKER: scripts/rank_72hr_buyandhold.py (buy-and-hold,
 # decay-aware, memory-safe inline scan over the full trade universe; the "72hr" in
-# the filename is historical — the production TTR ceiling is 24h since #757,
-# docs/_GLOSSARY `ranker_ttr_hours`). pass-2
+# the filename does not set the production TTR ceiling of 24h, documented in
+# docs/_GLOSSARY under `ranker_ttr_hours`). Pass 2
 # (latency_shift_rerank.py) reranks and adds hit_rate; push_ranking_to_supabase.py
-# publishes the `latest_ranking` table that pe-service reads. No second ranker, no
-# curated-universe pre-gate — the ranker's own filters decide the cohort (#370).
+# publishes ranking batches and entries exposed through the `latest_ranking` view.
+# The ranker's filters determine the production cohort without a curated-universe pre-gate.
 #
 # What `bash scripts/rank_and_push.sh` does (no args), in order:
-#   Step 0  refresh data (always-on; --skip-discovery / --skip-backfill to bypass):
-#     discover     fresh two-file candidates collect beside cache-stage, then apply the bound spool
-#                  pe-bootstrap winner-discovery --defer-activation (ordinary discovery on refusal)
-#     activate     pe-bootstrap activate-next     at most the next audited batch of non-infra wallets (glossary default)
-#     backfill     pe-bootstrap backfill --defer-activation  trade history for every active wallet
-#     events       pe-bootstrap events            condition→event
-#     resolutions  pe-bootstrap resolutions       CLOB→Gamma resolutions + schedule end_dates, run
-#                                                  ONCE (fetch_resolutions_and_schedules; the latter
-#                                                  is the --scheduled-only TTR clock)
-#   Step 0a export  export_trades_parquet.py       trades+maps → Parquet for the DuckDB read-layer
-#                                                  (#375; auto/duck engines only; --skip-export bypass)
+#   Step 0   Stage and refresh a private schema-two candidate. Collect discovery beside staging
+#            when eligible, apply the bound spool or fall back to ordinary discovery, then validate
+#            the audited activation batch. Collect activity, refresh payouts and finalize the cache.
+#            A supplied finalized cutover candidate bypasses refresh. Other parameterized runs
+#            must pass both --skip-discovery and --skip-backfill to bypass it.
+#   Step 0a  Export the cache to Parquet for DuckDB. --skip-export reuses an existing snapshot.
 #   Stage 1  rank    rank_72hr_buyandhold.py  --universe-from-trades  (every wallet w/ trade data)
 #   Stage 2  rerank  latency_shift_rerank.py  (adds hit_rate)
 #            prune   delete the multi-GB qualifying_positions_72hr.csv once pass-2 has consumed it
@@ -33,9 +28,8 @@
 #   Verify           that exact batch and contiguous rank set are latest_ranking.
 #
 # Production defaults are baked in (override via flags): --universe-from-trades,
-# HALF_LIFE_DAYS, relative 180d window, band 0.15–0.65, TTR 24h, MinTRL 20 (the run28
-# winner shape, 2026-07-03 cutover: --min-trl 20 REPLACES the per-month activity gates,
-# which production zeroes), --scheduled-only (drops the resolved-at look-ahead fallback),
+# HALF_LIFE_DAYS, relative 180d window, band [0.15, 0.65), TTR 24h, MinTRL 20,
+# zeroed per-month activity gates, --scheduled-only to avoid resolved-at look-ahead,
 # floor_tstat 3.0, top_n 200.
 #
 # Continuous production execution is owned by scripts/rank_and_push_loop.sh.
@@ -57,27 +51,28 @@
 #   --universe <file>     rank a curated wallet file instead of all-trade-wallets.
 #   --half-life-days N    override the production decay half-life.
 #   --out-dir <dir>       override the auto-timestamped output dir.
-#   --bootstrap-config T  pass a BootstrapConfig TOML positional to each Step-0 stage.
-#   --skip-discovery      skip Step-0 winner-discovery (new-wallet ingest).
-#   --skip-backfill       skip Step-0 backfill + market-data refresh (events/resolutions).
-#   --skip-rank           reuse existing CSVs in --out-dir; just (re-)push. The push still
-#                         filters against the cache and ABORTS if its newest trade is >24h old
-#                         (issue #350 WS3); re-backfill first, or pass --max-cache-staleness-hours.
-#   --engine E            ranker engine: auto (default) | duck | sqlite. auto uses the DuckDB
-#                         read-layer over a fresh Parquet snapshot (faster scan), else SQLite.
+#   --bootstrap-config T  supply BootstrapConfig TOML to bootstrap stages that accept it.
+#   --skip-discovery      use together with --skip-backfill to bypass refresh outside cutover.
+#   --skip-backfill       use together with --skip-discovery to bypass refresh outside cutover.
+#   --skip-rank           reuse the ranked CSV, bound oracle manifest, and hash-bound
+#                         market_scope.json (required for oracle versions >= 9) in --out-dir.
+#                         Publication still checks activity and cache freshness. The default
+#                         staleness limit is 24h, overridable with --max-cache-staleness-hours.
+#   --engine E            auto (default), duck or sqlite. Schema-two cutover and pass two require
+#                         DuckDB. SQLite fallback applies only to supported schema-one reads.
 #   --skip-export         reuse an existing Parquet snapshot (skip the Step-0a rewrite).
 #   --cache-stage-record P enable schema-two cutover: rank finalized side --db,
 #                         prepare publication, activate onto --fixed-db, then resume it.
 #   --fixed-db P          installed Forge cache path for schema-two cutover.
 #   --prior-cache-backup P one generic hash-bound prior-main backup path.
-#   --skip-purge          accepted as a backward-compatible no-op; automatic purge is retired (#544).
+#   --skip-purge          accepted as a backward-compatible no-op.
 #   --keep-intermediates  retain qualifying_positions_72hr.csv (the >5 GB pass-1 intermediate) instead
 #                         of auto-pruning it after pass-2; useful for debugging the raw position set.
 #   Pure re-push:  --skip-discovery --skip-backfill --skip-rank --out-dir <prior run>
 #
-# Schema-two private-candidate lane (#588): a zero-argument production cycle whose
-# installed cache is already schema two, or whose .env sets PE_RANK_SCHEMA_TWO_CUTOVER=1
-# while it is still schema one, replaces Step 0 with: stage one private
+# A zero-argument production cycle selects the schema-two private-candidate lane when the
+# installed cache is schema two or PE_RANK_SCHEMA_TWO_CUTOVER is `1` or `prepare`.
+# The refresh stages one private
 # candidate beside the physical fixed file (cache-stage-v2) → migrate the
 # initial schema-one candidate once (cache-migrate-v2) → discover → activate →
 # collect complete activity for the union of current acquisition candidates and
@@ -99,16 +94,14 @@ command -v flock >/dev/null 2>&1 || {
 
 # ── Defaults (override via flags) ────────────────────────────────────────────────────────
 DB="data/wallet_cache.db"
-UNIVERSE=""                       # empty => --universe-from-trades (the #370 production default)
+UNIVERSE=""                       # empty => --universe-from-trades (production default)
 OUT_DIR=""                        # empty => auto-timestamped data/eval-results/cron-<UTC>
 # Empty window ends at the production cycle's UTC creation day (today for parameterized runs);
-# win_start = win_end - ranker_window_days(180). Override with --win-start/--win-end (issue #366).
+# win_start = win_end - ranker_window_days(180). Override with --win-start/--win-end.
 WIN_START=""
 WIN_END=""
-# Recency decay (issue #366). Production default is 30-day half-life (issue #370, the sweep
-# adopted it). Override with --half-life-days N; 0 = flat (legacy, bitwise-identical to no decay).
-# Staging note (#370): for the first full-universe run, override with --half-life-days 0 so a
-# surprising cohort shift is attributable to the wider universe vs decay; drop the override after.
+# Production uses a 30-day recency half-life. --half-life-days 0 preserves flat weighting
+# bitwise and can isolate the effect of an expanded universe from the effect of decay.
 HALF_LIFE_DAYS="30"
 # Shared decay age anchor for BOTH passes; empty => the resolved window end,
 # so the two passes weight every trade against the identical anchor.
@@ -118,17 +111,14 @@ TARGET_N="25"
 PRICE_MIN="0.15"
 PRICE_MAX="0.65"
 FLOOR_TSTAT="3.0"
-# MinTRL eligibility (run28 winner shape, 2026-07-03 cutover): >=20 qualifying positions
-# in-window REPLACES the per-month activity gates (run28's trl20 axis has no per-month
-# component), so production zeroes both. docs/_GLOSSARY `ranker_prod_min_trl`.
+# Production requires at least 20 repriced positions for pass-two eligibility and zeroes
+# both pass-one monthly activity gates. See docs/_GLOSSARY `ranker_prod_min_trl`.
 MIN_TRL="20"
 MIN_AVG_PER_MONTH="0"
 MIN_ACTIVE_MONTHS="0"
-# Δ remains the owner-selected 2s (#530: feed p95 1.32s + book fetch 64ms
-# + commit 163ms ≈ 1.6s; sweep at Δ=2: 290 statistical / 12 active
-# survivors vs 185/6 at the old 20s). Ships with the websocket input path under mandatory
-# service-first deploy ordering; report late-copy measurements from the follow-up
-# artifact while keeping Δ at the owner-selected 2s (issue #710).
+# The 2s latency shift allows for feed p95 of 1.32s, a 64ms book fetch and a 163ms commit.
+# Deploy the websocket service input path first. Measure late copies separately while
+# keeping the configured shift fixed.
 LATENCY_SHIFT_SECS="2"
 FILL_WINDOW_SECS="120"
 TOP_N="200"
@@ -138,14 +128,14 @@ TOP_N="200"
 RANK_CYCLE_SETTINGS="market_recurrences PE_BOOTSTRAP_MARKET_RECURRENCES PE_MARKET_RECURRENCES
 rank_market_recurrences PE_RANK_MARKET_RECURRENCES
 research_link_dir PE_RANK_RESEARCH_LINK_DIR"
-# DuckDB read-layer (issue #375). Empty => resolved after .env (flag > .env > default).
-# ENGINE: auto (DuckDB over a fresh Parquet snapshot, else SQLite) | duck (require it) |
-# sqlite (force SQLite, skip the export). SKIP_EXPORT bypasses the Step-0a rewrite.
+# Resolve the engine after loading .env, with flags taking precedence. Schema-two cutover
+# requires DuckDB even in auto mode. SQLite skips export and supports legacy reads only.
+# SKIP_EXPORT bypasses the Parquet rewrite.
 ENGINE=""
 PARQUET_DIR=""
 PARQUET_MAX_AGE_HOURS=""
 SKIP_EXPORT="0"
-# Active-only upload filter (issue #350 WS3). Empty => use push_ranking_to_supabase.py's
+# Active-only upload filter. Empty => use push_ranking_to_supabase.py's
 # canonical defaults (72 / 24, docs/_GLOSSARY), so the thresholds live in exactly one place.
 ACTIVE_WINDOW_HOURS=""
 MAX_CACHE_STALENESS_HOURS=""
@@ -279,17 +269,9 @@ MIN_TTR_SECS=60
   echo "FATAL: PE_RANK_CAPACITY_SAMPLE_SECS must be a whole number of seconds (1 to 999999)" >&2; exit 2;
 }
 
-# Neutralize PE_BOOTSTRAP_FETCH_RESOLUTIONS for the `backfill` stage (issue #383). `.env` sets
-# it =1 (.env:30) and the `set -a; source ./.env` above exports it GLOBALLY, so without this unset
-# the `backfill` stage's gate (backfill.rs:98 `if config.fetch_resolutions`) fires and runs the
-# entire CLOB→Gamma resolutions/schedules refresh — which the explicit `resolutions` stage then
-# runs AGAIN unconditionally (main.rs:199), doubling a multi-hour pipeline. Unsetting here makes
-# `backfill` trades-only; the `resolutions` stage re-exports the var (parity signal) and runs the
-# refresh exactly once. The two refresh call sites are identical (same fetch_resolutions_and_schedules
-# over the same cache.all_market_ids), so dropping backfill's copy is byte-for-byte behavior-preserving.
 unset PE_BOOTSTRAP_FETCH_RESOLUTIONS
 
-# DuckDB read-layer settings (#375): flag > .env (PE_RANKER_*) > default. Exported so
+# DuckDB settings resolve in order of precedence from flags, .env (PE_RANKER_*), then defaults. Exported so
 # BOTH ranker passes (via ranker_duck.get_engine) AND Step-0a below see one source of truth.
 ENGINE="${ENGINE:-${PE_RANKER_ENGINE:-auto}}"
 PARQUET_DIR="${PARQUET_DIR:-${PE_RANKER_PARQUET_DIR:-data/parquet}}"
@@ -358,8 +340,8 @@ then
   exit 2
 fi
 
-# DuckDB stays optional in auto mode (the reviewed SQLite fallback) and irrelevant in sqlite
-# mode. Forced duck mode cannot work without it, so fail before refresh rather than hours later.
+# Forced DuckDB mode fails early to avoid wasting a refresh. Auto mode defers the dependency
+# check until the cache lane is known. Schema-two cutover still requires DuckDB.
 if [[ "$SKIP_RANK" == "0" && "$ENGINE" != "sqlite" ]]; then
   if "$PYTHON_BIN" -c 'import duckdb' 2>/dev/null; then
     echo "Python runtime: $PYTHON_BIN (dependency preflight ok; DuckDB available)"
@@ -387,7 +369,7 @@ fi
 
 # ── Single-run kernel lock ────────────────────────────────────────────────────────────────
 # Keep one persistent inode so shell flock and Rust fs2 contenders coordinate on the same
-# kernel lock. The PID is diagnostic only and is written after acquisition (#544).
+# kernel lock. Write the PID after acquisition so Rust can verify the holder during lock handoff.
 LOCK_FILE="data/eval-results/.rank_and_push.lock"
 mkdir -p "$(dirname "$LOCK_FILE")"
 exec 8<>"$LOCK_FILE"
@@ -524,7 +506,7 @@ if [[ "$RESUME_PENDING" == "1" && "$PRODUCTION_CYCLE" == "1" ]]; then
   echo "FATAL: no pending pointer or durable cycle request to recover" >&2; exit 2
 fi
 
-# The schema-two candidate lane (#588) is a cycle property: chosen when the cycle
+# The schema-two candidate lane is a cycle property, chosen when the cycle
 # is created and read back from its frozen configuration on every resume.
 FRESH_LANE="0"
 # Capacity gate (docs/26): a candidate copy is made only while the installed cache's filesystem holds the cache's size
@@ -800,7 +782,7 @@ PY
 fi
 
 # Universe source: explicit --universe <file>, else the production default --universe-from-trades
-# (every wallet with trade history; #370). The ranker enforces "exactly one of these", so pass
+# (every wallet with trade history). The ranker enforces "exactly one of these", so pass
 # exactly one.
 UNIVERSE_ARGS=()
 if [[ -n "$UNIVERSE" ]]; then
@@ -809,7 +791,7 @@ else
   UNIVERSE_ARGS+=(--universe-from-trades)
 fi
 
-# Optional BootstrapConfig TOML positional, threaded to every Step-0 pe-bootstrap stage.
+# Supply the optional BootstrapConfig TOML positional to bootstrap commands that accept it.
 BOOTSTRAP_CONFIG_ARGS=()
 [[ -n "$BOOTSTRAP_CONFIG" ]] && BOOTSTRAP_CONFIG_ARGS+=("$BOOTSTRAP_CONFIG")
 
@@ -817,11 +799,9 @@ BOOTSTRAP_CONFIG_ARGS=()
 # Run one pe-bootstrap stage with the shared exit-code vocabulary
 # (crates/bootstrap/src/main.rs dispatch comment): 0 = clean, 2 = partial soft-fail (cache
 # durable, failures retried next run) → WARN + continue, anything else → abort the run with
-# that code. Propagating the code verbatim is load-bearing for 75 (temporary failure, #534:
-# events page exhaustion, resolutions audit-incomplete or exhausted-transient CLOB walk):
-# the loop supervisor retries a 75 cycle, while 1 (permanent) stops the loop.
-# NEVER pass --strict: it turns a tolerable partial (2) into a fatal (1). backfill and
-# resolutions routinely return 2 at full scale, so swallowing 2 is load-bearing for cron.
+# that code. Preserve 75 for temporary failures such as exhausted activity retries so the
+# supervisor can resume a retained cycle. Permanent failures stop the loop. Avoid --strict
+# where a durable partial result must remain recoverable as exit 2.
 run_refresh_stage() {
   local label="$1"; shift
   echo "   [$label] running: $*"
@@ -942,7 +922,7 @@ PYGUARD
   return "$rc"
 }
 
-# Schema-two private-candidate lane (#588). Every path is a Rust owner that
+# Schema-two private-candidate lane. Every path is a Rust owner that
 # resumes from its own durable state; the wrapper only derives the cycle's
 # physical names, the recorded initial activity/payout targets, and the
 # linked successors recorded on the candidate.
@@ -955,7 +935,7 @@ installed_request_args() {
 
 stage_candidate_cache() {
   # The newest accepted cycle's request lets staging skip re-checking the fixed
-  # cache when its activation installed exactly these bytes (#643).
+  # cache when its activation installed exactly these bytes.
   installed_request_args || return $?
   "$PE_BOOTSTRAP_BIN" cache-stage-v2 --db "$FIXED_DB" --prior "$1" --side "$2" \
     --manifest "$3" "${INSTALLED_REQUEST_ARGS[@]}" > "$4.tmp" || return $?
@@ -1023,9 +1003,8 @@ print(int(json.load(open(sys.argv[1], encoding="utf-8"))["side_schema"]))' "$sta
     fi
 
     export PE_BOOTSTRAP_CACHE_PATH="$side"
-    # Discovery runs once per cycle: on a retry, the committed activation batch proves
-    # discovery and activation already finished, and rerunning discovery cannot change
-    # that cohort (#788). activate-next still runs to validate and reload it.
+    # A committed activation batch fixes the cohort, so retries can skip discovery and use
+#    activate-next to validate and reload it. Without that receipt, discovery may run again.
     local batch_recorded
     batch_recorded="$("$PYTHON_BIN" scripts/rank_cycle_manifest.py activation-batch \
       --db "$side" --batch-id "$ACTIVATION_BATCH_ID")" || {
@@ -1168,12 +1147,12 @@ if [[ "$CUTOVER_MODE" == "1" ]]; then
   fi
 fi
 
-# ── Step 0a: Parquet snapshot for the DuckDB read-layer (#375) ────────────────────────────
+# ── Step 0a: Parquet snapshot for the DuckDB read-layer ───────────────────────────────────
 # Full atomic rewrite from the just-refreshed cache (so the snapshot is fresh for this run).
 # Skipped when ranking is skipped, export is skipped, or the engine is forced to sqlite. In
-# auto mode a schema-one export failure (e.g. duckdb not installed) is non-fatal — get_engine()
-# then returns None and both passes fall back to SQLite. With --engine duck, or in the schema-two
-# cutover, which has no SQLite fallback, it is fatal: an older export must never be ranked.
+# auto mode outside cutover, export failure permits a schema-one pass-one SQLite fallback.
+# Pass two requires a schema-two export. Forced DuckDB mode and schema-two cutover must fail
+# on export errors so an older export cannot be ranked.
 if [[ "$SKIP_RANK" == "0" && "$SKIP_EXPORT" == "0" && "$ENGINE" != "sqlite" ]]; then
   echo "── Step 0a: export Parquet snapshot ($PARQUET_DIR) for the DuckDB read-layer ──"
   if "$PYTHON_BIN" scripts/export_trades_parquet.py --db "$DB" --out-dir "$PARQUET_DIR"; then
@@ -1320,8 +1299,8 @@ fi
 
 # Auto-prune the multi-GB pass-1 intermediate now that pass-2 has consumed it. qualifying_positions_72hr.csv
 # (often >5 GB) is the raw per-(wallet,market) first-buy extraction read ONLY by latency_shift_rerank.py
-# (`--positions-csv` above); nothing downstream — push, purge, or a later --skip-rank re-push — reads it.
-# The small .txt deliverables, ranked_72hr_buyandhold.csv (the purge decision + per-wallet audit), and
+# (`--positions-csv` above). Publication and later --skip-rank re-pushes do not read it.
+# The small .txt deliverables, ranked_72hr_buyandhold.csv (the per-wallet audit), and
 # latency_shift_ranked.csv (the push input, needed for re-push) are kept. Only prune when this run actually
 # generated it (SKIP_RANK=0); --keep-intermediates retains it for debugging.
 if [[ "$SKIP_RANK" == "0" && "$KEEP_INTERMEDIATES" == "0" && -f "$POSITIONS_CSV" ]]; then
@@ -1337,7 +1316,7 @@ if [[ "$RESUME_PENDING" == "1" ]]; then
   # and content hash. Never rebuild it from a later clock/cache/code revision.
   PUSH_ARGS+=(--resume-request "$PUBLISH_REQUEST_FILE")
 else
-  # Active-only upload filter args (issue #350 WS3): always pass --db; window/staleness
+  # Always pass --db for active-only upload filtering. Supply window and staleness arguments
   # only when explicitly overridden, so the canonical defaults stay in the push script.
   FILTER_ARGS=(--db "$DB")
   [[ -n "$ACTIVE_WINDOW_HOURS" ]] && FILTER_ARGS+=(--active-window-hours "$ACTIVE_WINDOW_HOURS")
@@ -1350,11 +1329,9 @@ else
     --git-sha "$GIT_SHA" --notes "${NOTES:-rank_and_push.sh $GIT_SHA}"
     --request-file "$PUBLISH_REQUEST_FILE"
   )
-  # #536: bind the oracle manifest into config_hash. A fresh rerank ALWAYS writes it
-  # (stage 2c, before the ranked CSV is considered complete), so its absence there is
-  # corruption — fail closed, never silently publish provenance-less. Only a
-  # pre-cutover directory re-pushed via --skip-rank legitimately has none and
-  # publishes config_hash = null (the documented legacy-replay shape).
+  # Every newly prepared publication, including a re-push, requires a scoped oracle manifest
+#  bound to the ranked CSV. The publisher hashes that manifest into config_hash. A fresh
+#  rerank missing its manifest has incomplete provenance and must fail immediately.
   MANIFEST_FILE="$OUT_DIR/oracle_manifest.json"
   if [[ -f "$MANIFEST_FILE" ]]; then
     PUSH_ARGS+=(--manifest-file "$MANIFEST_FILE" --market-scope "$MARKET_SCOPE_FILE")
@@ -1363,8 +1340,8 @@ else
     exit 1
   fi
 
-  # Parameterized research/re-push invocations never own the singleton production
-  # recovery pointer. The complete zero-argument cycle is its sole normal writer.
+  # Zero-argument production cycles and explicit schema-two cutovers own the singleton
+#  recovery pointer. Ordinary parameterized research and re-push runs leave it alone.
   if [[ "$INVOCATION_ARGC" -eq 0 || "$CUTOVER_MODE" == "1" ]]; then
     PUSH_ARGS+=(--pending-file "$PENDING_FILE")
   fi
@@ -1417,8 +1394,8 @@ activate_bound_cache() {
   local -a stage_binding=()
   [[ "${#binding[@]}" -ne 5 ]] || stage_binding=(--stage-evidence-sha256 "${binding[4]}")
   # The finalization record that hashed the candidate proves its projection
-  # digest, so activation need not recompute it (#682). Without the record,
-  # activation recomputes as before.
+  # digest, so activation need not recompute it. Without the record,
+  # activation recomputes the digest.
   local -a record_binding=()
   local final_record="${CACHE_STAGE_RECORD:-$OUT_DIR/cache_stage_record.json}"
   [[ ! -f "$final_record" ]] || record_binding=(--final-stage-record "$final_record")
@@ -1435,13 +1412,10 @@ if [[ "$CUTOVER_MODE" == "1" && "$RESUME_PENDING" != "1" ]]; then
   run_ranking_stage "push" "$PYTHON_BIN" scripts/push_ranking_to_supabase.py \
     "${PUSH_ARGS[@]}" --prepare-only || push_rc=$?
   if [[ "$push_rc" -eq 0 && "$FRESH_LANE" == "1" && "${PE_RANK_SCHEMA_TWO_CUTOVER:-0}" == "prepare" ]]; then
-    # Acceptance boundary (#588 §6.3): the full candidate has reached exact
-    # request preparation within the publisher's unchanged freshness checks.
-    # Stop here with the pending request retained. Exit 2 stops the supervisor
-    # (non-75) instead of retrying into activation; recovery refuses to
-    # activate until the operator records the measurement and sets the value
-    # to 1, after which the ordinary pending-publication recovery activates and
-    # publishes exactly this request.
+    # The candidate passed publication freshness checks. Retain the prepared request and
+#    exit 2 so the supervisor stops for measurement. Recovery refuses activation while
+#    PE_RANK_SCHEMA_TWO_CUTOVER remains `prepare`. Set it to `1` after recording the
+#    measurement to activate and publish this exact request.
     echo "RANK_AND_PUSH_PREPARED_ONLY=$PUBLISH_REQUEST_FILE"
     exit 2
   fi

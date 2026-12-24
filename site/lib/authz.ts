@@ -1,4 +1,4 @@
-// Server-only, request-scoped authorization authority for account/live data (#508 Phase C).
+// Server-only, request-scoped authorization authority for account/live data.
 //
 // Admin identity is compile-time and never DB-derived. Every viewer binding is re-read through the
 // service role on the protected request, so clearing login_email takes effect immediately. React

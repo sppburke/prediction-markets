@@ -2,7 +2,7 @@
 //!
 //! Numeric thresholds live in `_GLOSSARY.md` and `19-WINNER-FOLLOW-STRATEGY.md`;
 //! they are stored in the downstream risk/sizing crates. This config holds the
-//! approval flags (admin-mutable at runtime via Supabase `service_config` since #398), plus the
+//! approval flags (admin-mutable at runtime via Supabase `service_config`), plus the
 //! slippage input carried into the shared venue-owned economic preparation.
 
 use pe_core_types::KellyFraction;
@@ -41,7 +41,7 @@ impl PerTradeCap {
     }
 }
 
-/// How each BUY copy is sized (#398 WS2; replaces the former `flat_usd_per_trade` toggle).
+/// How each BUY copy is sized.
 ///
 /// Canonical default: `Kelly`. See `docs/_GLOSSARY.md` `sizing_mode_default`. The KV layer stores
 /// this as three flat `service_config` keys (`sizing_mode` / `sizing_dollar_usd` /
@@ -65,15 +65,15 @@ pub enum SizingMode {
 
 /// Configuration for the Winner-Follow strategy.
 ///
-/// Approval flags default to `false` (deny). Since #398 (Decision #2) they are admin-mutable at
-/// runtime via the Supabase `service_config` table (audit-logged via `updated_by`/`updated_at`),
-/// applied on the next ≤30s config poll — reversing the prior "signed config change only" rule.
+/// Approval flags default to `false` (deny). Admins can update them at runtime through
+/// Supabase `service_config`, with `updated_by` and `updated_at` recording the change.
+/// The service applies valid changes on its 30-second configuration poll.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WinnerFollowConfig {
     /// Allow `LeaderAction::Flip` trades. Default: false.
     #[serde(default)]
     pub flip_human_approved: bool,
-    /// Allow Kelly fractions above the mode default (> 0.25). Default: false.
+    /// Allow Kelly fractions above the applicable mode default, subject to the hard maximum. Defaults to false.
     #[serde(default)]
     pub kelly_fraction_above_default_human_approved: bool,
     /// When set, overrides all mode-based Kelly fractions in all contexts (including
@@ -84,13 +84,13 @@ pub struct WinnerFollowConfig {
     /// See `docs/_GLOSSARY.md`.
     #[serde(default)]
     pub per_trade_cap: PerTradeCap,
-    /// Expected fill slippage rate added to `c` for BUY orders, as a fraction.
+    /// Fractional BUY slippage rate. The planner multiplies fee-inclusive unit cost by `1 + slippage_rate`.
     /// Canonical default: `slippage_rate = 0.01` (100 bps). See `docs/_GLOSSARY.md`.
     #[serde(default = "default_slippage_rate")]
     pub slippage_rate: Decimal,
-    /// How each BUY copy is sized (Kelly / Dollar / Contract). Default: `Kelly`. Replaces the
-    /// former `flat_usd_per_trade` toggle (#398 WS2); `Dollar { usd }` is the equivalent of the
-    /// old flat path. The orchestrator's per-event config rebuild (WS1) keeps this live.
+    /// BUY sizing supports `Kelly`, fixed `Dollar`, fixed `Contract` and `CashFraction`.
+    /// The enum defaults to `Kelly`. The orchestrator refreshes the strategy configuration
+    /// per event so runtime sizing changes take effect.
     /// Canonical default: `docs/_GLOSSARY.md` `sizing_mode_default`.
     #[serde(default)]
     pub sizing_mode: SizingMode,

@@ -1,4 +1,4 @@
-//! Resumable, generation-sealed wallet-cache migration and fixed-path cutover (#544, #545).
+//! Resumable, generation-sealed wallet-cache migration and fixed-path cutover.
 //!
 //! Version one remains available only as `*_v1_sealed` audit tables. Version-two
 //! consumers use the typed `activity_groups_v2` and CLOB payout APIs; no Rust API
@@ -99,13 +99,13 @@ const MAX_ACTIVITY_WALLET_FETCHES: usize = 32;
 /// Shared proved walk rows held through wallet commit (`docs/_GLOSSARY.md`).
 const ACTIVITY_WALK_HELD_ROWS: u64 = 2_000_000;
 /// Anomalies one walk keeps before stopping as a proved partial. A linked wallet's whole history
-/// can be evidence (#926). Observed anomalies serialize to about 550 bytes, so a receipt at this
+/// can be evidence. Observed anomalies serialize to about 550 bytes, so a receipt at this
 /// limit is about 0.56 GB, below SQLite's 1,000,000,000-byte value limit; the limit counts
 /// anomalies, not bytes (`docs/_GLOSSARY.md`).
 pub const ACTIVITY_WALK_MAX_ANOMALIES: usize = 1_000_000;
-/// Wallets whose infra mark no cache still holds (#826); the binary carries the file it was built with.
+/// Wallets whose infra mark no cache still holds. The binary carries the file it was built with.
 const EVER_INFRA_SUPPLEMENT: &str = include_str!("../../../deploy/forge/ever-infra-wallets.txt");
-/// Receipt reason of a wallet excluded because it ever carried an infra mark (#826).
+/// Receipt reason of a wallet excluded because it ever carried an infra mark.
 const INFRA_EXCLUSION_REASON: &str = "infra exclusion (owner 2026-10-31)";
 
 /// The supplement's wallets: one lowercase `0x` + 40 hex per line, `#` comment lines.
@@ -130,7 +130,7 @@ fn parse_ever_infra_supplement(text: &str) -> Result<BTreeSet<String>, Bootstrap
     Ok(wallets)
 }
 
-/// Every wallet that ever carried an infra mark (#826): the cache's infra tombstones and live
+/// Every wallet that ever carried an infra mark, including the cache's infra tombstones and live
 /// flags plus the supplement. Collection never reads, repairs or rescans one.
 fn ever_infra_wallets(connection: &Connection) -> Result<BTreeSet<String>, BootstrapError> {
     let mut wallets = parse_ever_infra_supplement(EVER_INFRA_SUPPLEMENT)?;
@@ -666,7 +666,7 @@ impl RankerProjectionInputs {
 }
 
 /// Versioned identity of one fresh activity collection recorded in the
-/// candidate's migration-state singleton (#588). `digest` binds the other
+/// candidate's migration-state singleton. `digest` binds the other
 /// fields and is the `reference_sha256` of that generation's receipts and
 /// activity manifest; projection rows bind it indirectly through their
 /// activity generation.
@@ -1006,7 +1006,7 @@ pub struct CacheStageReport {
     pub resumed: bool,
 }
 
-/// Immutable baseline for the two-file layout. Written before candidate allocation.
+/// Immutable baseline for the two-file layout, written before adopting the pending candidate.
 /// Its path is derived from the candidate so it survives lost command output.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1292,13 +1292,13 @@ pub async fn populate_activity_v2(
 }
 
 /// Collect complete activity for a fresh private generation without a frozen
-/// payload reference (#588).
+/// payload reference.
 ///
 /// A generation that is not yet recorded is started atomically: its wallet
 /// union and end are recorded in the migration-state singleton, finalization is
-/// invalidated, and the superseded projection is cleared. Activity history is
-/// carried by bounded re-stamping or replaced by an explicitly frozen full read;
-/// receipts and completed manifest commitments are retained. Repeating a recorded generation keeps
+/// invalidated, and the superseded projection is cleared. Format-three increments retain
+/// existing rows with their insertion generations. Full reads can replace history.
+/// Receipts and completed manifest commitments are retained. Repeating a recorded generation keeps
 /// its recorded end and wallet list and fetches only wallets without a valid
 /// receipt; a completed generation returns its manifest without any source
 /// call. `new_generation_end_unix` bounds only a newly started generation.
@@ -1848,7 +1848,7 @@ fn begin_or_resume_fresh_collection(
             certificate.write(&transaction)?;
         }
     }
-    // An infra wallet is never repaired: its retained history stays as certified (#826).
+    // An infra wallet is never repaired. Its retained history stays as certified.
     let infra = ever_infra_wallets(&transaction)?;
     let mut repairs = selected_full_reads
         .iter()
@@ -1891,8 +1891,8 @@ fn begin_or_resume_fresh_collection(
 fn fresh_collection_record(
     connection: &Connection,
 ) -> Result<Option<FreshCollectionIdentity>, BootstrapError> {
-    // Historical caches finalized before #588 lack the column and are read
-    // without being upgraded; they carry only the legacy identity.
+    // Historical caches without fresh_collection_json carry only the legacy identity
+    // and are read without being upgraded.
     let column_present: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cache_v2_migration_state')
                        WHERE name = 'fresh_collection_json')",
@@ -1917,7 +1917,7 @@ fn fresh_collection_record(
 /// transaction already verified. The transaction holds those receipts and
 /// manifests still, so a repeat could only repeat the answer: on Forge it cost
 /// ~30 s per generation for each of 255 wallets excluded in all seven earlier
-/// generations (#739).
+/// generations.
 fn transition_excluded_wallet(
     scan: &mut aggregate_scan::Scan,
     connection: &Connection,
@@ -2455,8 +2455,8 @@ async fn collect_activity_v2(
         }
         return Ok(manifest);
     }
-    // Wallet writes are atomic. An intact receipt now skips its wallet even if
-    // a group was later deleted: completion re-verifies every wallet's content.
+    // Wallet writes are atomic. An intact receipt skips its wallet even after group deletion.
+    // Format-three collection verifies receipts and leaves history checks to finalization.
     let completed = validate_activity_receipts(
         &connection,
         generation,
@@ -2502,7 +2502,7 @@ async fn collect_activity_v2(
             proof_ref.map_or(history_start_exclusive, |proof| Some(proof.start(&wallet_hex)));
         // One deadline starts when this wallet is first polled. Format 3
         // checks it between proved windows and before outer retries; legacy
-        // reads retain their timed whole-history acquisition (#681, #747).
+        // reads retain their timed whole-history acquisition.
         let deadline = wallet_budget.map(|budget| tokio::time::Instant::now() + budget);
         let (complete, _held_walk_rows, stopped) = if let Some(proof) = proof_ref.filter(|proof| proof.identity.history_format_three()) {
             let mut walk = ActivityWalk {
@@ -2603,7 +2603,7 @@ async fn collect_activity_v2(
         let mut exclusion_reason = stopped;
         let fetched_source_row_count = u64::try_from(complete.rows.len() + complete.anomalies.len()).map_err(|_| BootstrapError::Internal)?;
         // The rows are needed only to aggregate: free them before the aggregate
-        // sort, since a wallet can hold millions of rows (#588).
+        // sort, since a wallet can hold millions of rows.
         let aggregated = aggregate_activity_rows(&complete.rows).map_err(ActivityReadError::from);
         let pages = complete.pages;
         drop(complete.rows);
@@ -3022,9 +3022,9 @@ pub fn commit_activity_batch_for_test(
 // classification `clob.rs`/`events.rs` use; every completed wallet keeps its
 // durable receipt, so the retry fetches only the remainder.
 // A venue payload this collector cannot represent deterministically excludes
-// one wallet; transport failures and locally generated requests do not (#588).
+// one wallet. Transport failures and locally generated requests do not.
 // An enabled wallet budget additionally excludes a wallet whose acquisition
-// cannot complete in time, after retrying recoverable failures in place (#681).
+// cannot complete in time, after retrying recoverable failures in place.
 fn excludes_wallet(error: &ActivityReadError) -> bool {
     matches!(
         error,
@@ -3037,8 +3037,7 @@ fn excludes_wallet(error: &ActivityReadError) -> bool {
     )
 }
 
-/// The receipt of a wallet excluded from the generation: no page evidence, no
-/// aggregates, an explicit failed acquisition carrying the reason.
+/// An exclusion or deferral with an explicit reason, no page evidence and no aggregates.
 fn excluded_completion(
     wallet_hex: String,
     reason: String,
@@ -3280,8 +3279,8 @@ struct WalletActivityCompletion {
     /// failed while parsing has no page evidence to keep. This reason is also
     /// the exclusion marker for legacy receipts without acquisition proofs.
     exclusion_reason: Option<String>,
-    /// Rows that entered `aggregates`, including a proved partial. The writer
-    /// keeps fetched counts inside the acquisition on an excluded receipt.
+    /// Source rows including anomalies for a successful aggregation, even on a proved partial.
+    /// An excluded receipt keeps fetched counts inside the acquisition.
     source_row_count: u64,
     fetched_source_row_count: u64,
     aggregation_status: AggregationStatus,
@@ -3318,7 +3317,7 @@ enum ActivityReadMode {
 enum AggregationStatus {
     Complete,
     Failed,
-    /// Acquisition failed before complete page evidence or aggregation existed.
+    /// No aggregation was attempted, including deliberate deferrals and infra exclusions.
     NotAttempted,
 }
 
@@ -3368,7 +3367,7 @@ struct ActivityAcquisition {
 }
 
 impl ActivityWalletReceiptProof {
-    /// An infra exclusion (#826) never replaces retained history, not even for a frozen repair.
+    /// An infra exclusion never replaces retained history, even for a frozen repair.
     fn infra_excluded(&self) -> bool {
         self.exclusion_reason.as_deref() == Some(INFRA_EXCLUSION_REASON)
     }
@@ -3480,8 +3479,8 @@ impl ValidatedActivityStaging {
     }
 }
 
-// Both staging and completed representations validate wallet content through
-// this owner. Only a wallet's typed aggregates and serialization are resident.
+// Both representations verify receipt commitments here. Legacy content validation
+// streams aggregates, while format-three history verification runs during finalization.
 struct ActivityValidation {
     wallet_count: u64,
     excluded_count: u64,
@@ -3503,9 +3502,9 @@ impl ActivityValidation {
         })
     }
 
-    /// Reads the wallet's stored aggregates across the host's cores and hands
-    /// each retained aggregate to `retain`; a caller that only certifies the
-    /// generation keeps none of them.
+    /// Acquisition versions 3 and 4 record fetched commitments without reading history.
+    /// Earlier versions scan stored aggregates in parallel and pass them to `retain`.
+    /// A caller that only certifies the generation keeps none of them.
     fn visit(
         &mut self,
         scan: &mut aggregate_scan::Scan,
@@ -3580,9 +3579,8 @@ impl ActivityValidation {
 /// One wallet's commitments, fed one aggregate at a time.
 ///
 /// A single serialization feeds the wallet digest, the generation digest and
-/// the acquisition partition, and no whole-wallet JSON is ever resident
-/// (#588, #670). `finish` reports failures in the order a whole-slice pass
-/// reported them.
+/// the acquisition partition, and no whole-wallet JSON is ever resident.
+/// `finish` preserves the failure order of a whole-slice pass.
 struct WalletCommitments<'wallet> {
     receipt: &'wallet ActivityWalletReceiptProof,
     generation: &'wallet mut JsonArrayDigest,
@@ -3611,8 +3609,8 @@ impl<'wallet> WalletCommitments<'wallet> {
         }
     }
 
-    /// `json` is absent only for a row the scan could not serialize, and for
-    /// the rows after it: the whole-wallet count still precedes that failure.
+    /// `json` is absent for an unserializable row and the rest of its batch.
+    /// The whole-wallet count still precedes that failure.
     fn push(&mut self, aggregate: &ActivityAggregate, json: Option<&[u8]>) {
         match (
             checked_activity_count(self.count, 1),
@@ -3915,7 +3913,7 @@ fn validate_activity_receipts(
     Ok(completed)
 }
 
-// Read-only verification also accepts authentic caches predating #649.
+// Read-only verification also accepts authentic caches without the exclusion_reason column.
 fn receipt_reason_column(connection: &Connection) -> Result<&'static str, BootstrapError> {
     Ok(
         if incremental::has_column(
@@ -4789,8 +4787,7 @@ fn verify_reusable_ranker_projection(
     // The durable binding proves activity identity/manifest, payout coverage
     // and eligibility inputs unchanged; recheck only projected rows and their
     // joined content. Missing proof, changed inputs or count/digest mismatch
-    // refuses reuse. The caller rebuilds instead when a recorded classifier
-    // version differs from current.
+    // refuses reuse. Only finalized historical classifiers 1–3 reach this check.
     if current != recorded {
         return invalid("finalized ranker projection input binding changed (activity identity/manifest or payout coverage/evidence)".to_owned());
     }
@@ -4821,8 +4818,8 @@ pub use projection_v3::{
 
 /// Finalize a complete v2 side cache and optionally emit a hash-bound stage record.
 /// Format three verifies available histories once and commits their projection spool.
-/// Format two reuses only finalized historical classifiers; classifier six requires
-/// an admitted format-three successor.
+/// Format two reuses only finalized historical classifiers. New classification
+/// requires an admitted format-three successor.
 pub fn finalize_cache_v2(
     cache_path: &Path,
     stage_record_path: Option<&Path>,
@@ -4923,8 +4920,8 @@ fn finalize_cache_v2_with_ready_hook(
         .ok_or_else(|| BootstrapError::Invalid {
             message: "cache omitted its migration state".to_owned(),
         })?;
-    // Change 2: format two may only reuse an already-finalized historical
-    // classifier. The current classifier requires an identity-four successor.
+    // Format two may only reuse an already-finalized historical classifier.
+    // Current classification requires a format-three successor.
     if state.0 == "finalized" && state.3.is_none() {
         return invalid("finalized ranker projection classifier version is missing".to_owned());
     }
@@ -5127,7 +5124,7 @@ pub fn stage_cache_cycle_v2(
 
 /// Whether an accepted publication request installed exactly these bytes at
 /// `fixed`. Its activation ran the whole-cache check on them before moving the
-/// candidate into place, so staging need not repeat it (#643). The request must be
+/// candidate into place, so staging need not repeat it. The request must be
 /// its cycle's own (its candidate is `wallet_cache.<cycle>.side.db`), the wrapper
 /// writes `accepted_cycle_manifest.json` beside it only after verified publication,
 /// which follows a successful activation, and the candidate must have been moved.
@@ -5751,9 +5748,9 @@ pub fn activate_cache_v2(
 
 /// Install a finalized cache while accepting a verified shell lock handoff.
 /// Direct callers use [`activate_cache_v2`] and retain the full Rust-owned
-/// loop/run/cache lock stack. `final_stage_record` is the finalization record
-/// that hashed the candidate; with it, the candidate's stored projection digest
-/// is proven by that record instead of being recomputed (#682). An accepted
+/// loop/run/cache lock stack. Format-three activation requires a `final_stage_record`
+/// binding the candidate hash and a matching export summary. That record proves
+/// the stored projection digest without recomputation. An accepted
 /// `installed_request` proves the outgoing cache's activity on its staged bytes.
 pub fn activate_cache_v2_with_handoff(
     request: &CacheActivationRequest,
@@ -6051,7 +6048,7 @@ fn activate_two_file_cycle(
             let mut current = open_existing_rw(fixed)?;
             checkpoint_truncate(&current)?;
             // An accepted activation already verified the activity and the projection
-            // digest at H0; the H0 comparison below binds that proof to these bytes (#692).
+            // digest at H0. The H0 comparison below binds that proof to these bytes.
             let activity_proven = evidence.source_schema == CACHE_SCHEMA_VERSION_V2
                 && installed_by(installed_request, fixed, &evidence.source_sha256)?;
             match evidence.source_schema {
@@ -6541,7 +6538,7 @@ fn verify_manifest_wal_binding(
 /// full `integrity_check`'s per-row index probes, so index-to-row content
 /// agreement and UNIQUE validation are not verified here; on Forge's
 /// production cache (150 GB, 275 million trades, four trade indexes) one full
-/// check exceeded seven hours, which no per-cycle step can afford (#643).
+/// check exceeded seven hours, which no per-cycle step can afford.
 fn quick_check(connection: &Connection, role: &str, path: &Path) -> Result<(), BootstrapError> {
     // Metadata is diagnostic only: a stat failure must not replace the pragma's error.
     let file_size_bytes = std::fs::metadata(path).ok().map(|metadata| metadata.len());
@@ -7062,7 +7059,7 @@ fn verify_payout_coverage(connection: &Connection, generation: i64) -> Result<()
     }
     // A market the venue returns on two pages is summed twice by the manifest and
     // stored once by the evidence table, so coverage is proven against the rows the
-    // commit actually wrote rather than against that sum (#672).
+    // commit actually wrote rather than against that sum.
     let Some(committed_count) = committed_count else {
         return invalid(
             "CLOB payout coverage predates committed-evidence accounting; re-run the payout walk"
@@ -8238,7 +8235,7 @@ mod quiet_identity_tests {
 mod ever_infra_tests {
     use super::*;
 
-    // PASS (#826): the embedded supplement parses; only `\n` and `\r\n` end a line (the Python
+    // PASS: the embedded supplement parses. Only `\n` and `\r\n` end a line (the Python
     // reader splits the same way); a malformed or repeated line refuses; and the set is the supplement
     // plus the cache's infra tombstones and live flags, nothing else.
     // FAIL: a malformed supplement is accepted, or the set gains or loses a wallet.
@@ -8284,7 +8281,7 @@ mod ever_infra_tests {
     }
 }
 
-/// AC1's deterministic 1/256 sample through an ordinary read-only connection.
+/// Deterministic 1/256 sample through an ordinary read-only connection.
 #[cfg(feature = "scenario")]
 pub fn measure_classifier_v6_sample(cache_path: &Path) -> Result<Value, BootstrapError> {
     measurement::run(cache_path)

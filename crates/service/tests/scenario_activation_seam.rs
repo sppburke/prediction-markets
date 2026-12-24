@@ -4,11 +4,9 @@
 //! The activation seam: what `--financial-era=prepare` really produces, versus what
 //! `scripts/paper_reset/activate_financial_era.sh` assumes it produces.
 //!
-//! No test has ever fed the real binary's prepare output to the real driver. The shell scenario
-//! suite stubs the Rust side (`test_activate_financial_era.sh` shims `--financial-era=prepare` and
-//! `--financial-era=start`), and the AC10 rehearsal exercises the Rust side without driving the
-//! activation script. Every defect found in the `guarded → started → verified` audit (#628) lives
-//! on that seam, which is why an entirely green suite sat on top of a path that cannot complete.
+//! The shell scenario suite stubs `--financial-era=prepare` and `--financial-era=start`.
+//! These tests check the Rust preparation's serialized membership evidence against the
+//! driver's transport and representation requirements.
 //!
 //! These tests stand on the Rust side and pin what the real `MembershipProofBinding` is. They
 //! assert its CONTENT, not merely its size and syntax: an oversized constant envelope carrying no
@@ -30,9 +28,8 @@ use pe_core_types::WalletAddress;
 use pe_paper_state::{AnchorInstallRecord, PaperStateDb, WalletHistoryStatusRecord};
 use pe_service::qualification::scenario_membership_proofs_hash;
 
-/// Linux caps one `argv` element at 32 pages, independent of the much larger `ARG_MAX`. The driver
-/// passes the whole preparation as a single argument to `python3`
-/// (`scripts/paper_reset/activate_financial_era.sh:945`), so this is the ceiling that matters.
+/// Linux caps one `argv` element at 32 pages independently of `ARG_MAX`. Production-sized
+/// preparations can exceed that limit, so the activation driver passes them to Python on stdin.
 const MAX_ARG_STRLEN: usize = 131_072;
 
 /// Measured mean of `position_validations.proof_json`.
@@ -62,8 +59,8 @@ fn document(bytes: usize, tag: &str) -> String {
 /// History is recorded first and the anchor install then writes the anchor, its validation and the
 /// poll-cursor update in one transaction (`history_status: None` here, so this fixture does not
 /// exercise the install's optional history write). Either way the cross-checks in
-/// `MembershipProofManifest::capture` are satisfied by construction rather than by hand-maintained
-/// agreement between separately written rows — which is how the shell fixtures drifted.
+/// `MembershipProofManifest::capture` are satisfied by construction, avoiding drift between
+/// separately maintained fixture rows.
 fn state_with_sized_members(
     count: u8,
     proof_bytes: usize,
@@ -110,7 +107,7 @@ fn parse(binding: &str) -> serde_json::Value {
     serde_json::from_str(binding).expect("the binding is serialized JSON, not an opaque digest")
 }
 
-/// #626: the preparation cannot survive the driver's single-argument transport.
+/// The serialized preparation exceeds a single-argument limit, so the driver uses stdin.
 ///
 /// Three members at the measured mean clear the limit by an order of magnitude; the live 26-member
 /// binding measured 21,711,795 bytes, about 165x. Deterministic at production scale.
@@ -128,8 +125,8 @@ fn membership_binding_exceeds_the_driver_single_argv_limit() {
     );
 }
 
-/// #625: `activate_financial_era.sh:1081` requires this field to match `^[0-9a-f]{64}$` before it
-/// will record `verified`. The real value is the serialized binding, so that check can never pass.
+/// Membership evidence is a serialized proof binding. The activation driver's
+/// `^[0-9a-f]{64}$` check applies to `hot_config_hash`, a separate field.
 ///
 /// This also asserts the binding's CONTENT. Size and syntax alone would be satisfied by a constant
 /// oversized envelope carrying no evidence at all.
@@ -207,7 +204,7 @@ fn membership_binding_is_the_full_proof_envelope_not_the_bare_digest() {
 }
 
 /// The binding is deterministic for fixed contents and a fixed ordered membership — the property
-/// that makes a pre-stop observation comparable with the post-stop one (#624) — and it CHANGES when
+/// that makes a pre-stop observation comparable with the post-stop one — and it CHANGES when
 /// the captured evidence changes. Repeated equality alone would also hold for a constant.
 #[test]
 fn membership_binding_tracks_the_captured_evidence() {

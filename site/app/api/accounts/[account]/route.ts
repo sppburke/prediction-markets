@@ -1,4 +1,4 @@
-// Admin-only account control endpoint (#508 Phase C). Each action maps one-to-one to a Phase-B
+// Admin-only account control endpoint. Each action maps one-to-one to a
 // SECURITY DEFINER RPC; account_set_effective_mode is intentionally absent (service-only).
 import { NextResponse } from "next/server";
 

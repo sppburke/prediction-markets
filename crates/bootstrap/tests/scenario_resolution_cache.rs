@@ -1,10 +1,8 @@
 //! Scenario tests for the cache resolution layer.
 //!
-//! Scenarios exercise `max_resolved_at_unix`, the `insert → load` pipeline, and
-//! the multi-source / idempotency semantics of the cache resolution layer
-//! (`INSERT OR IGNORE` on `market_id`, per-source delete). No network calls.
-//! Some fixtures use a legacy `"dune"` source tag, which deployed caches may
-//! still contain even though that source is no longer produced (#335).
+//! These network-free scenarios exercise `max_resolved_at_unix`, resolution
+//! insertion and loading, explicit-winner preservation, voided markets and
+//! resolution ID membership using direct cache writes.
 
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -19,7 +17,7 @@ fn tmp_cache(dir: &TempDir) -> WalletCache {
 
 // ── Scenario 1 ────────────────────────────────────────────────────────────────
 //
-// PASS: fresh cache has max_resolved_at_unix = 0, enabling a full cold-start query.
+// PASS: a fresh cache returns 0 from max_resolved_at_unix.
 // FAIL: returns any value other than 0 on an empty table.
 
 #[test]
@@ -60,7 +58,7 @@ fn max_resolved_at_unix_returns_correct_maximum() {
 
 // ── Scenario 3 ────────────────────────────────────────────────────────────────
 //
-// PASS: YES-win resolution inserted via the Dune pipeline round-trips through
+// PASS: a directly inserted YES resolution round-trips through
 //       load_all_resolutions with winning_outcome_id = 0.
 // FAIL: market absent from index, or wrong winner.
 
@@ -69,7 +67,6 @@ fn yes_win_resolution_roundtrips_to_index() {
     let dir = TempDir::new().unwrap();
     let mut cache = tmp_cache(&dir);
 
-    // Simulate what lib.rs step 6b would insert after fetch_resolutions returns.
     let rows: Vec<(String, Option<u16>, i64)> =
         vec![("0xcond_yes_win".to_owned(), Some(0), 1_700_001_000)];
     let fetched_at = 1_700_002_000i64;
@@ -120,7 +117,7 @@ fn no_win_resolution_roundtrips_to_index() {
 //
 // PASS: voided market (winner = None) is stored in the DB but excluded from
 //       load_all_resolutions (which filters WHERE winning_outcome_id IS NOT NULL),
-//       yet visible in resolved_market_ids (so Gamma/Dune won't re-fetch it).
+//       yet visible in resolved_market_ids for the open-market skip-set.
 // FAIL: voided market appears in the resolution index, or is absent from resolved_market_ids.
 
 #[test]
@@ -147,23 +144,20 @@ fn voided_market_excluded_from_index_but_tracked() {
 
 // ── Scenario 6 ────────────────────────────────────────────────────────────────
 //
-// PASS: Gamma inserts first; Dune INSERT OR IGNORE does not overwrite the Gamma result.
-//       This ensures the "first fetch wins" idempotency contract is preserved across
-//       both resolution sources.
-// FAIL: Dune overwrites Gamma's winner, or the final winner is wrong.
+// PASS: a second insert with a conflicting explicit winner preserves the
+//       first explicit winner for the same market.
+// FAIL: the conflicting insert changes the recorded winner.
 
 #[test]
 fn gamma_first_dune_second_first_insert_wins() {
     let dir = TempDir::new().unwrap();
     let mut cache = tmp_cache(&dir);
 
-    // Gamma inserts YES win (winner = 0).
     cache
         .insert_resolution("0xcond_shared", Some(0), 1_700_001_000, 1_700_002_000)
         .unwrap();
 
-    // Dune would also try to insert for the same market (with the same result, but
-    // simulated here as a conflicting value to verify the first-write-wins invariant).
+    // A conflicting winner makes an accidental overwrite observable.
     cache
         .insert_resolution("0xcond_shared", Some(1), 1_700_001_000, 1_700_003_000)
         .unwrap();
@@ -181,9 +175,8 @@ fn gamma_first_dune_second_first_insert_wins() {
 
 // ── Scenario 7 ────────────────────────────────────────────────────────────────
 //
-// PASS: after run 1 inserts resolutions, max_resolved_at_unix advances, and
-//       run 2 can use it as the incremental cursor so only newer resolutions
-//       need to be fetched from Dune.
+// PASS: max_resolved_at_unix advances as successive batches insert
+//       resolutions with later timestamps.
 // FAIL: max_resolved_at_unix doesn't advance, or returns a stale value.
 
 #[test]
@@ -191,7 +184,6 @@ fn incremental_cursor_advances_after_each_run() {
     let dir = TempDir::new().unwrap();
     let mut cache = tmp_cache(&dir);
 
-    // Run 1: 3 resolutions.
     assert_eq!(cache.max_resolved_at_unix().unwrap(), 0, "cold start");
     for (id, ts) in [
         ("0xa", 1_700_000_100i64),
@@ -206,7 +198,6 @@ fn incremental_cursor_advances_after_each_run() {
         "cursor must advance to max ts"
     );
 
-    // Run 2: 2 more resolutions with higher timestamps.
     for (id, ts) in [("0xd", 1_700_000_400i64), ("0xe", 1_700_000_500)] {
         cache.insert_resolution(id, Some(1), ts, ts + 100).unwrap();
     }
@@ -223,9 +214,8 @@ fn incremental_cursor_advances_after_each_run() {
 
 // ── Scenario 8 ────────────────────────────────────────────────────────────────
 //
-// PASS: a condition ID that arrives from Dune with \\x prefix is normalised to
-//       0x before storage, and can be looked up in the resolution index using
-//       the 0x-prefixed market ID that the trade cache would hold.
+// PASS: an already-normalized 0x-prefixed condition ID round-trips through
+//       the resolution index under the same key used by cached trades.
 // FAIL: the market is absent from the index, or stored with the wrong key.
 
 #[test]
@@ -233,8 +223,7 @@ fn normalised_condition_id_matches_trade_cache_format() {
     let dir = TempDir::new().unwrap();
     let mut cache = tmp_cache(&dir);
 
-    // The Dune parse step normalises \xaabbcc... → 0xaabbcc...
-    // Here we simulate the post-normalisation insert.
+    // The fixture supplies the canonical trade-cache key directly.
     let normalised_id = "0xaabbccddeeff1122334455667788990011223344556677889900aabbccddeeff";
     cache
         .insert_resolution(normalised_id, Some(0), 1_700_001_000, 1_700_002_000)
@@ -249,13 +238,9 @@ fn normalised_condition_id_matches_trade_cache_format() {
 
 // ── Scenario 9 ────────────────────────────────────────────────────────────────
 //
-// PASS: markets already present in `resolved_market_ids` are correctly identified
-//       as not needing re-fetch. The unresolved set (all_market_ids -
-//       resolved_market_ids) is empty when every known market has a resolution.
-//       This is the invariant the lib.rs wiring uses to skip the Dune query
-//       on subsequent runs when nothing is new.
-// FAIL: `resolved_market_ids` omits a previously-inserted market, causing a
-//       spurious re-fetch on the next run.
+// PASS: subtracting `resolved_market_ids` from the fixture's market set
+//       leaves no unresolved IDs when every market has a resolution.
+// FAIL: `resolved_market_ids` omits a previously inserted market.
 
 #[test]
 fn resolved_market_ids_covers_all_inserted_markets() {
@@ -277,7 +262,6 @@ fn resolved_market_ids_covers_all_inserted_markets() {
         );
     }
 
-    // Simulate the unresolved-set computation from lib.rs step 6b.
     let all: std::collections::HashSet<&str> = markets.iter().copied().collect();
     let unresolved: Vec<&&str> = all.iter().filter(|id| !resolved.contains(**id)).collect();
     assert!(

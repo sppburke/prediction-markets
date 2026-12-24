@@ -1,11 +1,10 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Scenario: CLOB `/book` fetcher round-trip through the deterministic fixture
-//! fetcher — no network, no clock, no RNG. Proves the public cross-crate surface
-//! the PR-H snapshot worker depends on (`pe_service::clob_book::*`): a configured
-//! token returns its parsed ask book with the correct best ask, and an
-//! unconfigured token surfaces `MissingFixture` rather than panicking.
+//! Exercise the public `pe_service::clob_book` fixture surface used by the snapshot
+//! worker. A configured token returns its preloaded ask book with the correct best ask.
+//! The fetcher stamps a zero timestamp at fetch time. An unconfigured token returns
+//! `MissingFixture` without network access or a panic.
 
 use std::collections::HashMap;
 

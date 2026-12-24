@@ -1,11 +1,8 @@
-//! Scenario: CLOB is the sole, primary market-resolution source (issue #369).
+//! Scenario: CLOB is the sole market-resolution source.
 //!
-//! After the Polygon/Alchemy on-chain scan was removed, `ClobFetcher::
-//! fetch_closed_markets` is the only path that writes `market_resolutions` rows
-//! for newly-resolved markets. This scenario proves that a closed CLOB market
-//! with a single winner produces a `market_resolutions` row tagged
-//! `source='clob'` carrying the positional winner index — i.e. CLOB resolutions
-//! are authoritative for new markets.
+//! The closed-market walk must write a `market_resolutions` row tagged
+//! `source='clob'` with the single winner's positional index. The separate
+//! per-market resolution audit can also repair missing rows from CLOB.
 //!
 //! Deterministic: an in-process fixture page, no live network.
 

@@ -1,4 +1,4 @@
-//! Scenario tests for the Supabase analytics sink (issue #343 PR2).
+//! Scenario tests for the Supabase analytics sink.
 //!
 //! Drives the sink's reconcile + parse logic with an in-memory [`FakeWriter`] (no live
 //! network, deterministic failure injection) over a tempfile-backed [`PaperStateDb`].
@@ -129,7 +129,6 @@ fn wf_key(seq: u64) -> String {
 
 #[tokio::test]
 async fn ac_hwm_advances_prefix_and_halts_at_first_failure() {
-    // Sparse event_seq stream [5, 9, 14]; the writer fails on 9.
     let (_dir, db) = seed_fills(&[(5, &wf_key(5)), (9, &wf_key(9)), (14, &wf_key(14))]);
     let writer = FakeWriter {
         fail_on_seq: Some(9),
@@ -192,7 +191,6 @@ async fn ac_skip_non_wf_fill_and_advance() {
 
 #[tokio::test]
 async fn ac_send_fill_never_blocks_on_full_channel() {
-    // Capacity-1 channel with no consumer draining it.
     let (handle, _rx) = SinkHandle::channel(1);
     let dropped = handle.dropped_counter();
     let row = || FillRow {
@@ -231,14 +229,14 @@ async fn ac_settled_reconcile_reupserts_full_set() {
     reconcile_settled(&writer, &db).await.unwrap();
     reconcile_settled(&writer, &db).await.unwrap();
 
-    // PASS: each reconcile re-upserts the full settled set (the heal mechanism); the
-    //       writer's upsert is idempotent on market_id, so re-upserting is safe.
+    // Both passes must submit the complete settled set. The fake records each call,
+    // including duplicates. Production merges repeated writes by market_id.
     assert_eq!(writer.settled.lock().unwrap().len(), 4);
     println!("PASS: AC-HEAL — settled reconcile re-upserted the full set on each of 2 passes");
 }
 
-/// #510: the backfill sweeps from `-1` so fill seq 0 is included — with the sink-HWM `0` it
-/// is structurally skipped (the `> hwm` filter), the defect this pins.
+/// The backfill sweeps from `-1` so the strict `> hwm` filter includes fill sequence zero.
+/// A starting watermark of zero would skip that fill.
 /// PASS: hwm=-1 sends [0, 5]; hwm=0 sends only [5] (the regression control).
 #[tokio::test]
 async fn ac_510_full_sweep_from_minus_one_includes_seq_zero() {
@@ -263,8 +261,8 @@ async fn ac_510_full_sweep_from_minus_one_includes_seq_zero() {
     println!("PASS: AC-510-SWEEP — -1 includes seq 0; 0 skips it");
 }
 
-/// #510: `reconcile_fills` reports completion so the one-time backfill can refuse to seed
-/// cursors on a partial sweep (a halted sweep returning Ok used to look complete).
+/// `reconcile_fills` reports completion separately from `Ok` so the one-time backfill
+/// can refuse to seed cursors after a partial sweep.
 /// PASS: an injected mid-sweep failure yields complete=false; the rerun completes.
 #[tokio::test]
 async fn ac_510_incomplete_sweep_is_reported_and_rerun_completes() {

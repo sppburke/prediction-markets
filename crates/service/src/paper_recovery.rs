@@ -37,7 +37,7 @@ use crate::orchestrator::{pending_terminal, recorded_fill_terminal, render_pendi
 use crate::position_seeder::ledger_capture;
 use crate::supabase_sink::supabase_fill_from;
 
-/// #628: the Start-baseline bankroll gate applied at boot, for one store.
+/// The Start-baseline bankroll gate applied at boot for one store.
 ///
 /// A FRESH financial activation and RECOVERY of an era that has already traded are different
 /// states, and only the first one can legitimately carry the Start baseline. While a store has
@@ -2837,7 +2837,7 @@ mod paper_log_tests {
             .into_record(),
         );
         drop(paper_writer);
-        // Filler after the artifacts makes a hidden whole-log pass measurable (#572): exact
+        // Filler after the artifacts makes a hidden whole-log pass measurable. Exact
         // indexed reads touch only the artifact frames.
         for index in 0..20_000_i64 {
             let at = OffsetDateTime::from_unix_timestamp(1_700_000_000 + index).unwrap();
@@ -5784,9 +5784,8 @@ mod paper_log_tests {
     }
 }
 
-/// Replay event-log fills whose SQLite commit was lost to a crash (those with
-/// `seq > last_applied_event_seq`) back into `paper-state`. Returns the count newly
-/// applied. No-op when the log does not exist yet (first run). See issue #282 AC5.
+/// Recover missing legacy paper fills into SQLite and return the number newly applied.
+/// A missing log yields zero. Blind local replay is refused after `QualificationStarted`.
 pub fn reconcile_paper_state(event_log_path: &Path, paper_state: &PaperStateDb) -> Result<usize> {
     if !event_log_path.exists() {
         return Ok(0);
@@ -5800,8 +5799,8 @@ pub fn reconcile_paper_state(event_log_path: &Path, paper_state: &PaperStateDb) 
         era.start.is_none(),
         "blind local paper replay is forbidden after QualificationStarted"
     );
-    // `reconcile_fill` is itself idempotent (guards on `last_applied_event_seq` and the
-    // `fills` PK), so every frame is offered to it; already-mirrored fills are skipped.
+    // Legacy fills with pending decisions require an atomic fill and terminal flip.
+    // Other legacy fills use idempotent `reconcile_fill`, which skips mirrored fills.
     for frame in era.frames {
         let seq = frame.receipt.sequence;
         let Some(fill) = frame.legacy_fill() else {
@@ -5919,7 +5918,7 @@ pub fn reconcile_paper_state(event_log_path: &Path, paper_state: &PaperStateDb) 
 
 /// Rebuild the leader `PositionLedger` from the `leader_positions` mirror so the
 /// first post-restart trade by a leader with an existing position classifies as
-/// Add/Trim/Flip, not a fresh Entry (issue #282 AC4).
+/// Add/Trim/Flip instead of a fresh Entry.
 pub fn build_leader_ledger(paper_state: &PaperStateDb) -> Result<PositionLedger> {
     let mut snapshots: HashMap<_, PositionSnapshot> = HashMap::new();
     for row in paper_state

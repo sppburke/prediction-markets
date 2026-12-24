@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behaviour + drift guard for the active-only upload filter in
-`scripts/push_ranking_to_supabase.py` (issue #350 WS3).
+`scripts/push_ranking_to_supabase.py`.
 
 Stdlib-only (`unittest` + `sqlite3` + `tempfile`); builds a throwaway cache and
 asserts the trade/resolution/completed-sweep freshness gates and recency filter
@@ -32,7 +32,7 @@ import rank_cycle_manifest  # noqa: E402
 
 HOUR = 3600
 NOW = 1_700_000_000  # fixed clock — determinism (no time.time() in assertions)
-# The 15-minute market scope every new publication's oracle manifest carries (#784).
+# A valid 15-minute market scope for the oracle-version-8 fixture.
 SCOPED = {"oracle_version": 8,
           "market_scope": {"recurrence": "15m", "count": 1, "digest": "d" * 64,
                            "end_date_min_unix": 0, "completed_at_unix": 1},
@@ -199,7 +199,7 @@ class ActiveFilterTest(unittest.TestCase):
         kept, dropped, last = pr.filter_active_rows(rows, self.db, 72, 24, NOW)
         self.assertEqual([r["wallet"] for r in kept], ["0xaaa"])
         self.assertEqual(dropped, 1)
-        # both wallets have a cached trade, so both appear in the map (#357) — incl. the dropped one.
+        # Both wallets have a cached trade, so the map includes the dropped wallet too.
         self.assertEqual(last, {"0xaaa": NOW - 1 * HOUR, "0xbbb": NOW - 100 * HOUR})
 
     def test_case_insensitive_match(self) -> None:
@@ -322,9 +322,9 @@ class ActiveFilterTest(unittest.TestCase):
             pr.filter_active_rows(rows, self.db, 72, 24, NOW + 1)
 
     def test_newest_trade_reads_receipted_wallets_in_both_receipt_formats(self) -> None:
-        # The index-end lookup must equal the generation-wide scan it replaced:
-        # a newer non-trade row, a deferred wallet's newer older-generation trade
-        # and an excluded wallet's row never count, for either receipt format.
+        # The index-end lookup must agree with a generation-wide scan for both receipt formats.
+        # A newer non-trade row, a deferred wallet's newer trade from an older generation
+        # and an excluded wallet's row never count.
         _make_v2_cache(self.db)
         receipts = [("0xaaa", 2), ("0xccc", 1), ("0xdeferred", 0)]
         with sqlite3.connect(self.db) as con:
@@ -373,7 +373,7 @@ class DefaultsDriftTest(unittest.TestCase):
         a = pr.build_parser().parse_args(["--ranked-csv", "x.csv"])
         self.assertEqual(a.active_window_hours, 72)       # upload_active_window_hours
         self.assertEqual(a.max_cache_staleness_hours, 24)  # upload_max_cache_staleness_hours
-        self.assertEqual(a.keep_batches, 1080)            # ranking_batches_retention (#411; raised to 1080 at run28 cutover)
+        self.assertEqual(a.keep_batches, 1080)            # ranking_batches_retention
         self.assertIsNone(a.db)                            # filter off unless --db given
         self.assertEqual(pr.SUPABASE_MAX_RETRIES, 5)       # ranking_publish_max_retries
         self.assertEqual(pr.SUPABASE_RETRY_BASE_SECS, 1)   # ranking_publish_retry_base_secs
@@ -382,7 +382,7 @@ class DefaultsDriftTest(unittest.TestCase):
 
 
 class BuildEntriesTest(unittest.TestCase):
-    """`build_entries` stamps each pushed row with the wallet's real last trade (#357)."""
+    """`build_entries` stamps each pushed row with the wallet's real last trade."""
 
     def test_entries_carry_last_trade_unix(self) -> None:
         top = [
@@ -400,7 +400,7 @@ class BuildEntriesTest(unittest.TestCase):
 
     def test_entries_carry_the_ranker_verdict(self) -> None:
         # The producer writes a Python bool through csv.DictWriter, so the file literally holds
-        # `True`/`False` (#518) — case normalisation is load-bearing, not cosmetic.
+        # `True`/`False`, so case normalisation is necessary to parse the verdict.
         top = [
             {"wallet": "0xaaa", "survives": "True"},
             {"wallet": "0xbbb", "survives": "False"},
@@ -420,7 +420,7 @@ class BuildEntriesTest(unittest.TestCase):
 
 class PublishRequestTest(unittest.TestCase):
     def _request(self, keep_batches=0, verdicts=(True, False)):
-        """Build a publish request. `verdicts=None` reproduces the LEGACY pre-#518 shape,
+        """Build a publish request. `verdicts=None` reproduces the legacy request shape,
         where the key is absent from every entry — the durable-recovery case that must keep
         validating and replaying unchanged."""
         batch = {
@@ -674,7 +674,7 @@ class PublishRequestTest(unittest.TestCase):
             self.assertEqual(pending_path.read_text(), f"{request_path}\n")
 
     def test_prepare_refuses_a_batch_that_cannot_state_eligibility(self):
-        # #518 fail-closed at the cheapest point: a ranked file with no verdict column is
+        # To fail closed before publication, a ranked file with no verdict column is
         # rejected during preparation, before anything durable or networked happens. Publishing
         # it would store NULLs, which the reader filter then refuses — a silently empty
         # watchlist instead of a loud, local failure.
@@ -767,7 +767,7 @@ class PublishRequestTest(unittest.TestCase):
         self.assertEqual(rpc.kwargs["body"]["p_publish_key"], request["publish_key"])
         self.assertNotIn("batch_id", rpc.kwargs["body"]["p_entries"][0])
         self.assertIs(rpc.kwargs["body"]["p_entries"][0]["survives"], True)
-        # The post-publication read must ask for the verdict, or it cannot verify it (#518).
+        # The post-publication read must request the verdict to verify it.
         self.assertIn("survives", request_mock.call_args_list[2].args[1])
 
     def test_only_the_publish_post_waits_past_the_rpc_limit(self) -> None:
@@ -911,7 +911,7 @@ class PublishRequestTest(unittest.TestCase):
 
 
 class PruneOldBatchesTest(unittest.TestCase):
-    """`prune_old_batches` (#411): cutoff GET + `lte` DELETE shaping, the ≤N no-op, the
+    """`prune_old_batches` covers cutoff GET and `lte` DELETE shaping, the ≤N no-op, the
     disable switch, and the never-delete-latest guarantee. Mocks `_req` — no live network."""
 
     URL = "https://x.supabase.co"
@@ -951,8 +951,8 @@ class PruneOldBatchesTest(unittest.TestCase):
         m.assert_not_called()  # no GET, no DELETE when disabled
 
     def test_malformed_response_raises_for_caller_to_swallow(self) -> None:
-        # A row missing batch_id raises; main()'s best-effort except swallows it so a
-        # succeeded push never fails on a prune hiccup (#411 — pins the contract).
+        # A missing batch_id raises KeyError. publish_request_to_supabase catches pruning
+        # failures so they cannot invalidate an already verified publication.
         with mock.patch.object(pr, "_req", return_value=(200, [{}])):
             with self.assertRaises(KeyError):
                 pr.prune_old_batches(self.URL, self.KEY, 180)
@@ -973,7 +973,7 @@ class PruneOldBatchesTest(unittest.TestCase):
 
 
 class ManifestBindingTest(unittest.TestCase):
-    """#536: config_hash must bind the manifest to the ranking actually published."""
+    """config_hash must bind the manifest to the ranking actually published."""
 
     def _prep(self, tamper: bool):
         import argparse

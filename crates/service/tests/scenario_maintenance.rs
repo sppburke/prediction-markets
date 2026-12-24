@@ -1,4 +1,4 @@
-//! Scenario tests for the watchlist maintenance tick (issue #350 WS1 PR-D).
+//! Scenario tests for the watchlist maintenance tick.
 //!
 //! Drives the pure decision (`decide_evictions`) and the writer-locked apply
 //! (`apply_evictions_and_backfill`) deterministically: fixed `now`, fixed cursors/stats,
@@ -6,27 +6,27 @@
 //!
 //! Scenarios:
 //!   backfilled-wallet-seeded-from-real-last-trade — a backfilled candidate is seeded from its
-//!       real `last_trade_unix` (#357), NOT `now`; a freshly-traded one (idle < 72h) is kept.
+//!       real `last_trade_unix` instead of `now`. A freshly traded wallet (idle < 72h) is kept.
 //!   stale-seeded-wallet-no-admission-grace    — a wallet seeded with a ≥72h-old real last trade
-//!       is eviction-eligible immediately (#357 removes the old admission grace).
-//!   proven-winner-spared-under-72h            — a proven winner idle >72h (<7d) is spared.
+//!       is eviction-eligible immediately, without an admission grace period.
+//!   proven-winner-spared-before-hard-cap    — a proven winner idle >72h (<7d) is spared.
 //!   proven-winner-evicted-past-7d-cap         — a proven winner idle ≥7d is evicted (hard cap).
 //!   negative-edge-evicted-at-72h              — a not-proven, not-demotable wallet idle ≥72h is
 //!       evicted for inactivity, and the eviction carries its real last-trade time for the audit.
 //!   realized-pnl≥0-never-demoted              — windowed realized P&L ≥ 0 is never demoted, even
 //!       with a confidently-negative upper CB.
 //!   historic-winner-recent-bleeder-demoted    — lifetime-green wallet bleeding in the trailing
-//!       window IS demoted (the dollar-gate rework's behaviour change).
+//!       window is demoted when the confidence bound also establishes a loss.
 //!   small-sample-consistent-bleeder-demoted   — end-to-end (fills → wallet_edge_stats →
-//!       decide_evictions): n=12 consistent bleeder fires; impossible under the old R=2 gate.
+//!       decide_evictions): 12 consistent losses suffice to trigger demotion in this fixture.
 //!   writer-mutex-safety                       — concurrent refresh + replace serialized by the
 //!       shared writer mutex never lose an update (evicted stay out, backfill seeded from real
 //!       last trade stays in).
 //!
 //!   full-rerank-swap-wholesale             — a batch transition in FullRerank mode replaces the
 //!       live set with exactly the incoming top-N: survivors keep their entries, dropped
-//!       wallets leave, admitted wallets get their poll cursor seeded from the incoming
-//!       side-map (#357) — never `now`.
+//!       wallets leave, and admitted wallets retain their real last-trade cursors
+//!       through publication.
 //!   full-rerank-swap-identity-noop         — incoming == live leaves membership byte-identical
 //!       and drops nobody.
 //!
@@ -479,7 +479,7 @@ fn locked_live_reentry_returns_typed_transient_deferral() {
     assert!(live.snapshot().entries.is_empty());
 }
 
-// ── proven-winner-spared-under-72h ──────────────────────────────────────────────
+// ── Proven winner spared between the idle threshold and hard cap ──────────────
 #[test]
 fn proven_winner_spared_under_72h() {
     let w = wallet(1);
@@ -545,7 +545,7 @@ fn negative_edge_evicted_at_72h() {
         KnockoutReason::Inactivity,
         "evicted via the inactivity trigger, not demotion"
     );
-    // The eviction records the wallet's real last-trade time (its cursor) for the audit (#357).
+    // The eviction audit retains the wallet's real last-trade time.
     assert_eq!(
         ev[0].last_trade_unix,
         Some(NOW - H72),
@@ -566,7 +566,7 @@ fn realized_pnl_nonneg_never_demoted() {
         stats(40, dec!(0), Some(dec!(-0.30)), Some(dec!(-0.05))),
     );
     let mut cur = HashMap::new();
-    cur.insert(w, Some(NOW - 10)); // recently active
+    cur.insert(w, Some(NOW - 10));
 
     let ev = decide_evictions(&wl, &s, &cur, &cfg(), NOW);
     assert!(
@@ -579,9 +579,8 @@ fn realized_pnl_nonneg_never_demoted() {
 // ── historic-winner-recent-bleeder-demoted ──────────────────────────────────────
 #[test]
 fn historic_winner_recent_bleeder_demoted() {
-    // The dollar-gate rework's behaviour change: lifetime P&L deep green, trailing
-    // window red, CB proves the loss → Underperformance eviction. Under the old
-    // lifetime conjunct this wallet was shielded indefinitely.
+    // Positive lifetime P&L must not shield a wallet whose trailing window is
+    // negative and whose confidence bound establishes underperformance.
     let w = wallet(1);
     let wl = watchlist(vec![entry(w, 100)]);
     let mut s = HashMap::new();
@@ -589,8 +588,8 @@ fn historic_winner_recent_bleeder_demoted() {
         w.to_string(),
         WalletEdgeStats {
             settled_count: 40,
-            realized_pnl: dec!(4110), // lifetime green
-            windowed_pnl: dec!(-60),  // trailing 30d red
+            realized_pnl: dec!(4110),
+            windowed_pnl: dec!(-60), // trailing 30d
             lower_cb: Some(dec!(-22)),
             upper_cb: Some(dec!(-3.5)),
         },
@@ -613,8 +612,8 @@ fn historic_winner_recent_bleeder_demoted() {
 fn small_sample_consistent_bleeder_demoted() {
     // End-to-end through the REAL statistics path (fills → resolutions →
     // wallet_edge_stats → decide_evictions): 12 consistent −$12.5 settled fills fire
-    // the knockout at a sample size where the old per-share R=2 gate was structurally
-    // unable to fire (term2 = 13.98/(n−1) > 1 for all n ≤ 14).
+    // the knockout. A per-share R=2 bound would be unable to fire at this sample
+    // size because term2 = 13.98/(n−1) > 1 for all n ≤ 14.
     use pe_core_types::{
         CollateralAmount, EventSeq, MarketId, OutcomeId, Price, ShareAmount, Side, VenueMarketId,
     };
@@ -795,7 +794,6 @@ async fn writer_mutex_serializes_refresh_and_replace() {
     let (applied, epoch) = capacity(cap);
     assert_eq!(cap, 100, "explicit cap must follow the top 100");
 
-    // Live set starts full: wallets 1..=100.
     let initial: Vec<WatchlistEntry> = (1..=100u8)
         .map(|n| entry(wallet(n), 100 + i32::from(n)))
         .collect();
@@ -824,7 +822,7 @@ async fn writer_mutex_serializes_refresh_and_replace() {
         let candidates: Vec<WatchlistEntry> = (101..=105u8)
             .map(|n| entry(wallet(n), 50 + i32::from(n)))
             .collect();
-        // Each backfill candidate carries its real last-trade time (#357); the admission seed
+        // Each backfill candidate carries its real last-trade time. The admission seed
         // must use that value, not `now`. Distinct per wallet so the assertion below is exact.
         let candidate_last_trade: HashMap<WalletAddress, i64> = (101..=105u8)
             .map(|n| (wallet(n), NOW - 100 - i64::from(n)))
@@ -879,9 +877,9 @@ async fn writer_mutex_serializes_refresh_and_replace() {
     println!("PASS: writer-mutex-safety (production default=100)");
 }
 
-// ── full-rerank-swap-wholesale (2026-07-03 run28 cutover) ───────────────────────
+// ── full-rerank-swap-wholesale ───────────────────────
 /// PASS: after the swap, membership == exactly the incoming set; the admitted wallet's
-///       cursor is seeded from the incoming side-map (its real last trade, #357).
+///       cursor retains its prepared real last-trade time through publication.
 /// FAIL: any pre-swap non-survivor remains, an incoming wallet is missing, or the
 ///       admitted wallet's cursor is `now`/unset.
 #[tokio::test]
@@ -980,7 +978,6 @@ async fn full_rerank_swap_identity_noop() {
     let members: HashSet<WalletAddress> =
         live.snapshot().entries.iter().map(|e| e.wallet).collect();
     assert_eq!(members, HashSet::from([a, b]));
-    // Mode default sanity rides along: the legacy mode remains the compiled default.
     assert_eq!(MembershipMode::default(), MembershipMode::Knockout);
     println!("PASS: full-rerank-swap-identity-noop");
 }
@@ -1160,7 +1157,7 @@ async fn missing_admission_cursor_leaves_membership_unchanged() {
 }
 
 // ── survivor-bench-exhausted-shrinks-below-cap ──────────────────────────────────
-// Scenario: after #518 the bench is survivor-filtered, so between batch swaps every surviving
+// In this survivor-filtered fixture, between batch swaps every surviving
 // wallet is already live and the candidate fetch legitimately returns nothing. The tick must
 // still evict, leaving membership BELOW the applied cap until the next batch restores it.
 // PASS: the evicted wallet is gone, membership is 2 of a cap of 25, and the applied target is
@@ -1222,12 +1219,12 @@ async fn survivor_bench_exhausted_still_evicts_and_shrinks_below_cap() {
 }
 
 // ── full-rerank-swap-on-a-batch-with-no-survivors ───────────────────────────────
-// Scenario: #518 makes an empty survivor-filtered read reachable in normal operation — a batch
+// An empty survivor-filtered read can occur in normal operation for a batch
 // whose rows all fail the gate, or one carrying no verdict at all. Retaining the previous set
 // would keep copying wallets the CURRENT batch calls ineligible, and forever, because the batch
 // marker never advances past it.
 // PASS: the swap applies an empty membership, every previous wallet is dropped, and the applied
-//       capacity target is untouched — matching the cold-boot stance for the same condition.
+//       capacity target is untouched. Pre-Start boot separately requires a nonempty bench.
 // FAIL: membership survives the swap, or the applied target moves.
 #[tokio::test]
 async fn full_rerank_swap_on_a_batch_with_no_survivors_empties_the_live_set() {
@@ -1538,7 +1535,7 @@ async fn full_structural_set_backfills_vacancy_from_stale_survivors_in_rank_orde
         expected
     );
     assert_eq!(live.snapshot().entries.len(), 100);
-    // #749 starts this tick with additions; rank 101 takes the vacancy before member 100
+    // This tick starts with additions. Rank 101 takes the vacancy before member 100
     // re-enters. Rank 102 remains untouched on the bench.
     assert_eq!(
         *starts.lock().unwrap(),

@@ -1,4 +1,4 @@
-//! Development-only counts of complete event-log walks by canonical path.
+//! Development-only counts of scanner and replay walks started by canonical path.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ pub(crate) fn record(path: &Path) {
     *counts.entry(path.to_path_buf()).or_default() += 1;
 }
 
-/// Return the count of full walks for a canonical source-log path in this process.
+/// Count scanner and non-tailing replay walks started for this canonical path in the process.
 pub fn count(path: &Path) -> std::io::Result<u64> {
     let canonical = std::fs::canonicalize(path)?;
     let walks = WALKS.get_or_init(|| Mutex::new(HashMap::new()));

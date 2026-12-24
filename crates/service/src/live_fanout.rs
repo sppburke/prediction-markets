@@ -1,4 +1,4 @@
-//! Strictly sequential ordinary-live dispatch consumer (#508 Decision 10).
+//! Strictly sequential ordinary-live dispatch consumer.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -128,7 +128,7 @@ fn redemption_poll_policy() -> RelayerPollPolicy {
         maximum_polls: REDEMPTION_MAXIMUM_POLLS,
     }
 }
-/// Ordinary redemption inventory/status reconcile cadence (Decision 12).
+/// Ordinary redemption inventory/status reconcile cadence.
 const REDEMPTION_RECONCILE_CADENCE_SECS: i64 = 300;
 const COMPLETE_POSITIONS_SOURCE_ID: &str = "polymarket.data.complete-positions";
 const COMPLETE_POSITIONS_SCHEMA_VERSION: u32 = 2;
@@ -147,11 +147,11 @@ pub struct LiveFanoutConfig {
     pub live_accounts: LiveAccounts,
     pub live_watchlist: LiveWatchlist,
     pub runtime_config: LiveRuntimeConfig,
-    /// Canonical report emitted by `--qualify`, loaded once through the boot path.
+    /// Boot-loaded age identity for decrypting account credentials, if available.
     pub identity: Option<Identity>,
     pub journal: Arc<LiveJournal>,
     pub journal_path: PathBuf,
-    /// QualificationStart-bound live prefix, verified once before this fanout is constructed.
+    /// Live-journal prefix bound by `QualificationStarted` and verified before fan-out construction.
     pub era_live_prefix: Option<pe_event_log::LogTailBinding>,
     pub projection: LiveProjectionWriter,
     pub book_fetcher: Arc<ReqwestClobBookFetcher>,
@@ -160,7 +160,7 @@ pub struct LiveFanoutConfig {
     /// Boot-verified, append-extended source receipt and evidence projection.
     pub source_receipts: SourceReceiptIndex,
     pub paper_log: crate::paper_recovery::PaperLog,
-    /// Issue #599: the fanout outlives the orchestrator drain, so it must not keep the
+    /// The fanout outlives the orchestrator drain, so it must not keep the
     /// control channel open; it upgrades per send and, once the orchestrator is gone, the sync
     /// fails closed with the same error a closed channel produced.
     pub orchestrator_control: tokio::sync::mpsc::WeakSender<OrchestratorControl>,
@@ -207,12 +207,10 @@ struct FanoutState {
 
 type FanoutClock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
-/// Per-account live state advanced from the journal's published records, each applied once
-/// (#808). Records inside the era's paper prefix or before an account's first Baseline are not
-/// applied, as in the journal views this replaces.
+/// Per-account state applies each published live-journal record once after the era's
+/// live-journal prefix, beginning with the account's first Baseline.
 #[derive(Default)]
 struct LiveState {
-    /// Next journal sequence to read.
     next_seq: u64,
     accounts: BTreeMap<AccountId, LiveAccountView>,
 }
@@ -230,7 +228,6 @@ struct LiveAccountView {
     applied: BTreeMap<u64, usize>,
 }
 
-/// Why an account's live state cannot be read.
 #[derive(Debug, thiserror::Error)]
 enum LiveStateError {
     #[error("live journal or record evidence unavailable: {0}")]
@@ -485,7 +482,6 @@ fn sync_live(state: &FanoutState) -> Result<std::sync::MutexGuard<'_, LiveState>
     Ok(live)
 }
 
-/// The account's gate summary from the live state.
 fn live_summary(
     state: &FanoutState,
     account_id: &AccountId,
@@ -700,7 +696,7 @@ pub async fn run_live_fanout(config: LiveFanoutConfig) {
     let _ = run_live_fanout_until(config, std::future::pending()).await;
 }
 
-/// Live fan-out owner failure surfaced to the named supervisor (#544).
+/// Live fan-out owner failure surfaced to the named supervisor.
 #[derive(Debug, thiserror::Error)]
 pub enum LiveFanoutOwnerError {
     #[error("read recovery state during shutdown: {0}")]
@@ -716,7 +712,7 @@ pub enum LiveFanoutOwnerError {
 }
 
 /// Run until the supervisor closes this sink, then finish only known in-flight recovery work and
-/// verify the journal tail before returning (#544).
+/// verify the journal tail before returning.
 pub async fn run_live_fanout_until(
     config: LiveFanoutConfig,
     shutdown: impl std::future::Future<Output = ()>,
@@ -786,8 +782,8 @@ pub async fn run_live_fanout_until(
                 {
                     error!(error = %error, "live recovery-first pass failed; fan-out remains frozen");
                 }
-                // Approved/prepared recovery work is the only work allowed on this tick. If it
-                // converges to a durable preparation result, ordinary work resumes next tick.
+                // Recovery also reconciles terminal outcomes. Defer redemption and ordinary
+                // dispatch until a later tick finds no pending recovery.
                 continue;
             }
             Ok(false) => {}
@@ -1275,7 +1271,7 @@ enum PassControl {
     FreezePass,
 }
 
-/// Pre-network classification of one dispatch target (#514): decided from the target's
+/// Pre-network classification of one dispatch target is decided from the target's
 /// durable state and the accounts snapshot BEFORE any credential, book, or order work, so
 /// a paused target provably performs none of it.
 #[derive(Debug, PartialEq, Eq)]
@@ -1405,7 +1401,7 @@ async fn run_dispatch_pass(state: &mut FanoutState) -> Result<(), FanoutError> {
         .config
         .paper_state
         .unfinalized_ready_dispatch_seeds()?;
-    // With no staged seed this tick performs no account, credential, venue, or
+    // With no ready seed this dispatch pass performs no account, credential, venue, or
     // projection work. The account snapshot may be empty without affecting the paper path.
     if seeds.is_empty() {
         return Ok(());
@@ -1448,7 +1444,8 @@ async fn run_dispatch_pass(state: &mut FanoutState) -> Result<(), FanoutError> {
 }
 
 /// Recover ordinary-live work. Runtime passes may resume a currently authorized Approved
-/// admission; shutdown passes reconcile only already-Prepared work and never create a POST.
+/// admission. Shutdown reconciles terminal outcomes and already-Prepared orders
+/// without resuming Approved admissions or creating a POST.
 enum RecoveryAuthorization {
     Ready {
         account: AccountContext,
@@ -2501,7 +2498,8 @@ async fn process_target(
     observation: &ObservationEvidence,
     now: OffsetDateTime,
 ) -> Result<PassControl, FanoutError> {
-    // The pass reads time only from the fanout clock, the wall clock outside tests.
+    // Pending-target checks use the fanout clock. In-flight reconciliation stamps
+    // its persisted outcome with the wall clock.
     let clock = Arc::clone(&state.clock);
     if pending_control_history(state, target)?.iter().any(|audit| {
         audit.outcome == pe_execution_core::live_journal::LiveTargetControlOutcome::NotArmed
@@ -2675,7 +2673,7 @@ async fn process_target(
         terminalize(state, target, "ladder_empty", clock())?;
         return Ok(PassControl::Continue);
     };
-    // The order is planned, signed and journaled on the walked book's tick (#881).
+    // The order is planned, signed and journaled on the walked book's tick.
     let Some(order_tick) = book.order_tick(admission.market.minimum_tick_size) else {
         terminalize(state, target, "book_tick_inconsistent", clock())?;
         return Ok(PassControl::Continue);
@@ -3363,8 +3361,7 @@ fn probability_for(live: &LiveWatchlist, signal: &LeaderSignal) -> Probability {
     Probability::new(Decimal::from(bps) / Decimal::from(10_000i32)).unwrap_or(Probability::ZERO)
 }
 
-/// Sole live adapter around the strategy sizing API. The LEAF integration changes only this
-/// helper when removing the lane-B cap arguments from `evaluate_at_price`.
+/// The live sizing adapter evaluates the candidate at its all-in price in `LiveTiny` mode.
 fn evaluate_live_candidate_at_price(
     strategy: &WinnerFollowStrategy,
     signal: &LeaderSignal,
@@ -3673,7 +3670,7 @@ async fn sync_live_risk_halts(
             continue;
         }
         let (acknowledged, receipt) = tokio::sync::oneshot::channel();
-        // Issue #599: the fanout holds a weak sender so it cannot keep the orchestrator drain
+        // The fanout holds a weak sender so it cannot keep the orchestrator drain
         // open; once the orchestrator is gone the sync fails closed exactly as a closed channel.
         // The upgraded sender lives only for the send itself, never across the acknowledgement.
         let Some(orchestrator_control) = state.config.orchestrator_control.upgrade() else {
@@ -3905,7 +3902,8 @@ fn referenced_source_trade_ids(events: &[LiveJournalEvent]) -> HashSet<SourceTra
         .collect()
 }
 
-/// The durable V3 continuations for exactly the referenced source trades, read one row each.
+/// Load available durable continuations for the referenced trades. Complete reads
+/// also consult the durable group effect for recorded identity corrections.
 fn live_observation_page_index(
     paper_state: &PaperStateDb,
     source_trade_ids: &HashSet<SourceTradeId>,
@@ -5969,7 +5967,8 @@ impl ProjectionReducer {
             return Ok(());
         }
         if !*baseline_seen {
-            // Everything before the first synchronized Baseline is retained audit only.
+            // Pre-Baseline records create no managed financial state. Prepared token
+            // identities remain available for validating Baseline inventory.
             return Ok(());
         }
         match &event.payload {
@@ -6596,8 +6595,8 @@ impl ProjectionReducer {
         Ok(conditions)
     }
 
-    /// The derivation for gates and checks: open and custody-pending state only, without the
-    /// historical fill rows or the prepared-sequence set.
+    /// The gate derivation retains financial summaries, Daily marks and realized closes
+    /// while omitting historical fill rows and the prepared-sequence set.
     fn summary(&self) -> Result<ProjectionDerivation, ProjectionReducerError> {
         self.derive(false)
     }
@@ -6772,7 +6771,7 @@ impl ProjectionReducer {
 /// The financial reducer plus, for each UTC midnight after the Baseline that a record has
 /// crossed and no Daily mark has consumed yet, a copy holding only the records stamped before it.
 /// A Daily mark's cutoff view is that copy, or the reducer itself while nothing at or after the
-/// cutoff has been applied; with every source-citing record stamped after its evidence, either
+/// cutoff has been applied. With each source-citing record stamped no earlier than its evidence, either
 /// equals the records stamped before the cutoff with sources received before it.
 struct ProjectionFold {
     main: ProjectionReducer,
@@ -7900,7 +7899,7 @@ fn recovered_prepared(
     }))
 }
 
-/// Reconcile one `submitted`/`ambiguous` target (#514 classify-first). Runs before — and
+/// Reconcile one `submitted`/`ambiguous` target. Classification routes it here before — and
 /// is never blocked or terminalized by — the freshness, arming, closure, and
 /// credential-CAS gates. Credential rotation genuinely occurs mid-flight (the single-row
 /// `account_credentials` upsert), so an unavailable/rotated frozen binding retains the
@@ -8178,8 +8177,8 @@ impl AccountSettingsRow {
 /// so PostgREST serializes it as a JSON number; the query-level `::text` cast makes it a
 /// JSON string so the money value decodes exactly via [`Decimal::from_str`]. An uncast
 /// number would traverse f64 (`serde_json` without `arbitrary_precision`), violating the
-/// no-f64 money rule — and broke decoding entirely against the `Option<String>` DTO,
-/// leaving order sizing unavailable (#514).
+/// no-f64 money rule. A JSON number also fails to decode into `Option<String>`,
+/// leaving order sizing unavailable.
 fn account_settings_url(base_url: &str, account_id: &str) -> String {
     format!(
         "{}/rest/v1/accounts?select=account_id,live_sizing_mode,live_sizing_dollar_usd::text,live_sizing_contracts&account_id=eq.{account_id}",
@@ -8768,8 +8767,8 @@ async fn discover_live_resolution(
     Ok(())
 }
 
-/// Redemption discovery and submission remain fail-closed for every custody kind except the
-/// officially documented Deposit Wallet EIP-712 batch path.
+/// Resolution and inventory discovery precede the custody check. Redemption submission
+/// requires the Deposit Wallet EIP-712 batch path.
 async fn drive_redemptions(state: &mut FanoutState, now: OffsetDateTime) {
     let snapshot = state.config.live_accounts.snapshot();
     let mut account_ids = snapshot
@@ -10255,9 +10254,9 @@ mod tests {
         (dir, account_id, events, sources, paper_frames, admission)
     }
 
-    /// PASS: strict live replay independently rebuilds cash, position value, every exposure/PnL
-    /// dimension, latency, proposal/cap state, paper prefix, receipt inventory, and decision; a
-    /// producer-mutated self-consistent snapshot is rejected for every field.
+    /// PASS: strict replay reconstructs financial exposures, P&L, latency and proposal
+    /// evidence and rejects the tested mutations, including an invalid per-trade cap.
+    /// In-domain recorded caps remain replay inputs.
     #[test]
     fn strict_live_risk_reconstructs_every_snapshot_dimension() {
         let (_dir, account_id, events, sources, paper_frames, admission) =
@@ -10718,7 +10717,7 @@ mod tests {
         }
     }
 
-    /// PASS: source-backed replay derives the order tick from the recorded receipts (#881). A
+    /// PASS: source-backed replay derives the order tick from the recorded receipts. A
     /// refined Gamma/compact `0.001` against long `0.01` replays on the walked book's tick for
     /// paper and live economics; a record whose tick differs from the derived one fails
     /// `recompose`; a contradictory book tick fails replay.
@@ -10990,12 +10989,12 @@ mod tests {
         ("0.001", "0.0010", "0.001", Some("0.001")),
     ];
 
-    /// PASS (#881, AC4): receipt sets that `eccd105` accepted (unanimous ticks, including differing
-    /// decimal scales, with an absent or equal book tick) replay to the record serialization and
-    /// core hash that `eccd105` produced, keeping Gamma's tick representation.
+    /// PASS: unanimous ticks, including differing decimal scales and an absent or equal
+    /// book tick, reproduce the frozen record serialization and core hash while preserving
+    /// Gamma's tick representation.
     #[test]
     fn unanimous_tick_receipts_replay_byte_identical_to_eccd105() {
-        // Printed by `unanimous_tick_replay` at eccd105: paper, then live, per case in order.
+        // Expected `unanimous_tick_replay` digests are ordered paper then live for each case.
         let mut baselines = [
             (
                 "fe86782e6bdb5c27cc7a6dca355da1a631fe3c3487a6e5f1d777d593edbedd93",
@@ -12672,7 +12671,8 @@ mod tests {
         (prepared, account_id, sources, continuation)
     }
 
-    /// PASS: authentic terminal-child collapse and coherent origin substitution fail against the unchanged V4 commitment with a live binding; the original read passes.
+    /// PASS: for continuation versions 4 through 7, the original read passes while
+    /// terminal-child collapse and coherent origin substitution fail against its commitment.
     /// FAIL: strict live replay accepts a mutable continuation that redefines its committed read.
     #[test]
     fn strict_live_economic_rejects_read_commitment_substitution() {
@@ -14301,7 +14301,8 @@ mod tests {
     }
 
     /// An active latency-only record remains in the journal without causing a live transition
-    /// or a global halt. New decisions gate only the durable absolute-loss latch.
+    /// or a global halt. `KillOnly` honors absolute loss alone, while `Stops` also
+    /// honors intraday and rolling drawdown halts.
     #[tokio::test]
     async fn live_halt_sync_ignores_retired_latency_cause() {
         for cause in [
@@ -14886,7 +14887,7 @@ mod tests {
     async fn account_settings_page(
         Query(query): Query<HashMap<String, String>>,
     ) -> Json<Vec<serde_json::Value>> {
-        // The wire contract under test (#514): the money column is requested with the
+        // The wire contract requires the money column to be requested with the
         // exact-text cast, and the response carries it as a JSON string.
         assert_eq!(
             query.get("select").map(String::as_str),
@@ -18918,9 +18919,9 @@ mod tests {
         }
     }
 
-    /// PASS: the fan-out recovery inventory excludes an Approved admission at or before the
-    /// verified QualificationStarted live prefix.
-    /// FAIL: recovery lists, prepares, or posts an admission recorded at or before that prefix.
+    /// PASS: the recovery hint reports no pending admission once the verified
+    /// `QualificationStarted` live prefix covers it.
+    /// FAIL: the restarted live state still reports recovery pending.
     #[tokio::test]
     async fn approved_recovery_excludes_pre_start_live_prefix() {
         let dir = tempdir().unwrap();
@@ -20435,7 +20436,8 @@ mod tests {
         assert!(custody.custody_positions.is_empty());
     }
 
-    /// PASS: account-state projection is composed only from strict reducer outputs.
+    /// PASS: projected financial values come from the strict reducer, with the account
+    /// identity and admission-closure reason supplied separately.
     #[test]
     fn single_account_state_writer_uses_only_reducer_inputs() {
         let derived = ProjectionDerivation {
@@ -20472,7 +20474,7 @@ mod tests {
 
     #[test]
     fn target_classification_orders_recovery_before_every_gate() {
-        // In-flight targets recover regardless of freshness, arming, or closures (#514):
+        // In-flight targets recover regardless of freshness, arming, or closures because
         // the order may exist on the venue, so no gate may terminalize or bypass it.
         for state in ["submitted", "ambiguous"] {
             for fresh in [false, true] {
@@ -20574,7 +20576,7 @@ mod tests {
         let (orchestrator_control, _orchestrator_control_rx) = tokio::sync::mpsc::channel(1);
         let orchestrator_control_weak = orchestrator_control.downgrade();
         // Keep the strong sender alive for the fixture's lifetime so an upgrade succeeds and a
-        // send observes the dropped receiver exactly as before (#599).
+        // send observes the dropped receiver.
         std::mem::forget(orchestrator_control);
         let source_health = crate::health::new_shared_health_with_ws(false, true, 90);
         tokio::spawn(
@@ -20743,8 +20745,7 @@ mod tests {
 
     /// PASS: unknown venue inventory, one-atomic cash drift, insufficient allowance, and a
     /// transient authenticated read all stop Approved recovery before any POST.
-    /// FAIL: any of the four drift/allowance/transient cases reaches a loopback POST, or the
-    /// drift-free armed case posts other than exactly once.
+    /// FAIL: any of the four refusal cases reaches a loopback POST.
     #[tokio::test]
     async fn recovery_fresh_portfolio_and_allowance_gate_zero_posts() {
         for case in ["unknown_position", "cash_drift", "allowance", "transient"] {
@@ -21468,11 +21469,11 @@ mod tests {
         server.abort();
     }
 
-    /// PASS (#881): Gamma and compact report the refined `0.001` tick while long CLOB still reports
+    /// PASS: Gamma and compact report the refined `0.001` tick while long CLOB still reports
     /// `0.01`. Fresh admission admits `0.01`; a `0.001` book signs its `0.639` ask with
     /// fifth-decimal shares and a `0.01` book signs `0.64`, each through real preparation to one
-    /// local POST carrying the journaled amounts, and reopening the journal accepts the admission
-    /// but rejects it with the other tick. A contradictory book tick ends `book_tick_inconsistent`
+    /// local POST carrying the journaled amounts. Rebuilding live state accepts the admission
+    /// and rejects a copy with the other tick. A contradictory book tick ends `book_tick_inconsistent`
     /// with no POST.
     #[tokio::test]
     async fn refined_tick_window_prepares_on_the_walked_book_tick_through_process_target() {
@@ -21669,8 +21670,8 @@ mod tests {
                 book_tick == "0.001",
                 "{shares}"
             );
-            // $2.5 less the 0.024% taker-fee reserve buys 2.49978 at the ask, floored to the tick's
-            // share decimals.
+            // The fixture reserves $0.00022 of the $2.50 budget, leaving $2.49978
+            // in maker collateral. Taker shares depend on the ask and share precision.
             let (maker, taker) = if book_tick == "0.001" {
                 (2_499_780, 3_912_010)
             } else {
@@ -21688,8 +21689,8 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&posted[0]).unwrap();
             assert_eq!(body["order"]["makerAmount"], maker.to_string());
             assert_eq!(body["order"]["takerAmount"], taker.to_string());
-            // Reopening the journal applies the recorded admission; the same journal with the other
-            // tick closes the account at that record.
+            // Rebuild live state from the original journal, then from a separate journal
+            // whose altered admission tick must close the account at that record.
             state.live = std::sync::Mutex::new(LiveState::default());
             assert!(live_records(&state, &account).is_ok());
             let tampered_path = dir.path().join("tampered.journal");

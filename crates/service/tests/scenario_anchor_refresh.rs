@@ -46,7 +46,7 @@ struct PollFetcher {
     pages: Mutex<VecDeque<Vec<u8>>>,
     calls: AtomicUsize,
     trade: Option<(WalletAddress, Vec<u8>)>,
-    /// Issue #599: park every fetch forever (a round that never completes); the sender fires
+    /// Park every fetch indefinitely to model a round that never completes. The sender fires
     /// when the first fetch is entered so a test can order shutdown after the round started.
     parked: Option<Mutex<Option<oneshot::Sender<()>>>>,
 }
@@ -861,7 +861,7 @@ async fn deferred_refresh_continues_the_poller() {
         .await;
     assert!(result.is_ok(), "{result:?}");
     // The urgent reconciliation runs at once (one backstop plus one urgent read); the
-    // bracket retry waits out the refresh cooldown (#597), one backstop read per second.
+    // bracket retry waits out the refresh cooldown, one backstop read per second.
     let installed = installed.lock().unwrap().clone();
     let cooldown = usize::try_from(pe_service::trade_poller::ANCHOR_REFRESH_SECS).unwrap();
     assert_eq!(
@@ -904,8 +904,9 @@ async fn deferred_refresh_continues_the_poller() {
     finish_harness(ingest, actor, preparer).await;
 }
 
-/// PASS: every typed anchor-install rejection is deferred without publishing a partial anchor.
-/// FAIL: a rejection escapes as a fatal refresh error or installs any rejected anchor.
+/// PASS: the tested generation, cursor, ledger, sequence, fence and cutoff rejections
+/// return a deferred refresh outcome.
+/// FAIL: any tested rejection produces a different outcome.
 #[tokio::test]
 async fn every_install_rejection_defers_refresh() {
     let wallet = wallet(0x5a);
@@ -961,8 +962,8 @@ async fn real_transaction_failure_terminates_the_poller_without_swapping() {
     finish_harness(ingest, actor, preparer).await;
 }
 
-// Issue #599: rehearsal attempt 10 could not stop within the unit deadline because the poller
-// honored shutdown only between rounds and a round on production data runs for minutes.
+// A poll round can run for minutes. Shutdown must interrupt an in-flight fetch
+// to meet the service stop deadline.
 #[tokio::test]
 async fn shutdown_mid_round_cancels_the_round_and_exits_cleanly() {
     let wallets = [wallet(0x81)];

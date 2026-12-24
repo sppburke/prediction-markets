@@ -1112,7 +1112,7 @@ fn candidate(
         })
         .ok_or_else(|| anyhow::anyhow!("checkpoint receipt count overflow"))?;
     // Publication never rewrites receipts below the retention boundary, so a capture starts there
-    // and never reads the retired prefix back from the sidecar (#745).
+    // and never reads the retired prefix back from the sidecar.
     let start = super::capture_start(&frozen.activation, frozen.financial_era, count)
         .max(usize::try_from(receipts.retired_count()).map_err(anyhow::Error::from)?)
         .min(count);

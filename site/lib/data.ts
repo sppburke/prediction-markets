@@ -121,7 +121,7 @@ export type WatchedSetResult =
 
 type WatchlistRow = { wallet_hex: unknown };
 
-/** Validate the two-token read around the full watchlist traversal (#544). Exported for deterministic
+/** Validate the two-token read around the full watchlist traversal. Exported for deterministic
  * unit proof; callers must never convert an unavailable result into an empty watchlist. */
 export function guardWatchedSnapshot(
   before: ServiceRuntime,
@@ -214,7 +214,7 @@ export async function readConsistentWatchedSet(
 
 /** Lowercase `wallet_hex` set pe-service is actively copying. Reads the runtime token before and
  * after the rows and retries one observed race. Read failures and inconsistent snapshots return a
- * typed unavailable state, distinct from a valid empty projection (#544). */
+ * typed unavailable state, distinct from a valid empty projection. */
 export async function fetchWatchedSet(): Promise<WatchedSetResult> {
   try {
     const sb = getSupabase();
@@ -272,8 +272,8 @@ export async function fetchFills(wallet: string, limit = 200): Promise<PaperFill
 const FILL_KEY_BOUNDS = [undefined, "wf|0x4", "wf|0x8", "wf|0xc", undefined];
 
 /** The overview's paper results from one read of every fill and every settlement: realized P&L per
- * Central Time day, and the open (not-yet-settled) fills that are the unrealized-P&L basis (#398 WS3
- * step 19). Every read pages a unique key, so neither table is truncated at the API's row cap. */
+ * Central Time day, and the open fills used for unrealized P&L. Every read pages a unique key,
+ * so neither table is truncated at the API's row cap. */
 export async function fetchPaperResults(): Promise<{ daily: DailyPnl[]; openFills: OpenFill[] }> {
   const sb = getSupabase();
   if (!sb) throw new NotConfiguredError();

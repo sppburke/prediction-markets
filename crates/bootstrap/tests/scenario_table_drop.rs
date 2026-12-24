@@ -1,5 +1,5 @@
-//! Scenario: `WalletCache::open()` drops the operator/funder/delta tables (#326 PR4)
-//! and the orphan `idx_wallets_weekly` index (#521).
+//! Scenario: `WalletCache::open()` drops the operator/funder/delta tables
+//! and the orphan `idx_wallets_weekly` index.
 //!
 //! The reclaim removes `counterparty_edges` / `funder_edges` / `funder_lookup_done`
 //! / `delta_audit` (≈ half the production cache — `counterparty_edges` alone was
@@ -53,7 +53,6 @@ fn open_drops_operator_tables_and_leaves_retired_market_fees_unread() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("wallet_cache.db");
 
-    // 1. Seed a legacy-shaped DB carrying the four doomed tables + a row each.
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -76,12 +75,11 @@ fn open_drops_operator_tables_and_leaves_retired_market_fees_unread() {
         }
     }
 
-    // 2. Open through WalletCache — runs the #326 PR4 DROP migration.
+    // Opening the legacy database triggers the table-drop migration.
     {
         let _cache = WalletCache::open(&path).unwrap();
     }
 
-    // 3. The four tables are gone; the kept tables are present.
     let conn = Connection::open(&path).unwrap();
     for dropped in DROPPED {
         assert!(
@@ -124,9 +122,9 @@ fn fresh_open_never_creates_dropped_tables_and_is_idempotent() {
 }
 
 /// PASS: an existing cache carrying the legacy `idx_wallets_weekly` index loses
-///       it on the next `WalletCache::open()` (#521), and a fresh database
+///       it on the next `WalletCache::open()`, and a fresh database
 ///       never creates it — while the `last_funder_fetch_at` column the index
-///       covered remains in schema, so a rolled-back pre-#521 binary can still
+///       covered remains in schema, so a rolled-back legacy binary can still
 ///       recreate the index.
 /// FAIL: a fresh open creates the index, the legacy index survives a reopen,
 ///       or the column no longer supports the legacy index definition.
@@ -145,7 +143,7 @@ fn open_drops_orphan_weekly_index_and_fresh_open_never_creates_it() {
             !index_exists(&conn, "idx_wallets_weekly"),
             "fresh open must NOT create idx_wallets_weekly"
         );
-        // Recreate the index exactly as the pre-#521 schema did — this is the
+        // Recreate the index using the legacy schema definition — this is the
         // statement a rolled-back binary runs, so it must still succeed against
         // the retained `last_funder_fetch_at` column.
         conn.execute_batch(
@@ -156,7 +154,7 @@ fn open_drops_orphan_weekly_index_and_fresh_open_never_creates_it() {
         assert!(index_exists(&conn, "idx_wallets_weekly"));
     }
 
-    // Reopen through WalletCache — the #521 migration drops the orphan index.
+    // Reopening through WalletCache must drop the orphan index.
     {
         let _cache = WalletCache::open(&path).unwrap();
     }

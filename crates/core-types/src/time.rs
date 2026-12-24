@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Timestamp of an event as recorded by the external source. Always UTC, RFC3339 on the wire.
+/// Source or observation timestamp, encoded as RFC3339 on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SourceTimestamp(#[serde(with = "time::serde::rfc3339")] pub time::OffsetDateTime);
 

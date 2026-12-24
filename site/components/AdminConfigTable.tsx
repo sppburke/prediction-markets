@@ -1,8 +1,8 @@
 "use client";
 
-// Editable table of `service_config` knobs (#398 WS3, step 17). Each row gets a typed input keyed
-// off `value_type`; Save PATCHes /api/config (service-role write, server-side session check) and
-// optimistically reflects the result. Values are always stored as strings (the column is `text`).
+// `value_type` selects the editor for each `service_config` row. Values remain strings because
+// the database column is `text`. The server checks the admin session and writes with the service
+// role. Save reports success only after /api/config returns a successful PATCH response.
 import { useState } from "react";
 
 import type { ConfigValueType, ServiceConfigRow } from "@/lib/types";

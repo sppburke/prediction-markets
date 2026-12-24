@@ -60,8 +60,8 @@ mapfile -d '' -t parsed < <(
 [[ "$(printf '%s|' "${parsed[@]}")" == 'BASE=changed|REF=value|DQ=value|SQ=${BASE}|PART=a${BASE}b|BRACELESS=$BASE|LATER=${AFTER}|AFTER=z|AGAIN=changed|__PARSED__|' ]] ||
   fail "environment parser did not resolve whole-value references the way the unit does: ${parsed[*]}"
 
-# The seam that refused the #545 activation: the process environment came from the unit's own
-# evaluator, the proof's expectation from the parser, and a whole-value reference must compare equal.
+# A whole-value reference must compare equal between the unit's shell-evaluated environment
+# and the ownership proof's data-only parser.
 proof_root="$TEST_TMP/ownership-proof"
 mkdir -p "$proof_root/proc/4242" "$proof_root/service"
 printf '%s\n' 'PE_A=value' 'PE_B=${PE_A}' > "$proof_root/service/.env"
@@ -2137,9 +2137,9 @@ for forge_checkout_name in unrelated-checkout prediction-markets-; do
     fail "unsupported Forge checkout mutated pause or unit state"
 done
 
-# A database that has never run the archive SQL has no activation_id column on the archive tables (the
-# deployed database before the first activation): the stamp predicate must read "no stamped rows", never
-# fail, and the archive SQL adds the column; rollback from guarded in that state must also converge.
+# Before the archive SQL first runs, all five archive tables can lack activation_id. The stamp
+# predicate must report no stamped rows, the archive SQL must add the column, and rollback from
+# guarded must still converge.
 root=$(make_case archive-column-absent-fresh)
 : > "$root/test-state/archive-column-absent"
 activate "$root" activation-557 >/dev/null
@@ -2193,8 +2193,8 @@ done
 fi
 
 if shard_owns 2; then
-# Release-2 census: a known pe-service binary (by path), a renamed copy of one (by size and hash) and a process
-# whose argv names the generation config (relative to its cwd) are reported with their identity; a program merely
+# The census reports a known pe-service binary (by path), a renamed copy (by size and hash), and a process
+# whose argv names the generation config (relative to its cwd) with their identity; a program merely
 # named like pe-service is not; an allowed PID is listed but never counted; killed processes disappear.
 # Assertions use only this test's own PIDs.
 census_dir="$TEST_TMP/census"

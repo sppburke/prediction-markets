@@ -1133,7 +1133,7 @@ pub fn economic_prepared(
     }
 }
 
-/// Drain both pipes concurrently and kill/reap a command that exceeds its completion bound.
+/// Drain both pipes concurrently. Kill the child if pipe reads time out, then reap it.
 pub async fn bounded_command_output(mut command: std::process::Command) -> std::process::Output {
     fn read_pipe(mut pipe: impl std::io::Read) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -1148,8 +1148,8 @@ pub async fn bounded_command_output(mut command: std::process::Command) -> std::
     let stderr = child.stderr.take().unwrap();
     let mut stdout = tokio::task::spawn_blocking(move || read_pipe(stdout));
     let mut stderr = tokio::task::spawn_blocking(move || read_pipe(stderr));
-    // EOF signals process completion. A regression that starts serving must fail within a
-    // bound, killing and reaping this child rather than leaving the test waiting for shutdown.
+    // A server regression can keep the pipes open indefinitely. Bound the reads
+    // and kill the child on timeout before waiting for its exit.
     let completed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         tokio::join!(&mut stdout, &mut stderr)
     })

@@ -47,7 +47,7 @@ pub struct AdmissionLedgerCapture {
     pub coverage_generation: i64,
 }
 
-/// A control-plane update consumed ahead of trade events by the orchestrator's biased select.
+/// An update serialized by the orchestrator's control receiver. Shutdown has select priority.
 pub enum OrchestratorControl {
     /// Apply one fully recorded ranking import between decisions and bucket commits.
     ImportScopeDrops {
@@ -76,7 +76,7 @@ pub enum OrchestratorControl {
         recent_since_unix: i64,
         acknowledged: oneshot::Sender<Result<crate::database_retention::WalletRetirement, String>>,
     },
-    /// Durable history/fence checks and Lane D's position bracket completed for
+    /// Durable history and fence checks and the causal position bracket completed for
     /// these wallets. The orchestrator rechecks its loaded fence set before ack.
     PrepareAdmissions {
         wallets: Vec<WalletAddress>,
@@ -93,8 +93,8 @@ pub enum OrchestratorControl {
         wallet: WalletAddress,
         captured: oneshot::Sender<Result<AdmissionLedgerCapture, String>>,
     },
-    /// Complete fixed-end reconciliation bucket. `#544 Lane E integration`:
-    /// source routing closes obligations before sending this command.
+    /// Complete fixed-end reconciliation bucket. The poller awaits bucket commits
+    /// before retiring observations whose dispositions the read establishes.
     CommitActivityBucket {
         aggregates: ReconciliationBucket,
         context: Arc<BucketDecisionContext>,
@@ -124,13 +124,13 @@ pub enum OrchestratorControl {
         evidence: serde_json::Value,
         acknowledged: oneshot::Sender<Result<AppendReceipt, String>>,
     },
-    /// Daily mark producer handoff. Lane D owns mark construction semantics.
+    /// The producer supplies the daily boundary and receipt. The orchestrator constructs the mark.
     DailyBoundary {
         cutoff_unix: i64,
         boundary_receipt: AppendReceipt,
         acknowledged: oneshot::Sender<Result<(), DailyBoundaryError>>,
     },
-    /// Qualification seal producer handoff. Lane F owns the verifier semantics.
+    /// The orchestrator checks the proposed economic hash and financial semantics before acknowledging the seal request.
     SealCheck {
         proposed_economic_hash: String,
         proposed_financial_semantic_version: u32,

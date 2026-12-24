@@ -36,10 +36,9 @@ pub enum BootstrapError {
     Datadash { message: String },
     #[error("purge: {message}")]
     Purge { message: String },
-    /// Operator-misconfig / invariant violation surfaced from a runtime check
-    /// (e.g. `wallet_from_block > to_block` at the start of the OnChain
-    /// enumeration arm). Separate from `Parse` (which is for input parsing)
-    /// and from `Config` (which wraps figment's loader errors).
+    /// Runtime configuration or invariant violation, such as an invalid cache
+    /// tuning value. `Parse` covers input parsing and `Config` wraps figment
+    /// loader errors.
     #[error("invalid: {message}")]
     Invalid { message: String },
     #[error("discovery spool refused: {message}")]

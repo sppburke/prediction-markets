@@ -181,8 +181,8 @@ impl OrganicCandidateSource {
                 self.entry_gate
                     .merge_history(HashMap::from([(entry.wallet, history)]));
                 self.seeded_wallets.insert(entry.wallet);
-                // #544 Lane D integration: the separately stopped organic canary still
-                // needs the causal activity/positions bracket before it may be enabled.
+                // The separately stopped organic canary requires a causal activity/positions
+                // bracket before it may be enabled.
                 // This isolated pre-publication seed is not used by the service ledger.
                 let mut snapshots = self.ledger.snapshots().clone();
                 snapshots.insert(entry.wallet, position);

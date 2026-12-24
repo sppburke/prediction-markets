@@ -5,11 +5,11 @@ using Gamma's `/markets?condition_ids=...&closed=true` (the only endpoint that r
 `endDate` for closed markets — gamma.rs:142-151). Repeated `condition_ids=` params batch
 many markets per request; comma-separated does NOT work. Browser UA required (else 403).
 
-This removes the look-ahead-leakage source in the 72hr analysis: with a real (known-at-entry)
-end_date, the TTR filter no longer falls back to on-chain resolved_at (settlement time).
+A populated schedule avoids the TTR fallback to settlement time. Fetching schedules after
+resolution cannot establish which end date was known at entry.
 
-Idempotent: targets only resolved markets with NO schedule row; not-found markets get a NULL
-row (source='gamma') so re-runs skip them. INSERT OR IGNORE never overwrites existing data.
+Only resolved markets without a schedule row are targeted. Missing dates and failed batches
+both produce NULL rows that subsequent runs skip. INSERT OR IGNORE preserves existing rows.
 """
 from __future__ import annotations
 import sqlite3, urllib.request, urllib.error, json, time, sys

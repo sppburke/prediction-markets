@@ -897,7 +897,7 @@ pub fn replay_decision_pending(
     {
         return Err(ReplayDecisionError::TerminalMismatch);
     }
-    // Semantic binding (#544 review rounds 3-4): a self-consistent document that
+    // Semantic binding: a self-consistent document that
     // describes a DIFFERENT market/outcome/side/identity than the frozen
     // continuation — or an authority outcome contradicting the disposition —
     // must fail, or a recomputed-hash forgery replays as valid.
@@ -971,7 +971,6 @@ pub fn replay_decision_pending(
         (Some(_), Some(_)) => return Err(ReplayDecisionError::TerminalEvidenceBinding),
         (Some(fill), None) => {
             if disposition != "fill" {
-                // Only a fill disposition may carry recorded fill evidence.
                 return Err(ReplayDecisionError::ContinuationBinding);
             }
             let expected_key = pe_strategy_winner_follow::evaluate::build_idempotency_key_parts(
@@ -1004,12 +1003,11 @@ pub fn replay_decision_pending(
             }
         }
     }
-    // Authority is validated as the exact (kind, outcome) pair the production
-    // emitters produce (#544 review round 5): commit_fill_v2 →
-    // applied|existing (fill) | settled_refusal (non-fill); the legacy
-    // paper_state_sqlite protocol → committed (fill) | settled_refusal
-    // (non-fill); not_read
-    // carries a typed reason and is always non-fill. Unknown kinds reject.
+    // Authority outcomes must agree with the disposition. `commit_fill_v2` accepts
+    // applied/existing fills and settled_refusal non-fills. Legacy SQLite also accepts
+    // recovered_from_paper_log fills and recovered_settled_refusal non-fills alongside
+    // committed and settled_refusal. `not_read` requires a non-fill, with no outcome
+    // restriction here. Unknown authority kinds fail closed.
     let authority_kind = post_boundary.body.authority.kind.as_str();
     let authority_outcome = post_boundary.body.authority.outcome.as_str();
     let is_fill = disposition == "fill";

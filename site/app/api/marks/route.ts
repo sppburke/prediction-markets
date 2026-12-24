@@ -1,7 +1,7 @@
-// Current-mark proxy for watched-paper unrealized PnL (#398 WS3, #508 terminology). Gamma fetch with an
-// in-process 30s TTL cache (no Supabase writes) keyed "market:outcome". POST `{ keys }` returns
-// { key: mark } for the requested keys; a key whose market can't be fetched is simply omitted (the
-// cell shows "—").
+// Gamma marks for watched-paper unrealized P&L are cached in process by "market:outcome"
+// POST `{ keys }` requests refresh missing marks and those at least 30 seconds old.
+// A failed refresh preserves any cached mark, even if stale. Keys without a cached mark
+// are omitted from the response. The proxy never writes to Supabase.
 import { NextResponse } from "next/server";
 import { parseMarkKeys } from "@/lib/marks";
 
@@ -42,7 +42,7 @@ async function refreshMarkets(markets: string[], now: number): Promise<void> {
         });
       }
     } catch {
-      // best-effort: leave these markets unmarked this round.
+      // A failed batch leaves existing cached marks available and uncached keys absent.
     }
   }
 }

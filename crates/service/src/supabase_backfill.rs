@@ -1,10 +1,11 @@
-//! One-time SQLite → Supabase backfill for the authoritative cutover (issue #397).
+//! One-time SQLite → Supabase backfill for the authoritative cutover.
 //!
 //! Run once with the service stopped (`pe-service --backfill-supabase <config>`) after the
 //! schema is applied and before flipping `PE_SUPABASE_AUTHORITATIVE`. Pushes the
 //! authoritative-but-unmirrored tables (`paper_bankroll` + `paper_positions`) from the
-//! complete local SQLite, completes the pre-cutover `paper_fills` tail, and seeds the
-//! catch-up watermark to the event-log head. Idempotent.
+//! reconciled local SQLite state, completes the pre-cutover `paper_fills` sweep, and
+//! seeds the catch-up watermark from the local applied sequence only when fills exist.
+//! The operation is idempotent and is refused after `QualificationStarted`.
 
 use anyhow::{Context, Result};
 use pe_paper_state::PaperStateDb;
@@ -22,9 +23,9 @@ pub struct BackfillCounts {
 }
 
 /// Push `paper_bankroll` + `paper_positions` from the local SQLite into Supabase, run a final
-/// `paper_fills` reconcile so the pre-cutover fill tail is complete (#397 SF-A), and seed the
-/// catch-up watermark to the event-log head so the first authoritative boot re-applies zero
-/// fills (#397 B-C). Idempotent. `paper_state` must already be reconciled from the event log
+/// `paper_fills` sweep, and seed the catch-up watermark from the local applied sequence
+/// when fills exist. This avoids replaying confirmed fills on authoritative boot.
+/// Idempotent. `paper_state` must already be reconciled from the event log
 /// (so the local scalars are complete). Requires the service-role secret (RLS blocks anon
 /// writes); the caller validates that.
 pub async fn backfill_supabase(
@@ -43,7 +44,6 @@ pub async fn backfill_supabase(
     let client =
         SupabaseStateClient::new(reqwest::Client::new(), supabase_url, anon_key, secret_key);
 
-    // paper_bankroll — the singleton, from the complete local scalar.
     let bankroll_set = match paper_state.bankroll().context("read local bankroll")? {
         Some(b) => {
             client
@@ -55,7 +55,6 @@ pub async fn backfill_supabase(
         None => false,
     };
 
-    // paper_positions — every net position row.
     let positions = paper_state
         .paper_positions()
         .context("read local positions")?;
@@ -66,30 +65,26 @@ pub async fn backfill_supabase(
             .with_context(|| format!("upsert paper_positions {}", pos.market_id))?;
     }
 
-    // Final paper_fills reconcile (#397 SF-A, hardened in #510): a FULL idempotent sweep
-    // from `-1` — not the sink HWM — so fill seq 0 is included (the sink HWM seeds at 0 and
-    // `> hwm` would skip it) and a stale high-epoch HWM surviving a paper reset (the reset
-    // preserves `supabase_sink_hwm` while the fresh log restarts at seq 0) cannot mask the
-    // current epoch. `upsert_fill` is merge-idempotent and the backfill is one-time, so the
-    // full sweep is safe and rerunnable.
+    // Sweep from -1 so the strict `> hwm` filter includes sequence zero even if a
+    // stored watermark from another epoch is higher. The schema also seeds -1.
+    // Merge-idempotent fill upserts make the complete sweep safe to rerun.
     let writer = SupabaseWriter::new(reqwest::Client::new(), supabase_url, anon_key, secret_key);
     let (new_hwm, complete) = reconcile_fills(&writer, paper_state, -1)
         .await
         .context("final fills reconcile")?;
-    // #510: NEVER seed cursors on a partial sweep — that would permanently hide the omitted
+    // Never seed cursors on a partial sweep — that would permanently hide the omitted
     // fills behind the watermark. Abort (rerunnable; everything above is idempotent).
     anyhow::ensure!(
         complete,
         "fills reconcile halted before completing; rerun --backfill-supabase (no cursor was seeded)"
     );
     // Unconditional write: after a complete full sweep this IS the current-epoch HWM, and a
-    // regression vs a stale pre-reset value is the correct outcome (#510).
+    // regression vs a stale pre-reset value is the correct outcome.
     writer.write_hwm(new_hwm).await.context("write fills HWM")?;
 
-    // Seed the catch-up watermark to the event-log head (#397 B-C) — but only when a fill
-    // exists (#510 absent-vs-zero): on an empty DB `last_applied_event_seq()` conflates
-    // absence with 0 and would persist a false `Some(0)` ("seq 0 confirmed"). The paper log
-    // carries only fills, so `fills_count() > 0` ⟺ frames exist.
+    // Seed the local applied sequence only when a fill exists. On an empty database
+    // `last_applied_event_seq()` conflates absence with zero and would falsely confirm
+    // sequence zero. Non-fill frames can exist even when the fill count is zero.
     let head = paper_state
         .last_applied_event_seq()
         .context("read event-log head")?;

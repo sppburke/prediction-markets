@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! `pe-bootstrap market-scope` (#784) against a local Gamma stub: it writes the scope file, fails
+//! `pe-bootstrap market-scope` against a local Gamma stub: it writes the scope file, fails
 //! closed on a reply anomaly, and never opens or locks the wallet cache.
 
 use std::io::{Read, Write};

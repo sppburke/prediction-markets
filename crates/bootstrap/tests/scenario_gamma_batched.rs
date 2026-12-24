@@ -1,14 +1,14 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Scenario: Gamma batched fetch correctness (issue #382).
+//! Scenario: Gamma batched fetch correctness.
 //!
-//! End-to-end over the production `GammaFetcher::fetch_schedules` path now that it delegates to the
-//! shared batched `GammaMarketsClient` (repeat-key `condition_ids=` batching, 50/request). Verifies
+//! Exercises `GammaFetcher::fetch_schedules` through the shared `GammaMarketsClient`
+//! with repeat-key `condition_ids=` batching at 50 IDs per request. Verifies
 //! the multi-batch wiring the per-loop unit tests (single batch) don't reach:
 //! - every market across multiple batches lands exactly once in the cache;
 //! - markets Gamma omits from a 200 batch (unknown markets) get a NULL schedule row and enter the
-//!   skip-set — the batched analogue of the old per-ID empty-response case;
+//!   skip-set;
 //! - the already-cached skip-set still suppresses re-fetch.
 //!
 //! Per-chunk fatal-skip and demux integrity are covered at the client level in
@@ -67,7 +67,6 @@ fn responses_for(
 ) -> HashMap<String, Vec<u8>> {
     let mut responses = HashMap::new();
     for chunk in to_fetch.chunks(GAMMA_BATCH_SIZE) {
-        // (id, endDate?) for the ids Gamma returns in this chunk (filter_map drops omitted ids).
         let owned: Vec<(String, Option<String>)> = chunk
             .iter()
             .filter_map(|id| member_of(id).map(|end| (id.clone(), end)))
@@ -114,7 +113,6 @@ async fn markets_missing_end_date_still_insert_null() {
     let market_ids: Vec<String> = (0..100).map(|i| format!("0xcond{i:04}")).collect();
 
     let responses = responses_for(&market_ids, |id| {
-        // Even-indexed markets carry an endDate; odd ones don't.
         let dated = id.trim_start_matches("0xcond").parse::<u32>().unwrap_or(0) % 2 == 0;
         Some(dated.then(|| "2026-07-31T12:00:00Z".to_owned()))
     });
@@ -136,8 +134,8 @@ async fn markets_missing_end_date_still_insert_null() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_ids_omitted_from_batch_get_null_rows() {
     // Gamma does not list 10 of the 100 markets → they are omitted from the 200 batch arrays. The
-    // batched path inserts a NULL row for each (the analogue of the old per-ID empty-response case),
-    // so they enter the skip-set and are not re-fetched.
+    // batched path inserts a NULL row for each, so the ordinary schedule
+    // pass skips those IDs on subsequent runs.
     let (_dir, mut cache) = open_cache();
     let market_ids: Vec<String> = (0..100).map(|i| format!("0xcond{i:04}")).collect();
 

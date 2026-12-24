@@ -1,14 +1,14 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Scenario: shared batched `GammaMarketsClient` (issue #382).
+//! Scenario: shared batched `GammaMarketsClient`.
 //!
 //! Drives the client against `FixtureFetcher` keyed on the exact repeat-key batch URLs, with no
 //! network. Covers the batching mechanics the bootstrap end-to-end tests sit on top of:
 //! - chunking at the batch-size boundary;
 //! - demux-by-`conditionId` with no cross-market leak;
 //! - an id Gamma omits from a 200 batch is absent from the map (the caller's NULL/skip case);
-//! - a per-chunk fatal (4xx / unmapped URL) is skipped, not an error — other chunks still land;
+//! - a fatal chunk failure, simulated by an unmapped URL, leaves other chunks available;
 //! - `ClosedOnly` appends `&closed=true`.
 
 use std::collections::HashMap;

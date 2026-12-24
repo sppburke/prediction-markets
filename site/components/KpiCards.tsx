@@ -7,8 +7,9 @@ import { Stat } from "./Stat";
  * Portfolio-level KPIs aggregated from the per-wallet view rows.
  *
  * `watched` is pe-service's current paper watchlist size (the wallets it actually copies),
- * published to `service_runtime`; `null` until the service has published once. The view's row
- * count is the ranked universe, not the followed set, so it is not shown.
+ * published to `service_runtime`. It is `null` whenever the watchlist snapshot is unavailable.
+ * The stats view includes both ranked wallets and wallets with paper fills, so its row count
+ * cannot establish the followed set.
  */
 export function KpiCards({
   rows,
@@ -31,7 +32,7 @@ export function KpiCards({
     wins += toNum(r.live_wins) ?? 0;
     if ((toNum(r.live_total_fills) ?? 0) > 0) tradedWallets += 1;
   }
-  // Overall edge (#398 WS3 Feature A): portfolio realized P&L per settled trade, in ¢/trade.
+  // Overall edge is realized USD per settled fill. formatCents converts it to ¢/trade for display.
   const overallEdge = settled > 0 ? realized / settled : null;
 
   return (

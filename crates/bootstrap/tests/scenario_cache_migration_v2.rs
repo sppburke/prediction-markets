@@ -1,7 +1,7 @@
 #![cfg(feature = "scenario")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Scenario: sealed v1 cache, exact frozen proof, finalized v2, and fixed-path cutover (#544, #545).
+//! Scenario: sealed v1 cache, exact frozen proof, finalized v2, and fixed-path cutover.
 //!
 //! PASS: a row committed while the input is in WAL survives sealing; legacy rows
 //! remain audit-readable only in `*_v1_sealed`; v2 typed reads contain no legacy
@@ -102,7 +102,7 @@ fn finalize_cache_v2(
     finalize_cache_v2_with_export_manifest(path, stage, Some(&manifest), None, now)
 }
 
-// Decision 6: format-three scenarios supply the already hash-bound final-stage record.
+// Format-three scenarios supply the already hash-bound final-stage record.
 fn relocate_fixture_record(dir: &TempDir, side: &std::path::Path) {
     let path = dir.path().join("fresh-initial-stage.json");
     let mut record: CacheFinalStageRecord =
@@ -182,7 +182,7 @@ async fn restore_prior_cache(
     .await
 }
 
-// Decision 6: registering this function explicitly is outside the SQL guard.
+// Registering this function explicitly is outside the SQL guard.
 // Fault-injection connections preserve record/data-version damage tests; ordinary writes are tested separately.
 fn scenario_sql_connection(path: impl AsRef<std::path::Path>) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
@@ -262,7 +262,7 @@ fn write_pending_publication(
             |row| row.get(0),
         )
         .unwrap();
-    // Change 9: the saved classifier-six request carries its coverage end and scopes.
+    // The saved request carries its coverage end and scope drops for the recorded classifier.
     let connection = Connection::open(expected_installed).unwrap();
     let has_certificates: bool = connection
         .query_row(
@@ -523,7 +523,7 @@ async fn finalize_empty_activity_side(
     )
     .await
     .unwrap();
-    // Change 2: even a fresh format-two head admits its successor before finalization.
+    // Even a fresh format-two head admits its successor before finalization.
     populate_activity_fresh_v2(
         side,
         &FixtureFetcher::new(HashMap::from([(
@@ -682,7 +682,7 @@ async fn migration_is_resumable_and_activation_installs_only_the_finalized_main(
     .unwrap();
     assert_eq!(activity.source_row_count, 0);
     assert_eq!(activity.group_count, 0);
-    // Change 2: the completed format-two head admits its format-three successor.
+    // The completed format-two head admits its format-three successor.
     populate_activity_fresh_v2(
         &side,
         &YieldingFetcher::default(),
@@ -762,7 +762,7 @@ async fn migration_is_resumable_and_activation_installs_only_the_finalized_main(
     std::fs::create_dir(&request_dir).unwrap();
     let request_path = request_dir.join("ranking_publish_request.json");
     std::fs::rename(temporary_request, &request_path).unwrap();
-    // Change 6: the wrapper supplies the finalized export summary at activation.
+    // The wrapper supplies the finalized export summary at activation.
     std::fs::write(
         request_dir.join("cache_stage_record.json"),
         serde_json::to_vec(&stage).unwrap(),
@@ -913,7 +913,7 @@ urllib.request.urlopen = urlopen
     let first_v2_hash = sha256_file(&fixed).unwrap();
     let next_side = dir.path().join("wallet_cache.next.v2.db");
     std::fs::copy(&fixed, &next_side).unwrap();
-    // Changes 2 and 6: the second installation is a real finalized successor,
+    // The second installation is a real finalized successor,
     // with its own spool and export-bound stage record.
     populate_activity_fresh_v2(
         &next_side,
@@ -1392,11 +1392,11 @@ async fn v2_payout_walk_never_touches_sealed_resolution_or_cursor_rows() {
     );
 }
 
-/// PASS: only a first entry consumes a market's history. A SELL
+/// PASS: classified BUYs consume market history, including additions. A SELL
 /// of one outcome, or a SPLIT fully MERGEd back, does not consume the market, so the
 /// wallet's later first BUY there is projected; a BUY whose action depends on the
 /// order of its second (a SPLIT of the same outcome in that second) is not. FAIL:
-/// the market is consumed by non-entry activity, or the order-dependent BUY projects.
+/// a SELL or fully reversed SPLIT consumes the market, or the order-dependent BUY projects.
 #[tokio::test]
 async fn projection_admits_only_order_independent_first_entries() {
     let dir = TempDir::new().unwrap();
@@ -1428,7 +1428,7 @@ async fn projection_admits_only_order_independent_first_entries() {
     for row in &mut rows {
         row["conditionId"] = fixture_market(row["conditionId"].as_str().unwrap()).into();
     }
-    // Change 2: classifier six only finalizes a format-three collection.
+    // Current classification requires a format-three collection.
     populate_activity_fresh_v2(
         &side,
         &DatasetFetcher {
@@ -1499,7 +1499,7 @@ async fn projection_admits_only_order_independent_first_entries() {
 }
 
 /// PASS: known-condition anchor redemptions are no-ops, including beside an entry
-/// in the same second; unknown conditions stop the wallet. Every classified BUY
+/// in the same second. Unresolvable zero-share redemptions are ignored. Every classified BUY
 /// consumes history, and traded-token evidence overrides stored outcome labels,
 /// including for markets admission excludes, whose evidence still binds the
 /// projection inputs. The full-ledger unfused reference equals the working-set
@@ -1631,7 +1631,7 @@ async fn redemption_noops_and_verified_identity_shape_the_projection() {
         (
             WALLET_C,
             vec![
-                // An underfunded merge in the redeem's second stops the wallet.
+                // An underfunded merge drops its market while later wallet history remains eligible.
                 zero_redeem(WALLET_C, Some("0xc-redeemed"), tc, "0xc1"),
                 pair(WALLET_C, "MERGE", "0xc-other", "5", tc, "0xc2"),
                 buy(WALLET_C, "0xc-later", tc + 10, "0xc3"),
@@ -1641,7 +1641,7 @@ async fn redemption_noops_and_verified_identity_shape_the_projection() {
             WALLET_D,
             vec![
                 buy(WALLET_D, "0xd-first", td, "0xd1"),
-                // A zero-share redemption without a condition stops the wallet.
+                // A zero-share redemption without a resolvable condition is ignored.
                 zero_redeem(WALLET_D, None, td + 100, "0xd2"),
                 buy(WALLET_D, "0xd-later", td + 110, "0xd3"),
             ],
@@ -1704,7 +1704,7 @@ async fn redemption_noops_and_verified_identity_shape_the_projection() {
                 ),
                 // 0xk is unresolved: its token list still binds the ledger. With
                 // stored indices the earlier sell spent No and this sell would
-                // underflow, stopping every later eligible entry.
+                // underflow, causing a scoped drop.
                 trade(
                     WALLET_F,
                     "0xk",
@@ -1743,7 +1743,7 @@ async fn redemption_noops_and_verified_identity_shape_the_projection() {
                     "0xf6",
                 ),
                 // A redemption of the No token stamped Yes: verified, it spends the No
-                // balance; stamped, it would underflow Yes and stop the wallet.
+                // balance. Using the stamped outcome would underflow Yes and drop the affected scope.
                 trade(
                     WALLET_F,
                     "0xr",
@@ -1813,7 +1813,7 @@ async fn redemption_noops_and_verified_identity_shape_the_projection() {
         &dir.path().join("noops-final.json"),
         fixed_end + 2,
     );
-    // Change 3: projection ids come from the spool; transaction hashes remain audit fields.
+    // Projection ids come from the spool. Transaction hashes remain audit fields.
     let projected: Vec<(String, String)> = {
         let connection = Connection::open(&side).unwrap();
         let selected = projection_v3_rows(&side);
@@ -1850,10 +1850,10 @@ async fn redemption_noops_and_verified_identity_shape_the_projection() {
         (WALLET_B, "0xb4"),
         (WALLET_B, "0xb5"),
         (WALLET_B, "0xb6"),
-        // Decision 1: an underfunded MERGE drops its market, not the later wallet history.
+        // An underfunded MERGE drops its market while preserving later wallet history.
         (WALLET_C, "0xc3"),
         (WALLET_D, "0xd1"),
-        // Decision 1: an unresolvable zero-share REDEEM is ignored.
+        // An unresolvable zero-share REDEEM is ignored.
         (WALLET_D, "0xd3"),
         (WALLET_E, "0xe6"),
         (WALLET_F, "0xf4"),
@@ -1913,8 +1913,8 @@ async fn v2_activity_population_is_complete_idempotent_and_generation_isolated()
     );
     // Source order is newest first. The causal replay is therefore split ->
     // merge -> entry -> funded redemption -> RequiresAnchor -> later buy. The
-    // final buy has complete payout evidence and is admitted after the known-
-    // condition RequiresAnchor no-op.
+    // final buy has complete payout evidence, but historical classifier three
+    // stops at RequiresAnchor and does not project it.
     let body = format!(
         r#"[
           {{"proxyWallet":"{WALLET}","type":"TRADE","conditionId":"0xafter","asset":"789","outcome":"No","side":"BUY","size":"1","usdcSize":"0.4","price":"0.4","timestamp":{},"transactionHash":"0xafter","outcomeIndex":"1"}},
@@ -2021,7 +2021,7 @@ async fn v2_activity_population_is_complete_idempotent_and_generation_isolated()
             let before = sha256_file(&damaged).unwrap();
             let stage_path = dir.path().join(format!("after-break-{name}-{legacy}.json"));
             let error = finalize_cache_v2(&damaged, Some(&stage_path), fixed_end + 2).unwrap_err();
-            // Change 2: current finalization refuses a format-two head before projection.
+            // Current finalization refuses a format-two head before projection.
             // The acquisition-two traversal above still proves the same content refusal.
             assert!(
                 error.to_string().contains("identity-four successor"),
@@ -2040,7 +2040,7 @@ async fn v2_activity_population_is_complete_idempotent_and_generation_isolated()
     .unwrap()
     .unwrap();
     assert_eq!(stage.version, 2);
-    // Change 2: historical classifier three retains its RequiresAnchor stop.
+    // Historical classifier three retains its RequiresAnchor stop.
     assert_eq!(stage.ranker_projection_count, 1);
     assert_eq!(
         stage.ranker_projection_digest,
@@ -2459,7 +2459,7 @@ async fn refinalization_refuses_changed_or_missing_projection_proof() {
         ),
         (
             // Coverage written before the committed-evidence count existed cannot be
-            // verified, so it must be rejected rather than accepted (#672).
+            // verified, so it must be rejected.
             "payout_committed_absent",
             "UPDATE clob_payout_coverage_manifests_v2 SET evidence_count = NULL",
             "predates committed-evidence accounting",
@@ -2495,7 +2495,7 @@ async fn refinalization_refuses_changed_or_missing_projection_proof() {
              WHERE market_id = '0xlater-a'",
             "input binding changed",
         ),
-        // Decision 9 / B3.1: historical format two binds only four payout fields;
+        // Historical format two binds only four payout fields;
         // token order and raw-page commitments are format-three refusal cases below.
         (
             "projection_row",
@@ -2656,7 +2656,7 @@ async fn classifier_v2_rebuilds_retained_activity_without_recollection() {
     let side = dir.path().join("side.db");
     retained_classifier_activity_at_version(&dir, &side, 2).await;
     retain_legacy_empty_projection(&side);
-    // Change 2: a historical head stays historical; classifier six requires its successor.
+    // A historical head stays historical. Current classification requires its successor.
     let historical = finalize_cache_v2(
         &side,
         Some(&dir.path().join("historical.json")),
@@ -2688,7 +2688,7 @@ async fn classifier_v2_rebuilds_retained_activity_without_recollection() {
         "{error}"
     );
     assert!(!failed.exists());
-    // Change 3: the single pass and certificate/state updates roll back together.
+    // The single pass and certificate/state updates roll back together.
     assert_eq!(count(&side, "SELECT COUNT(*) FROM ranker_entries_v2"), 0);
     assert_eq!(
         count(&side, "SELECT COUNT(*) FROM activity_wallet_history_v3"),
@@ -2739,13 +2739,11 @@ async fn classifier_v2_rebuilds_retained_activity_without_recollection() {
     assert!(no_reads.calls.lock().unwrap().is_empty());
 }
 
-/// PASS: a final-stage record proves only the candidate's projection digest.
-/// A projection-only change with a refreshed caller hash is refused when the
-/// digest is recomputed, and accepted with a deliberately forged record that
-/// vouches for those bytes — which proves the traversal is skipped and that the
-/// record, a trusted finalizer output, is the digest's only proof. Records of
-/// another format, schema, path or hash are refused, and the missing-side resume
-/// accepts the same record after the rename. FAIL: any of these differ.
+/// PASS: format-three activation requires a final-stage record with a matching
+/// export summary. A deliberately forged matching record demonstrates that the
+/// candidate digest is trusted without traversing the projection. A missing record
+/// or a wrong format, schema, path or hash is refused. The missing-side resume
+/// accepts the same record after rename. The outgoing cache has its own proof.
 #[tokio::test]
 async fn activation_takes_the_projection_digest_from_the_final_stage_record_only() {
     let dir = TempDir::new().unwrap();
@@ -2759,7 +2757,7 @@ async fn activation_takes_the_projection_digest_from_the_final_stage_record_only
     )
     .unwrap()
     .unwrap();
-    // AC3: ordinary migration-state edits are refused. Deliberate authorization
+    // Ordinary migration-state edits are refused. Deliberate authorization
     // below models forged trusted-finalizer evidence, outside that guard.
     let sql = "UPDATE cache_v2_migration_state SET ranker_projection_digest = printf('%064d', 0)";
     assert!(
@@ -2813,7 +2811,7 @@ async fn activation_takes_the_projection_digest_from_the_final_stage_record_only
         std::fs::write(&path, serde_json::to_vec(record).unwrap()).unwrap();
         path
     };
-    // Change 6: format three trusts the validated export summary bound to these bytes.
+    // Format three trusts the validated export summary bound to these bytes.
     let mut forged = CacheFinalStageRecord {
         cache_sha256: changed.clone(),
         ranker_projection_digest: "0".repeat(64),
@@ -2895,7 +2893,7 @@ async fn activation_takes_the_projection_digest_from_the_final_stage_record_only
     assert!(!side.exists());
     // The side is now installed at the fixed path: the missing-side resume
     // accepts the same record, still bound to the original side path, and
-    // without it recomputes and refuses.
+    // refuses activation without it.
     let resumed = activate_cache_v2_with_handoff(&request, None, Some(&forged_path), None).unwrap();
     assert!(resumed.resumed);
     assert!(
@@ -2948,9 +2946,9 @@ async fn refinalization_takes_the_write_lock_before_verifying_the_committed_proj
     );
 }
 
-/// PASS: a two-file activation whose outgoing schema-two cache is still at F
-/// skips activity content and the projection digest only when an accepted
-/// request binds its staged H0.
+/// PASS: an accepted request binding the staged H0 proves the outgoing cache's
+/// activity and projection. Format-three outgoing validation can also rely on
+/// H0 and recorded state without that shortcut.
 #[tokio::test]
 async fn accepted_outgoing_activity_skips_verification_but_h0_still_binds_activation() {
     use pe_bootstrap::cache_migration::{cache_stage_evidence_path, stage_cache_cycle_v2};
@@ -3002,7 +3000,7 @@ async fn accepted_outgoing_activity_skips_verification_but_h0_still_binds_activa
             .path()
             .join(format!("wallet_cache.{cycle}.displaced.db"));
         stage_cache_cycle_v2(&fixed, &prior, &side, None, Some(&installed_request)).unwrap();
-        // Decision 6: a successor verifies pristine history once; outgoing H0 never re-reads it.
+        // A successor verifies pristine history once. Outgoing H0 never re-reads it.
         std::fs::copy(&pristine, &side).unwrap();
         populate_activity_fresh_v2(
             &side,
@@ -3048,7 +3046,7 @@ async fn accepted_outgoing_activity_skips_verification_but_h0_still_binds_activa
                 "{error}"
             );
         } else {
-            // Change 6: format-three outgoing checks use H0 and recorded state, even without a request shortcut.
+            // Format-three outgoing checks use H0 and recorded state, even without a request shortcut.
             let activated = Command::new(env!("CARGO_BIN_EXE_pe-bootstrap"))
                 .arg("cache-activate")
                 .arg("--db")
@@ -3086,7 +3084,7 @@ async fn accepted_outgoing_activity_skips_verification_but_h0_still_binds_activa
 }
 
 /// PASS: a two-file activation whose outgoing schema-two cache is still at F
-/// verifies its nonempty projection digest (#675). A projection-only change
+/// verifies its nonempty projection digest. A projection-only change
 /// that keeps the count, and a projection row no digest reader can decode, are
 /// each refused with the outgoing bytes and every file role unchanged, and
 /// another connection takes the write lock at once afterwards; the unchanged
@@ -3120,7 +3118,7 @@ async fn outgoing_schema_two_projection_is_verified_from_committed_readers() {
         None,
     )
     .unwrap();
-    // Change 2: the candidate transitions; the outgoing historical checks stay unchanged.
+    // The candidate transitions while the outgoing historical checks stay unchanged.
     transition_retained_fixture(&side, 8).await;
     let record = dir.path().join("final.json");
     let finalized = finalize_cache_v2(&side, Some(&record), CLASSIFIER_FIXED_END + 4)
@@ -3236,7 +3234,7 @@ async fn stale_classifier_projection_cannot_be_certified() {
                 "DELETE FROM trades; DELETE FROM market_resolutions; DELETE FROM source_cursor;",
             )
             .unwrap();
-        // Change 9: the candidate and its stage record are genuinely classifier 3.
+        // The candidate and its stage record both use historical classifier 3.
         retained_classifier_activity_at_version(&dir, &side, 3).await;
         let record_path = dir.path().join("classifier-three-stage.json");
         let record = finalize_cache_v2(&side, Some(&record_path), CLASSIFIER_FIXED_END + 3)
@@ -3347,7 +3345,7 @@ async fn null_classifier_state_cannot_be_certified_with_empty_or_nonempty_projec
             let target = if historical { &fixed } else { &side };
             let sql = "UPDATE cache_v2_migration_state SET ranker_classifier_version = NULL";
             if !historical {
-                // AC3 / Change 2: ordinary state edits are refused before activation.
+                // Ordinary state edits are refused before activation.
                 let before = sha256_file(target).unwrap();
                 assert!(Connection::open(target).unwrap().execute(sql, []).is_err());
                 assert_eq!(sha256_file(target).unwrap(), before);
@@ -3489,7 +3487,7 @@ async fn refinalization_resumes_after_commit_before_stage_receipt() {
         .with_writer(move || writer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    // Change 3: the committed spool is reused when writing the stage artifact retries.
+    // Retrying the stage artifact write reuses the committed spool.
     let retained = retained_activity_rows(&side);
     finalize_cache_v2_unbound(&side, None, CLASSIFIER_FIXED_END + 3).unwrap();
     assert_finalize_phases(
@@ -3601,7 +3599,7 @@ async fn upgrade_activation_preserves_prior_cache(historical: u32) {
             .iter()
             .all(|row| row.2 == i64::from(historical))
     );
-    // Change 2: upgrade a private successor; the historical installed bytes stay intact.
+    // Upgrade a private successor while keeping the historical installed bytes intact.
     std::fs::copy(&fixed, &side).unwrap();
     transition_retained_fixture(&side, 8).await;
     let stage = finalize_cache_v2(
@@ -3721,7 +3719,7 @@ async fn upgrade_activation_preserves_prior_cache(historical: u32) {
     );
     assert_eq!(sha256_file(&displaced).unwrap(), stage.cache_sha256);
     assert_eq!(std::fs::read(&displaced).unwrap(), upgraded_bytes);
-    // Change 6: rejected bytes retain the hash-bound summary; the cycle spool stays at its original path.
+    // Rejected bytes retain the hash-bound summary. The cycle spool stays at its original path.
     assert_eq!(
         query_values(
             &displaced,
@@ -3756,7 +3754,7 @@ async fn upgrade_activation_preserves_prior_cache(historical: u32) {
     assert_eq!(fresh_install.installed_sha256, fresh_stage.cache_sha256);
     assert_eq!(fresh_install.prior_cache_sha256, prior_hash);
     assert_eq!(sha256_file(&fixed).unwrap(), fresh_stage.cache_sha256);
-    // Change 6: installation transfers the hash-bound state, without reading a retired spool.
+    // Installation transfers the hash-bound state without reading a retired spool.
     assert_eq!(count(&fixed, "SELECT COUNT(*) FROM ranker_entries_v2"), 0);
     let installed_summary = query_values(
         &fixed,
@@ -3775,7 +3773,7 @@ async fn upgrade_activation_preserves_prior_cache(historical: u32) {
 /// PASS: the activity fan-out reaches but never exceeds 32 in-flight wallets;
 /// a receipt-insert crash rolls back its wallet transaction, restart fetches
 /// only an exactly missing wallet, malformed receipt identity/digest fail, and
-/// manifest installation plus projection/state replacement is atomic.
+/// collection installs the manifest before the atomic projection and state update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn activity_wallet_receipts_bound_resume_and_finalize_atomically() {
     let dir = TempDir::new().unwrap();
@@ -3955,7 +3953,7 @@ async fn activity_wallet_receipts_bound_resume_and_finalize_atomically() {
         refused.to_string().contains("identity-four successor"),
         "{refused}"
     );
-    // Change 2: current finalization belongs to a successor; retained receipt atomicity stays checked.
+    // Current finalization belongs to a successor. Retained receipt atomicity is checked separately.
     populate_activity_fresh_v2(
         &side,
         &YieldingFetcher::default(),
@@ -4051,7 +4049,7 @@ async fn activity_wallet_receipts_bound_resume_and_finalize_atomically() {
         let failed = dir.path().join(format!("atomic-{name}.db"));
         std::fs::copy(&populated, &failed).unwrap();
         let connection = scenario_sql_connection(&failed).unwrap();
-        // Decision 6: keep the sealed coverage while injecting a pass failure.
+        // Keep the sealed coverage while injecting a pass failure.
         connection.execute_batch(trigger).unwrap();
         drop(connection);
         let snapshots = [
@@ -4061,10 +4059,9 @@ async fn activity_wallet_receipts_bound_resume_and_finalize_atomically() {
         ]
         .map(|sql| (sql, query_values(&failed, sql)));
         let stage_path = dir.path().join(format!("atomic-{name}.json"));
-        // The rebuild commits before its digest is certified (#675). A failure
-        // while rebuilding changes nothing; a failure after that leaves the
-        // rebuilt projection and installed manifest, never a finalized state,
-        // and the retry at the same time finalizes exactly as a clean run.
+        // A failed pass rolls back the projection, certificates and finalized state
+        // together. The sealed manifest remains intact, and retrying at the same
+        // time must produce the same result as a clean run.
         let attempt = if name == "state" {
             FRESH_END + 1
         } else {
@@ -4077,7 +4074,7 @@ async fn activity_wallet_receipts_bound_resume_and_finalize_atomically() {
                 .contains(&format!("forced partial {name} failure")),
             "{error}"
         );
-        // Change 3: certificate and finalized-state writes share the pass transaction.
+        // Certificate and finalized-state writes share the pass transaction.
         for (sql, before) in snapshots {
             assert_eq!(query_values(&failed, sql), before, "{name}: {sql}");
         }
@@ -4114,7 +4111,7 @@ async fn activity_wallet_receipts_bound_resume_and_finalize_atomically() {
         }
     }
 
-    // A later receipt error must outrank an earlier projection SQL error.
+    // Sealed receipt damage must be rejected before the projection pass starts.
     let connection = scenario_sql_connection(&populated).unwrap();
     connection.execute_batch(
         "UPDATE activity_wallet_coverage_staging_v2 SET ordered_aggregate_digest = printf('%064d', 0)
@@ -4132,7 +4129,7 @@ async fn activity_wallet_receipts_bound_resume_and_finalize_atomically() {
     )
     .unwrap_err();
     assert!(
-        // Decision 6: sealed receipt damage is refused before the pass.
+        // Sealed receipt damage is refused before the pass.
         error
             .to_string()
             .contains("historical receipt-set commitment mismatch"),
@@ -4141,8 +4138,8 @@ async fn activity_wallet_receipts_bound_resume_and_finalize_atomically() {
     assert_eq!(sha256_file(&populated).unwrap(), before);
 }
 
-/// A projection error that ends the transaction must not let deferred manifest
-/// installation commit independently while content validation finishes.
+/// A projection error that ends the transaction must leave the already sealed
+/// manifest and identity intact without independently committing pass writes.
 #[tokio::test]
 async fn projection_auto_rollback_leaves_manifest_identity_and_state_unchanged() {
     let dir = TempDir::new().unwrap();
@@ -4161,7 +4158,7 @@ async fn projection_auto_rollback_leaves_manifest_identity_and_state_unchanged()
         1
     );
     let connection = scenario_sql_connection(&side).unwrap();
-    // Decision 6: sealed coverage remains intact while the pass rolls back.
+    // Sealed coverage remains intact while the pass rolls back.
     connection
         .execute_batch(
             "CREATE TRIGGER rollback_projection BEFORE INSERT ON activity_wallet_history_v3
@@ -4193,7 +4190,7 @@ async fn projection_auto_rollback_leaves_manifest_identity_and_state_unchanged()
     assert!(!stage_path.exists());
 
     // The trigger fires only after one successful insert. Retrying without it
-    // must install the original manifest/identity and a nonempty projection.
+    // must preserve the sealed manifest and identity and produce a nonempty projection.
     scenario_sql_connection(&side)
         .unwrap()
         .execute_batch("DROP TRIGGER rollback_projection")
@@ -4213,7 +4210,7 @@ async fn projection_auto_rollback_leaves_manifest_identity_and_state_unchanged()
     );
 }
 
-// ── #588: fresh private-generation collection and cycle staging ──────────────
+// ── Fresh private-generation collection and cycle staging ───────────────────
 //
 // PASS: a fresh generation binds the union of current acquisition candidates
 // and retained histories, resumes only missing wallets, keeps the immutable
@@ -4330,12 +4327,11 @@ fn count(path: &std::path::Path, sql: &str) -> i64 {
         .unwrap()
 }
 
-/// Initial candidate: schema-one history with an active wallet, an inactive
-/// wallet with retained trades, an infrastructure-flagged wallet with retained
-/// trades and an active wallet without any history.
+/// Schema-one candidate with active and inactive wallets retaining trades
+/// and an active wallet without history. None is marked as infrastructure.
 fn seed_initial_candidate(side: &std::path::Path) {
     let mut cache = seed_v1(side, FRESH_END - 10);
-    // An ever-infra wallet is never read (#826); its own scenarios cover that.
+    // Ever-infra wallets are never read and have separate scenarios.
     for (wallet, active, infra, trade) in [
         (WALLET_B, 0, false, true),
         (WALLET_C, 1, false, true),
@@ -4470,7 +4466,7 @@ async fn fresh_generation_on_initial_base_binds_the_union_and_certifies_without_
     let side_sha256 = finalize_fresh_initial(&dir, &side).await;
 
     let record = fresh_record(&side);
-    // Decision 9: newly admitted roots use history format three.
+    // Newly admitted roots use history format three.
     assert_eq!(record["version"], 5);
     assert_eq!(record["generation"], 1);
     assert_eq!(record["fixed_end_unix"], FRESH_END);
@@ -4519,7 +4515,7 @@ async fn fresh_generation_on_initial_base_binds_the_union_and_certifies_without_
             &side,
             "SELECT COUNT(*) FROM ranker_entries_v2 WHERE classifier_version = 7"
         ),
-        0 // Change 3: format three writes its five projected entries to the spool.
+        0 // Format three writes its five projected entries to the spool.
     );
     // The same fixture through the real ledger and classifier: the old buy is
     // an admitted entry, the sell is an exit that empties the position, and the
@@ -4698,7 +4694,6 @@ async fn condition_index_is_optional_through_collection_resume_finalize_and_acti
         let side = lane.join("side.db");
         seed_initial_candidate(&side);
         migrate_cache_v2(&side, &write_build_manifest(&dir, &side)).unwrap();
-        // Assert the new schema's complete inventory before making the legacy fixture.
         assert_activity_indexes(&side, false);
         if legacy_condition_index {
             Connection::open(&side)
@@ -5014,9 +5009,9 @@ impl PageFetcher for WriteLockedFetcher {
     }
 }
 
-/// The old inline consumer cannot pass: WALLET returns before any other wallet
-/// is polled, and its synchronous commit blocks on this lock before reads.next().
-/// Here all four requests arrive while the lock is held, then all receipts commit.
+/// WALLET returns before any other wallet is polled. A synchronous inline commit
+/// would block on this lock before reads.next(). All four requests must arrive
+/// while the lock is held, followed by every receipt commit.
 #[tokio::test]
 async fn activity_reads_advance_while_writer_commit_is_locked() {
     let dir = TempDir::new().unwrap();
@@ -5568,9 +5563,9 @@ async fn activity_resume_defers_completed_wallet_content_corruption_to_completio
     )
     .await
     .unwrap();
-    let _ = error; // Decision 5: certification authenticates receipts without reading history.
-    // Missing wallets were collected before validation failed; B was skipped
-    // despite its deleted group. The old startup content scan makes no calls.
+    let _ = error; // Collection authenticates receipts without reading history.
+    // Missing wallets were collected and B was skipped despite its deleted group.
+    // Finalization detects the missing history.
     assert_eq!(
         *fetcher.calls.lock().unwrap(),
         [WALLET, WALLET_C, WALLET_D].map(|wallet| activity_v1_url(wallet, FRESH_END + 100))
@@ -5615,7 +5610,7 @@ async fn fresh_generation_on_recurring_base_preserves_the_prior_and_resumes_only
     // Current acquisition changes on the candidate: a new active wallet, the
     // original wallet now infrastructure-flagged, one retained history whose
     // wallet row is gone. Every retained history must stay in the union; the
-    // flagged wallet stays in it unread, behind an infra exclusion (#826).
+    // flagged wallet stays in it unread, behind an infra exclusion.
     let mut cache = WalletCache::open(&side).unwrap();
     cache
         .upsert_wallets_bulk(&[(WALLET_E.to_owned(), SRC_TRADES, false, None, None, None, 0)])
@@ -5666,7 +5661,7 @@ async fn fresh_generation_on_recurring_base_preserves_the_prior_and_resumes_only
         9,
         "Decision 4: the committed wallet leaves its retained rows in place"
     );
-    // Decision 4: the increment writes only its one fetched row.
+    // The increment writes only its one fetched row.
     assert_eq!(generation_rows(&side, 2), 1);
     assert_eq!(
         count(&side, "SELECT COUNT(*) FROM activity_coverage_manifests_v2"),
@@ -5742,7 +5737,7 @@ async fn fresh_generation_on_recurring_base_preserves_the_prior_and_resumes_only
     );
     assert_eq!(manifest.generation, 2);
     assert_eq!(manifest.wallet_count, 5);
-    // Decision 4: only five fetched rows receive insertion generation two.
+    // Only five fetched rows receive insertion generation two.
     assert_eq!(generation_rows(&side, 2), 5);
     assert_eq!(
         count(
@@ -5818,8 +5813,7 @@ async fn fresh_generation_on_recurring_base_preserves_the_prior_and_resumes_only
 
 /// One transaction's group listed at two venue timestamps where the later row
 /// is not an exact copy of the earlier one: the shape the aggregator refuses as
-/// causally ambiguous. (Exact copies, observed on Forge for `0x04902c…` on
-/// 2026-09-17, are the earliest listing since #747.)
+/// causally ambiguous. Exact copies at different timestamps use the earliest listing.
 fn ambiguous_fill_rows(wallet: &str) -> Vec<u8> {
     let rows = [(FRESH_END - 1, "105"), (FRESH_END - 3, "210")].map(|(epoch, size)| {
         serde_json::json!({
@@ -6099,7 +6093,7 @@ fn receipt(side: &std::path::Path, generation: i64, wallet: &str) -> Option<(i64
 /// accept the receipt set, the ranker projects nothing for the wallet, and the
 /// next generation's union keeps the wallet even though it is inactive and
 /// retains no history, so a valid history is collected again. Identity 5 reads
-/// v2; the frozen identity 4 also carries an authentic pre-649 exclusion.
+/// v2. Frozen identity 4 also carries a legacy exclusion without an explicit reason.
 #[tokio::test]
 async fn fresh_generation_excludes_a_wallet_whose_history_cannot_be_aggregated() {
     for frozen in [false, true] {
@@ -6196,7 +6190,7 @@ async fn excluded_aggregation_successor(frozen: bool) {
         let next = dir.path().join(format!("next-{legacy}.db"));
         std::fs::copy(&side, &next).unwrap();
         if legacy {
-            // Authentic pre-649 exclusion: page rows with no aggregates and no
+            // Authentic legacy exclusion with page rows, no aggregates and no
             // reason column. Recompute the old envelope before embedding it.
             convert_root_to_v1(&next);
             Connection::open(&next)
@@ -6269,7 +6263,7 @@ async fn excluded_aggregation_successor(frozen: bool) {
             ),
             if legacy { 0 } else { 4 }
         );
-        // Decision 4: recovered full history retains unchanged rows in their insertion generation.
+        // Recovered full history retains unchanged rows in their insertion generation.
         assert_eq!(generation_rows(&next, 1), 6);
     }
 }
@@ -7371,7 +7365,7 @@ fn streamed_aggregate_digest_matches_whole_typed_vector() {
         all.sort_by_key(&key);
         let mut ordered = wallets.into_iter().collect::<BTreeMap<_, _>>();
         // Validation streams each aggregate's JSON into the wallet and the
-        // generation commitments, never holding a whole wallet's JSON (#588).
+        // generation commitments, never holding a whole wallet's JSON.
         let mut streamed = digests::JsonArrayDigest::new();
         for groups in ordered.values_mut() {
             groups.sort_by_key(&key);
@@ -7586,7 +7580,7 @@ fn install_legacy_receipt_manifest(path: &std::path::Path, generation: i64) {
     transaction.commit().unwrap();
 }
 
-// Reference copied from 46d9087's unfused projection traversal. It reconstructs
+// Independent unfused projection reference. It reconstructs
 // via WalletCache, owns per-second vectors in a BTreeMap, and runs separately
 // from manifest validation. Keep it independent of the loaded-vector visitor:
 // it retains the full wallet ledger and classifies and applies in separate calls.
@@ -7757,12 +7751,9 @@ fn reference_unfused_projection(
     Ok(())
 }
 
-// Compare every stored manifest field, ordered projection row, count and joined
-// digest to the unfused reference. Independently check the flattened aggregate
-// and receipt-envelope commitments before invoking finalization.
-// Recorded historical format-two fixtures use the actual classifier-three owner
-// from 1e97e5d, with c1cdf82's classifier-two rules. Current finalization never
-// constructs marker rows for these caches.
+// Reconstruct admitted ids under historical format-two classifier rules.
+// Classifier two consumes every touched market. Classifier three consumes first
+// entries only. Current finalization never constructs marker rows for these caches.
 fn historical_classifier(
     classifier: u32,
     wallet_hex: &str,
@@ -7856,10 +7847,10 @@ fn historical_classifier(
                     .map(|(key, state)| (key.clone(), *state)),
             );
         }
-        // Only a first entry consumes its market's history; sells, splits, merges
-        // and redemptions do not (docs/_GLOSSARY.md).
+        // Historical classifier three consumes first entries only. Classifier two
+        // consumes every touched market, including non-entry mutations.
         if classifier == 2 {
-            // c1cdf82's classifier two consumes every touched market.
+            // Classifier two consumes every touched market.
             history.extend(
                 mutations
                     .iter()
@@ -8042,7 +8033,7 @@ fn finalize_against_unfused_reference(
         let stage = finalize_cache_v2(path, Some(stage_path), finalized_at)
             .unwrap()
             .unwrap();
-        // Decisions 1, 3 and 5: scoped classification's flat commitment replaces marker joins.
+        // Scoped classification uses a flat commitment without marker joins.
         assert_eq!(projection_v3_rows(path), expected);
         assert_eq!(
             stage.ranker_projection_count,
@@ -8243,8 +8234,8 @@ async fn retained_receipts_and_legacy_manifests_fail_closed_on_corruption() {
     assert_eq!(projection, reference_projection_digest(&side));
     drop(connection);
     assert_bounded_activity_cli(&side, false);
-    // Re-finalization verifies the projection; a completed collection still
-    // validates the full retained receipt/content evidence without source I/O.
+    // Re-finalization verifies the projection. A completed format-three collection
+    // authenticates receipt commitments without rereading history or calling the source.
     finalize_cache_v2(&side, Some(&dir.path().join("again.json")), FRESH_END + 3)
         .unwrap()
         .unwrap();
@@ -8370,7 +8361,7 @@ async fn retained_receipts_and_legacy_manifests_fail_closed_on_corruption() {
             )
             .unwrap();
             if !legacy {
-                // AC3 / Change 2: these format-three SQL edits, including the stray
+                // These format-three SQL edits, including the stray
                 // row, fail at the guard on a separately opened connection in both phases.
                 for path in [&before_first, &side] {
                     let before = sha256_file(path).unwrap();
@@ -8449,7 +8440,7 @@ async fn retained_receipts_and_legacy_manifests_fail_closed_on_corruption() {
             let damaged_hash = sha256_file(&damaged).unwrap();
             // Where genuine re-finalization recorded these bytes, activation gets
             // that record: it proves only the projection digest, so every content
-            // check above still refuses (#682).
+            // check above still refuses.
             let error = activate_cache_v2_with_handoff(
                 &CacheActivationRequest {
                     stage_evidence_sha256: None,
@@ -8841,7 +8832,7 @@ async fn lifecycle_check_counts_and_diagnostics_preserve_json_reports() {
         assert_structural_error(&error);
         assert_check_event(&log.take(), "staging_fixed", &fixed, size, false);
         // An accepted request that installed exactly these bytes spares staging the
-        // re-check (#643): the damaged bytes pass only then. Anything less keeps it.
+        // re-check. The damaged bytes pass only then. Anything less keeps the check.
         let damaged = sha256_file(&fixed).unwrap();
         let cycle = "cron-20260923T000000Z";
         let accepted = dir.path().join(cycle);
@@ -8928,8 +8919,8 @@ async fn lifecycle_check_counts_and_diagnostics_preserve_json_reports() {
     }
 }
 
-// Authentic pre-648 full-root encoding, independently constructed from the
-// version-one fields at 641edf6. No incremental rows are ever relabeled here.
+// Authentic full-root encoding independently constructed from the version-one
+// fields. No incremental rows are ever relabeled here.
 fn convert_root_to_v1(path: &std::path::Path) {
     let mut identity = fresh_record(path);
     assert!(identity["base_generation"].is_null());
@@ -8958,7 +8949,7 @@ fn convert_root_to_v1(path: &std::path::Path) {
         )
         .unwrap();
     connection.execute("UPDATE activity_wallet_coverage_staging_v2 SET acquisition_json = NULL, reference_sha256 = ?1", [&digest]).unwrap();
-    // Decision 9: this fixture represents a historical format-two cache.
+    // This fixture represents a historical format-two cache.
     let triggers: Vec<String> = connection
         .prepare(
             "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'pe_history_%'",
@@ -9185,7 +9176,7 @@ fn v2_activity_envelope(
 }
 
 fn fixture_market(market: &str) -> String {
-    // Decision 1: semantic fixture names encode canonical market ids.
+    // Semantic fixture names encode canonical market ids.
     if market.starts_with("0x") && !market[2..].bytes().all(|byte| byte.is_ascii_hexdigit()) {
         format!("0x{:x}", Sha256::digest(market.as_bytes()))
     } else {
@@ -9562,7 +9553,7 @@ async fn incremental_full_read_equivalence_through_aggregation_certification_and
         ),
         0
     );
-    // Decision 5: the verified root pass supplies the next cycle's certified history.
+    // The verified root pass supplies the next cycle's certified history.
     dataset_payouts(&incremental, &source.rows).await;
     finalize_cache_v2(&incremental, None, FRESH_END + 1).unwrap();
     admit_dataset_wallet(&incremental, WALLET_E);
@@ -9589,7 +9580,7 @@ async fn incremental_full_read_equivalence_through_aggregation_certification_and
         assert_eq!(end, e2);
     }
     assert_eq!(fresh_record(&incremental)["base_generation"], 1);
-    // Decision 4: root rows keep insertion provenance; the manifest commits only fetched rows.
+    // Root rows keep insertion provenance. The manifest commits only fetched rows.
     assert_eq!(
         generation_rows(&incremental, 1),
         i64::try_from(root.group_count).unwrap()
@@ -9638,7 +9629,7 @@ async fn incremental_full_read_equivalence_through_aggregation_certification_and
             .iter()
             .any(|(_, market, _)| market == "0x5a")
     );
-    // Decision 1: homogeneous pieces score once, by the minimum source id.
+    // Homogeneous pieces score once, by the minimum source id.
     let pieces = projection_v3_rows(&full)
         .into_iter()
         .filter(|row| row["condition_id"] == fixture_market("0xequal"))
@@ -9656,7 +9647,7 @@ async fn incremental_full_read_equivalence_through_aggregation_certification_and
     assert_eq!(root.group_count + 8, full_manifest.group_count);
     assert_python_consumer_parity(&full, &incremental);
 
-    // Change 4: the empty-delta wallet is certified from its whole checked history.
+    // The empty-delta wallet is certified from its whole checked history.
     assert_eq!(
         count(
             &incremental,
@@ -9704,7 +9695,7 @@ async fn incremental_collision_exclusion_then_full_replacement_and_empty_replace
     )
     .await
     .unwrap();
-    // Decision 5: the verified root pass supplies the next cycle's certified history.
+    // The verified root pass supplies the next cycle's certified history.
     dataset_payouts(&side, &source.rows).await;
     finalize_cache_v2(&side, None, FRESH_END + 1).unwrap();
     let retained = query_values(
@@ -9724,7 +9715,7 @@ async fn incremental_collision_exclusion_then_full_replacement_and_empty_replace
     )
     .await
     .unwrap();
-    // Decision 4: unchanged available history is retained without carrying rows.
+    // Unchanged available history is retained without carrying rows.
     assert_eq!(excluded.group_count, 0);
     assert_eq!(receipt(&side, 7, WALLET), Some((0, 0, 1)));
     assert_eq!(
@@ -9812,7 +9803,7 @@ async fn incremental_collision_exclusion_then_full_replacement_and_empty_replace
         ),
         1
     );
-    // Decision 4: the unchanged other wallet keeps its insertion provenance.
+    // The unchanged other wallet keeps its insertion provenance.
     assert_eq!(generation_rows(&side, 1), 1);
     assert_eq!(receipt(&side, 8, WALLET), Some((1, 1, 1)));
     let full = dataset_candidate(&dir, "repaired-full.db", &[WALLET_B]);
@@ -9826,7 +9817,7 @@ async fn incremental_collision_exclusion_then_full_replacement_and_empty_replace
     )
     .await
     .unwrap();
-    // Change 2: manifests commit fetched sets; the verified projection and certificates
+    // Manifests commit fetched sets. The verified projection and certificates
     // below compare the effective histories, including the unchanged other wallet.
     assert_eq!((fresh.group_count, recovered.group_count), (2, 1));
     assert_eq!((fresh.source_row_count, recovered.source_row_count), (2, 1));
@@ -9882,7 +9873,7 @@ async fn incremental_collision_exclusion_then_full_replacement_and_empty_replace
         ),
         0
     );
-    // Decision 4: an empty increment records only its fetched empty set.
+    // An empty increment records only its fetched empty set.
     assert_eq!(receipt(&side, 9, WALLET_B), Some((0, 0, 0)));
     let receipts = stored_receipt_proofs(&Connection::open(&side).unwrap(), 9);
     assert_eq!(receipts[0]["acquisition"]["disposition"], "complete");
@@ -9972,7 +9963,7 @@ async fn incremental_wallet_and_manifest_transactions_roll_back_at_every_write_b
     )
     .await
     .unwrap();
-    // Decision 5: the verified root pass supplies the next cycle's certified history.
+    // The verified root pass supplies the next cycle's certified history.
     dataset_payouts(&prior, &source.rows).await;
     finalize_cache_v2(&prior, None, FRESH_END + 1).unwrap();
     source.rows.push(dataset_row(
@@ -9999,7 +9990,7 @@ async fn incremental_wallet_and_manifest_transactions_roll_back_at_every_write_b
             "before_delta",
             "BEFORE INSERT ON activity_groups_v2 WHEN NEW.coverage_generation = 7",
         ),
-        // Decision 4: history is written once; there is no mid-carry write boundary.
+        // History is written once. There is no mid-carry write boundary.
         (
             "after_delta",
             "AFTER INSERT ON activity_groups_v2 WHEN NEW.coverage_generation = 7",
@@ -10046,7 +10037,7 @@ async fn incremental_wallet_and_manifest_transactions_roll_back_at_every_write_b
         let manifest_failure = name.contains("manifest");
         assert_eq!(
             generation_rows(&side, 1),
-            1030, // Decision 4: retained rows keep insertion provenance.
+            1030, // Retained rows keep insertion provenance.
             "{name}"
         );
         assert_eq!(
@@ -10132,7 +10123,7 @@ async fn incremental_wallet_and_manifest_transactions_roll_back_at_every_write_b
             settings[0]["fields"]["synchronous"], 2,
             "{name}: resumed durability"
         );
-        // Change 2: only the one fetched group belongs to this manifest.
+        // Only the one fetched group belongs to this manifest.
         assert_eq!(manifest.group_count, 1);
         assert_eq!(
             manifest.reference_sha256, expected.reference_sha256,
@@ -10199,7 +10190,7 @@ async fn incremental_carry_uses_the_wallet_index_and_preserves_rowids_across_int
     )
     .await
     .unwrap();
-    // Decision 5: the verified root pass supplies the next cycle's certified history.
+    // The verified root pass supplies the next cycle's certified history.
     dataset_payouts(&side, &source.rows).await;
     finalize_cache_v2(&side, None, FRESH_END + 1).unwrap();
     let connection = scenario_sql_connection(&side).unwrap();
@@ -10209,8 +10200,8 @@ async fn incremental_carry_uses_the_wallet_index_and_preserves_rowids_across_int
         CREATE TABLE carry_updates(source_trade_id TEXT, old_rowid INTEGER, new_rowid INTEGER, generation INTEGER);
         CREATE TRIGGER record_carry AFTER UPDATE OF coverage_generation ON activity_groups_v2
         BEGIN INSERT INTO carry_updates VALUES (NEW.source_trade_id, OLD.rowid, NEW.rowid, NEW.coverage_generation); END;").unwrap();
-    // The carry reads through the decode pool's ordered wallet scan, then
-    // re-stamps the verified rows with one update.
+    // Retained rows keep their insertion generation. Empty increments must
+    // issue no updates to those rows.
     for query in [
         "SELECT source_trade_id, semantic_revision, components_json, row_count, share_amount_str, price_weighted_share_amount_str, source_usdc_amount_str, source_time_unix, is_combo FROM activity_groups_v2 WHERE coverage_generation = 1 AND wallet_hex = 'wallet' ORDER BY source_time_unix, source_trade_id",
         "UPDATE activity_groups_v2 SET coverage_generation = 2 WHERE wallet_hex = 'wallet' AND coverage_generation = 1",
@@ -10245,7 +10236,7 @@ async fn incremental_carry_uses_the_wallet_index_and_preserves_rowids_across_int
         )
         .await
         .unwrap();
-        // Decision 4: receipts commit the empty fetched set, and no retained row is updated.
+        // Receipts commit the empty fetched set, and no retained row is updated.
         assert_eq!(manifest.group_count, 0);
         assert_eq!(root.group_count, 2200);
         assert_eq!(
@@ -10376,7 +10367,7 @@ async fn incremental_versions_windows_and_predecessor_corruption_fail_before_sou
         assert!(fetcher.calls.lock().unwrap().is_empty(), "{name}");
         assert_eq!(generation_rows(&side, 1), 1);
     }
-    // AC3 / Decision 6: ordinary SQL cannot introduce unreceipted current rows in format 3.
+    // Ordinary SQL cannot introduce unreceipted current rows in format 3.
     let side = dir.path().join("unreceipted.db");
     std::fs::copy(&base, &side).unwrap();
     let error = Connection::open(&side)
@@ -10402,7 +10393,7 @@ async fn incremental_versions_windows_and_predecessor_corruption_fail_before_sou
     )
     .await
     .unwrap();
-    // Decision 9: retain the predecessor walk assertions for a historical format-two cache.
+    // Historical format-two caches require predecessor walk verification.
     convert_root_to_v1(&damaged);
     for (name, sql) in [
         ("missing", "DELETE FROM activity_groups_v2"),
@@ -10484,7 +10475,7 @@ async fn retained_wallet_without_a_predecessor_receipt_refuses_a_successor_befor
     )
     .await
     .unwrap();
-    // Decision 9: this scenario concerns a historical format-two predecessor.
+    // This scenario concerns a historical format-two predecessor.
     convert_root_to_v1(&side);
     // A row for a wallet the completed predecessor never receipted, stamped
     // with an older generation: the generation-filtered traversal and its
@@ -10613,7 +10604,7 @@ async fn incremental_receipt_resume_validates_new_metadata_without_loading_compl
         );
         assert!(empty.calls.lock().unwrap().is_empty());
     }
-    // AC3: ordinary writes are refused, and injected content damage is detected in the one pass (Decision 5).
+    // Ordinary writes are refused, and the single verification pass detects injected content damage.
     let error = Connection::open(&base)
         .unwrap()
         .execute("DELETE FROM activity_groups_v2", [])
@@ -10653,8 +10644,8 @@ async fn incremental_receipt_resume_validates_new_metadata_without_loading_compl
 // quiet wallets due in the successor; FAIL: resume rewrites or defers them.
 #[tokio::test]
 async fn incremental_authentic_v1_resume_and_old_reader_proof_boundary() {
-    // Exact strict shape at 641edf6: unknown incremental keys fail before the
-    // old collector could start a destructive generation. Plain row readers
+    // The strict legacy shape rejects unknown incremental keys before the
+    // legacy collector can start a destructive generation. Plain row readers
     // are exercised in the full/incremental equivalence fixture above.
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -10731,7 +10722,7 @@ async fn incremental_authentic_v1_resume_and_old_reader_proof_boundary() {
     .await
     .unwrap();
     assert_eq!(successor.cursors["version"], 2);
-    // Decision 9: a historical root transitions before classifier-six finalization.
+    // A historical root transitions to the current identity before finalization.
     assert_eq!(fresh_record(&side)["version"], 5);
     assert_eq!(
         fresh_record(&side)["deferred_wallets"],
@@ -10746,7 +10737,7 @@ async fn incremental_authentic_v1_resume_and_old_reader_proof_boundary() {
         serde_json::json!({"receipt_storage":"activity_wallet_coverage_staging_v2","version":1}),
         "old marker decoder refuses the new proof"
     );
-    // Decision 4: the successor manifest commits its empty fetched set.
+    // The successor manifest commits its empty fetched set.
     assert_eq!(successor.group_count, 0);
     assert_eq!(resumed.group_count, 1);
     let archive: String = scenario_sql_connection(&side).unwrap().query_row("SELECT collection_identity_json FROM activity_coverage_manifests_v2 WHERE generation = 1", [], |row| row.get(0)).unwrap();
@@ -10781,7 +10772,7 @@ async fn incremental_saturated_pages_keep_only_terminal_window_evidence() {
     )
     .await
     .unwrap();
-    // Decision 5: the verified root pass supplies the next cycle's certified history.
+    // The verified root pass supplies the next cycle's certified history.
     dataset_payouts(&side, &source.rows).await;
     finalize_cache_v2(&side, None, FRESH_END + 1).unwrap();
     assert_eq!((root.group_count, root.source_row_count), (5501, 5501));
@@ -10811,7 +10802,7 @@ async fn incremental_saturated_pages_keep_only_terminal_window_evidence() {
     )
     .await
     .unwrap();
-    // Change 2: the manifest commits fetched receipt digests; the empty delta carries no rows.
+    // The manifest commits fetched receipt digests. The empty delta carries no rows.
     assert_eq!((delta.group_count, delta.source_row_count), (0, 0));
     assert_eq!(generation_rows(&side, 1), 5501);
     assert_eq!(generation_rows(&side, 7), 0);
@@ -10949,7 +10940,7 @@ async fn incremental_wal_reader_blocks_checkpoint_without_exposing_partial_carry
     )
     .await
     .unwrap();
-    // Decision 5: the verified root pass supplies the next cycle's certified history.
+    // The verified root pass supplies the next cycle's certified history.
     dataset_payouts(&side, &source.rows).await;
     finalize_cache_v2(&side, None, FRESH_END + 1).unwrap();
     let writer = Connection::open(&side).unwrap();
@@ -10984,7 +10975,7 @@ async fn incremental_wal_reader_blocks_checkpoint_without_exposing_partial_carry
             .unwrap(),
         1100
     );
-    // Decision 4: an empty increment leaves insertion provenance unchanged.
+    // An empty increment leaves insertion provenance unchanged.
     assert_eq!(generation_rows(&side, 2), 0);
     assert_eq!(generation_rows(&side, 1), 1100);
     writer.busy_timeout(std::time::Duration::ZERO).unwrap();
@@ -11003,7 +10994,7 @@ async fn incremental_wal_reader_blocks_checkpoint_without_exposing_partial_carry
         })
         .unwrap();
     assert_eq!(released, (0, 0, 0));
-    // Decision 4: an empty increment leaves insertion provenance unchanged.
+    // An empty increment leaves insertion provenance unchanged.
     assert_eq!(generation_rows(&side, 2), 0);
     assert_eq!(generation_rows(&side, 1), 1100);
 }
@@ -11032,7 +11023,7 @@ async fn incremental_equal_revision_collision_still_excludes_instead_of_upsertin
     )
     .await
     .unwrap();
-    // Decision 5: the verified root pass supplies the next cycle's certified history.
+    // The verified root pass supplies the next cycle's certified history.
     dataset_payouts(&side, &source.rows).await;
     finalize_cache_v2(&side, None, FRESH_END + 1).unwrap();
     convert_root_to_v1(&side);
@@ -11202,7 +11193,7 @@ async fn incremental_proof_loading_refuses_external_commit_before_wallet_writes(
     let connection = trace_collection_interleaving(
         &side,
         "SELECT MAX(generation) FROM activity_coverage_manifests_v2 WHERE generation < 7",
-        // Decision 6: receipt-only startup and the collector share one stable proof.
+        // Receipt-only startup and the collector share one stable proof.
         0,
         // This changes the manifest commitment after it was read, while leaving
         // historical receipt validation valid against the cached manifest.
@@ -11289,7 +11280,7 @@ async fn incremental_completion_refuses_external_commit_after_validation() {
     );
     let error = result.unwrap_err();
     assert!(
-        // Decision 6: format 3 brackets record proof reads with data_version.
+        // Format 3 brackets record proof reads with data_version.
         error
             .to_string()
             .contains("collection changed externally while loading proof"),
@@ -11456,7 +11447,7 @@ async fn incremental_exclusion_cannot_hide_missing_predecessor_rows_on_restart()
     assert!(
         error
             .to_string()
-            .contains("activity history chain mismatch"), // Change 2: verify effective history, not a carry.
+            .contains("activity history chain mismatch"), // Verify the effective history across generations.
         "{error}"
     );
     assert!(error.to_string().contains(WALLET));
@@ -11487,7 +11478,7 @@ async fn acquisition_failure_authentic_649_resume_preserves_proofs_and_recovers_
     )
     .await
     .unwrap();
-    // Reconstruct #649's authentic identity/proof/schema, then its interrupted
+    // Reconstruct the legacy exclusion identity, proof and schema, then its interrupted
     // state: the failed wallet and one ordinary wallet completed, C did not.
     convert_root_to_v1(&side);
     let connection = scenario_sql_connection(&side).unwrap();
@@ -11569,7 +11560,7 @@ async fn acquisition_failure_authentic_649_resume_preserves_proofs_and_recovers_
             FRESH_END + 3,
         )
         .unwrap_err();
-        // Decision 9: the authentic format-two head admits its successor first.
+        // The authentic format-two head admits its successor first.
         assert!(refused.to_string().contains("identity-four successor"));
         source.calls.lock().unwrap().clear();
         populate_activity_fresh_v2(
@@ -11635,7 +11626,7 @@ async fn acquisition_failure_keeps_retained_history_excluded_until_incremental_r
     )
     .await
     .unwrap();
-    // Decision 5: the verified root pass supplies the next cycle's certified history.
+    // The verified root pass supplies the next cycle's certified history.
     dataset_payouts(&side, &source.rows).await;
     finalize_cache_v2(&side, None, FRESH_END + 1).unwrap();
     let retained = query_values(
@@ -11656,7 +11647,7 @@ async fn acquisition_failure_keeps_retained_history_excluded_until_incremental_r
     )
     .await
     .unwrap();
-    // Decision 4: the unchanged available wallet fetched no rows.
+    // The unchanged available wallet fetched no rows.
     assert_eq!(excluded.group_count, 0);
     assert_eq!(receipt(&side, 7, WALLET), Some((0, 0, 0)));
     assert_eq!(
@@ -12108,7 +12099,7 @@ async fn non_bulk_admission_ignores_unwritable_sqlite_temp_storage() {
             .await
             .unwrap();
             assert_eq!(manifest.generation, generation);
-            // Change 2: subsequent manifests count the fetched set only.
+            // Subsequent manifests count the fetched set only.
             assert_eq!(manifest.group_count, if generation == 1 { 2 } else { 0 });
             assert_eq!(source.calls.lock().unwrap().len(), 2);
         }
@@ -12870,7 +12861,7 @@ fn trace_bulk_probes(event: TraceEvent<'_>) {
 
 #[tokio::test]
 async fn bulk_root_skips_only_identity_probes_and_sealed_successor_keeps_both_and_exclusions() {
-    // Real SQL tracing proves zero ID probes while bulk loading and two per
+    // SQL tracing verifies zero ID probes while bulk loading and one per fetched
     // aggregate after sealing. A cross-boundary collision still excludes the
     // wallet, keeps predecessor rows, and forces a full read in its successor.
     let fixture = BulkRootFixture::new();
@@ -12915,7 +12906,7 @@ async fn bulk_root_skips_only_identity_probes_and_sealed_successor_keeps_both_an
     .await
     .unwrap();
     let probes = std::mem::take(&mut *BULK_PROBE_SQL.lock().unwrap());
-    // Change 2: one identity probe per fetched aggregate, inside the transaction.
+    // One identity probe per fetched aggregate, inside the transaction.
     assert_eq!(probes.len(), 2, "{probes:?}");
     assert_eq!(receipt(&fixture.side, 2, WALLET).unwrap(), (0, 0, 1));
     assert_eq!(
@@ -13077,11 +13068,9 @@ async fn two_file_cycles_copy_once_preserve_inodes_and_recover_activation_gap() 
             std::fs::write(&displaced, original).unwrap();
         }
         if cycle == 3 {
-            // The outgoing cache is schema two and still at F: its projection
-            // digest is recomputed from readers on their own connections under
-            // a held write lock (#675). Another writer refuses activation before
-            // any role changes, and a stored digest the recomputation does not
-            // reproduce is refused (this fixture's projection is empty).
+            // Another writer must prevent activation before any role changes.
+            // Altering the outgoing schema-two cache's stored digest changes its
+            // bytes and must fail the recorded staging-baseline check.
             let unchanged = || {
                 assert_eq!(sha256_file(&fixed).unwrap(), h0);
                 assert_eq!(sha256_file(&side).unwrap(), finalized.cache_sha256);
@@ -13124,9 +13113,9 @@ async fn two_file_cycles_copy_once_preserve_inodes_and_recover_activation_gap() 
             unchanged();
         }
         // Later cycles activate and resume with their finalization record
-        // proving the candidate's projection digest (#682).
+        // proving the candidate's projection digest.
         let record = dir.path().join("final.json");
-        let record = Some(record.as_path()); // Decision 6: every format-three candidate is export-bound.
+        let record = Some(record.as_path()); // Every format-three candidate is export-bound.
         activate_cache_v2_with_handoff(&request, None, record, None).unwrap();
         assert_eq!(mains(), 2);
         assert!(!side.exists());
@@ -13163,7 +13152,7 @@ async fn two_file_cycles_copy_once_preserve_inodes_and_recover_activation_gap() 
     }
 }
 
-// PASS (#826): infra tombstones pass unchanged through every staged copy and activation; discovery's
+// PASS: infra tombstones pass unchanged through every staged copy and activation; discovery's
 // bulk upsert and the controlled activation batch never re-admit them; a tombstoned wallet whose row is
 // still active stays in the collection union yet is never requested; and staging leaves the installed
 // bytes untouched. FAIL: a tombstone is lifted, rewritten or read.
@@ -13931,9 +13920,9 @@ async fn incremental_interrupted_v2_resume_preserves_identity_and_receipts() {
         [],
     )
     .unwrap();
-    // Decision 9: rebuild the historical acquisition-two receipt before resuming it.
+    // Rebuild the historical acquisition-two receipt before resuming it.
     conn.execute("UPDATE activity_wallet_coverage_staging_v2 SET acquisition_json = json_set(acquisition_json, '$.version', 2) WHERE generation = 2", []).unwrap();
-    // Decision 4: historical acquisition 2 commits carried plus fetched history and restamps it.
+    // Historical acquisition 2 commits carried plus fetched history and restamps it.
     conn.execute("UPDATE activity_groups_v2 SET coverage_generation = 2", [])
         .unwrap();
     conn.execute("UPDATE activity_wallet_coverage_staging_v2 SET ordered_aggregate_digest =
@@ -13978,7 +13967,7 @@ async fn incremental_interrupted_v2_resume_preserves_identity_and_receipts() {
     )
     .await
     .unwrap();
-    // Decision 9: the resumed historical head admits an identity-four successor.
+    // The resumed historical head admits an identity-five successor.
     assert_eq!(fresh_record(&side)["version"], 5);
     let archive: String = conn
         .query_row(
@@ -14106,7 +14095,7 @@ async fn staging_interruption_refuses_source_drift_and_checks_before_copying() {
     }
 }
 const PUBLICATION_PRINT_WALLET: &str = "0x5555555555555555555555555555555555555555";
-/// Flagged after its history is collected: an ever-infra wallet with retained history (#826).
+/// An ever-infra wallet flagged after collection retains its history.
 const PUBLICATION_INFRA_WALLET: &str = "0x6666666666666666666666666666666666666666";
 
 fn publication_dataset(now: i64, quiet: &str) -> (Vec<Value>, Vec<Value>) {
@@ -14231,9 +14220,9 @@ fn publication_scope_events(markets: &[Value]) -> impl Iterator<Item = Value> + 
         })
 }
 
-// PASS: real transition and bulk-root publications carry the AC8 mapping, raw-only and scoped-drop cases;
-// the successor reads quiet history and a token_conditions edit changes no published scope. Across the
-// transition's two cycles, a flagged wallet with retained history and a supplement wallet (#826) are
+// PASS: real transition and bulk-root publications cover mapping, raw-only and scoped-drop cases.
+// The successor reads quiet history and a token_conditions edit changes no published scope. Across the
+// transition's two cycles, a flagged wallet with retained history and a supplement wallet are
 // never requested, never hold or take a successor, and never reach the projection or publication.
 // FAIL: a wallet is excluded for the accepted defects, a dropped market scores, raw-only BUYs consume,
 // or an ever-infra wallet is requested, waited for, projected or published.
@@ -14243,8 +14232,8 @@ async fn real_wrapper_two_cycles_publish_and_read_quiet_wallet() {
     real_wrapper_publications(PublicationScenario::BulkRoot).await;
 }
 
-// PASS: the frozen identity-two root resumes and seals, then the real cycle admits identity four
-// before classifier-six finalization and publishes only that successor through the v2 RPC.
+// PASS: the frozen identity-two root resumes and seals, then the real cycle admits identity five
+// before classifier-seven finalization and publishes only that successor through the v2 RPC.
 // FAIL: format two is finalized, acquisitions are relaxed before transition, or publication is bypassed.
 #[tokio::test]
 async fn real_wrapper_unfinished_format_two_root_publishes_only_its_successor() {
@@ -14267,7 +14256,7 @@ async fn real_wrapper_repair_and_record_recovery_publish_after_backup_retirement
     real_wrapper_publications(PublicationScenario::Recovery).await;
 }
 
-// PASS: E11 exclusions before/after proved windows are reported and prepared
+// PASS: unrepresentable activity exclusions before or after proved windows are reported and prepared
 // without successors; a non-array response remains held before payout or request.
 #[tokio::test]
 async fn real_wrapper_unrepresentable_exclusions_prepare_but_non_array_holds() {
@@ -14292,7 +14281,7 @@ async fn real_wrapper_frozen_deferred_generation_resumes_with_full_successor() {
 
 // PASS: inactive and tombstoned participants hold before activity, payout and
 // request creation, also on rerun; a flagged participant is reported as infra-excluded
-// and never holds (#826). FAIL: any omitted wallet proceeds or the flagged one holds.
+// and never holds. FAIL: any omitted wallet proceeds or the flagged one holds.
 #[tokio::test]
 async fn real_wrapper_participant_holds_precede_collection_and_payout() {
     real_wrapper_publications(PublicationScenario::ParticipantHold).await;
@@ -14341,7 +14330,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
         (-(now + 3 * 86_400)).rem_euclid(604_800)
     );
     let (mut rows, mut markets) = publication_dataset(now, &quiet);
-    // AC5 (#826): the transition's two cycles carry a wallet flagged after its history was
+    // The transition's two cycles carry a wallet flagged after its history was
     // collected and an active wallet of the committed supplement. Each prints at 0.95 two seconds
     // after one of WALLET's entries, where the print wallet's print sets the reference price.
     let infra_case = scenario == PublicationScenario::Transition;
@@ -14425,7 +14414,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
         manifest.sealed_at_unix = now - 299;
         std::fs::write(&build, serde_json::to_vec(&manifest).unwrap()).unwrap();
         migrate_cache_v2(&fixed, &build).unwrap();
-        // AC5 / Change 2: a historical format-two head transitions in the first real cycle.
+        // A historical format-two head transitions in the first real cycle.
         let mut frozen = vec![WALLET, quiet.as_str(), PUBLICATION_PRINT_WALLET];
         if infra_case {
             frozen.push(PUBLICATION_INFRA_WALLET);
@@ -14474,7 +14463,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
     } else {
         Vec::new()
     };
-    // AC8 / Decision 1: these defects are acquired only under acquisition three, beside valid BUYs.
+    // The current acquisition retains these defects beside valid BUYs.
     let scoped_row = |market: &str, token: &str, id: &str, epoch: i64| {
         let mut row = dataset_row(WALLET, market, id, "BUY", epoch);
         row["asset"] = Value::from(token);
@@ -14541,7 +14530,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
                 {"token_id":(token + 1).to_string(),"outcome":"No","price":"0","winner":false}]}));
     }
     if bulk_root && !legacy_root {
-        // AC5: a raw-only market-less SPLIT beside a valid BUY reaches the new root's pass.
+        // A raw-only market-less SPLIT beside a valid BUY reaches the new root's pass.
         let buy = rows
             .iter()
             .find(|row| {
@@ -14556,7 +14545,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
         rows.push(ignored);
     }
     let fixture_markets = markets.clone();
-    // #784: one 15-minute series holds every full-length fixture market, so the scope keeps the ranking.
+    // One 15-minute series holds every full-length fixture market, so the scope keeps the ranking.
     let scope_events = publication_scope_events(&markets).collect::<Vec<_>>();
     let activity_rows = Arc::new(Mutex::new(rows));
     let venue = FixtureVenue::start(
@@ -14572,7 +14561,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
         Arc::clone(&venue.batches),
     );
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    // The real scripts read the committed ever-infra supplement under deploy (#826).
+    // The real scripts read the committed ever-infra supplement under deploy.
     for tree in ["scripts", "deploy"] {
         assert!(
             Command::new("cp")
@@ -15104,7 +15093,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
             },
         );
         let expected_generation = match scenario {
-            // The sealed frozen identity-4 head admits its identity-5 successor (#822).
+            // The sealed frozen identity-4 head admits its identity-5 successor.
             PublicationScenario::Unrepresentable => 2,
             PublicationScenario::Anomalies => 2,
             PublicationScenario::InterruptedAnomalyRoot => 1,
@@ -15453,7 +15442,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
             reports[0]["ignored_by_activity_type"]["SPLIT"],
             if bulk_root && !legacy_root { 3 } else { 2 }
         );
-        // Decision 1: unmapped SPLIT/MERGE and the noncanonical TRADE drop their resolved markets.
+        // Unmapped SPLIT/MERGE and the noncanonical TRADE drop their resolved markets.
         assert_eq!(reports[0]["ignored_by_activity_type"]["MERGE"], 1);
         assert_eq!(reports[0]["ignored_by_activity_type"]["TRADE"], 2);
         assert_eq!(reports[0]["drops_by_cause"]["unmapped"], 3);
@@ -15464,7 +15453,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
             .find_map(|line| line.strip_prefix("RANK_AND_PUSH_RUN_DIR="))
             .unwrap();
         let out = dir.path().join(run);
-        // #826: infra marks are permanent, so no cycle clears one.
+        // Infra marks are permanent, so no cycle clears one.
         assert!(!stdout.contains("[infra-clear]"), "{stdout}");
         assert!(out.join("accepted_cycle_manifest.json").is_file());
         assert!(out.join("cache_stage_record.json").is_file());
@@ -15499,7 +15488,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
                 7
             );
         }
-        // Decision 9: each new cycle freezes collection identity 4.
+        // Each new cycle freezes collection identity 5.
         assert_eq!(identity["version"], 5);
         let new_requests = requests.lock().unwrap()[before..].to_vec();
         let quiet_requested = new_requests
@@ -15563,7 +15552,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
             .collect();
         assert_eq!(batch["p_scope_drops"], Value::from(flattened));
         if cycle > 0 {
-            // AC8: changing the mutable token_conditions map changes no published scope.
+            // Changing the mutable token_conditions map changes no published scope.
             assert_eq!(
                 batch["p_scope_drops"],
                 batches.lock().unwrap()[0]["p_scope_drops"]
@@ -15578,7 +15567,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
         );
         let projected: Vec<Value> = serde_json::from_slice(&projection.stdout).unwrap();
         if infra_case {
-            // AC5 (#826): neither ever-infra wallet is requested, holds or takes a successor (the
+            // Neither ever-infra wallet is requested, holds or takes a successor (the
             // generation and publication checks above), or keeps a row in the finalized projection,
             // which is pass 1's universe and the print tape: its print sets no reference price.
             for wallet in infra_wallets {
@@ -15633,17 +15622,17 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
                 .iter()
                 .filter(|row| row["condition_id"] == market)
                 .collect();
-            // Decision 1: an ignored row cannot consume, create a balance, or alter homogeneity.
+            // An ignored row cannot consume, create a balance, or alter homogeneity.
             assert_eq!(entries.len(), 1, "{market}: {entries:?}");
             assert_eq!(entries[0]["source_time_unix"], epoch);
             assert_eq!(entries[0]["outcome_id"], 0);
         }
-        // Decisions 4 and 5: the second cycle has no fetched rows for this available
+        // The second cycle has no fetched rows for this available
         // wallet, but its whole checked history still supplies freshness and entries.
         if cycle == 1 && !recovery {
             assert_eq!(receipt(&fixed, 3, WALLET), Some((0, 0, 0)));
         }
-        // Acquisition three records recency from the acquired TRADEs, including the raw-only rows.
+        // Acquisition four records recency from the acquired TRADEs, including raw-only rows.
         assert_eq!(batch["p_entries"][0]["last_trade_unix"], now - 202);
         assert!(
             !std::path::Path::new(
@@ -15714,7 +15703,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
         usize::try_from(total_cycles).unwrap()
     );
     if bulk_root {
-        // AC5 / Decision 4: equal-length mirror damage changes no publication input.
+        // Equal-length mirror damage changes no publication input.
         let read = || {
             Command::new("python3").current_dir(&repository).args(["-c",
             "import sys; sys.path.insert(0, 'scripts'); from test_ranker_duck_parity import certified_publication_history; print(certified_publication_history(sys.argv[1], sys.argv[2], int(sys.argv[3])))"])
@@ -15776,7 +15765,7 @@ impl PageFetcher for WrapperActivityFixture {
     }
 }
 
-// PASS: real parser failures match the wrapper's named E11 constants exactly as
+// PASS: real parser failures match the wrapper's unrepresentable-activity constants exactly as
 // recorded in collector receipts; a non-array response matches none; the wrapper's
 // page-parse and v2 envelope/cursor-proof prefixes and exchange-contract set equal
 // the Rust owners'. FAIL: drift.
@@ -16191,7 +16180,7 @@ impl FixtureVenue {
     }
 }
 
-// ── #739: format-three history and admission ────────────────────────────────
+// ── Format-three history and admission ─────────────────────────────────────
 
 fn freeze_identity_four(side: &std::path::Path) {
     let mut identity = fresh_record(side);
@@ -16519,7 +16508,7 @@ async fn history_v3_every_failed_full_read_rechecks_retained_history_and_failed_
     assert_eq!(history_v3_wallet_count(&side), 1);
 }
 
-// PASS (#826): a wallet that ever carried an infra mark (a live flag or an infra tombstone) keeps its
+// PASS: a wallet that ever carried an infra mark (a live flag or an infra tombstone) keeps its
 // certified history and is never read again: no request, no repair when selected for a full read, no
 // rescan even of damaged rows, a receipt naming the infra exclusion, and its rows, certificate and
 // nonempty drops unchanged; unmarked in a copy, the next full read verifies the same history.
@@ -16630,7 +16619,7 @@ async fn history_v3_ever_infra_wallet_is_never_read_rescanned_or_repaired() {
     }
 }
 
-// PASS (#826): an identity frozen with the wallet as an explicit repair, marked infra before its read,
+// PASS: an identity frozen with the wallet as an explicit repair, marked infra before its read,
 // resumes without requesting it or deleting its history; rows, certificate and drops stay, and the
 // chain still proves them: unmarked in a copy, the next full read verifies the same history.
 // FAIL: the resumed repair requests, deletes or rewrites the infra wallet's history.
@@ -17005,7 +16994,7 @@ async fn history_v3_certificate_phase_checks_and_mirrors_do_not_change_admission
         !error.to_string().contains(WALLET),
         "certificate failure names its table"
     );
-    // Decision 6: the real pass advances certificates and commits the finalized digest atomically.
+    // The real pass advances certificates and commits the finalized digest atomically.
     connection
         .execute("UPDATE activity_wallet_history_v3 SET generation = 1", [])
         .unwrap();
@@ -17268,7 +17257,7 @@ async fn history_v3_transition_chain_events(
 }
 
 // Forge's generation 8 had 255 wallets excluded in all seven earlier generations;
-// re-verifying the record chain per wallet and generation cost ~30 s each (#739).
+// re-verifying the record chain per wallet and generation cost ~30 s each.
 #[tokio::test]
 async fn history_v3_transition_verifies_each_earlier_record_chain_once_for_all_exclusions() {
     let dir = TempDir::new().unwrap();
@@ -18460,7 +18449,7 @@ async fn projection_v3_finalize_refinalize_successor_full_topup_and_cumulative_d
     history_v3_collect(&side, &source, 2, FRESH_END + 1, &[])
         .await
         .unwrap();
-    // Decision 4: a full top-up replaces a differing source history without restamping increments.
+    // A full top-up replaces a differing source history without restamping increments.
     history_v3_collect(&side, &source, 3, FRESH_END + 2, &[WALLET.to_owned()])
         .await
         .unwrap();
@@ -18477,7 +18466,7 @@ async fn projection_v3_finalize_refinalize_successor_full_topup_and_cumulative_d
             |row| row.get(0),
         )
         .unwrap();
-    // Decision 1: deleting the trigger never reopens its scope or scores the certified problem second.
+    // Deleting the trigger never reopens its scope or scores the certified problem second.
     assert_eq!(retained, drops);
     let files: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -18546,7 +18535,7 @@ async fn projection_v3_refinalize_refuses_certificate_receipt_spool_and_export_d
                 )
                 .unwrap();
             }
-            // C5: format three retains the seven-field payout commitment.
+            // Format three retains the seven-field payout commitment.
             "payout_tokens" => {
                 Connection::open(&side).unwrap().execute(
                     "UPDATE clob_payout_evidence_v2 SET tokens_json = json_array(json_extract(tokens_json, '$[1]'), json_extract(tokens_json, '$[0]')) WHERE market_id = '0xa'", [],
@@ -18638,7 +18627,7 @@ async fn projection_v3_acquisition3_ignores_tokenless_and_unresolvable_records()
         projection_v3_payouts(&side);
         finalize_cache_v2_unbound(&side, None, FRESH_END + 1).unwrap();
         let rows = projection_v3_rows(&side);
-        // Decision 1: raw-only tokenless BUYs neither consume nor affect homogeneity.
+        // Raw-only tokenless BUYs neither consume nor affect homogeneity.
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["condition_id"], "0xa");
     }
@@ -18678,7 +18667,7 @@ async fn projection_v3_hex_trade_sample_attributes_the_later_canonical_buy() {
     assert_eq!(sha256_file(&side).unwrap(), before);
     assert_eq!(report["wallets"], 1);
     assert_eq!(report["classifier_7_entries"], 0);
-    // Decision 1: the prefixed row lacks bound payout eligibility; classifier five still scores the later canonical BUY.
+    // The prefixed row lacks bound payout eligibility. Classifier five still scores the later canonical BUY.
     assert_eq!(report["classifier_5_entries"], 1);
     assert_eq!(report["differences"].as_array().unwrap().len(), 1);
     assert!(
@@ -18690,7 +18679,7 @@ async fn projection_v3_hex_trade_sample_attributes_the_later_canonical_buy() {
     );
 }
 
-// Independent AC1 adapter: a full-wallet ledger, SQL-bound lookups and direct aggregate fields.
+// Independent reference adapter using a full-wallet ledger, SQL-bound lookups and direct aggregate fields.
 fn reference_scoped_rows(path: &std::path::Path) -> Vec<Value> {
     use pe_core_types::{MarketId, MarketOutcomeId, OutcomeId, VenueMarketId};
     use pe_position_ledger::{
@@ -18759,7 +18748,7 @@ fn reference_scoped_rows(path: &std::path::Path) -> Vec<Value> {
         if excluded {
             continue;
         }
-        // Decision 4: the test-only format-two loader is deliberately bypassed for whole history.
+        // Whole-history verification deliberately bypasses the test-only format-two loader.
         let mut statement = connection.prepare("SELECT semantic_revision, components_json, row_count,
             share_amount_str, price_weighted_share_amount_str, source_usdc_amount_str, source_time_unix,
             is_combo FROM activity_groups_v2 WHERE wallet_hex = ?1 ORDER BY source_time_unix, source_trade_id").unwrap();
@@ -19050,7 +19039,7 @@ async fn projection_v3_sample_traces_each_changed_rule_and_cause() {
         };
         rows.push(projection_v3_row(later_market, "later", t + 1));
         if name == "stop_then_pieces" {
-            // AC1: the earlier classifier-five stop, not an unreachable piece group, caused this difference.
+            // The difference comes from classifier five stopping before it reaches the piece group.
             rows.push(projection_v3_row(later_market, "later-piece", t + 1));
         }
         for row in &mut rows {
@@ -19170,7 +19159,7 @@ async fn frozen_classifier_six_sample_refuses_an_untraceable_certified_drop() {
         rows: vec![later],
         ..Default::default()
     };
-    // Decision 1: full replacement keeps the certified drop after its trigger disappears.
+    // Full replacement keeps the certified drop after its trigger disappears.
     collection_admit(&side, 2, FRESH_END + 1, std::slice::from_ref(&wallet)).await;
     freeze_identity_four(&side);
     history_v3_collect(&side, &source, 2, FRESH_END + 1, &[wallet])
@@ -19435,7 +19424,7 @@ async fn history_v3_collection_reports_run_timing_and_writer_counts() {
     assert_eq!(fields["final_drain_ms"], drain);
 }
 
-// #766 full-read differences (AC1-AC5).
+// Full-read differences.
 
 async fn collection_766_seed_full(dir: &TempDir, rows: Vec<Value>) -> std::path::PathBuf {
     let side = dataset_candidate(dir, "diff.db", &[]);
@@ -20592,7 +20581,7 @@ async fn collection_766_no_proof_full_and_bulk_root_still_insert_every_fetched_r
     }
 }
 
-// #747 collection (AC1-AC6)
+// Activity collection
 
 struct CollectionDataset {
     source: DatasetFetcher,
@@ -21859,7 +21848,7 @@ async fn collection_747_cross_generation_collision_records_partial_end_and_reads
         serde_json::json!([WALLET])
     );
     // Row 4999 is an exact copy of row 4998 one second later: the full read
-    // holds both and records one group at the earlier second (#747).
+    // holds both and records one group at the earlier second.
     collection_run(
         &side,
         &source,
@@ -22064,7 +22053,7 @@ async fn collection_747_window_retry_keeps_bounds_and_finishes_internal_backoff_
     }
 }
 
-// #747 chunked finalize (AC7)
+// Chunked finalization
 
 async fn chunked_finalize_candidate(dir: &TempDir) -> std::path::PathBuf {
     chunked_finalize_candidate_with(dir, &[], Vec::new(), false).await
@@ -22346,7 +22335,7 @@ async fn chunked_finalize_matches_for_every_classifier_count_and_target() {
 }
 
 /// FAIL: with earlier wallets' chunks pending, a later wallet's decoding, serialization or
-/// history-check failure is reported with another context than today's, does not roll the pass
+/// history-check failure loses its wallet-specific error context, does not roll the pass
 /// back, or leaves a different finalize after repair, for any classifier count.
 #[tokio::test]
 async fn chunked_finalize_reports_a_later_wallets_failure_for_every_classifier_count() {
@@ -22429,7 +22418,7 @@ async fn chunked_finalize_reports_a_later_wallets_failure_for_every_classifier_c
             .unwrap_err();
             assert!(error.to_string().contains(reported), "{shape}: {error}");
             if reported == decoding {
-                // Today's exact wallet-specific prefix, followed by the original cause: the stored
+                // The exact wallet-specific prefix must precede the original cause, the stored
                 // components' own decoding error.
                 let cause = pe_bootstrap::error::BootstrapError::from(
                     serde_json::from_str::<
@@ -22639,7 +22628,7 @@ async fn chunked_finalize_matches_for_every_classifier_count_with_seeds_and_anom
 }
 
 /// Finalizes the benchmark candidate with `classifiers`, or with the production count when
-/// `None`. The only line that differs from the copy of this benchmark run on `main`.
+/// `None`.
 fn finalize_classifier_benchmark_run(
     path: &std::path::Path,
     classifiers: Option<usize>,
@@ -23130,7 +23119,7 @@ async fn seeded_cache_carries_certified_drops_into_its_first_finalize() {
         error.to_string().contains("infrastructure-flagged"),
         "{error}"
     );
-    // Participant discovery lifts the inherited loser tombstone; the inherited flag stays (#826).
+    // Participant discovery lifts the inherited loser tombstone. The inherited flag stays.
     let mut cache = WalletCache::open(&fresh).unwrap();
     cache
         .upsert_wallets_bulk(&[
@@ -23398,7 +23387,7 @@ fn sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
 }
 
 /// FAIL: a cache holding only the seeds ranks or publishes anything other than one that also holds a
-/// wallet trading no ranked market (AC5).
+/// wallet trading no ranked market.
 #[tokio::test]
 async fn seeded_cache_publishes_exact_entries() {
     let dir = TempDir::new().unwrap();
@@ -24241,8 +24230,8 @@ async fn real_wrapper_seeded_publication(supersession: bool, stage2_comparison: 
     venue.stop();
 }
 
-/// AC4: a cache without the carried-drop table keeps main's projection and digests; this fixture's
-/// values were computed by this same test at 82a2080, before the carried-drop change.
+/// A cache without the carried-drop table must retain the reference projection and digests
+/// for that legacy schema.
 #[tokio::test]
 async fn whole_market_cache_keeps_main_projection_and_digests() {
     let dir = TempDir::new().unwrap();
@@ -24312,7 +24301,7 @@ async fn whole_market_cache_keeps_main_projection_and_digests() {
     );
 }
 
-// #822: the current contract retains non-executable evidence; frozen 4/3/6
+// The current contract retains non-executable evidence. Frozen 4/3/6
 // fixtures above continue exercising the original exclusions and byte encodings.
 fn forge_822_anomaly(kind: usize, epoch: i64) -> Value {
     let mut row = projection_v3_row("0xa", &format!("anomaly-{kind}-{epoch}"), epoch);
@@ -25208,8 +25197,8 @@ fn foreign_wallet_evidence(proof: &Value) -> Vec<&Value> {
         .collect()
 }
 
-// The venue's merged account history: #922's single linked row, and the 2026-12-17 shape (#926,
-// 0x1b99…, 0xa202…) whose first split window holds only the account's other wallet's rows.
+// Merged account histories can contain one linked row or a first split window containing
+// only the account's other wallet's rows, as observed for 0x1b99… and 0xa202….
 #[tokio::test]
 async fn collection_v2_foreign_wallet_history_matches_own_history_and_projection() {
     // (rows, leading foreign rows, kept pages, requests; the second shape discards a 6-page probe)
@@ -25433,7 +25422,7 @@ async fn collection_v2_linked_history_prefix_partial_successor_equals_uninterrup
 }
 
 // A linked history longer than the walk's anomaly limit stops as a proved partial, keeping the
-// receipt's evidence bounded (#926), and its successor continues after the proved end.
+// receipt's evidence bounded, and its successor continues after the proved end.
 #[tokio::test]
 async fn collection_v2_linked_history_stops_at_the_anomaly_limit_and_continues() {
     let dir = TempDir::new().unwrap();
@@ -26843,7 +26832,7 @@ async fn collection_v2_terminal_window_proofs_reject_gaps_overlaps_and_outside_p
     }
 }
 
-// AC1: readers begin only after the durable close, before the hash, in both formats.
+// Readers begin only after the durable close, before the hash, in both formats.
 #[tokio::test]
 async fn stage2_ready_boundary_preserves_record_bytes_and_reader_sidecar_release() {
     use pe_bootstrap::cache_migration::finalize_cache_v2_with_ready_hook_for_test;
@@ -26987,7 +26976,7 @@ async fn stage2_ready_boundary_preserves_record_bytes_and_reader_sidecar_release
     }
 }
 
-// AC2: refusal cannot reach SQLite or change the persistent lock inode/content.
+// Refusal cannot reach SQLite or change the persistent lock inode or contents.
 #[test]
 fn stage2_ready_role_refusals_touch_nothing() {
     use pe_bootstrap::cache_migration::{

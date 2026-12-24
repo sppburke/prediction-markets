@@ -740,7 +740,7 @@ impl CollectionProof {
             })
     }
 
-    /// A wallet that ever carried an infra mark (#826): nothing is read and its history stays as certified.
+    /// A wallet that ever carried an infra mark is never read and keeps its certified history.
     pub(super) fn infra_excluded(&self, wallet: &str) -> bool {
         self.infra.contains(wallet)
     }
@@ -2115,7 +2115,7 @@ fn verify_and_carry_wallet(
         if row.source_time.0.unix_timestamp() <= 0 || row.source_time.0.unix_timestamp() > end {
             return invalid("carried activity outside predecessor window".to_owned());
         }
-        // One serialization feeds both commitments (#670).
+        // One serialization feeds both commitments.
         if let Some(json) = json {
             digest.push_json(json);
             history.push_json(json);
@@ -2448,7 +2448,7 @@ fn commit_history_wallet(
             return invalid("unexpected receipt before wallet commit".to_owned());
         }
         let mode = proof.mode(wallet);
-        // A frozen repair of a wallet later marked infra keeps its history (#826).
+        // A frozen repair of a wallet later marked infra keeps its history.
         let repair = identity
             .repair_wallets
             .as_ref()
@@ -3069,7 +3069,7 @@ mod tests {
                         .is_empty()
                 );
             }
-            // The old per-generation walk would decode the damaged archived receipt.
+            // A per-generation walk must detect the damaged archived receipt.
             assert!(
                 proof
                     .for_each_history_part(&connection, wallet, 0, 4, |_, _, _| Ok(()))

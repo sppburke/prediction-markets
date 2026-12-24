@@ -1,22 +1,13 @@
-//! Scenario tests for the authoritative Supabase paper-state write-through (issue #397).
+//! Authoritative paper-state boot and financial recovery scenarios.
 //!
-//! Drives the write-through free functions ([`commit_fill_authoritative`],
-//! [`apply_resolution_authoritative`], [`catch_up_supabase`]) with an in-memory
-//! [`FakeSupabaseState`] (no live network, deterministic failure injection) over a
-//! tempfile-backed [`PaperStateDb`]. The fake replicates the PL/pgSQL RPC arithmetic
-//! (gate-on-insert + `greatest(bankroll±x,0)` + apply_fill_to_net netting), so AC-PARITY
-//! asserting `fake bankroll == PaperStateDb bankroll` is a real RPC↔Rust drift guard for the
-//! accounting model. The live PL/pgSQL execution + true cross-task concurrency (AC9) are
-//! verified against a real Postgres — deferred to the CI Postgres-harness follow-up.
+//! An in-memory [`FakeSupabaseState`] and temporary [`PaperStateDb`] exercise
+//! [`resolve_event_frames`], [`supabase_authoritative_boot`] and
+//! [`reconcile_active_financial_frames`] without live network access.
 //!
-//! Scenarios:
-//!   AC-WT      — commit writes the RPC first, then mirrors SQLite; bankroll = RPC return.
-//!   AC-FAIL    — an RPC error returns Err and leaves SQLite untouched (fail-closed skip).
-//!   AC-CATCHUP — boot catch-up replays fills > watermark, advances it, and re-running from
-//!                the advanced watermark writes nothing new (idempotent).
-//!   AC-HALT    — catch-up halts at the first failed apply, leaving the tail for next boot.
-//!   AC-RES     — resolution credits once; a duplicate credits zero; an RPC error skips.
-//!   AC-PARITY  — fake (PL/pgSQL model) bankroll == PaperStateDb bankroll over a fill mix.
+//! The scenarios cover watermark idempotency, incomplete-log refusal, position
+//! replacement, settled-market refusals, crash recovery, conflicting authority retries
+//! and historical checkpoint compatibility. The separate CI PostgreSQL scenarios
+//! exercise real RPC arithmetic and concurrency.
 //!
 //! Run with: cargo nextest run -p pe-service --features scenario
 
@@ -84,7 +75,8 @@ fn db_with_bankroll(initial: Decimal) -> (TempDir, Arc<PaperStateDb>) {
     (dir, db)
 }
 
-/// Net-position update, identical to paper-state `apply_fill_to_net` and the PL/pgSQL RPC.
+/// Whole-contract netting for the fake authority. This fixture uses saturating addition,
+/// whereas paper-state's exact netting checks for overflow.
 fn apply_fill_to_net(long: u64, short: u64, side: Side, qty: u64) -> (u64, u64) {
     match side {
         Side::Buy => {
@@ -98,12 +90,11 @@ fn apply_fill_to_net(long: u64, short: u64, side: Side, qty: u64) -> (u64, u64) 
     }
 }
 
-/// In-memory [`SupabaseStateTrait`] replicating the #511 v2 PL/pgSQL semantics:
-/// existing-key returns the CANONICAL row (ordering before the settled check), settled
-/// markets refuse absent keys, resolution credit is computed from the fake's positions
-/// under the same lock discipline. Failure injection: `fail_all_commits`,
-/// `fail_commit_seq` (clean failure — nothing applies), and `apply_then_error_seq`
-/// (AMBIGUOUS failure — the apply lands, then an error is returned; the Jul-24 502 class).
+/// In-memory [`SupabaseStateTrait`] fixture. V2 fill retries return the canonical row
+/// before checking settlement. Settled markets refuse absent keys. Prepared resolution
+/// fixtures return zero credit and preserve the current bankroll.
+/// `fail_all_commits` and `fail_commit_seq` inject clean failures. `apply_then_error_seq`
+/// models an ambiguous failure where the authority applies the fill before returning an error.
 #[derive(Default)]
 struct FakeSupabaseState {
     bankroll: Mutex<Decimal>,
@@ -325,7 +316,7 @@ impl SupabaseStateTrait for FakeSupabaseState {
             .lock()
             .unwrap()
             .push(i64::try_from(row.fill.event_seq.0).unwrap());
-        // v2 ordering (#511 R1): existing key FIRST — even if the market settled later.
+        // V2 checks the existing key first, even if the market settled later.
         if let Some(existing) = self.rows.lock().unwrap().get(&row.fill.idempotency_key) {
             return Ok(FillV2Outcome::Existing {
                 bankroll: self.bankroll(),
@@ -419,8 +410,8 @@ fn write_frames(dir: &TempDir, fills: &[(u64, Side, u64, Decimal)]) -> std::path
     log_path
 }
 
-/// #511: the boot frame-walk resolves every frame above the frozen watermark through v2 —
-/// fresh frames apply; a rerun is pure `existing` re-confirmation (idempotent).
+/// The boot walk resolves frames above the frozen watermark through v2.
+/// A rerun from the advanced watermark resolves zero frames.
 #[tokio::test]
 async fn ac_walk_resolves_frames_and_is_idempotent() {
     let (dir, db) = db_with_bankroll(dec!(1000));
@@ -545,7 +536,7 @@ async fn ac_authoritative_boot_page_failure_mutates_no_local_authority() {
     println!("PASS: AC-BOOT-PAGE-FAIL — pre-pull bankroll and positions remain intact");
 }
 
-/// #511: a fill for a settled market is REFUSED by the authority → terminal refused
+/// A fill for a settled market is refused by the authority → terminal refused
 /// disposition (seen + last_applied advanced, no fills row, no money) → boot replay can
 /// never resurrect it and the watermark advances over it.
 #[tokio::test]
@@ -637,7 +628,7 @@ enum FillCrashSeam {
     FinalAppend,
 }
 
-/// I16-C8-CRASH-MATRIX
+/// Prepared-fill crash recovery matrix
 ///
 /// Preconditions: each case starts from the same synchronized Start and Prepared fill, then stops
 /// after Prepared append, authority response, local projection, or Final append.
@@ -878,9 +869,10 @@ fn assert_authority_conflict<T>(result: Result<T, SupabaseStateError>, field: &s
     );
 }
 
-/// I16-C8-CONFLICT-AUTHORITY
+/// Conflicting authority retries
 ///
-/// Preconditions: the fake authority has accepted one exact fill and one exact resolution.
+/// Each retry group starts after the authority accepts its original request.
+/// Fill conflicts are checked before the original resolution is submitted.
 /// PASS: every changed fill identity/economic input and resolution condition/payout/time/era/
 /// sequence input returns `SupabaseStateError::Conflict` without another mutation.
 /// FAIL: a changed retry is reported existing/applied or changes the authority mutation count.

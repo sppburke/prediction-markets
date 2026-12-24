@@ -1,4 +1,4 @@
-//! Watchlist maintenance tick (#350 WS1 PR-D): inactivity + underperformance knockout with
+//! Watchlist maintenance combines inactivity and underperformance knockout with
 //! streamed backfill from the Supabase bench.
 //!
 //! A live wallet is knocked out when EITHER trigger fires (checked each tick):
@@ -11,9 +11,9 @@
 //!
 //! Inactivity applies only under [`MembershipMode::Knockout`]. Under
 //! [`MembershipMode::FullRerank`] the ranker owns idleness, so only underperformance removes a
-//! ranked wallet between batches (owner 2026-11-04; see [`decide_evictions`]).
+//! ranked wallet between batches (see [`decide_evictions`]).
 //!
-//! The idle clock is the wallet's activity clock (#511), falling back to its delivery cursor:
+//! The idle clock uses the wallet's activity clock with a delivery-cursor fallback:
 //! `ranking_entries.last_trade_unix` seeds it at admission and the [`crate::trade_poller`]
 //! advances it, so `idle = now − last observed trade`. There is no admission grace: under
 //! `Knockout`, a wallet whose last trade is already > `inactivity_threshold_secs` ago is
@@ -22,22 +22,22 @@
 //! self-heals to "now" rather than being read as inactive-forever.
 //!
 //! Freed slots are backfilled per accepted wallet via [`LiveWatchlist::replace`] from the top of
-//! the batch-pinned survivor bench, excluding the live ∪ evicted sets. The refresh loop and this tick are
+//! the batch-pinned survivor bench, excluding structural members, evicted, deferred,
+//! cooling and unrecoverably fenced wallets. The refresh loop and this tick are
 //! serialized by a shared [`tokio::sync::Mutex`] writer lock; readers stay lock-free. The
 //! realized-edge series both triggers consume comes from the authoritative local `paper_state.db`
 //! (`list_fills` + in-process [`ResolutionStore`]), never the best-effort Supabase mirror.
 //!
-//! ## Membership modes (2026-07-03 run28 cutover)
+//! ## Membership modes
 //!
 //! [`MembershipMode`] selects who owns MEMBERSHIP between ranking batches:
 //!
 //! * [`MembershipMode::Knockout`] (legacy default) — hold-until-knockout: the ranking push
 //!   never changes structural membership; knockout+backfill does. A batch transition can
 //!   restore a prepared structural wallet that was excluded from live at boot.
-//! * [`MembershipMode::FullRerank`] — the ranker owns membership at every batch: on a batch
-//!   TRANSITION the newest `latest_ranking` top-`cap` wholesale-REPLACES the live set
-//!   ([`apply_full_rerank_swap`]) — wallets re-earn their slot each push (run28 `docs/33` §5:
-//!   the knockout-only policy was the worst tested; full re-rank the most robust). Memoryless
+//! * [`MembershipMode::FullRerank`] — the ranker owns membership at each batch transition.
+//!   Prepared survivors from the pinned batch are published up to the applied cap
+//!   through [`apply_full_rerank_swap`]. Wallets re-earn their slots each batch. Memoryless
 //!   by design: the ranker's verdict overrides live demotion memory at each batch (the evicted
 //!   set clears), while the knockout above still runs BETWEEN batches as the intra-cycle
 //!   safety rail — a readmitted bleeder is re-demotable on the next tick. In this mode it
@@ -45,7 +45,7 @@
 //!   failure before any publication leaves the batch marker unadvanced. Acknowledged prefixes
 //!   apply the batch; later ticks backfill its remaining survivors.
 //!
-//! ## Admission preparation (#542)
+//! ## Admission preparation
 //!
 //! Both membership paths publish only wallets the shared [`crate::watchlist_admission`] preparer
 //! has validated against durable reconciled history and the monotonic fence set. The publication
@@ -84,10 +84,11 @@ use crate::watchlist_admission::AdmissionPreparer;
 /// the maintenance loop is built once at startup, so changing the mode needs a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MembershipMode {
-    /// Hold-until-knockout (legacy): structural membership changes only via knockout + backfill.
+    /// Ranking pushes preserve structural membership. Knockout, backfill and capacity
+    /// transitions can change it.
     #[default]
     Knockout,
-    /// The newest ranking batch's top-`cap` replaces the live set on every batch transition.
+    /// Each pinned batch reselects eligible membership up to the cap as admissions succeed.
     FullRerank,
 }
 
@@ -109,7 +110,8 @@ impl MembershipMode {
 /// successfully [`AppliedWatchlistCapacity`] epoch at the start of every tick.
 #[derive(Debug, Clone)]
 pub struct MaintenanceConfig {
-    /// Seconds between ticks. `0` disables the loop entirely (handled by the caller).
+    /// Maximum post-tick sleep in seconds. Unstarted work or a new batch can wake
+    /// the loop earlier. `0` disables the loop.
     pub interval_secs: u64,
     /// Idle threshold (seconds) past which a non-proven-winner wallet is evicted under
     /// [`MembershipMode::Knockout`].
@@ -124,7 +126,7 @@ pub struct MaintenanceConfig {
     /// Trailing window (seconds) for the demotion realized-P&L conjunct
     /// (`WalletEdgeStats::windowed_pnl`).
     pub demotion_pnl_window_secs: u64,
-    /// Who owns membership between ranking batches (module docs; run28 cutover).
+    /// Who owns membership between ranking batches (see module documentation).
     pub membership_mode: MembershipMode,
 }
 
@@ -490,7 +492,7 @@ impl MembershipCommit {
             return Err(MembershipApplyError::EvidenceMutation);
         }
         recheck_publication_evidence(&change.evidence, &change.removed, &change.added)?;
-        // #511: insert-only — never jump an existing (possibly HELD) delivery cursor.
+        // Insert only. Never jump an existing, possibly held, delivery cursor.
         paper_state.seed_cursors_if_absent(&self.seeds)?;
         Ok(())
     }
@@ -627,8 +629,8 @@ fn recheck_publication_evidence(
     removed: &[WalletAddress],
     added: &[WalletAddress],
 ) -> Result<(), MembershipApplyError> {
-    // The public helper predates sealed qualification and remains used by non-qualifying
-    // scenario callers with documentary JSON. Production publishers always construct this enum;
+    // Non-qualifying scenarios can call the public helper with documentary JSON.
+    // Production publishers always construct this enum;
     // qualification independently rejects an untyped durable record.
     let Ok(evidence) =
         serde_json::from_value::<SealedMembershipEvidence>(publication_evidence.clone())
@@ -698,14 +700,13 @@ impl From<KnockoutReason> for crate::paper_recovery::MembershipReason {
 pub struct Eviction {
     /// The wallet to remove from the live set.
     pub wallet: WalletAddress,
-    /// Which trigger fired.
     pub reason: KnockoutReason,
     /// Lifetime realized P&L (dollars) if the wallet had settled fills; `None` when no
     /// stats exist. Audit field — the demotion *decision* uses the trailing-window sum.
     pub live_pnl: Option<Decimal>,
     /// Settled-fill count observed for the wallet (`0` when no stats exist).
     pub trades_observed: usize,
-    /// The wallet's inactivity clock at eviction: activity clock (#511), delivery-cursor fallback;
+    /// The wallet's inactivity clock at eviction uses activity time with a delivery-cursor fallback;
     /// `None` for a never-polled wallet evicted on a non-inactivity trigger.
     pub last_trade_unix: Option<i64>,
 }
@@ -716,7 +717,7 @@ pub struct Eviction {
 /// signal and its trailing-window realized-P&L AND-gate is the safety net for the CB constants.
 ///
 /// # Precondition
-/// `last_ts` is the wallet's inactivity clock: activity clock (#511), delivery-cursor fallback.
+/// `last_ts` uses the wallet's activity clock with a delivery-cursor fallback.
 /// `None` means the wallet has not yet been polled and is treated as just-admitted (idle 0) —
 /// never inactive-evicted this tick.
 #[must_use]
@@ -754,7 +755,7 @@ pub fn knockout_decision(
 ///
 /// Under [`MembershipMode::FullRerank`] the ranker owns membership, so only underperformance
 /// removes a ranked wallet between batches; inactivity removes wallets only under
-/// [`MembershipMode::Knockout`] (owner 2026-11-04). [`knockout_decision`] itself stays
+/// [`MembershipMode::Knockout`]. [`knockout_decision`] itself stays
 /// mode-independent because replay re-derives recorded evictions with it.
 ///
 /// `cursors` maps each live wallet to its inactivity clock (activity clock, delivery-cursor
@@ -873,12 +874,10 @@ pub(crate) fn planned_admission_wallets(
 /// The exact membership change an incoming ranked set produces against `current`: the wallets
 /// dropped because they fall outside the incoming top-`cap`, and the wallets newly admitted.
 ///
-/// This is the single owner of that computation (#542): the structural apply publishes exactly
-/// this admission set under the writer lock, and the preparer installs exactly this set before
-/// the lock is taken, so the two can never disagree. Duplicate wallets and an incoming slice
-/// longer than `cap` (neither is produced by the `limit`-bounded ranking reads) resolve the same
-/// way on both sides because [`planned_admission_wallets`] and [`LiveWatchlist::replace`] share the
-/// same walk.
+/// This test wrapper delegates to the wallet-identity calculation shared by structural
+/// publication and replay. Ranking reads can return more than `cap` survivors.
+/// [`planned_admission_wallets`] and [`LiveWatchlist::replace`] must agree on duplicate
+/// handling and capacity so every published addition has been prepared.
 #[cfg(test)]
 pub(crate) fn ranked_membership_change(
     current: &[WatchlistEntry],
@@ -899,7 +898,7 @@ pub(crate) fn ranked_membership_change_set(
     ranked_membership_change_wallets(&wallets, incoming, cap)
 }
 
-/// Wallet-identity core of [`ranked_membership_change`]: the runtime passes its live entries,
+/// Wallet-identity core of [`ranked_membership_change`]. Runtime passes structural members and
 /// the offline verifier passes the membership it replayed from the paper log. One rule, two
 /// callers, so the sealed `MembershipChanged` mutation can never disagree with what production
 /// published for the same ranking artifact.
@@ -1802,17 +1801,17 @@ pub async fn apply_full_rerank_swap(
 
 /// Cross-tick ranking-batch memory.
 ///
-/// `marker` is the batch whose rows were last applied (or, in knockout mode, last observed).
+/// `marker` identifies the last accepted batch. Merely observing a new batch does not advance it.
 /// `capacity_generation` is the capacity epoch full-rerank membership was last synced under: a
-/// capacity transition publishes rows from its own `latest_ranking` read, which can predate the
-/// batch this loop last applied, so the next full-rerank tick re-applies the newest batch even
-/// when the marker already names it (#542). The marker itself is never erased — it still decides
+/// capacity transition uses its own pinned ranking batch, which can predate the batch this
+/// loop last applied. The next full-rerank tick reapplies the newest batch even when the
+/// marker already names it. The marker is retained because it still decides
 /// whether a tick is a genuine batch transition, which is what clears the eviction memory.
 pub(crate) struct BatchSync {
     first_wave: bool,
     attempted_batch_id: Option<i64>,
     cooldowns: HashMap<WalletAddress, tokio::time::Instant>,
-    /// Consecutive transient admission-bracket failures per wallet since it was last live (#749).
+    /// Consecutive transient admission-bracket failures per wallet since it was last live.
     failures: HashMap<WalletAddress, u32>,
     parking_batch: Option<i64>,
     started: usize,
@@ -1963,9 +1962,8 @@ struct LiveReentryReport {
 /// What live re-entry does with one live-absent structural member this tick.
 #[derive(Debug, PartialEq, Eq)]
 enum Reentry {
-    /// Prepare it for admission.
     Admit,
-    /// Missing or future ranking timestamp: today's seed deferral, parked until another batch.
+    /// Missing or future ranking timestamps defer seeding until another batch.
     Park,
 }
 
@@ -2365,13 +2363,12 @@ pub async fn run_maintenance_loop(
     }
     let interval = Duration::from_secs(cfg.interval_secs);
     // Wallets evicted under the current ranking batch: excluded from backfill so a just-evicted
-    // wallet is not instantly re-admitted with a reset clock. Cleared when a new batch is pushed.
+    // wallet is not instantly re-admitted with a reset clock. Clear on an accepted batch transition.
     let mut evicted: HashSet<WalletAddress> = HashSet::new();
     // Financial boot supplies the last ranking batch named by a structurally applied durable
-    // generation. Pre-Start boot supplies the batch observed before its moving ranking read.
-    // Either way, a newer publication remains a transition for the first tick. A `None` marker
-    // (the pre-Start batch read failed) is an ordinary transition too (#542): the first tick
-    // applies the batch it triggers on rather than adopting the identifier without applying it.
+    // generation. Pre-Start boot pins its survivor read to the fetched batch and
+    // aborts on failure. A newer publication remains a transition for the first
+    // tick. An absent marker also requires applying the triggering batch.
     let mut sync = BatchSync::at_boot(
         initial_batch_marker,
         applied_capacity.load().generation,
@@ -2442,9 +2439,8 @@ async fn wait_for_next_tick<F, Read>(
     }
 }
 
-/// Load per-wallet edge stats from the authoritative local paper-state. `None` (with a
-/// warn) on any read failure — the knockout pass skips its tick; the full-rerank audit
-/// degrades to stat-less rows.
+/// Authoritative local edge statistics and their supporting fills and resolutions.
+/// If loading fails, knockout is skipped and full-rerank audit rows omit statistics.
 struct LoadedEdgeStats {
     by_wallet: HashMap<String, WalletEdgeStats>,
     fills: Vec<FillRow>,
@@ -2567,16 +2563,15 @@ async fn maintenance_tick_inner(
     sync.first_wave = true;
     let mut shared_batch_fetch_failed = false;
     // A capacity transition since the last sync means membership may reflect an older
-    // `latest_ranking` read than the batch this loop last applied (#542).
+    // pinned ranking batch than the batch this loop last applied.
     let capacity_changed = capacity_epoch.generation != sync.capacity_generation;
 
     // Ranking-batch step remains unconditional, independent of re-entry/read health.
     // Knockout mode: a fresh batch clears the evicted-set and can restore prepared,
     // structural wallets that are absent from live. FullRerank mode: a batch TRANSITION
-    // hands membership to the ranker —
-    // wholesale swap to the new top-`cap`; the marker only advances on a successful swap
-    // so a failed fetch retries next tick. Audit stats for dropped wallets are best-effort
-    // decoration: a list_fills failure degrades the audit rows, never blocks the swap.
+    // hands membership to the ranker up to the applied cap. An acknowledged prefix
+    // advances the marker even if a later admission fails. A failed fetch retries
+    // next tick. A `list_fills` failure degrades audit rows without blocking publication.
     match supabase_reader::fetch_latest_batch_id(client, base_url, anon_key, secret_key).await {
         Ok(latest) => {
             if latest.is_some() && latest != sync.parking_batch {
@@ -2639,8 +2634,8 @@ async fn maintenance_tick_inner(
                     sync.capacity_generation = capacity_epoch.generation;
                 }
                 MembershipMode::FullRerank => {
-                    // Every transition applies the batch it triggered on — including the first tick
-                    // after a failed boot batch read (#542). The pinned `ranking_entries` read binds
+                    // Every transition applies its triggering batch, including when the initial
+                    // marker is absent. The pinned `ranking_entries` read binds
                     // the rows, the preparation, and the committed marker to one batch identifier;
                     // the moving `latest_ranking` view could otherwise return a newer batch's rows.
                     if let Some(batch_id) = latest
@@ -2978,15 +2973,14 @@ async fn knockout_tick<'a>(
         return (false, None);
     };
 
-    // 3. Snapshot the live wallets and their cursors.
     let live_snapshot = live.snapshot();
     let live_wallets: Vec<WalletAddress> = live_snapshot.entries.iter().map(|e| e.wallet).collect();
     let mut cursors: HashMap<WalletAddress, Option<i64>> =
         HashMap::with_capacity(live_wallets.len());
     for w in &live_wallets {
-        // #511: the inactivity clock is `last_activity_unix` (advanced every round even
-        // while the delivery cursor is HELD below an unseen trade), falling back to the
-        // cursor for unmigrated rows. A read error self-heals to `None` (just-admitted).
+        // Activity can advance while delivery is held below an unseen trade.
+        // Missing or unreadable activity falls back to the delivery cursor. If neither
+        // clock is available, the wallet is treated as just admitted.
         let activity = paper_state
             .activity(w)
             .unwrap_or(None)
@@ -2994,7 +2988,6 @@ async fn knockout_tick<'a>(
         cursors.insert(*w, activity);
     }
 
-    // 4. Decide evictions. Nothing to do only when there are no evictions and the set is full.
     let evictions = decide_evictions(&live_snapshot, &stats.by_wallet, &cursors, cfg, now_unix);
     let structural_wallets = live.structural_membership();
     if evictions.is_empty() && structural_wallets.len() >= cap {
@@ -3008,7 +3001,8 @@ async fn knockout_tick<'a>(
         next_evicted.insert(ev.wallet);
     }
 
-    // 6. Fetch bench candidates for freed slots, excluding (live ∪ evicted), then atomic replace.
+    // Exclude structural members, evictions, deferrals, active cooldowns and unrecoverable
+    // fences before preparing candidates for incremental publication.
     let survivors = structural_wallets.len().saturating_sub(evictions.len());
     let freed = cap.saturating_sub(survivors);
     let mut backfill_excluded: HashSet<WalletAddress> = structural_wallets
@@ -3048,7 +3042,7 @@ async fn knockout_tick<'a>(
         {
             Ok((w, candidate_last_trade)) => {
                 if w.entries.is_empty() {
-                    // Expected steady state after #518: the bench is survivor-filtered, and
+                    // An empty bench is expected when survivor filtering means
                     // every survivor is already live, so there is normally nobody left to
                     // backfill with and the live set sits below `cap` until the next batch.
                     // Carry the counts so an UNEXPECTED empty bench stays diagnosable.
@@ -3645,7 +3639,7 @@ mod tests {
     #[test]
     fn underperformer_demoted_regardless_of_idle() {
         let loser = stats(20, dec!(-50), Some(dec!(-0.30)), Some(dec!(-0.05)));
-        let active = Some(NOW - 10); // recently active
+        let active = Some(NOW - 10);
         assert_eq!(
             knockout_decision(active, Some(&loser), &cfg(), NOW),
             Some(KnockoutReason::Underperformance)
@@ -3662,9 +3656,8 @@ mod tests {
 
     #[test]
     fn lifetime_winner_bleeding_in_window_is_demoted() {
-        // Behaviour change of the dollar-gate rework: lifetime P&L deep green, but the
-        // trailing window is red AND the CB proves the loss → demote. Under the old
-        // lifetime conjunct this wallet was shielded indefinitely.
+        // Positive lifetime P&L must not shield a wallet when the trailing window
+        // is negative and the confidence bound establishes underperformance.
         let s = WalletEdgeStats {
             settled_count: 40,
             realized_pnl: dec!(4110),
@@ -3731,7 +3724,7 @@ mod tests {
         );
     }
 
-    /// End-to-end `maintenance_tick` drives against a fake Supabase + Polymarket (#542): proves
+    /// End-to-end `maintenance_tick` scenarios with fake Supabase and Polymarket prove
     /// that every membership path prepares its exact additions through the shared preparer
     /// BEFORE publishing, and that a preparation failure never publishes an unprepared wallet.
     #[allow(clippy::panic)]
@@ -5182,8 +5175,8 @@ mod tests {
 
         #[tokio::test]
         async fn full_rerank_absent_marker_applies_the_pinned_batch() {
-            // A failed boot batch read used to stamp the marker without applying its batch;
-            // the first tick now performs the ordinary pinned, prepared apply.
+            // With no initial marker, the first tick must prepare and apply the pinned
+            // batch before advancing the marker.
             let (a, b) = (wallet(1), wallet(2));
             let mut fake = Fake::new(Some(5));
             fake.ranking_entries = vec![row(5, 1, b)];
@@ -5295,7 +5288,8 @@ mod tests {
             let deferred = wallet(71);
             let mut fake = Fake::new(Some(2));
             fake.ranking_entries = vec![row(2, 1, deferred)];
-            // A stale ranking timestamp: only the wallet's recent activity clock admits it.
+            // Ranked age does not block re-entry. Recent activity protects the wallet
+            // from the subsequent inactivity check.
             fake.ranking_entries[0]["last_trade_unix"] = serde_json::json!(NOW - 300_000);
             let pinned_reads = Arc::clone(&fake.pinned_ranking_hits);
             let h = harness(fake, &[deferred]).await;
@@ -5609,7 +5603,7 @@ mod tests {
 
         #[test]
         fn preparation_set_equals_published_set_for_duplicates_past_the_cap() {
-            // `[A, A, B]` at cap 2: the top-`cap` slice holds only A, but `planned_admissions`
+            // `[A, A, B]` at cap 2: the top-`cap` slice holds only A, but `planned_admission_wallets`
             // walks the whole slice and admits B too. One owner computes both sides, so the
             // preparer installs B before the structural apply publishes it.
             let (a, b) = (wallet(1), wallet(2));
@@ -5624,7 +5618,7 @@ mod tests {
 
         #[tokio::test]
         async fn capacity_transition_forces_a_resync_to_the_newest_batch() {
-            // Capacity may have published rows read from `latest_ranking` before the batch
+            // Capacity may have published rows from a batch pinned before the batch
             // this loop last applied. The changed capacity generation makes the next tick
             // re-apply the newest batch — preparing whatever that adds — then go quiet. The
             // re-sync is not a batch transition: the eviction memory survives it.
@@ -5800,7 +5794,7 @@ mod tests {
             }
         }
 
-        /// Owner 2026-11-04: under `FullRerank` only underperformance removes a ranked wallet
+        /// Under `FullRerank` only underperformance removes a ranked wallet
         /// between batches, while `Knockout` keeps both inactivity reasons. The idle loser
         /// proves underperformance precedence.
         #[test]
@@ -8393,7 +8387,7 @@ mod tests {
                 NOW,
                 None,
             );
-            // The install lands and its reply outlasts the former 30 s deadline (#765).
+            // Installation commits while its acknowledgement remains pending for over 30 s.
             let drive = async {
                 while h.paper_state.wallet_coverage(&member).unwrap().anchor_seq == anchored {
                     tokio::task::yield_now().await;

@@ -1,12 +1,9 @@
-//! Scenario tests for the #398 WS1 per-event runtime-config rebuild, end-to-end through the
-//! orchestrator. The orchestrator reads one `LiveRuntimeConfig` snapshot at the top of
-//! `handle_trade` and rebuilds the strategy/mode/gate knobs from it, so a Supabase config edit
-//! takes effect on the next event with no restart. These scenarios isolate the gate knob
-//! (`max_fill_price`) as a clean 0-vs-1-fill observable; the strategy and mode are rebuilt by the
-//! same `snapshot()` → rebuild block, and the bankroll-baseline scenario proves the config path
-//! never writes the running bankroll (no re-credit).
+//! Runtime configuration, frozen decision replay and control failures through the orchestrator.
+//! Trade fixtures supply the applied configuration with their buckets. Before a verified
+//! financial Start, neither permissive prices nor available books authorize a paper fill
+//! or bankroll mutation. Resumed decisions retain their original configuration hash.
 //!
-//! Determinism: fixed wallet/market/timestamps, no clocks, no network. Each scenario prints PASS.
+//! The scenarios use fixed trade inputs and local fixtures.
 //!
 //! Run with: cargo nextest run -p pe-service --features scenario
 
@@ -207,16 +204,14 @@ fn paper_fill_count(dir: &TempDir) -> usize {
     Reader::replay(&path).unwrap().count()
 }
 
-/// A flat-fill snapshot ($100/trade) with the resolution-horizon gate disabled, so only the
-/// snapshot's `max_fill_price` decides fill-vs-skip. The boot strategy/gates are deliberately
-/// different where it matters, to prove the per-event rebuild reads the snapshot, not boot.
+/// A $100 dollar-sizing snapshot with both resolution horizons disabled and a configurable
+/// maximum fill price. The pre-Start financial gate still prevents fills.
 fn flat_snapshot(max_fill_price: Decimal) -> RuntimeConfig {
     let mut rc = RuntimeConfig::from_service_config(&ServiceConfig::default());
     rc.sizing_mode = SizingMode::Dollar { usd: dec!(100) };
     rc.max_resolution_horizon_secs = 0;
     rc.min_resolution_horizon_secs = 0;
     rc.max_fill_price = max_fill_price;
-    // #486: pin the pre-feature haircut basis so these gate scenarios stay on the ×1.05 fill.
     rc
 }
 
@@ -291,10 +286,9 @@ async fn run_with(
 
 // ── Scenarios ───────────────────────────────────────────────────────────────────
 
-/// PASS: with the BOOT cap permissive (0.90) but the runtime snapshot cap restrictive (0.50), a
-///       BUY whose current price is 0.60 is SKIPPED — proving the orchestrator rebuilt the gate
-///       from the snapshot per event, not from boot.
-/// FAIL: any fill (the snapshot gate was ignored; boot config governed).
+/// PASS: a pre-Start BUY at 0.60 produces no fill with a 0.90 boot cap and a 0.50
+/// runtime cap. The zero-fill assertion alone cannot distinguish which cap governed.
+/// FAIL: a financial fill is recorded before Start.
 #[tokio::test]
 async fn snapshot_gate_overrides_permissive_boot_gate() {
     let dir = TempDir::new().unwrap();
@@ -306,9 +300,9 @@ async fn snapshot_gate_overrides_permissive_boot_gate() {
     );
 }
 
-/// PASS: the SAME boot cap (0.90) with NO runtime config wired fills the 0.60 BUY — the boot
-///       config governs and the per-event rebuild is skipped.
-/// FAIL: zero fills (boot path wrongly blocked, or the rebuild ran without a config).
+/// PASS: without a live runtime configuration, the permissive boot cap still cannot
+/// authorize a financial fill before Start.
+/// FAIL: any fill is recorded.
 #[tokio::test]
 async fn boot_gate_used_when_no_runtime_config() {
     let dir = TempDir::new().unwrap();
@@ -317,8 +311,8 @@ async fn boot_gate_used_when_no_runtime_config() {
     println!("PASS: no runtime config cannot bypass the pre-Start financial gate");
 }
 
-/// PASS: a hot runtime snapshot has no bankroll owner, so a $100-flat fill debits the durable
-///       running bankroll from 10000 without any runtime-config re-credit.
+/// PASS: a hot runtime snapshot produces no pre-Start fill and leaves the durable
+/// bankroll unchanged at 10000.
 #[tokio::test]
 async fn hot_snapshot_never_overwrites_running_bankroll() {
     let dir = TempDir::new().unwrap();
@@ -329,9 +323,9 @@ async fn hot_snapshot_never_overwrites_running_bankroll() {
     println!("PASS: hot runtime snapshot cannot mutate pre-Start bankroll ({bankroll})");
 }
 
-/// A boot continuation is evaluated under the complete snapshot frozen by its bucket commit,
-/// while the next new decision reads the current live snapshot. The terminal evidence replays
-/// to the exact durable bytes and binds back to configuration A's canonical hash.
+/// The boot continuation retains configuration A while the fresh trade's bucket is supplied
+/// configuration B. The resumed no-fill terminal replays to the exact durable bytes and
+/// binds back to configuration A's canonical hash.
 #[tokio::test]
 async fn pending_uses_frozen_config_a_while_fresh_trade_uses_live_config_b() {
     const FROZEN_MARKET: &str =
@@ -450,7 +444,7 @@ async fn in_process_bucket_continuation_uses_its_frozen_config() {
     let paper_state = Arc::new(PaperStateDb::open(&dir.path().join("paper_state.db")).unwrap());
     paper_state.init_bankroll(Decimal::from(10_000u32)).unwrap();
     record_complete_history(&paper_state);
-    // A wallet with no anchor covers everything (#555): anchor an empty
+    // A wallet with no anchor covers everything, so anchor an empty
     // ledger below the scenario epoch so the buckets are post-cutoff.
     paper_state.set_cursor(&leader_wallet(), 0).unwrap();
     paper_state
@@ -565,14 +559,14 @@ async fn in_process_bucket_continuation_uses_its_frozen_config() {
     );
 }
 
-// ── Price-impact gate (#398 WS2) — orchestrator /book end-to-end ──────────────────
-// Folded into this binary (not a separate test file) to avoid adding another heavy link target.
+// ── Pre-Start price-impact and /book fixtures ─────────────────────────────────
+// Sharing the scenario binary avoids an additional heavy link target.
 
 const GATE_COND: &str = "0xpig";
 const GATE_TOKEN: &str = "0xpig-0"; // outcome 0's token (mid_cache_for emits "{hex}-{i}")
 
-/// Snapshot that dollar-sizes to 200 ($100 / 0.50), per-trade cap removed so the BOOK cap is the
-/// only binding constraint, with the price-impact gate at `cap_bps`.
+/// A $100 dollar-sizing fixture with an unlimited per-trade cap and price-impact
+/// limit `cap_bps`. Financial Start remains a prerequisite for sizing.
 fn gate_snapshot(cap_bps: i32) -> RuntimeConfig {
     let mut rc = RuntimeConfig::from_service_config(&ServiceConfig::default());
     rc.sizing_mode = SizingMode::Dollar { usd: dec!(100) };
@@ -581,8 +575,6 @@ fn gate_snapshot(cap_bps: i32) -> RuntimeConfig {
     rc.max_resolution_horizon_secs = 0;
     rc.min_resolution_horizon_secs = 0;
     rc.max_fill_price = dec!(0.90);
-    // #486: the price-impact scenarios assert the ×1.05 haircut basis (floor(100/(0.50×1.05))=190),
-    // so pin leader_haircut — the best-ask basis would reprice the fallback to ×1.01.
     rc
 }
 
@@ -600,12 +592,12 @@ fn book(asks: &[(Decimal, Decimal)]) -> OrderBook {
 }
 
 /// Run one BUY through an orchestrator wired with `books` (token → /book) and the gate at
-/// `cap_bps`. Returns (fill count, filled contracts).
+/// `cap_bps`. Returns the paper-log frame count and the first position's atomic long quantity.
 async fn run_gate(dir: &TempDir, books: HashMap<String, OrderBook>, cap_bps: i32) -> (usize, u64) {
     run_gate_with(dir, books, gate_snapshot(cap_bps)).await
 }
 
-/// [`run_gate`] with an explicit runtime-config snapshot (e.g. `clob_best_ask` fill mode).
+/// [`run_gate`] with an explicit runtime-configuration snapshot.
 async fn run_gate_with(
     dir: &TempDir,
     books: HashMap<String, OrderBook>,
@@ -666,7 +658,7 @@ async fn run_gate_with(
     (paper_fill_count(dir), contracts)
 }
 
-/// PASS: a shallow book (3 contracts at best ask) caps the dollar-sized 190 down to 3.
+/// PASS: a shallow book with three contracts at the best ask cannot create a pre-Start fill or position.
 #[tokio::test]
 async fn price_impact_shallow_book_caps_the_fill() {
     let dir = TempDir::new().unwrap();
@@ -677,7 +669,7 @@ async fn price_impact_shallow_book_caps_the_fill() {
     println!("PASS: shallow-book pre-Start input cannot create a financial fill");
 }
 
-/// PASS: an empty book (0 absorbable) yields Some(0) and skips the trade (distinct from fail-open).
+/// PASS: an empty-book fixture produces no pre-Start fill.
 #[tokio::test]
 async fn price_impact_empty_book_skips_trade() {
     let dir = TempDir::new().unwrap();
@@ -687,9 +679,8 @@ async fn price_impact_empty_book_skips_trade() {
     println!("PASS: empty /book (0 absorbable) skips the trade (Some(0), not fail-open)");
 }
 
-/// PASS (#508 Phase A): a /book fetch error (token absent) FAILS CLOSED — no fill. This
-/// flips the #398 fail-open posture: with the gate enabled, an unusable book must never
-/// admit an unbounded order.
+/// PASS: the missing-token fixture produces no pre-Start fill. An unavailable book
+/// must never authorize an unbounded order, but this scenario stops before fetching it.
 #[tokio::test]
 async fn price_impact_book_fetch_error_fails_closed() {
     let dir = TempDir::new().unwrap();
@@ -701,8 +692,8 @@ async fn price_impact_book_fetch_error_fails_closed() {
     println!("PASS: /book fetch error fails CLOSED with the gate enabled (#508)");
 }
 
-/// PASS (#508 Phase A): a stale book snapshot (fetched_at_ms pinned to 1 — far older than the
-/// 2 s ladder bound) skips the trade when the gate is enabled.
+/// PASS: a book fixture with `fetched_at_ms` pinned to 1 produces no pre-Start fill.
+/// The fixture is older than the two-second ladder bound, but admission is never reached.
 #[tokio::test]
 async fn price_impact_stale_book_skips_trade() {
     let dir = TempDir::new().unwrap();
@@ -729,11 +720,8 @@ fn first_paper_fill_full(dir: &TempDir) -> Option<(u64, Decimal, LegacyFillSourc
     ))
 }
 
-/// PASS (#508 Phase A): with the gate enabled in `clob_best_ask` mode, a multi-level ladder
-/// produces the budget-planned whole-share quantity, recorded at the exact ladder VWAP with
-/// the worst-tick limit walk — the $500→$230 downsize shape at scenario scale. The $100
-/// dollar budget meets a band holding 3 @ 0.50 + 300 @ 0.5025 (ceiling 0.505): the planner
-/// affords 199 whole shares spending $99.99, so the fill records 199 @ VWAP(99.99/199).
+/// PASS: a multi-level ladder with available depth cannot create a pre-Start fill,
+/// a long position or legacy paper-fill evidence.
 #[tokio::test]
 async fn price_impact_ladder_vwap_fill_with_clob_best_ask() {
     let dir = TempDir::new().unwrap();

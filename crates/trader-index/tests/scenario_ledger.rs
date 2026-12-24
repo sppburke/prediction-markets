@@ -18,8 +18,6 @@ use pe_trader_index::{LedgerConfig, RawTrade, build_trader_ledgers};
 use rust_decimal_macros::dec;
 use time::macros::datetime;
 
-// ─── helpers ─────────────────────────────────────────────────────────────────
-
 fn wallet(b: u8) -> WalletAddress {
     let mut bytes = [0u8; 20];
     bytes[19] = b;
@@ -35,7 +33,6 @@ fn trade_id(s: &str) -> SourceTradeId {
 }
 
 fn ts(offset_secs: i64) -> SourceTimestamp {
-    // Frozen base: 2024-01-01 00:00:00 UTC
     SourceTimestamp(datetime!(2024-01-01 00:00:00 UTC) + time::Duration::seconds(offset_secs))
 }
 
@@ -110,16 +107,15 @@ fn single_wallet_fully_closed() {
 
 // ─── scenario 2 ──────────────────────────────────────────────────────────────
 
-/// Fresh wallet: fewer than 2 closed trades, some still open.
-///
-/// PASS: ledger has < 2 closed trades and reconstruction_quality < 100
-///       (open positions exist so not all contracts are settled).
+/// A fresh wallet has at most the configured maximum of closed trades.
+/// This fixture has one closed trade and unmatched contracts, so reconstruction
+/// quality must be below 100.
 #[test]
 fn fresh_wallet_partial_reconstruction() {
     let w = wallet(0x02);
     let m = market("mkt-C");
 
-    // 3 buys, only 1 matching sell → 1 closed trade, 2 contracts still open.
+    // Two buys of five and three contracts followed by a five-contract sell leave three open.
     let trades = vec![
         raw_trade(w, m.clone(), 0, Side::Buy, dec!(0.30), 5, 0, "buy-a"),
         raw_trade(w, m.clone(), 0, Side::Buy, dec!(0.35), 3, 50, "buy-b"),
@@ -131,7 +127,7 @@ fn fresh_wallet_partial_reconstruction() {
     assert_eq!(ledgers.len(), 1);
     let ledger = &ledgers[0];
 
-    // Fewer than 2 closed trades — this is a "fresh wallet".
+    // The fresh-wallet maximum is inclusive.
     assert!(
         (ledger.closed_trades.len() as u32)
             < LedgerConfig::default().fresh_wallet_max_closed_trades + 1,
@@ -144,7 +140,6 @@ fn fresh_wallet_partial_reconstruction() {
         "only 1 sell, so only 1 closed trade"
     );
 
-    // 3 remaining buy contracts are open.
     assert_eq!(
         ledger.open_positions.len(),
         1,
@@ -169,11 +164,9 @@ fn fresh_wallet_partial_reconstruction() {
 
 // ─── scenario 4 ──────────────────────────────────────────────────────────────
 
-/// wallet_filter pre-filter is semantically identical to build-all + post-filter.
-///
-/// PASS: ledgers returned by `wallet_filter = Some({w1, w2})` are byte-identical
-///       to the subset from `wallet_filter = None` filtered down to {w1, w2}.
-/// FAIL: any ledger field differs between the two code paths.
+/// Filtering wallets before reconstruction and selecting them afterward must agree
+/// on wallet identities, ledger count, closed-trade and open-position counts,
+/// and reconstruction quality for the selected wallets.
 #[test]
 fn wallet_filter_matches_post_filter() {
     let w1 = wallet(0x01);
@@ -192,7 +185,6 @@ fn wallet_filter_matches_post_filter() {
         raw_trade(w3, m.clone(), 0, Side::Sell, dec!(0.80), 2, 400, "w3-sell"),
     ];
 
-    // Path A: build all, post-filter to {w1, w2}
     let all_ledgers = build_trader_ledgers(&trades, 90, None);
     let pool: HashSet<WalletAddress> = [w1, w2].into_iter().collect();
     let mut post_filtered: Vec<_> = all_ledgers
@@ -201,7 +193,6 @@ fn wallet_filter_matches_post_filter() {
         .collect();
     post_filtered.sort_by_key(|l| l.wallet.0);
 
-    // Path B: pre-filter via wallet_filter
     let mut pre_filtered = build_trader_ledgers(&trades, 90, Some(&pool));
     pre_filtered.sort_by_key(|l| l.wallet.0);
 

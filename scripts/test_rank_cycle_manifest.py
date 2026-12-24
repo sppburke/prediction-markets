@@ -209,8 +209,8 @@ class CandidateTargetsTest(unittest.TestCase):
                     _fresh_identity(json.dumps(dict(valid, **{key: value})))
 
     def test_sealed_identity_four_heads_admit_identity_five_before_finalizing(self):
-        # #822: a fresh identity-4 head (initial or a top-up) never finalizes under classifier 6
-        # after the release; one successor admits identity 5. A stale top-up still refuses.
+        # A fresh identity-4 head, initial or top-up, cannot finalize under classifier 6.
+        # One successor admits identity 5. A stale top-up still refuses.
         prior = identity(version=4)
         initial = identity(2, 1, version=4)
         with sqlite3.connect(self.prior) as c:
@@ -711,7 +711,7 @@ class CandidateObligationsTest(unittest.TestCase):
             self.targets(after_collection=False)
         for row, reason in zip(participants[::2], ("inactive", "tombstoned")):
             self.assertIn(row[0] + ": " + reason, str(held.exception))
-        # A flagged participant is excluded, not held (#826).
+        # A flagged participant is excluded without placing the cycle on hold.
         self.assertNotIn(participants[1][0], str(held.exception))
         self.assertIn(f"[infra-excluded] {participants[1][0]}: participant", output.getvalue())
         with sqlite3.connect(self.side) as c:
@@ -890,7 +890,7 @@ class CandidateObligationsTest(unittest.TestCase):
 
 
 class ActivationBatchTest(unittest.TestCase):
-    """The probe that lets a retried cycle skip finished discovery (#788)."""
+    """The probe that lets a retried cycle skip finished discovery."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

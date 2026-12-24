@@ -1,6 +1,5 @@
 //! Scenario tests for the permanent SQLite trade cache.
 //!
-//! Each scenario has a single PASS/FAIL criterion written before the test body.
 //! No network calls; all data is constructed in-process.
 //! Clock is fixed via hardcoded timestamps; no RNG is used.
 
@@ -24,8 +23,7 @@ fn wallet_a() -> WalletAddress {
     WalletAddress::from_hex(WALLET_A_HEX).unwrap()
 }
 
-/// Build a JSON page of trades for `wallet`. Timestamps must be supplied
-/// strictly decreasing (newest-first) so the API order is realistic.
+/// Build a synthetic BUY page in the supplied order for direct cache insertion.
 fn trades_page(wallet: &str, hashes: &[(&str, i64)]) -> Vec<u8> {
     let entries: Vec<String> = hashes
         .iter()
@@ -44,7 +42,6 @@ async fn scenario_first_write_survives_reopen() {
     let path = dir.path().join("cache.db");
     let mut cache = WalletCache::open(&path).unwrap();
 
-    // 3 trades (partial page → stops; no next backward cursor needed).
     let page = trades_page(
         WALLET_A_HEX,
         &[
@@ -73,7 +70,7 @@ async fn scenario_replay_reproducibility() {
     let path = dir.path().join("cache.db");
     let mut cache = WalletCache::open(&path).unwrap();
 
-    // Populate with enough trades to produce a non-empty watchlist (12 wins).
+    // Replay the same twelve BUYs at a fixed snapshot and compare both watchlists.
     let win_trades: Vec<(&str, i64)> = (0..12)
         .map(|i| {
             let ts = 1_700_000_000 - i as i64 * 86_400;
@@ -169,10 +166,8 @@ async fn scenario_non_sqlite_file_errors_clearly() {
     std::fs::write(&path, legacy).unwrap();
 
     let result = WalletCache::open(&path);
-    // Either the file is interpreted as a (corrupt) SQLite DB and errors out,
-    // or `open` returns a usable cache that immediately errors on any query.
-    // Either way the contract is: do not silently report 0 trades for the
-    // wallets in the legacy file.
+    // Opening legacy JSON may fail. If it succeeds, no legacy wallet or trade
+    // may appear in the SQLite cache.
     if let Ok(cache) = result {
         // If open() ignored the bad bytes, the cache must still report nothing
         // about those wallets — they were never inserted via the new API.

@@ -104,7 +104,7 @@ impl fmt::Display for VenueAccountId {
     }
 }
 
-/// Live-execution account identity (#508 Decision 2): a lowercase text slug chosen at
+/// A live-execution account is identified by a lowercase text slug chosen at
 /// panel creation (e.g. `sppburke`), immutable thereafter. One canonical grammar —
 /// `[a-z0-9_-]{1,32}` — validated identically here and by the `accounts.account_id`
 /// database `CHECK` (`scripts/supabase_multi_account_live_schema.sql`), the

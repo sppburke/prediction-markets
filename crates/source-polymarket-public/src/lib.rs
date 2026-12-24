@@ -1,8 +1,8 @@
 //! Polymarket public REST API source connector.
 //!
-//! Polls the five Polymarket public endpoints (leaderboard, user trades,
-//! current positions, closed positions, user activity) on a configurable
-//! interval, emitting raw `SourceEvent` payloads for downstream parsing.
+//! Polls a caller-selected list of activity, current-position and closed-position
+//! endpoints at configurable intervals, emitting raw `SourceEvent` payloads
+//! for downstream parsing.
 
 pub mod activity;
 pub mod activity_ws;

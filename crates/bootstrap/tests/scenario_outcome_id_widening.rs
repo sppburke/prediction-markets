@@ -1,4 +1,4 @@
-//! Scenario tests for `OutcomeId` widening to `u16` (issue #159).
+//! Scenario tests for `u16`-sized `OutcomeId` values.
 //!
 //! Exercises the cache write/read pipeline for Polymarket multi-outcome markets
 //! with `outcomeIndex > 255`: cache idempotency and voided-multi-outcome semantics.
@@ -18,7 +18,7 @@ fn tmp_cache(dir: &TempDir) -> WalletCache {
 // ── Scenario 1: cache insert/load round-trip preserves OutcomeId(999) ────────
 //
 // PASS: load_all_resolutions returns OutcomeId(999) for the multi-outcome market.
-// FAIL: row silently dropped (pre-#159 behaviour) or wrong outcome_id loaded.
+// FAIL: row silently dropped or wrong outcome_id loaded.
 
 #[test]
 fn cache_round_trips_outcome_index_999() {
@@ -69,8 +69,8 @@ fn cache_round_trips_u16_max_outcome() {
 
 // ── Scenario 3: voided multi-outcome market stays voided ─────────────────────
 //
-// PASS: insert with None loads as None — `load_all_resolutions` filters it out,
-//       but `resolved_market_ids` still surfaces it so Gamma/Dune don't re-fetch.
+// PASS: `load_all_resolutions` excludes the voided row, while `resolved_market_ids`
+//       includes the market and prevents treating it as unresolved.
 // FAIL: voided row appears in the resolution index.
 
 #[test]
@@ -115,8 +115,7 @@ fn idempotency_holds_for_large_outcome_id() {
             "polygon",
         )
         .unwrap();
-    // Different source attempts to overwrite with a different winner —
-    // INSERT OR IGNORE must keep the first.
+    // A conflicting winner from another source cannot overwrite an existing known winner.
     cache
         .insert_resolution_with_source("0xcond_idem", Some(0), 1_700_000_300, 1_700_000_400, "dune")
         .unwrap();

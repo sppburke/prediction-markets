@@ -17,7 +17,7 @@ pub struct LeaderSignal {
     pub action: LeaderAction,
     pub leader_side: Side,
     pub leader_price: Price,
-    /// Exact six-decimal leader quantity (#544).
+    /// Exact six-decimal leader quantity.
     pub leader_size: ShareAmount,
     #[serde(with = "time::serde::rfc3339")]
     pub observed_at: OffsetDateTime,
@@ -29,6 +29,5 @@ pub struct LeaderSignal {
     ///
     /// Linear proxy for reconstruction fidelity:
     /// `reconstruction_quality.get() as u32 * 10_000`.
-    /// Model-calibrated weights deferred to `03-PHASE-MODEL-ENGINE.md`.
     pub action_confidence_ppm: ProbabilityPpm,
 }

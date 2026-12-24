@@ -1,8 +1,8 @@
-//! Source-agnostic winner-discovery dispatch (issue #324).
+//! Source-agnostic winner-discovery dispatch.
 //!
 //! [`WalletDiscoverySource`] enumerates discovery sources.
 //! The binary acquires the cache mutation lock centrally before its read-write
-//! open (#544); discovery must not nest another acquisition.
+//! open. Discovery must not nest another acquisition.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -217,7 +217,7 @@ pub struct SourceDiscoveryResult {
 }
 
 /// Run discovery for `source`. Production callers already hold the central
-/// cache mutation lock for the lifetime of `cache` (#544).
+/// cache mutation lock for the lifetime of `cache`.
 pub async fn run_source_discovery(
     source: WalletDiscoverySource,
     config: &BootstrapConfig,
@@ -334,13 +334,10 @@ pub(crate) async fn collect_source_discovery(
                 tracing::debug!("wallet_discovery: Datadash skipped — datadash_api_url not set");
                 return Ok(CollectedSource::Disabled);
             };
-            // Network-facing failures in this arm map to
-            // `BootstrapError::Datadash` (client build, lock acquire, and every
-            // fetch/parse/empty path inside `run_datadash_discovery`) so the
-            // caller's soft-fail (`winner_discovery`) catches every datadash
-            // *outage*. A genuine DB failure (upsert/activation) still propagates
-            // as its native `Sqlite`/`Cache` variant (fatal) — see that
-            // function's docs.
+            // Client construction and collection failures use
+            // `BootstrapError::Datadash` so winner discovery can tolerate an
+            // outage. Application handles cache writes separately and propagates
+            // database failures as fatal errors.
             let client = reqwest::Client::builder()
                 .pool_idle_timeout(Duration::from_secs(15))
                 .build()
@@ -429,7 +426,7 @@ struct ParticipantRecord {
     window_start_unix: Option<i64>,
     window_end_unix: i64,
     market_scope: Option<MarketScope>,
-    /// Gate F's slug exclusions once classification ran (#871): covered drops and listing exclusions.
+    /// Slug exclusions after classification, covering dropped and newly listed series.
     excluded_series: Option<Vec<ExcludedSeries>>,
     /// The completed listing, kept so an attempt that fails before any sweep still retains its Gamma provenance.
     listing_pages: Vec<ScopePage>,
@@ -538,7 +535,7 @@ where
             .await
             .map_err(|error| participant_failure("failed:gamma", &error))?;
         record.listing_pages.clone_from(&listing_pages);
-        // Gate F's slug rule (#871): covered series are judged by their recorded slugs, listed ones by their
+        // Covered series are judged by their recorded slugs, listed ones by their
         // current slugs. A listed exclusion of a series that stays covered is not recorded: its by-id read applies
         // the rename rule instead.
         let (covered, mut excluded) = partition_series(
@@ -576,10 +573,10 @@ where
         let fetcher =
             make_fetcher().map_err(|error| participant_failure("failed:client", &error))?;
         let mut wallets = BTreeSet::new();
-        // Covered series always list markets, so an empty covered sweep is a Gamma failure. A newly listed series may
-        // have none yet: it joins the coverage with nothing to collect (owner, 2026-11-06). Both sweeps finish, with
-        // their evidence retained, and pass the scope's membership checks before any trades request, so no market
-        // that either sweep excludes is ever requested (#892).
+        // The covered sweep as a whole must contain a market. Individual series
+        // may be empty, including newly listed additions. Retain both sweeps'
+        // evidence and validate membership before requesting trades so a market
+        // excluded by either sweep is never requested.
         let mut membership = ScopeMembership::default();
         let mut swept = Vec::new();
         for (start, subset, is_covered) in [(lo, covered, true), (addition_lo, additions, false)] {
@@ -667,7 +664,7 @@ where
     // Persist the retained evidence before application; keep the journal to one summary.
     // Each trades page URL lists its condition ids; the scope digest covers them all.
     let scope = record.market_scope.as_ref();
-    // An attempt that failed before any sweep completed still keeps its completed listing (#871), so every
+    // An attempt that failed before any sweep completed still keeps its completed listing, so every
     // recorded exclusion has page provenance; a combined scope already starts with that listing.
     let gamma_pages: &[ScopePage] = scope.map_or(&record.listing_pages, |s| &s.pages);
     let summary = serde_json::json!({
@@ -768,7 +765,7 @@ fn participant_fetcher() -> Result<ReqwestFetcher, BootstrapError> {
         .build()
         .map_err(|_| BootstrapError::Internal)?;
     // A venue `Retry-After: 1` answer to a `/trades` page is waited out in-line rather than
-    // ending the source for the whole cycle (#800).
+    // ending the source for the whole cycle.
     Ok(ReqwestFetcher::new(client)
         .with_min_interval_ms(PARTICIPANT_MIN_INTERVAL_MS)
         .with_rate_limit_retry_max_secs(RECONCILIATION_RATE_LIMIT_RETRY_SECS))
@@ -801,7 +798,7 @@ struct ParticipantAudit<'a> {
     record: &'a serde_json::Value,
     chunks: &'a [ParticipantChunk],
     pages: Vec<&'a ScopePage>,
-    /// Every event the retained sweeps left out by its own slug (#892); omitted when there are none, and only counted
+    /// Events the retained sweeps excluded by their own slugs. Omitted when empty and only counted
     /// in the journal summary.
     #[serde(skip_serializing_if = "<[ExcludedEvent]>::is_empty")]
     excluded_events: &'a [ExcludedEvent],
@@ -1025,8 +1022,7 @@ mod tests {
     }
 
     /// Datadash is on by default (URL set from the compiled default) but skips
-    /// silently with **no HTTP call** when the URL is unset. Mirrors the retired
-    /// Radion gate test: an unset URL must yield `Ok(default())`, not a fetch.
+    /// silently with **no HTTP call** when the URL is unset, returning `Ok(default())`.
     #[tokio::test]
     async fn datadash_skips_without_api_url() {
         let dir = TempDir::new().unwrap();
@@ -1787,7 +1783,7 @@ mod tests {
         }
     }
 
-    /// The production fetcher waits out the venue's `Retry-After: 1` (#800); the page, its hash
+    /// The production fetcher waits out the venue's `Retry-After: 1`. The page, its hash
     /// and its times come from the successful reply only.
     #[tokio::test]
     async fn participants_wait_out_a_short_rate_limit_answer() {
@@ -2372,9 +2368,9 @@ mod tests {
         (result, swept, audit, warned)
     }
 
-    /// #871 FAIL: a covered test series stays covered or is swept, a listed test or slugless series joins the coverage
+    /// FAIL: a covered test series stays covered or is swept, a listed test or slugless series joins the coverage
     /// or is swept, an exclusion is missing from the audit or listed twice, the slugless one is not warned about, or a
-    /// newly listed non-test series stops joining (#866).
+    /// newly listed non-test series stops joining.
     #[tokio::test]
     async fn participants_drop_test_series_from_coverage_and_record_each_exclusion() {
         let (_dir, mut cache) = tmp_cache();
@@ -2437,7 +2433,7 @@ mod tests {
         assert_eq!(warned, ["14"]);
     }
 
-    /// #871: a covered test series whose current listing slug is a production slug returns as an addition read back to
+    /// A covered test series whose current listing slug is a production slug returns as an addition read back to
     /// `covered_from`; a kept covered series whose current listing slug turned test stays covered (its by-id read then
     /// applies the rename rule) and is not recorded as excluded.
     #[tokio::test]
@@ -2478,7 +2474,7 @@ mod tests {
         );
     }
 
-    /// #871 FAIL: an attempt that completed classification but swept nothing writes an audit without its exclusions or
+    /// FAIL: an attempt that completed classification but swept nothing writes an audit without its exclusions or
     /// its listing pages, or changes wallets or coverage.
     #[tokio::test]
     async fn participants_failed_attempts_keep_exclusions_and_listing_pages() {
@@ -2956,9 +2952,9 @@ mod tests {
         }
     }
 
-    /// Polymarket listed ten 15-minute series with no markets on 2026-11-06. A newly listed series without markets
-    /// joins the coverage with nothing to collect; an empty covered sweep, or an answer with no market at all (a
-    /// first discovery), still fails closed and writes nothing.
+    /// Newly listed series can have no markets and still join coverage. An empty
+    /// covered sweep or a first discovery with no markets fails closed without
+    /// changing wallets or coverage. Failure evidence remains in the audit.
     #[tokio::test]
     async fn participants_accept_an_empty_addition_but_never_an_empty_answer() {
         fn swept(subset: Vec<ScopeSeries>, empty: &[&str]) -> MarketScope {
@@ -3286,7 +3282,7 @@ mod tests {
         assert!(!cache.is_purged(&wallet(1)).unwrap());
         assert!(cache.is_purged(&wallet(3)).unwrap());
         assert_eq!(cache.wallet_pile_size().unwrap(), 2);
-        // An inherited infra flag is permanent, participants included (#826).
+        // An inherited infra flag is permanent, participants included.
         assert_eq!(
             cache
                 .raw_conn_for_test()
@@ -3503,7 +3499,7 @@ mod tests {
         Ok(serde_json::to_vec(&page).unwrap())
     }
 
-    /// FAIL (#892): a market that either sweep excludes gets a trades request, or the audit misses an excluded event
+    /// FAIL: a market that either sweep excludes gets a trades request, or the audit misses an excluded event
     /// or its journal count.
     #[tokio::test]
     async fn participants_request_no_trades_for_excluded_markets_and_audit_them() {
@@ -3602,7 +3598,7 @@ mod tests {
         );
     }
 
-    /// FAIL (#892): a kept/excluded market across the two sweeps (either direction), or one excluded event id with other
+    /// FAIL: a kept/excluded market across the two sweeps (either direction), or one excluded event id with other
     /// markets or another series, reaches any trades request, or fails other than `failed:gamma` (75) with both sweeps'
     /// exclusions and contiguous Gamma pages in the audit.
     #[tokio::test]
@@ -3681,7 +3677,7 @@ mod tests {
         }
     }
 
-    /// FAIL (#892): a covered sweep whose every event is excluded (no market) reaches the additions sweep or a trades
+    /// FAIL: a covered sweep whose every event is excluded (no market) reaches the additions sweep or a trades
     /// request, or its failed audit loses the exclusions or the page numbering.
     #[tokio::test]
     async fn participants_all_excluded_covered_sweep_fails_with_its_exclusions() {

@@ -1,4 +1,4 @@
-// Admin write endpoint (#398 WS3, step 16, Decision #7): PATCH a single `service_config` row.
+// Admin write endpoint for PATCH requests targeting a single `service_config` row.
 // Resolves current admin access on every request, then writes with the service-role key
 // (server-side only), stamping `updated_by` + `updated_at`. Any other session → 403.
 import { NextResponse } from "next/server";

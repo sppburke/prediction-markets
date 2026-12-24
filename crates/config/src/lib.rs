@@ -1,1 +1,1 @@
-// ServiceConfig has moved to pe-service::config. This crate is kept as a stub.
+// This crate is a stub. `pe-service::config` owns `ServiceConfig`.

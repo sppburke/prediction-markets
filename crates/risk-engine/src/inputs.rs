@@ -1,4 +1,4 @@
-//! Exact, pure portfolio and latency inputs shared by paper and live risk (#545).
+//! Pure portfolio and latency calculations for risk evaluation.
 
 use std::collections::BTreeMap;
 
@@ -362,8 +362,8 @@ mod tests {
         );
     }
 
-    /// PASS: the rolling window excludes the lower endpoint, includes the Final at `A`, and ages
-    /// the same close out exactly one second later.
+    /// The rolling window excludes its lower endpoint and includes the Final at `A`.
+    /// Advancing one second expires the close at the old lower endpoint plus one second.
     #[test]
     fn realized_close_window_has_exact_endpoints_and_aging() {
         let at = 1_000_000;

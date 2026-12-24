@@ -1,12 +1,12 @@
-//! Durable fixed-end Polymarket activity reconciliation (#544).
+//! Durable fixed-end Polymarket activity reconciliation.
 //!
 //! Websocket observations and public polling pages are raw evidence. This owner
 //! coalesces their wakeups per wallet, walks the existing paged/rate-gated REST
 //! reader to a fixed end, and sends only complete epoch-second buckets to the
 //! orchestrator's single [`crate::bucket_commit::BucketCommitEngine`] owner.
-//! A websocket observation remains an obligation, derived from the source log
-//! on restart, until its target has a durable terminal/apply record or its
-//! wallet has a permanent fence and the observation cannot be bound to a target.
+//! Restart rebuilds websocket obligations from source evidence until a durable
+//! disposition accounts for them. An unbound observation on a fenced wallet
+//! remains pending until its retirement is acknowledged.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -62,16 +62,16 @@ use crate::watchlist_admission::{
 /// Source id stamped on every fixed-end activity page before it is parsed.
 pub const ACTIVITY_POLL_SOURCE_ID: &str = "polymarket-public.activity-reconciliation";
 pub const DAILY_BOUNDARY_SOURCE_ID: &str = "pe-service.boundary";
-/// Service-owned envelope schema of reconciliation pages written by a commitment-aware producer
-/// (#565). The activity parser contract (`ACTIVITY_PARSER_VERSION`) is unchanged.
+/// Service-owned envelope schema for reconciliation pages from a commitment-aware producer.
+/// The activity parser has a separate version (`ACTIVITY_PARSER_VERSION`).
 pub const ACTIVITY_POLL_PAGE_SCHEMA_VERSION: u32 = 3;
-/// A poll page that parses with at least one non-executable row anomaly (#822).
+/// A poll page that parses with at least one non-executable row anomaly.
 pub const ACTIVITY_POLL_ANOMALY_PAGE_SCHEMA_VERSION: u32 = 4;
-/// A migration-boot page that parses with at least one non-executable row anomaly (#822).
+/// A migration-boot page that parses with at least one non-executable row anomaly.
 pub const ACTIVITY_HISTORICAL_ANOMALY_PAGE_SCHEMA_VERSION: u32 = 5;
-/// A migration-boot Data API v2 cursor page, parsed with anomaly acceptance (#837).
+/// A migration-boot Data API v2 cursor page, parsed with anomaly acceptance.
 pub const ACTIVITY_HISTORICAL_V2_PAGE_SCHEMA_VERSION: u32 = 6;
-/// A poll Data API v2 cursor page, parsed with anomaly acceptance (#837).
+/// A poll Data API v2 cursor page, parsed with anomaly acceptance.
 pub const ACTIVITY_POLL_V2_PAGE_SCHEMA_VERSION: u32 = 7;
 /// Best-effort cadence for refreshing venue-authoritative position anchors.
 pub const ANCHOR_REFRESH_SECS: u64 = 3_600;
@@ -274,7 +274,7 @@ pub struct ReconciliationObligations {
     retired_frame_ids: HashSet<SourceTradeId>,
 }
 
-/// Log-pure websocket candidates awaiting one durable-state filter (#572).
+/// Log-pure websocket candidates awaiting one durable-state filter.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ActivityCandidates {
     by_wallet: CoalescedObligations,
@@ -288,7 +288,7 @@ pub(crate) struct ActivityCandidates {
 }
 
 impl ActivityCandidates {
-    /// Observe one source frame without consulting paper state (#572).
+    /// Observe one source frame without consulting paper state.
     pub(crate) fn observe_activity(
         &mut self,
         envelope: &EventEnvelope,
@@ -843,7 +843,7 @@ pub enum ObligationRebuildError {
     Binding(String),
 }
 
-/// Log-pure daily-boundary candidates awaiting the paper-log anchor (#572).
+/// Log-pure daily-boundary candidates awaiting the paper-log anchor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DailyBoundaryCandidates {
     boundaries: Vec<PendingBoundary>,
@@ -854,7 +854,7 @@ impl DailyBoundaryCandidates {
         self.boundaries.len()
     }
 
-    /// Observe and validate one matching source frame without reading the paper log (#572).
+    /// Observe and validate one matching source frame without reading the paper log.
     pub(crate) fn observe_daily_boundary(
         &mut self,
         envelope: &EventEnvelope,
@@ -886,7 +886,7 @@ impl DailyBoundaryCandidates {
     }
 }
 
-/// Compute and install the Start/latest-mark anchor before source observation (#572).
+/// Compute and install the Start/latest-mark anchor before source observation.
 pub(crate) fn recover_daily_boundary_anchor(
     paper_log_path: &Path,
     obligations: &mut ReconciliationObligations,
@@ -931,7 +931,7 @@ pub(crate) fn recover_daily_boundary_anchor_from_era(
     Ok(Some(anchor))
 }
 
-/// Select and install the oldest source candidate after the computed paper anchor (#572).
+/// Select and install the oldest source candidate after the computed paper anchor.
 pub(crate) fn recover_daily_boundary_from_candidates(
     candidates: DailyBoundaryCandidates,
     anchor: i64,
@@ -1046,7 +1046,7 @@ pub enum ReconciliationCrashBoundary {
     Bucket,
 }
 
-/// Existing polling actor, now a complete fixed-end reconciliation coordinator.
+/// Coordinates complete fixed-end activity reconciliation.
 pub struct TradePoller {
     config: TradePollerConfig,
     market_membership: Option<(String, Arc<ReqwestFetcher>)>,
@@ -1334,8 +1334,9 @@ impl TradePoller {
     /// channel closes.
     /// Accepted source pages, commitments, and buckets remain durable; an obligation whose
     /// target was not disposed is rebuilt from the source log at the next boot. A refresh not
-    /// handed over is re-derived from the anchor at the next boot. A failed operation stops
-    /// admission after remaining started operations finish.
+    /// handed over is re-derived from the anchor at the next boot. Fatal failures stop new
+    /// admission immediately while started operations drain. Retryable failures retain their
+    /// scheduling rules.
     pub async fn run_until(
         mut self,
         shutdown: impl Future<Output = ()>,
@@ -1409,9 +1410,9 @@ impl TradePoller {
                     &self.obligations.retired_frame_ids,
                 );
                 let now = (self.now)();
-                // A pending daily boundary waits on every pre-cutoff obligation and paper risk
-                // needs its mark, so then every refresh yields. An unflagged refresh also yields to
-                // a waiting admission, so a newly ranked wallet never waits behind it.
+                // Before handoff, a pending daily boundary lets either refresh class yield
+                // to its wallet's outstanding observations. Routine refreshes also yield to
+                // waiting admissions so newly ranked wallets can acquire the bracket lock.
                 if let Some((wallet, handoff, handle)) = &refresh_visit {
                     let admission_waiting = refresh_yields
                         && self
@@ -1641,9 +1642,9 @@ impl TradePoller {
                         if refresh_pending == Some(wallet) {
                             refresh_pending = None;
                         }
-                        // Unflagged refreshes yield to their wallet's observations. A flagged
-                        // wallet cannot admit new copy decisions, so its refresh keeps the wallet
-                        // until its baseline finishes, unless a daily boundary is pending.
+                        // Before handoff, routine refreshes yield to waiting admissions or
+                        // their wallet's observations. A flagged wallet cannot admit new copies,
+                        // so its refresh yields only to its observations during a pending boundary.
                         match self.paper_state.wallet_coverage(&wallet) {
                             Ok(coverage) => refresh_yields = !coverage.reanchor_required,
                             Err(error) => {
@@ -1862,7 +1863,8 @@ impl TradePoller {
                                 }
                             }
                         }
-                        // Cancelled by shutdown: the operation's durable prefix stands on its own.
+                        // Shutdown and refresh preemption preserve the durable prefix. A
+                        // preempted refresh is queued again while admission remains open.
                         Some(Err(error)) if error.is_cancelled() => {
                             if let Some((wallet, handoff, _)) = refresh_visit.take()
                                 && handoff.is_cancelled()
@@ -2982,7 +2984,7 @@ impl WalletOperation {
         })
     }
 
-    /// Synchronize the commitment record binding one complete read (#565); the receipt is
+    /// Synchronize the commitment record binding one complete read. The receipt is
     /// acknowledged only after the durable append, exactly like a page.
     async fn append_read_commitment(
         &self,
@@ -3223,7 +3225,7 @@ fn raw_only_combo(aggregate: &ActivityAggregate) -> bool {
         )
 }
 
-/// Groups of this read that are restamps of a recorded original (#730 item 5), recorded
+/// Groups of this read that are restamps of a recorded original, recorded
 /// themselves or not: bucket routing applies the exemption to unseen ones, and feed correlation
 /// counts any of them with its original.
 pub(crate) fn restamp_twins(

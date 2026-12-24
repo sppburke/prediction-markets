@@ -6,11 +6,11 @@
 //!   3. rate_limited_429       — 429 with Retry-After:5 → RateLimited error.
 //!   4. fatal_4xx              — 404 → Fatal error.
 //!   5. exhaust_retries        — always 500, max_retries=2 → Transient; 3 total requests.
-//!   6. retry_on_408           — 408×2 then 200 → success; 3 total requests. (issue #159)
-//!   7. exhaust_retries_408    — always 408, max_retries=2 → Transient; 3 total requests. (issue #159)
+//!   6. retry_on_408           — 408×2 then 200 → success; 3 total requests.
+//!   7. exhaust_retries_408    — always 408, max_retries=2 → Transient; 3 total requests.
 //!   8. unreadable_reply      — incomplete JSON retries, retains responses, and shares the retry budget.
 //!   9. unexpected_json_shape — complete JSON passes through unchanged.
-//!  10. timeout_bounds_body   — headers at once, body one byte per 400 ms, 5 s timeout → BodyRead, Transient. (#788)
+//!  10. timeout_bounds_body   — headers at once, body one byte per 400 ms, 5 s timeout → BodyRead, Transient.
 
 #![cfg(feature = "scenario")]
 #![allow(
@@ -137,7 +137,7 @@ async fn scenario_retry_on_5xx() {
 // ── Scenario 3: rate_limited_429 ─────────────────────────────────────────────
 //
 // PASS: fetch_page returns RateLimited { retry_after_secs: 5 } after exactly one request;
-//       a fetcher that has not opted in never retries a 429 (issue #555).
+//       a fetcher that has not opted in never retries a 429.
 // FAIL: any other error variant or Ok.
 
 #[tokio::test]
@@ -237,9 +237,8 @@ async fn scenario_exhaust_retries() {
 
 // ── Scenario 6: retry_on_408 ─────────────────────────────────────────────────
 //
-// Issue #159: HTTP 408 Request Timeout was previously routed to Fatal by the
-// `>= 400 && != 429` branch. After widening `is_retryable_status` to include
-// 408, the fetcher must back off and succeed when the next attempt is 200.
+// HTTP 408 Request Timeout is transient. The fetcher must back off and
+// accept a subsequent successful response.
 //
 // PASS: fetch_page returns Ok after two 408s, exactly 3 total requests.
 // FAIL: any error, or a request count other than 3.
@@ -286,7 +285,7 @@ async fn scenario_retry_on_408() {
 
 // ── Scenario 7: exhaust_retries_408 ──────────────────────────────────────────
 //
-// Issue #159: when 408 persists past max_retries, the fetcher must surface
+// When 408 persists past max_retries, the fetcher must surface
 // Transient (not Fatal) so upstream BootstrapError treats the wallet as
 // retry-eligible rather than aborting the whole run.
 //
@@ -506,7 +505,7 @@ fn start_trickle_server(body: &'static [u8]) -> (String, Arc<AtomicU32>) {
 /// request while its body is being read (a `BodyRead` failure, then Transient).
 /// The margins keep a multi-second scheduling stall from changing the outcome.
 /// FAIL: the fetch returns the page or fails elsewhere, because the timeout
-/// covered only the headers or restarted on every read (the #788 payout
+/// covered only the headers or restarted on every read (the payout
 /// timeout relies on it bounding the body).
 #[tokio::test]
 async fn scenario_timeout_bounds_a_trickling_body() {

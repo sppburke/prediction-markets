@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# wait-for-issue-merge.sh — block until a GitHub issue is closed by a merged PR on main.
+# Wait for a closed GitHub issue and a referencing commit on the tracked origin/main branch.
 #
 # Watches two conditions and exits 0 only when BOTH hold:
 #   1. The issue's GitHub state has flipped to "closed".
 #   2. A commit on origin/main mentions the issue (`#<num>` in subject or body).
 #
-# The combined check guards against transient closes (e.g. someone clicking "close"
-# manually) — only a real merge produces a referencing commit on origin/main.
+# A manual close alone cannot satisfy the check. Any matching commit can satisfy the
+# second condition, including an older reference. A failed fetch leaves origin/main unchanged.
 #
 # Usage:
 #   scripts/wait-for-issue-merge.sh <issue-number> [poll-interval-sec]
 #
-# Defaults: poll every 180 s. Exit codes: 0 = merged, 2 = usage error.
+# Poll every 180 s by default. Exit 0 when both checks pass. A missing issue number exits 1.
 
 set -euo pipefail
 

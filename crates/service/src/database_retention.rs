@@ -15,18 +15,18 @@ use crate::paper_recovery::{PaperLog, PaperLogFrame, PaperLogRecord, ScannedPape
 use crate::watchlist_admission::AdmissionPreparer;
 
 /// Superseded proofs blanked per transaction. A transaction's hold grows with the proof bytes it
-/// clears (about 0.047 s per MB on the production VPS on 10/8, where 16-row batches of 2.9 MB proofs
+/// clears (about 0.047 s per MB on the production VPS, where 16-row batches of 2.9 MB proofs
 /// held the shared connection for up to 5.3 s), so each transaction clears one proof, read first on
-/// the maintenance connection so the hold pays fewer cold reads (#813). Each run's transactions resume
+/// the maintenance connection so the hold pays fewer cold reads. Each run's transactions resume
 /// after the last key blanked.
 const BLANK_BATCH_ROWS: usize = 1;
-/// A page walks every row of its wallets' tables; one 128-wallet page held 0.53 s in production on 10/8.
-/// Each page is read first on the maintenance connection: read cold, the first 32-wallet page held
-/// 355 ms on 10/28 (#813).
+/// A page walks every row of its wallets' tables. One 128-wallet page held the connection
+/// for 0.53 s in production. Even a cold 32-wallet page held it for 355 ms, so each page
+/// is read first on the maintenance connection.
 const CANDIDATE_PAGE_WALLETS: usize = 32;
 /// Trade ids a drain transaction removes (about four row deletions each). Drains are not warmed: in
-/// production on 10/28, drains without an automatic checkpoint inside held a median 42 ms and at most
-/// 191 ms (#813).
+/// production, drains without an automatic checkpoint held a median 42 ms and at most
+/// 191 ms.
 const DRAIN_TRADE_IDS: usize = 64;
 /// Every retention transaction and eligibility check is followed by a pause at least as long as it
 /// held the shared connection, and never shorter than this. That bounds the job's duty cycle only;
@@ -340,7 +340,7 @@ async fn run_database_retention_steps(
         report.cancelled = true;
         return Ok(());
     }
-    // A wallet removed earlier and not yet drained is finished first, under the attempt lock (E36).
+    // A wallet removed earlier and not yet drained is finished first, under the attempt lock.
     for wallet in drain_list(&state.paper_state).await? {
         let _attempt = tokio::select! {
             guard = state.preparer.lock_for_retention() => guard,
@@ -379,7 +379,7 @@ async fn run_database_retention_steps(
             report.cancelled = true;
             break;
         }
-        // The candidate page holds the shared database connection like a transaction (AC1).
+        // The candidate page holds the shared database connection like a transaction.
         let page = state
             .paper_state
             .retention_wallets(after, CANDIDATE_PAGE_WALLETS)?;
@@ -417,7 +417,7 @@ async fn run_database_retention_steps(
                 report.wallets_waiting.push((wallet, reason));
                 continue;
             }
-            // Read the removal's rows here, so the orchestrator's transaction finds them cached (#813).
+            // Read the removal's rows here, so the orchestrator's transaction finds them cached.
             state.paper_state.warm_retirement(wallet)?;
             // A cancel that arrived during the check's pause or the read starts no removal.
             if cancel.load(Ordering::Acquire) {

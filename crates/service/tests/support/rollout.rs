@@ -103,7 +103,7 @@ struct HttpState {
     gamma_failures: std::sync::atomic::AtomicUsize,
     resolved: std::sync::atomic::AtomicBool,
 }
-/// The daily-boundary mark the service requests for an open position after a UTC midnight (#761).
+/// The daily-boundary mark the service requests for an open position after a UTC midnight.
 fn prices_history(q: &HashMap<String, String>) -> Value {
     assert!(q["market"].parse::<usize>().unwrap() >= 101);
     let end = q["endTs"].parse::<i64>().unwrap();
@@ -195,7 +195,7 @@ async fn serve(
                 requests.push(w.clone());
                 requests.iter().filter(|requested| *requested == w).count()
             };
-            // Startup maintenance now runs immediately. Hold its first read for each
+            // Startup maintenance runs immediately. Hold its first read for each
             // boot-incomplete wallet so the boot-wave assertions observe boot state.
             if state.boot_waves && w != &wallet(5).to_string() && reads == 4 {
                 state.slow.acquire().await.unwrap().forget();
@@ -596,8 +596,8 @@ async fn until(mut predicate: impl FnMut() -> bool) {
     .await
     .expect("production observation exceeded its bound");
 }
-/// Readiness is awaited within the observation bound, never sampled once: on main CI (2026-12-17) a
-/// restarted service was not yet ready at two seconds of uptime.
+/// Await readiness within the observation bound. A restarted service can still be
+/// initializing at two seconds of uptime, so a single sample is insufficient.
 async fn until_ready(client: &reqwest::Client, bind: std::net::SocketAddr) {
     tokio::time::timeout(Duration::from_secs(40), async {
         while !client
@@ -612,7 +612,7 @@ async fn until_ready(client: &reqwest::Client, bind: std::net::SocketAddr) {
     .await
     .expect("the service must reach readiness within its bound");
 }
-/// A rollout fixture lives inside one UTC day (#778): its markets end in the day's last second, and its Start,
+/// A rollout fixture lives inside one UTC day: its markets end in the day's last second, and its Start,
 /// recorded at `now - 5`, must not fall on the previous day. The latest accepted start leaves 241 seconds until
 /// 23:59:00, where the inclusive 60-second floor is reached; copying must finish within that headroom.
 async fn fixture_now() -> i64 {
@@ -2108,8 +2108,9 @@ async fn seal_and_replay(
         "{:?}",
         report.reasons
     );
-    // Only the short run's thresholds and its intentionally open positions may fail; any other
-    // financial gate failure (drawdown, a measured copy delay over budget) must surface here.
+    // Require exactly the expected short-run, LCB, copy-delay, and open-position reasons.
+    // The copy-delay reason covers both absent and over-budget p95 values. Any additional
+    // failure, including drawdown, must surface here.
     let intended = [
         "complete days ",
         "closed copies ",

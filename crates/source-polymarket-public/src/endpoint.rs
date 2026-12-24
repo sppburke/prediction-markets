@@ -121,7 +121,7 @@ pub enum LeaderboardCategory {
 }
 
 impl LeaderboardCategory {
-    /// All ten categories in API order — the default sweep set.
+    /// All ten categories in API order for configuration compatibility.
     pub const ALL: [LeaderboardCategory; 10] = [
         Self::Overall,
         Self::Politics,
@@ -159,8 +159,8 @@ pub enum PolymarketEndpoint {
     /// Cursor-based trade history for a single wallet via `/activity?type=TRADE`.
     ///
     /// `end` (inclusive): return trades with `timestamp <= end`. `None` = no upper bound.
-    /// `start` (exclusive): return trades with `timestamp > start`. `None` = no lower bound.
-    /// Cursor boundary semantics empirically verified: `end` inclusive, `start` exclusive.
+    /// `start` is inclusive on the wire. `None` means no lower bound.
+    /// Callers with an exclusive lower bound must advance it by one second.
     UserTradeActivity {
         user: String,
         end: Option<i64>,
@@ -173,20 +173,20 @@ pub enum PolymarketEndpoint {
         start: Option<i64>,
         offset: u32,
     },
-    /// Fixed-end position-changing activity response, starting at offset zero (#544).
+    /// Fixed-end position-changing activity response, starting at offset zero.
     UserPositionActivity {
         user: String,
         end: i64,
         start: Option<i64>,
     },
-    /// Strict offset page over all five position-changing activity types (#544).
+    /// Strict offset page over all five position-changing activity types.
     UserPositionActivityPage {
         user: String,
         end: i64,
         start: Option<i64>,
         offset: u32,
     },
-    /// Ascending one-row lookup that places a forward activity window boundary (#747).
+    /// Ascending one-row lookup that places a forward activity window boundary.
     UserPositionActivityWindowEnd {
         user: String,
         start: i64,
@@ -204,7 +204,7 @@ pub enum PolymarketEndpoint {
         redeemable: Option<bool>,
         size_threshold: Option<u32>,
     },
-    /// One exact page of an explicit current-position reconciliation partition (#544).
+    /// One exact page of an explicit current-position reconciliation partition.
     CurrentPositionsReconciliationPage {
         user: String,
         partition: PositionPartition,

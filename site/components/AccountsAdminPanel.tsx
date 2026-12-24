@@ -1,7 +1,7 @@
 "use client";
 
-// Sole account-management UI (#508 Phase C). Every action targets an admin-only route whose
-// mutation is one Phase-B RPC. Credential input is write-only and cleared after a successful seal.
+// Each account-management action targets an admin-only route that performs one mutation RPC.
+// Credential input is write-only and cleared after a successful rotation.
 import { useState } from "react";
 
 import type { AccountAdminRow } from "@/lib/types";

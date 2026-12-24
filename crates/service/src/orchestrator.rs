@@ -75,24 +75,23 @@ fn runtime_source_evidence(
         .ok_or_else(|| "runtime source receipt index is unavailable".to_owned())
 }
 
-/// Hot-path `/book` fetch timeout for the mandatory price-impact gate (#398 WS2). A timeout makes
+/// Hot-path `/book` fetch timeout for the mandatory price-impact gate. A timeout makes
 /// the book unusable and closes copy admission without stalling the trade.
 /// Canonical default in `docs/_GLOSSARY.md`: `clob_book_hot_path_timeout_secs`.
 const CLOB_BOOK_HOT_PATH_TIMEOUT_SECS: u64 = 2;
 
-/// Bounded in-process retry for a failed local paper-outcome commit (#508 round-4: every
-/// failed local finalization surfaces and enters an in-process reconcile pass — never a
-/// silent log-and-continue). Restart recovery remains the durable backstop.
+/// Failed local paper-outcome commits surface and receive bounded in-process retries.
+/// Restart recovery remains the durable backstop.
 const LOCAL_COMMIT_RETRIES: u32 = 3;
 const LOCAL_COMMIT_RETRY_DELAY_MS: u64 = 100;
 
-/// Outcome of the enabled price-impact gate for one admitted signal (#508).
+/// Outcome of the price-impact gate for one admitted signal.
 enum GatePlan {
     /// The budget planner produced a within-band plan (quantity/VWAP/limit).
     Planned(LadderPlan),
-    /// The book read SUCCEEDED but the in-band ladder affords no atomic share for the paper
-    /// budget — a paper-only skip that must never suppress live targets (Decision 10). The
-    /// best ask anchors the shared band gate.
+    /// The book is usable, but the paper budget affords no atomic share or falls
+    /// below the venue minimum for cash-fraction sizing. The best ask remains
+    /// available for shared checks, and the paper skip preserves live targets.
     NothingAffordable { best_ask: Price },
 }
 
@@ -251,7 +250,7 @@ pub(crate) fn recorded_fill_terminal(
     )
 }
 
-/// Captured pre-admission state for exact rollback (#511): the leader ledger's
+/// Exact admission rollback requires the leader ledger's
 /// pre-trade `(long, short)` for the touched key, or `None` when the trade created it.
 struct RollbackCtx {
     wallet: WalletAddress,
@@ -260,49 +259,46 @@ struct RollbackCtx {
     enabled: bool,
 }
 
-/// Orchestrator configuration.
 pub struct OrchestratorConfig {
     pub bankroll: Decimal,
     pub mode: ExecutionMode,
     pub signal_config: SignalConfig,
-    /// Drop signals whose market `endDate` is further than this many seconds into
-    /// the future. 0 disables the upper bound. Default: 48 h (172_800 s, run28 cutover).
+    /// Reject when the next UTC midnight after the scheduled end is at least
+    /// this many seconds away. Zero disables the upper bound.
     pub max_resolution_horizon_secs: u64,
-    /// Drop signals whose market resolves sooner than this many seconds from now.
+    /// Reject when the next UTC midnight after the scheduled end is fewer than this many seconds away.
     /// 0 disables the lower bound. Default: 60 s (docs/29 copy floor).
     pub min_resolution_horizon_secs: u64,
-    /// Maximum current price at which a BUY copy will fill (issue #142).
+    /// Exclusive upper bound on the BUY fill price.
     /// `Decimal::ZERO` disables the cap.
     pub max_fill_price: Decimal,
-    /// Minimum current price at which a BUY copy will fill — the run28 entry-band
-    /// lower bound (#468).
+    /// Inclusive lower bound on the BUY fill price.
     /// `Decimal::ZERO` disables the floor.
     pub min_fill_price: Decimal,
-    /// Mandatory price-impact ceiling in basis points (#544). Valid values are `1..=10_000`;
+    /// Mandatory price-impact ceiling in basis points. Valid values are `1..=10_000`;
     /// unusable book evidence fails closed before paper fill resolution.
     pub price_impact_cap_bps: i32,
-    /// Copy-entry gate config (first-entry/fail-closed posture). The per-wallet
-    /// market history is supplied separately to [`Orchestrator::new`].
+    /// First-entry gate configuration. The bucket engine loads per-wallet history
+    /// from paper state and rejects wallets with missing history.
     pub entry_gate_config: CopyEntryGateConfig,
-    /// Supabase-authoritative runtime config (#398 WS1). `Some` in production: `handle_trade`
-    /// rebuilds the strategy/mode/gate knobs from its snapshot per event. `None` (tests) keeps the
-    /// boot config — the per-event rebuild is skipped.
+    /// Production supplies the current Supabase runtime configuration for new decisions.
+    /// Pending continuations restore their frozen configuration. Without either snapshot,
+    /// the boot configuration remains in effect.
     pub runtime_config: Option<LiveRuntimeConfig>,
-    /// Live account contexts (#508): `Some` in production so admitted signals with armed
-    /// live targets stage a dispatch aggregate. `None` (tests / Supabase off) = zero
-    /// targets = the Phase-A baseline path (no seeds).
+    /// Live account contexts allow admitted signals with armed targets to stage
+    /// a dispatch aggregate. `None` means no targets and no dispatch seeds.
     pub live_accounts: Option<crate::live_accounts::LiveAccounts>,
     pub live_journal: Option<LiveJournalAccess>,
-    /// #530: websocket-primary mode. Gates the stale-fallback no-copy rule and the
+    /// Websocket-primary mode. Gates the stale-fallback no-copy rule and the
     /// dual-unhealthy admission block; `false` keeps poll-only behavior byte-identical.
     pub activity_ws_enabled: bool,
-    /// #530/#546: calibrated copy budget (seconds). In websocket-primary mode an observation
+    /// Calibrated copy budget (seconds). In websocket-primary mode an observation
     /// from either source older than this is admitted with a typed no-copy disposition — at
     /// the early gate and again immediately before dispatch staging.
     pub copy_latency_budget_secs: u64,
     /// Shared structural membership-writer lock. Production supplies the same
     /// lock used by refresh/maintenance so a newly durable fence is removed
-    /// from the published generation before the bucket acknowledgement (#544).
+    /// from the published generation before the bucket acknowledgement.
     pub watchlist_writer_lock: Option<Arc<Mutex<()>>>,
 }
 
@@ -338,7 +334,7 @@ pub enum FrameCrashBoundary {
     Final,
 }
 
-/// Scenario-only deterministic seams (#546): fixed admission-clock instants and historical mark
+/// Scenario-only deterministic seams supply fixed admission-clock instants and historical mark
 /// results consumed in order, plus one-shot faults immediately before the durable writes whose
 /// rollback the fan-in acceptance suite must prove. Compiled only with the `scenario` feature;
 /// production has no clock/result injection and no fault path.
@@ -392,7 +388,7 @@ pub struct Orchestrator<
     bankroll: Decimal,
     paper_state: Arc<PaperStateDb>,
     health: SharedHealth,
-    // Live current-price source (Gamma mids) for the post-latency sizing basis (#339).
+    // Earlier continuations use Gamma mids for market liveness and divergence diagnostics.
     mid_price_cache: MidPriceCache<F>,
     max_resolution_horizon_secs: u64,
     min_resolution_horizon_secs: u64,
@@ -400,36 +396,35 @@ pub struct Orchestrator<
     copy_latency_budget_secs: u64,
     #[cfg(feature = "scenario")]
     scenario_hooks: Option<Arc<ScenarioHooks>>,
-    // Skip BUYs whose FILL price is >= this (issue #142 parity). ZERO disables.
+    // Reject BUY fill prices at or above this cap. Zero disables it.
     max_fill_price: Decimal,
-    // Skip BUYs whose FILL price is < this (run28 band lower, #468 parity). ZERO disables.
+    // Reject BUY fill prices below this floor. Zero disables it.
     min_fill_price: Decimal,
     // Tracks (market, outcome) pairs we already hold a paper position in.
     // Prevents multiple leaders entering the same contract from stacking fills.
     filled_positions: HashSet<MarketOutcomeId>,
-    // Copy-entry gate: admits only a leader's first-ever BUY entry into a market
-    // (#290; price band removed in #339).
-    // Sentinel quality (0) returned for any wallet not found in the watchlist.
-    // Zero quality → LeaderAction::Unknown → classify_trade returns None, so no signal.
+    // Missing watchlist entries receive zero reconstruction quality. Classification
+    // checks membership separately, and an existing position can still determine
+    // the action. The bucket engine owns the BUY-only first-entry gate.
     min_quality: ReconstructionQuality,
     control_rx: mpsc::Receiver<OrchestratorControl>,
-    // Liquidity-at-fill snapshot enqueue handle (issue #350 WS2 PR-H). `None` when capture is
+    // Liquidity-at-fill snapshot enqueue handle. `None` when capture is
     // disabled. Buy-only; enqueue is non-blocking (drop-on-full), off the trade hot path.
     snapshot_sink: Option<SnapshotHandle>,
-    // Authoritative Supabase paper-state client (issue #397). In the financial era, `Some` owns
+    // Authoritative Supabase paper-state client. In the financial era, `Some` owns
     // the Prepared-sequenced authority mutation before the local projection and Final append.
     // `None` is the legacy SQLite-authoritative path.
     supabase_state: Option<S>,
-    // Supabase-authoritative runtime config (#398 WS1). `Some` in production; the per-event
-    // rebuild at the top of `handle_trade` reads one snapshot. `None` in tests (boot config).
+    // New decisions use one current runtime snapshot. Pending decisions restore their
+    // frozen configuration even when a newer Supabase snapshot is available.
     runtime_config: Option<LiveRuntimeConfig>,
-    // Live CLOB /book fetcher for the price-impact gate (#398 WS2). Shared `Arc` with the snapshot
+    // Live CLOB /book fetcher for the price-impact gate. Shared `Arc` with the snapshot
     // worker so the 5 rps rate gate is global. Consulted for every admitted signal.
     book_fetcher: Arc<B>,
     // Mandatory price-impact gate cap in bps, rebuilt per event from the runtime-config snapshot.
     price_impact_cap_bps: i32,
-    // Live account contexts (#508): armed targets stage dispatch aggregates. `None` in
-    // tests / when Supabase is off — zero targets, Phase-A baseline behavior.
+    // Armed live targets stage dispatch aggregates. Without account contexts,
+    // no targets or dispatch seeds are created.
     live_accounts: Option<crate::live_accounts::LiveAccounts>,
     live_journal: Option<Arc<pe_execution_core::LiveJournal>>,
     live_dispatch_ready: Option<Arc<tokio::sync::Notify>>,
@@ -648,7 +643,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         )
     }
 
-    /// Seal qualification against the caller's exact source candidate (GitHub issue #574).
+    /// Seal qualification against the caller's exact source candidate.
     fn seal_qualification(
         &mut self,
         reason: SealReason,
@@ -1932,8 +1927,8 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
                 let writer_lock = self.watchlist_writer_lock.clone();
                 let result = if let Some(writer_lock) = writer_lock {
                     let _writer_guard = writer_lock.lock().await;
-                    // Freeze the mutable decision basis UNDER the writer lock
-                    // (#544 review round 3): capture is linearized against a
+                    // Freeze the mutable decision basis under the writer lock
+                    // so capture is linearized against a
                     // concurrent refresh, and later watchlist/bankroll moves
                     // cannot change what a resumed continuation decides.
                     let (frozen_basis, policy) = self.freeze_decision_basis(&aggregates.aggregates);
@@ -1949,7 +1944,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
                         let mut fenced = HashSet::new();
                         fenced.insert(result.wallet);
                         // The attached bounded latest-only notifier marks the effective
-                        // projection dirty after this post-commit removal (#544).
+                        // projection dirty after this post-commit removal.
                         self.live_watchlist.remove_fenced(&fenced);
                     }
                     result
@@ -2487,7 +2482,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         Ok(())
     }
 
-    /// Install the scenario-only clock/fault seams (#546). Scenario builds only.
+    /// Install deterministic clock and fault hooks for scenario builds.
     #[cfg(feature = "scenario")]
     pub fn set_scenario_hooks(&mut self, hooks: Arc<ScenarioHooks>) {
         self.scenario_hooks = Some(hooks);
@@ -2668,16 +2663,14 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
 
     // ── Private handlers ──────────────────────────────────────────────────────
 
-    /// Impact-gate ladder plan (#508 Phase A): one `/book` fetch per admitted signal feeds
+    /// One `/book` fetch per admitted signal feeds
     /// the band gate, sizing plan, and paper fill basis.
     ///
-    /// Called only when the gate is enabled (`price_impact_cap_bps ≥ 1`). Every failure is a
-    /// typed skip reason and **fails closed** — unusable book (missing token, fetch
-    /// error/timeout, corrupt levels, empty ladder, stale snapshot) and an in-band ladder
-    /// affording no atomic share both produce no order. The planner budget follows the sizing
-    /// mode: `Dollar` requests its USD notional; `Contract` requests its exact configured count;
-    /// `Kelly` requests its allocator result. The venue planner declines requests that depth or a
-    /// monetary bound cannot satisfy.
+    /// An unusable book fails shared admission. A usable book that affords no atomic
+    /// share, or a cash-fraction budget below the venue minimum, yields a paper-only
+    /// skip that preserves live targets. `Dollar` supplies USD notional, `Contract`
+    /// supplies an exact count, `Kelly` uses its allocation and `CashFraction` uses
+    /// current cash and starting bankroll. Depth and monetary bounds constrain the plan.
     #[allow(clippy::too_many_arguments)]
     async fn plan_impact_gate(
         &self,
@@ -3038,7 +3031,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
                     order_tick,
                 })
             }
-            // Decision 10 taxonomy (#508): a SUCCESSFUL read whose in-band depth cannot
+            // A successful read whose in-band depth cannot
             // absorb the paper budget is a PAPER-ONLY decision — it must never suppress
             // otherwise-admissible live targets, so it is not a shared rejection. The
             // best ask from the successful read anchors the shared band gate.
@@ -3126,12 +3119,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         }
     }
 
-    /// Stage the #508 dispatch aggregate when the current live-accounts snapshot carries
-    /// armed targets (Decision 10: staged at shared signal admission, durably, BEFORE the
-    /// paper outcome can become durable). Returns the staged `dispatch_id`, or `None` when
-    /// no target exists (no aggregate; the Phase-A baseline path). A staging failure is a
-    /// hard skip signalled as `Err` — the caller abandons the trade without marking it
-    /// seen, so a redelivery can retry the whole admission.
+    /// Durably stage armed live targets at shared admission before the paper outcome
+    /// becomes durable. Return the staged `dispatch_id`, or `None` when no aggregate
+    /// is needed. An error leaves the durable decision open for boot recovery.
     fn stage_dispatch_if_targeted(
         &self,
         signal: &LeaderSignal,
@@ -3170,7 +3160,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             }
         }
         let snapshot = live.snapshot();
-        // #514: no NEW live aggregates while blind — a stale/never-successful accounts
+        // No new live aggregates while blind — a stale/never-successful accounts
         // snapshot stages nothing. Paper execution proceeds unchanged; in-flight recovery
         // and redemption reconciliation do not gate on freshness.
         #[cfg(feature = "scenario")]
@@ -3473,7 +3463,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             .and_then(DecisionEvidenceAccumulator::staged_dispatch_id)
             .is_some();
         // New decisions use the current hot snapshot. A committed continuation instead
-        // reinstalls its complete frozen 17-key snapshot before any post-boundary read.
+        // reinstalls its complete frozen configuration for the recorded era.
         let applied_runtime = pending
             .as_ref()
             .map(|continuation| continuation.facts.applied_configuration.clone())
@@ -3486,11 +3476,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             self.apply_runtime_snapshot(rc);
         }
 
-        // Mark polymarket freshness; in the same lock, evaluate the #530
-        // dual-unhealthy admission block (websocket stale-or-worse AND the poll
-        // source unhealthy). A blocked trade is refused BEFORE any state write -
-        // it stays unseen, so the held cursor / firehose backstop redelivers it
-        // exactly once when a source recovers.
+        // Outside boot recovery, hold the trade while both transports are unhealthy.
+        // Release the health lock between checks so producers can report recovery.
+        // Mark freshness only after the gate clears.
         let admission_blocked = !self.resuming_boot && {
             let h = self
                 .health
@@ -3503,7 +3491,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
                 trade = %trade.source_trade_id,
                 "copy admission blocked: both trade sources unhealthy (#530); holding the trade until a source recovers"
             );
-            // #530 review F1: dropping the refused trade would orphan it — a
+            // Dropping the refused trade would orphan it — a
             // websocket-delivered trade behind the poll cursor is never refetched
             // (the cursor is a bandwidth bound, not a redelivery guarantee). Hold
             // THIS trade instead: the bounded channel backpressures upstream,
@@ -3536,7 +3524,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         }
 
         // INPUT DEDUP: the first action after recording freshness, before any
-        // ledger/cluster mutation. A trade already processed (RTDS then poll
+        // leader-ledger mutation. A trade already processed (RTDS then poll
         // backstop, or a re-poll) must not advance the leader ledger a second time.
         match self.paper_state.is_seen(&trade.source_trade_id) {
             Ok(true) if pending.is_some() => {}
@@ -3548,7 +3536,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             }
         }
 
-        // A durable fence is an immediate decision boundary (#544). Legacy v1 deliveries
+        // A durable fence is an immediate decision boundary. Legacy v1 deliveries
         // still advance the exact ledger when their effect is known, but must not read the
         // watchlist, classify, mutate the entry gate, fetch market/book evidence, fill, or seed.
         if self.bucket_engine.is_fenced(&trade.wallet) {
@@ -3623,7 +3611,8 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         // watchlist lookup below reads the same generation.
         let watchlist = self.live_watchlist.snapshot();
 
-        // Look up wallet in watchlist; skip non-watchlisted wallets.
+        // Missing wallets receive sentinel quality. Pending decisions retain their
+        // frozen classification, and legacy deliveries still advance the ledger.
         let quality = self.quality_for(&watchlist, &trade.wallet);
 
         let (rb, leader_row, signal) = if let Some(continuation) = pending.as_ref() {
@@ -4034,14 +4023,11 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             }
         }
 
-        // Market-liveness + observability (the Gamma mid). Historically (#339) this mid
-        // was ALSO the sizing/gating basis, but it is a 60 s-TTL per-outcome MARK price
-        // that can diverge sharply from the leader's just-executed trade price (observed
-        // ~2× on thin near-resolution markets), so keying sizing/gating off it produced
-        // uncontrolled notional and let fills slip outside the band. We keep fetching it
-        // only to (a) confirm the market is open/priced and (b) log the divergence for
-        // diagnosis; sizing and gating below use `fill_basis` instead. Fail closed on an
-        // absent mid. Continuation 7 relies on admission and the mandatory fresh book.
+        // A cached Gamma mid can diverge sharply from the executed trade price
+        // (about 2× observed in thin near-resolution markets). Using it for sizing
+        // can distort notional and let fills escape the band. Earlier continuations
+        // require a mid for liveness and divergence diagnostics but price from
+        // `fill_basis`. Continuation 7 relies on admission and the mandatory fresh book.
         if !continuation_seven {
             let mid_read = self
                 .mid_price_cache
@@ -4095,14 +4081,11 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             }
         };
 
-        // Mandatory price-impact gate (#508 Phase A, #544): one `/book` fetch produces the
-        // executable-ladder plan that feeds the band gate, sizing plan, and VWAP fill basis.
-        // An unusable book — missing token, fetch error/timeout, corrupt/empty/stale — fails
-        // closed, as does an in-band ladder that affords no atomic share.
-        // A resumed continuation evaluates under its frozen basis; only a fresh
-        // decision reads the live watchlist and bankroll (#544 review round 3).
-        // Selected BEFORE the impact gate so ladder budget, VWAP, and strategy
-        // sizing all share one basis.
+        // One `/book` read supplies the executable ladder, price band and VWAP basis.
+        // Unusable evidence fails shared admission. A usable ladder that affords
+        // no atomic share skips paper only, after live staging.
+        // Continuations restore frozen probability and sizing bankroll. Current
+        // cash is still read for exact economics and cash-fraction sizing.
         let p = pending
             .as_ref()
             .map(|continuation| continuation.facts.frozen_basis.win_rate_p)
@@ -4184,7 +4167,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
                         );
                     }
                 }
-                // Shared-gate rejection (#508 Decision 10): an UNUSABLE admission quote
+                // An unusable admission quote
                 // suppresses every destination, pre-staging — no aggregate.
                 info!(
                     reason = failure.reason,
@@ -4212,7 +4195,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
                 i64::try_from(gate_evidence.checked_at_unix_ms).unwrap_or(i64::MAX),
             );
         }
-        // The order is planned and recorded on the walked book's tick (#881).
+        // The order is planned and recorded on the walked book's tick.
         admission.market.minimum_tick_size = gate_evidence.order_tick;
         let book_receipt = gate_evidence.book_receipt;
         let plan_budget = gate_evidence.budget;
@@ -4229,8 +4212,8 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             self.mode == ExecutionMode::Paper && signal.leader_side == Side::Buy;
         let planned_vwap_basis =
             gate_plan.and_then(|plan| clob_basis_applies.then(|| plan.vwap()).flatten());
-        // Zero-absorb reads still anchor the SHARED band gate on the successful best ask
-        // (#508 Decision 10 — the paper-only skip happens after staging, below).
+        // A usable but unaffordable paper plan retains the best ask for the legacy
+        // band checks. The paper-only skip occurs after live staging.
         let zero_absorb_basis = match &gate {
             GatePlan::NothingAffordable { best_ask } if clob_basis_applies => Some(*best_ask),
             _ => None,
@@ -4261,9 +4244,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             signal.leader_price
         };
 
-        // max_fill_price safety rail (#142): skip BUYs whose FILL price is at or
-        // above the cap (catastrophic payoff geometry near $1). ZERO disables. Gated on
-        // `fill_basis` (the price paid).
+        // Earlier continuations reject a BUY fill basis at or above the cap to avoid
+        // extreme payoff geometry near $1. Zero disables the cap. Continuation seven
+        // applies the band during planning.
         if !continuation_seven
             && signal.leader_side == Side::Buy
             && self.max_fill_price > Decimal::ZERO
@@ -4290,9 +4273,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             return;
         }
 
-        // min_fill_price band floor (run28 cutover, #468 selection↔deployment parity):
-        // skip BUYs whose FILL price is below the entry-band lower bound. Strictly `<` so
-        // the boundary value fills. Also gated on the fill price. ZERO disables.
+        // Earlier continuations reject BUY fill prices strictly below the floor,
+        // allowing equality. Zero disables the floor. Continuation seven applies
+        // the band during planning.
         if !continuation_seven
             && signal.leader_side == Side::Buy
             && self.min_fill_price > Decimal::ZERO
@@ -4319,9 +4302,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             return;
         }
 
-        // ── Shared gates end here. Stage the dispatch aggregate (#508 Decision 10) ──
-        // Every rejection ABOVE suppressed all destinations pre-staging (no aggregate).
-        // Every decision BELOW is paper-only and must never suppress live targets.
+        // ── Final shared admission checks and dispatch staging ──
+        // Observation verification, freshness and scope-drop checks precede new
+        // staging. Subsequent paper-only decisions preserve staged live targets.
         // Resolve and verify the V3 observation ONCE through exact indexed receipt reads before
         // taking the final age sample. Both live staging and paper composition consume this same
         // value; neither may replay the growing source log or introduce unchecked latency after
@@ -4351,7 +4334,7 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         };
         #[cfg(feature = "scenario")]
         self.apply_observation_resolution_clock_advance();
-        // #546: re-check the copy budget with a FRESH time sample immediately before
+        // Recheck the copy budget with a fresh time sample immediately before
         // staging. Channel and awaited-gate delay (book fetch, resolution lookup, the
         // admission hold) must not turn an observation that was fresh at the early gate
         // into a stale fill or dispatch. The recorded same-session entry is deliberately
@@ -4433,16 +4416,15 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         ) {
             Ok(id) => id,
             Err(()) => {
-                // Staging failed: abandoned unseen. #511: exact in-memory rollback so
-                // the held-cursor redelivery re-admits byte-identically.
+                // The durable continuation retains consumed history. Its open row
+                // stops intake so boot recovery can resume the decision.
                 self.rollback_admission(&rb, Some(&signal.market_id));
                 return;
             }
         };
 
-        // Relocated hold/already-filled gate (#508; historically pre-first-BUY): a paper
-        // position we already hold skips the PAPER order only — live targets in the staged
-        // aggregate still execute against their own venue state.
+        // Before continuation seven, an existing paper position skips only the
+        // paper order. Staged live targets evaluate their own venue state.
         #[cfg(feature = "scenario")]
         if self.crash_after_frame_boundary(FrameCrashBoundary::Staging) {
             self.intake_stopped = true;
@@ -4470,8 +4452,8 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             return;
         }
 
-        // Paper-only zero-absorb skip (#508 Decision 10): the successful admission quote
-        // could not absorb an atomic share for the paper budget.
+        // A paper budget that affords no atomic share or falls below the cash-fraction
+        // venue minimum leaves the staged live targets intact.
         if matches!(&gate, GatePlan::NothingAffordable { .. }) {
             info!(
                 reason = "paper budget afforded no atomic share within the impact band (paper-only)",
@@ -4700,13 +4682,11 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         }
     }
 
-    /// #530/#546 copy-budget rule (websocket-primary mode only): the ranker's latency shift
-    /// keeps Δ at 2 s while the owner permits copies through the 120 s window. An observation
-    /// from EITHER source older than the copy budget is admitted for bookkeeping — seen-state,
-    /// leader ledger, and a typed disposition in ONE transaction, so the held cursor (#511)
-    /// advances — but stages no copy. Strict full-`Duration` compare (#530 review F6): 120.5s old
-    /// with a 120s budget IS stale; whole-second truncation would admit up to budget+1s. `now` is
-    /// sampled ONCE per decision and stamps both `age_secs` and `recorded_at_unix`.
+    /// In websocket-primary mode, observations from either source older than the
+    /// configured copy budget receive a bookkeeping-only disposition. The caller
+    /// commits the seen state, leader ledger and disposition together.
+    /// Compare the full `Duration` so a 120.5 s observation exceeds a 120 s budget.
+    /// The supplied `now` stamps both `age_secs` and `recorded_at_unix` for this check.
     fn stale_no_copy(
         &self,
         trade: &IncomingTrade,
@@ -4735,9 +4715,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         })
     }
 
-    /// Commit a typed no-copy admission (seen + leader + disposition, atomically). On failure
-    /// the trade is abandoned unseen and the in-memory admission effects are rolled back, so
-    /// the next reader copy or redelivery re-runs a byte-identical admission.
+    /// Commit seen state, leader and typed disposition atomically. Failed legacy
+    /// admission rolls back tentative effects. Durable continuations keep consumed
+    /// history and remain open for recovery if terminalization fails.
     fn commit_no_copy_or_rollback(
         &mut self,
         trade: &IncomingTrade,
@@ -4796,10 +4776,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         }
     }
 
-    /// Roll back the in-memory admission effects of an abandoned-unseen trade (#511
-    /// pre-frame failure): restore the leader ledger to the captured pre-trade state and
-    /// un-record the tentative same-session entry. Redelivery then re-runs a
-    /// byte-identical admission.
+    /// For tentative legacy admissions, restore the captured leader position and
+    /// rebuild gate history from durable state when necessary. Durable continuations
+    /// disable rollback because the bucket already consumed their history.
     fn rollback_admission(&mut self, rb: &RollbackCtx, unrecord_market: Option<&MarketId>) {
         if !rb.enabled {
             return;
@@ -4896,10 +4875,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
         }
     }
 
-    /// [`Self::commit_no_fill`] that also flips a staged dispatch aggregate with a TYPED
-    /// no-fill outcome (#508 Decision 10) in the same transaction. Every failed local
-    /// finalization surfaces and retries in-process (bounded) — never a silent
-    /// log-and-continue (round-4); restart recovery remains the durable backstop.
+    /// Commit the typed no-fill outcome and any staged dispatch flip in one transaction.
+    /// Failed local commits surface and receive bounded in-process retries. Restart
+    /// recovery remains the durable backstop.
     async fn commit_no_fill_flipping(
         &self,
         trade: &IncomingTrade,
@@ -4978,10 +4956,9 @@ impl<F: PageFetcher + Send + Sync, B: ClobBookFetcher, S: SupabaseStateTrait + C
             .unwrap_or(self.min_quality)
     }
 
-    /// Empirical win-rate probability for a leader, sourced from the watchlist's
-    /// `win_rate_bps` (wins / closed_trades × 10 000). Falls back to `Probability::ZERO`
-    /// if the leader is not in the watchlist (signal will produce no edge → NoEdge error).
-    /// Capture the mutable decision basis for one bucket's leader (#544).
+    /// Freeze the bucket leader's watchlist probability, bankroll and freshness policy.
+    /// A missing leader or watchlist entry yields zero probability. Its effect on
+    /// sizing depends on the configured sizing mode.
     fn freeze_decision_basis(
         &self,
         aggregates: &[pe_source_polymarket_public::ActivityAggregate],
@@ -5049,13 +5026,12 @@ fn next_utc_midnight(unix: i64) -> Option<i64> {
     unix.div_euclid(86_400).checked_add(1)?.checked_mul(86_400)
 }
 
-/// Resolution-horizon gate decision (#290, #339). Returns `Some(reason)` to reject the
+/// Resolution-horizon gate decision. Returns `Some(reason)` to reject the
 /// copy, `None` to allow it.
 ///
-/// `max_secs` rejects markets resolving at least that many seconds out (0 disables the
-/// upper bound); `min_secs` rejects markets resolving sooner than that (0 disables the
-/// lower bound). An unknown resolution time (`None`) always fails closed — the horizon
-/// cannot be confirmed, so the copy is skipped.
+/// Measure seconds until the next UTC midnight after the supplied market timestamp.
+/// Reject at or above `max_secs` and below `min_secs`. Zero disables the corresponding
+/// bound. Missing timestamps and unrepresentable horizons fail closed.
 fn check_resolution_horizon(
     resolution_unix: Option<i64>,
     now_unix: i64,
@@ -5078,8 +5054,6 @@ fn check_resolution_horizon(
     }
     None
 }
-
-// ── Stub risk snapshot ────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -7998,8 +7972,8 @@ mod tests {
         }
     }
 
-    /// PASS: a halt owned by a live account blocks the paper snapshot through the global set.
-    /// FAIL: paper evaluates only its locally derived risk state and approves the entry.
+    /// Legacy risk snapshots must round-trip byte-for-byte with their drawdown stops.
+    /// An explicit kill-only policy must survive serialization.
     #[test]
     fn legacy_snapshot_roundtrips_identically_and_keeps_stops() {
         let mut snapshot = healthy_risk_snapshot();
@@ -8199,7 +8173,7 @@ mod tests {
                 succeeds,
                 "cash={cash}, depth={depth}"
             );
-            // A refusal is paper-only: it never suppresses live targets (#508 Decision 10).
+            // A paper-only refusal never suppresses live targets.
             assert!(
                 succeeds
                     || matches!(
@@ -8311,7 +8285,6 @@ mod tests {
 
     #[test]
     fn unknown_resolution_fails_closed() {
-        // Both bounds active: a missing resolution time is always rejected.
         assert_eq!(
             check_resolution_horizon(None, NOW, 259_200, 60),
             Some("market resolution time unknown")
