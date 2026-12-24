@@ -168,6 +168,10 @@ class Scope(unittest.TestCase):
         before, _ = self.merge("scripts/pe_watchdog.py")
         self.assertEqual(self.scope(before, event="pull_request"), {**NOTHING, "drift": True})
 
+    def test_a_non_ascii_name_is_recognised(self):
+        before, _ = self.merge("site/pnl–chart.ts")
+        self.assertEqual(self.scope(before, event="pull_request"), NOTHING)
+
     def test_a_missing_base_fails_instead_of_skipping_everything(self):
         self.merge("crates/lib.rs")
         with self.assertRaises(subprocess.CalledProcessError):

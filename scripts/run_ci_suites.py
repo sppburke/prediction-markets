@@ -99,7 +99,9 @@ def uncommitted():
 def changed_files(base):
     """Files HEAD changes since it left `base`. A missing base is an error, not an empty change."""
     fork = output("git", "merge-base", base, "HEAD")
-    return output("git", "diff", "--no-renames", "--name-only", fork, "HEAD").splitlines()
+    # Git quotes a path with a non-ASCII character by default, and a quoted path matches no list.
+    return output("git", "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", fork,
+                  "HEAD").splitlines()
 
 
 def select(changed):
