@@ -5403,7 +5403,7 @@ mod tests {
     #[test]
     fn empty_snapshot_anchor_blocks_fallthrough_to_prior_week() {
         // Without the empty-anchor design, a Dune-empty week W2 would silently let
-        // for_date(W2) fall through to W1's pool. The sentinel row prevents that.
+        // snapshot_for_date(W2) fall through to W1's pool. The sentinel row prevents that.
         let dir = TempDir::new().unwrap();
         let mut cache = tmp_cache(&dir);
         let w1 = addr("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");

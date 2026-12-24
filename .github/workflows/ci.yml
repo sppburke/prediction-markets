@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # A missing output runs its jobs.
+    # A missing output runs or fails its jobs; it never skips them.
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
       nextest: ${{ steps.scope.outputs.nextest }}

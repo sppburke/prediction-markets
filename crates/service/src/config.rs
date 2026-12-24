@@ -132,16 +132,14 @@ pub struct ServiceConfig {
 
     // ── Copy-entry gate (first-ever-entry; issues #290, #339) ─────────────────
     /// Maximum *current* market price at which a BUY copy will fill, as a decimal string.
-    /// Mirrors the issue-#142 backtest `max_signal_price` cap so live sizing matches
-    /// backtest: a BUY whose current price is `>=` this is skipped (catastrophic payoff
-    /// geometry near $1). Set to `"0"` to disable. See `docs/_GLOSSARY.md`: `max_fill_price`.
+    /// A BUY whose current price is `>=` this is skipped (catastrophic payoff geometry near
+    /// $1, issue #142). Set to `"0"` to disable. See `docs/_GLOSSARY.md`: `max_fill_price`.
     #[serde(default = "default_max_fill_price")]
     pub max_fill_price: String,
 
     /// Minimum *current* market price at which a BUY copy will fill, as a decimal string —
     /// the run28 entry-band lower bound (0.15), enforced at copy time so selection and
-    /// deployment share the filter (the #468 lesson). Mirrors the backtest
-    /// `min_signal_price` floor semantics exactly: a BUY whose current price is `<` this
+    /// deployment share the filter (the #468 lesson). A BUY whose current price is `<` this
     /// is skipped (the boundary value itself fills). Set to `"0"` to disable.
     /// See `docs/_GLOSSARY.md`: `min_fill_price`.
     #[serde(default = "default_min_fill_price")]

@@ -34,7 +34,7 @@ including its seed, carried-drop and capacity prerequisites. Legacy `fetch`, `ba
 no-argument and positional-TOML bootstrap invocations refuse before cache creation (#842).
 `cache-init` retains its seed and finalized format-three drops-source requirements.
 
-See [`docs/22-ONBOARDING.md`](docs/22-ONBOARDING.md) for the environment-variable catalogue and startup sequence.
+See [`docs/22-ONBOARDING.md`](docs/22-ONBOARDING.md) for the environment-variable catalogue.
 
 ## Toolchain
 

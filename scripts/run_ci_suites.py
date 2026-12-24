@@ -46,10 +46,11 @@ DRIFT_SUITES = (
 )
 DRIFT_SHARDS = {"test_rank_and_push.py": 4}
 CONTRACTS = {
-    "skill projections": "bash scripts/check_skill_parity.sh",
+    "skill projections": "bash scripts/check_skill_parity.sh && bash scripts/check_skill_parity.sh --sync"
+                         " && git diff --exit-code -- .claude CLAUDE.md",
     "agent workflow contracts": "python3 scripts/check_agent_workflow_contract.py",
     # `bash -n a.sh b.sh` checks only the first file, so each script gets its own call.
-    "shell syntax": "for script in scripts/deploy/*.sh scripts/paper_reset/*.sh; do bash -n $script || exit 1; done",
+    "shell syntax": "for script in scripts/deploy/*.sh scripts/paper_reset/*.sh; do bash -n \"$script\" || exit 1; done",
 }
 LINT = {
     "toolchain": "rustc --version | grep -F 1.95.0",
@@ -129,7 +130,7 @@ def already_passed(before):
     runs = output("gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/ci.yml/runs"
                   "?event=pull_request&status=success&per_page=100",
                   "--jq", ".workflow_runs[] | .head_commit.tree_id + \" \" + .head_sha")
-    for tested, head in (line.split() for line in runs.splitlines()):
+    for tested, _, head in (line.partition(" ") for line in runs.splitlines()):
         if tested == tree:
             output("git", "fetch", "--quiet", "origin", head)
             return subprocess.run(["git", "merge-base", "--is-ancestor", before, head], cwd=ROOT).returncode == 0

@@ -447,7 +447,7 @@ async fn min_fill_price_blocks_low_current_price() {
 }
 
 /// PASS: a copy whose FILL price is EXACTLY the floor fills — the bound is inclusive
-///       (`< floor` skips), mirroring the backtest `min_signal_price` semantics. Leader
+///       (`< floor` skips). Leader
 ///       0.15 → fill 0.15 × 1.05 = 0.1575, and the floor is set to exactly 0.1575, so the
 ///       comparison is `0.1575 < 0.1575` = false → admit. (Pins the strict-`<` boundary
 ///       on the fill basis; a `<`→`<=` regression would flip this to 0 fills.)
