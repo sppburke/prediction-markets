@@ -3,8 +3,8 @@
 //! Key tables:
 //! - `trades` — per-trade rows indexed by `(wallet_hex, timestamp_unix)`. Purging
 //!   a wallet removes its trades.
-//! - `leaderboard_snapshots` — `(snapshot_at_unix, wallet_hex)` rows, one row-set per
-//!   `pe-bootstrap` run, written from the post-filtered watchlist when `write_snapshot` is enabled.
+//! - `leaderboard_snapshots` — `(snapshot_at_unix, wallet_hex)` rows written by
+//!   `pe-bootstrap watchlist` from the post-filtered watchlist when `write_snapshot` is enabled.
 //! - `market_resolutions` — source-tagged resolutions; `winning_outcome_id NULL` means
 //!   no explicit winner (including voided markets).
 //! - `market_schedules` — source-tagged schedules. A NULL end date enters the
@@ -662,9 +662,8 @@ pub struct PriceBackfillTarget {
 }
 
 /// Minimum points in a `(market, token)` series for it to count as "usable" in
-/// [`WalletCache::price_series_coverage_report`]. The ≥3-point threshold matches
-/// `clv_source_comparison`, keeping coverage comparable to its measured ~63.6% CLOB
-/// usable-series ceiling. Canonical default in `docs/_GLOSSARY.md` "Bootstrap defaults".
+/// [`WalletCache::price_series_coverage_report`]. Canonical default in
+/// `docs/_GLOSSARY.md` "Bootstrap defaults".
 const MIN_USABLE_SERIES_POINTS: i64 = 3;
 
 /// CLOB price-series coverage over the resolved-with-winner universe, returned by
@@ -853,11 +852,9 @@ impl WalletCache {
         // (events-sourced before this change) stay NULL until a re-run. Mirrors
         // the `start_date_unix` nullable-migration precedent above.
         add_column_if_missing(&conn, "token_conditions", "outcome_index", "INTEGER NULL")?;
-        // Add `source` provenance to market_price_history so the CLV
-        // bake-off can distinguish CLOB-derived points from a future trades-derived series. DBs
-        // created before this change keep `DEFAULT 'clob'` — correct since every pre-migration row
-        // was written by the CLOB `/prices-history` backfill (the only writer). Mirrors the
-        // market_resolutions / market_schedules `source` precedent above.
+        // Add `source` provenance to `market_price_history` so CLOB-derived points remain
+        // distinguishable from any other price series. Existing rows keep `DEFAULT 'clob'`
+        // because the CLOB `/prices-history` backfill is the only writer.
         add_column_if_missing(
             &conn,
             "market_price_history",

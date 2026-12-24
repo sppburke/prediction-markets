@@ -1,6 +1,6 @@
 //! `pe-bootstrap prices-history` — standalone, resumable, additive-only CLV/Gamma
 //! backfill for the retired ranker bake-off. Not a stage of the daily
-//! `rank_and_push.sh` refresh (discover → backfill → events → resolutions → purge).
+//! `rank_and_push.sh` refresh.
 //!
 //! Two passes over the resolved-market universe, both idempotent:
 //!

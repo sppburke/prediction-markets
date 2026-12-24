@@ -375,8 +375,6 @@ impl<F: PageFetcher + Send + Sync> GammaFetcher<F> {
     }
 }
 
-// ── Convenience: build indexes without running a full bootstrap ───────────────
-
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

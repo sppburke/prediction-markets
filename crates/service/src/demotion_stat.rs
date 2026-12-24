@@ -306,10 +306,9 @@ mod tests {
         assert!(empirical_bernstein_half_width(&[dec!(-12.5)], ALPHA).is_none());
     }
 
-    /// Reference vector (mixed, n = 8): the retired Python harness (#421),
-    /// at δ = 0.10, computes mean = −9.125,
-    /// deviation = 31.841723, upper = +22.716723 → NOT demotable. The Rust port must
-    /// agree to 1e-4 (Decimal vs binary-float sqrt/ln rounding).
+    /// Reference vector (mixed, n = 8): at δ = 0.10, empirical-Bernstein computes
+    /// mean = −9.125, deviation = 31.841723, upper = +22.716723 → NOT demotable.
+    /// The Rust implementation must agree to 1e-4 (Decimal vs binary-float sqrt/ln rounding).
     #[test]
     fn eb_matches_python_template_mixed_vector() {
         let sample = [
