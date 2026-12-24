@@ -257,15 +257,14 @@ prepare_branch() {
   cp "$target_binary" "$branch_root/target/pe-service"
   cp "$old_config" "$service/smoke-test/service.toml"
   cp "$target_config" "$branch_root/target/service.toml"
-  cp "$old_environment" "$branch_root/old.template"
-  cp "$target_environment" "$branch_root/target.template"
   cp "$run_root/credentials" "$branch_root/credentials"
   printf 'SUPABASE_DB_URL=%s\n' "$SUPABASE_DB_URL" >> "$branch_root/credentials"
   chmod 600 "$branch_root/credentials"
   # Every normalized assignment is explicit and hash-bound; unknown secret-bearing assignments are dropped.
   # The venue substitution happens here, so the evidence keeps hashing the unedited target environment.
   for tuple in old target; do
-    env_file_values "$branch_root/$tuple.template" "${SERVICE_ENV_ALLOWLIST[@]}" | python3 -c 'import json,pathlib,sys
+    environment=${tuple}_environment
+    env_file_values "${!environment}" "${SERVICE_ENV_ALLOWLIST[@]}" | python3 -c 'import json,pathlib,sys
 root,tuple,port,http,venue=sys.argv[1:]; root=pathlib.Path(root); generation=root/"prediction-markets/gen/capture"
 values=dict(part.decode().split("=",1) for part in sys.stdin.buffer.read().split(b"\0") if part)
 credentials=dict(line.rstrip("\n").split("=",1) for line in (root/"credentials").read_text().splitlines())

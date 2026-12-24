@@ -23,10 +23,9 @@ NOTHING = {"rust": False, "nextest": [], "drift": False, "generation": [], "fina
 
 
 def outputs(*groups):
-    """The exact outputs when these groups run; "financial 1" is the first financial-era shard alone."""
-    chosen = {name: EVERYTHING[name] if name in groups or (name == "nextest" and "rust" in groups) else none
-              for name, none in NOTHING.items()}
-    return {**chosen, "financial": ["1/8"]} if "financial 1" in groups else chosen
+    """The exact outputs when these groups run."""
+    return {name: EVERYTHING[name] if name in groups or (name == "nextest" and "rust" in groups) else none
+            for name, none in NOTHING.items()}
 
 
 class Selection(unittest.TestCase):
@@ -39,8 +38,7 @@ class Selection(unittest.TestCase):
             ".github/workflows/site.yml": (),
             ".agents/skills/dev-cycle/SKILL.md": (),
             ".claude/settings.json": (),
-            "docs/_GLOSSARY.md": ("financial 1",),
-            "docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md": ("financial 1",),
+            "docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md": (),
             "docs/29-ACTIVITY-LATENCY-MEASUREMENT.md": ("rust",),
             "docs/.gitattributes": ("rust", "drift"),
             "deploy/systemd/pe-service.service": ("drift",),
@@ -75,7 +73,7 @@ class Selection(unittest.TestCase):
             "README.md": [],
             "site/app/page.tsx": ["site"],
             ".github/workflows/site.yml": ["site"],
-            "docs/_GLOSSARY.md": ["financial activation 1/8"],
+            "docs/_GLOSSARY.md": [],
             "crates/service/src/main.rs": rust + drift,
             ".github/workflows/ci.yml": rust + activation + drift,
         }.items():

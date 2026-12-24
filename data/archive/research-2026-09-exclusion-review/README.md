@@ -1,5 +1,8 @@
 # research-2026-09-exclusion-review — evidence for `docs/37-WALLET-EXCLUSION-DECISION-RECORD.md`
 
+The documents named below were removed from the repository in December 2026; read them with
+`git show 522f1f0:docs/<name>`.
+
 Findings document: `docs/37-WALLET-EXCLUSION-DECISION-RECORD.md` (issue #589). Evidence class:
 **read-only review inputs and derived summaries**; nothing here authorizes a state change.
 

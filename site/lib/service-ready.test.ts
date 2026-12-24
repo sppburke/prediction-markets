@@ -14,10 +14,11 @@ describe("service readiness contract", () => {
         issues: status === 200 ? [] : ["critical_task_failed"],
         live_control_contract: "owner_requested_mode_v1",
       }), { status }));
-      expect(await readServiceReady("http://127.0.0.1:8000/health/ready", request)).toEqual({
+      expect(await readServiceReady(request)).toEqual({
         contract: "updated", ready: status === 200,
         issues: status === 200 ? [] : ["critical_task_failed"],
       });
+      expect(request.mock.calls[0]?.[0]).toBe("http://127.0.0.1:8080/health/ready");
       expect(request.mock.calls[0]?.[1]?.cache).toBe("no-store");
     }
   });
@@ -37,11 +38,11 @@ describe("service readiness contract", () => {
       options?.signal?.addEventListener("abort", () => reject(new Error("timed out")));
     }));
     expect(SERVICE_READY_TIMEOUT_MS).toBe(2_000);
-    expect((await readServiceReady("http://localhost:8000/health/ready", timeout)).contract).toBe("unreachable");
+    expect((await readServiceReady(timeout)).contract).toBe("unreachable");
     const disconnected = vi.fn<typeof fetch>().mockRejectedValue(new Error("connection refused"));
-    expect((await readServiceReady("http://localhost:8000/health/ready", disconnected)).contract).toBe("unreachable");
+    expect((await readServiceReady(disconnected)).contract).toBe("unreachable");
     const unreadable = vi.fn<typeof fetch>().mockResolvedValue(new Response("not JSON"));
-    expect((await readServiceReady("http://localhost:8000/health/ready", unreadable)).contract).toBe("unreachable");
+    expect((await readServiceReady(unreadable)).contract).toBe("unreachable");
   });
 
   it("keeps Request mode visible without enabled or review controls", () => {

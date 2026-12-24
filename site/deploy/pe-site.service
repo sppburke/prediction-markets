@@ -1,22 +1,14 @@
-# systemd unit for the pe-analytics-site Next.js dashboard (#398 WS3, step 21).
-# Install on the VPS: copy to /etc/systemd/system/pe-site.service (adjust User/WorkingDirectory),
-# then: sudo systemctl daemon-reload && sudo systemctl enable --now pe-site
+# Install: copy to /etc/systemd/system/pe-site.service and pe-site-run.sh to /home/sean, then
+# sudo systemctl daemon-reload && sudo systemctl enable --now pe-site
 [Unit]
-Description=pe-analytics-site (Next.js dashboard, single-email SSO) — issue #398 WS3
+Description=Website (Next.js)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=sean
-# Adjust to the checkout path on the VPS (e.g. /home/sean/prediction-markets/site).
-WorkingDirectory=/home/sean/prediction-markets/site
-# EnvironmentFile (chmod 600) supplies AUTH_SECRET, AUTH_GOOGLE_CLIENT_ID/SECRET, AUTH_URL,
-# SUPABASE_SERVICE_ROLE_KEY, PE_AGE_RECIPIENT, and NEXT_PUBLIC_SUPABASE_URL/ANON_KEY.
-# PE_AGE_RECIPIENT is public key material; its matching private identity never belongs here.
-EnvironmentFile=/home/sean/prediction-markets/site/.env.production
-# Run the pre-built Node server on localhost; nginx terminates TLS and reverse-proxies to it.
-ExecStart=/usr/bin/npm run start -- -p 3000
+ExecStart=/home/sean/pe-site-run.sh
 Restart=on-failure
 RestartSec=5
 

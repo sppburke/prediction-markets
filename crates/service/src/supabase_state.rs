@@ -469,7 +469,7 @@ impl SupabaseStateClient {
     /// the server cap drops below the requested limit. Offset pagination assumes a
     /// stable ordered set, which every legitimate writer's own sequencing guarantees:
     /// this service's writers spawn only after boot completes, and backfill/reset run
-    /// with the service stopped per their runbooks (docs/34/35).
+    /// with the service stopped (docs/35).
     pub async fn fetch_positions(&self) -> Result<Vec<PaperPositionRow>, SupabaseStateError> {
         self.fetch_positions_paged(PAPER_POSITIONS_PAGE_LIMIT, PAPER_POSITIONS_MAX_ROWS)
             .await

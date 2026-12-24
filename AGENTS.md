@@ -1,284 +1,168 @@
-# Repository Agent Standard
+# Working in this repository
 
-## Scope and precedence
+Instructions for every coding agent. `CLAUDE.md` is a symlink to this file. What the owner says in the
+current conversation comes first, then this file, then the documents.
 
-`AGENTS.md` is the canonical shared instruction file for this repository. `CLAUDE.md` must be a
-relative symlink to `AGENTS.md` so supported coding-agent hosts receive the same project standard.
-The managed projections require a symlink-capable Git checkout (Linux, macOS, or WSL with symlinks
-enabled); a native checkout that materializes symlinks as link-text files is unsupported.
+## What this is
 
-Follow the active instruction hierarchy. An applicable repository skill may specialize execution,
-approval gates, mutation boundaries, verification, stopping conditions, and output. Reconcile
-compatible rules and report a genuine conflict rather than silently choosing one.
+We find Polymarket wallets that win on 15-minute markets and copy their first buys.
 
-The user's request defines the desired outcome. It does not authorize unrelated changes, production
-mutation, live trading, destructive recovery, or external side effects outside the selected workflow.
+| Part | Runs on | Code |
+|---|---|---|
+| Ranking: collects the trades of the wallets we know, tests which were worth copying, publishes the result | Forge, a small ARM computer, in a loop | `crates/bootstrap`, `scripts/rank_and_push*.sh` and the Python scripts they call |
+| Copying: follows the wallets that passed, copies on paper and, on accounts the owner has armed, with real money | the trading server (VPS): `pe-service` | `crates/service` and the crates it uses |
+| Website: results, settings, accounts | the same server: `pe-site` | `site/` |
+| Monitoring: tells the owner when something breaks, checks every day for missed copies | merlin, another small ARM computer | `scripts/pe_watchdog.py`, `scripts/missed_copy_check.py` |
+| Data: rankings, settings, paper results, accounts | Supabase Postgres | `scripts/supabase_*.sql` |
 
-## Repository workflow catalog
+## How to work
 
-The canonical, host-neutral workflow catalog is `.agents/skills/*/SKILL.md`.
+- **Make the smallest complete change.** Write software the way DHH does: simple, concise, elegant.
+  Reuse what exists. Delete what your change makes unnecessary. Ask first whether the tools and data we
+  already have can do it.
+- **Fix the class, not the example.** A wallet, market or error the owner names is an example of a
+  problem. Solve the problem; never hard-code the example.
+- **No speculative hardening.** Add a guard, fallback, retry or setting only for a failure you have proven: by
+  the code itself, a reproduction or a failing test. An incident tells you what to reproduce. Remove such code
+  when you meet it without that proof.
+- **One plan, one worktree, one pull request, no follow-ups.** Add the side issues you meet to the plan, have
+  that part reviewed too, and fix them in the same change. File a separate issue only for something big, and
+  tell the owner what you filed and why.
+- **Other agents work here too.** When you start, at each step, before every push and while you wait, read the
+  comments on your issue and pull request, the open pull requests, and the changes in other worktrees, also
+  the uncommitted ones. Where work overlaps, agree in a comment on who goes first; use issue #588 if the other
+  work has none. Without an answer, the change that is further along goes first. Never overwrite, reset or
+  delete work you did not make.
+- **Use helpers, and check them.** Delegate searching, drafting and reviewing. Verify what comes back
+  before you act on it. Helpers never change production, push or post.
+- **Save wall-clock time, not care.** Run independent work and tests at the same time; if tests fail only under
+  load, run fewer at once. Never skip or weaken a check to be faster.
+- **Look after the machines.** Several sessions share them. Limit what a heavy job may use and watch processor,
+  memory and disk while it runs. Start a long job detached, with its process id, log and exit status in files,
+  and watch for its failure as well as its success. End only processes you started, by id. Give each worktree
+  its own build folder on the large disk (`/mnt/data/cargo-target/<worktree>`). Delete what you created once it
+  is no longer needed; look into anything else before you delete it.
 
-- Codex reads `.agents/skills/` as the repository catalog.
-- Claude Code reads `.claude/skills/`, whose managed per-skill directory symlinks point to
-  `.agents/skills/`.
-- A runtime without repository-skill discovery must inspect `.agents/skills/*/SKILL.md` directly.
+## Evidence
 
-For every task, select the smallest skill set whose frontmatter covers the request. If the user names
-an available skill, use it. Before acting, read every selected `SKILL.md` completely and every
-reference it marks required for the task. Do not load unrelated references merely because they
-exist.
+State a fact only after you checked it. Decide what would prove you wrong and look for that first. Use the
+strongest source that can answer, go further down only when it can't, and settle contradictions before you
+conclude. From strongest to weakest:
 
-The selected skill owns its task-specific lifecycle. The primary agent remains responsible for
-applying it correctly, verifying helper output, and preserving user work.
+1. the code, tests and settings at this commit, a database query, a test you ran now;
+2. logs, live answers and process state you captured now;
+3. documents here, and a vendor's official documentation, opened now;
+4. memory, summaries and other websites: only when nothing above can answer, and say so.
 
-Skill content must remain host-neutral: describe capabilities and outcomes, not model names,
-vendor-specific gates, or one host's tool spelling. When a skill changes, edit only `.agents/skills`,
-then run:
+Code shows what a commit does, not what production runs: look at the installed version for that. A test
+proves only what it exercises. Fill gaps with read-only checks or short isolated experiments, and remove
+them afterwards. When something can't be checked, say what you **checked**, what it **showed**, what is
+**unknown** and what is **needed**.
 
-```bash
-bash scripts/check_skill_parity.sh --sync
-bash scripts/check_skill_parity.sh
-python3 scripts/check_agent_workflow_contract.py
-```
+## Talking to the owner
 
-Commit the canonical change and managed Claude projections together. Never edit a generated
-projection independently.
+- Answer the question in the first line. Then add only what changes a decision.
+- Use plain words and short sentences. Avoid acronyms, internal names and issue numbers.
+- Give times in US Central Time. Call an estimate an estimate, and say what would make it slip.
+- Report a problem the same day, including your own mistakes and what the system cannot do.
+- When only the owner can decide, send a separate short message: numbered questions, lettered options,
+  one marked recommendation. Meanwhile go on with everything that does not depend on the answer. Decide
+  reversible technical details yourself and mention them.
+- End a task with what changed, how you know it works, what is still open and why, and what is left for the
+  owner, if anything.
+- Never create desktop notifications.
 
-## Mission and canonical sources
+## Production
 
-This repository hosts `prediction-edge`, a Rust 1.95.0 / Rust 2024 trading and research workspace
-for Polymarket and Kalshi. It is event-sourced and replayable; Winner-Follow is the first strategy.
+Looking is always allowed if it stays light: no heavy disk reads on the trading server, nothing hungry
+for memory on Forge while a ranking stage runs, no long transactions on the production database.
 
-Before planning or editing, read in this order:
+Deploying is part of finishing a change (owner, 2026-12-23). After the merge you may restart the affected
+service once, or install the release on Forge between two ranking cycles. Then check it live and report it.
+If a new version does not come up, its script may stop the trading service, or start the website's previous
+release again. Tell the owner at once.
 
-1. `docs/_BASELINE.md` — toolchain, lints, and common acceptance contract.
-2. `docs/_GLOSSARY.md` — canonical vocabulary, types, config defaults, rate/latency limits,
-   idempotency, and promotion rules.
-3. `docs/19-WINNER-FOLLOW-STRATEGY.md` — canonical risk caps, Kelly fractions, eligibility, modes,
-   approvals, and halt behavior.
-4. `docs/AGENTS.md` and `docs/SKILLS.md`.
-5. `docs/16-RUST-WORKSPACE-ARCHITECTURE.md` plus the relevant phase, venue, source, or runbook.
-6. Current official venue/source documentation when required by
-   `docs/21-RESEARCH-AND-SOURCE-DISCOVERY.md`; source TTL and `Last checked` policy lives in
-   `docs/15-SOURCES.md`.
+Anything else needs the owner's explicit words for that action, every time:
 
-`README.md` is the overview, not the canonical home for duplicated thresholds or type contracts.
-Docs use numbered prefixes for sequence and scope; underscore-prefixed files are canonical shared
-references. Keep new docs focused and link canonical values instead of restating them.
+- live trading: arming an account, its mode, keys, limits or orders;
+- a paper P&L reset;
+- stopping, killing or disabling a production program, beyond that one restart;
+- changing settings or deleting data in production;
+- publishing a ranking while wallets or trades are missing.
 
-Doc authority on conflict:
+The `operate` skill has the procedures. Never print or commit secrets, credentials, private data or the live
+settings, and copy them only where a runbook says so.
 
-1. `docs/_BASELINE.md`;
-2. `docs/_GLOSSARY.md`;
-3. `docs/19-WINNER-FOLLOW-STRATEGY.md`;
-4. phase/venue/source docs (`00–17`, `20`, `21`, and later task-specific docs);
-5. bootstrap prompt `docs/18-CODEX-RUST-BOOTSTRAP-PROMPT.md`.
+## Rules of the system
 
-Fix the lower-priority source. Do not duplicate a numeric threshold: add the default only to
-`_GLOSSARY.md` or the canonical TOML in `19-`, then reference it elsewhere.
+- A wallet is the unit we rank and follow. We do not infer who owns a wallet or link wallets.
+- We copy a wallet's first buy in a market, never its sells, and hold until the market settles.
+- The service copies exactly what the ranking measured. A rule that changes on one side (markets, price
+  range, time to settlement, first buy) changes on the other in the same pull request.
+- Wallets once marked as infrastructure stay excluded for good.
+- Missing, stale or contradictory evidence means no trade.
+- Paper and live start from the same signal and the same checks. A decision can be replayed from what was
+  recorded, so record every input that affects one: its source, its own time and when we saw it, the versions of
+  its format and of the code that read it, and the hash of what arrived.
+- Ranking math, classification, sizing and risk checks are pure: no network, database or clock inside.
+- Strategies return an `OrderIntent`. Only `execution-core`, through the service's venue adapter, sends an
+  order. `source-*` crates never depend on `venue-*` crates, nor `venue-*` on a strategy.
 
-**Phase N** is build sequence; **Strategy N** is strategy identity. They are different axes. Use
-`docs/_GLOSSARY.md` terminology exactly.
+## Code
 
-## Evidence-first verification
+- Rust for everything the trading service runs, Python for ranking and operations scripts, TypeScript
+  only in `site/`.
+- In Rust, money, prices, probabilities, quantities and fees are `rust_decimal` or whole units, never
+  floats. No narrowing `as` casts. Every channel is bounded and says what happens when it is full. No file,
+  database or long computing work on an async worker.
+- Tests use a fixed clock, a fixed seed and recorded inputs, never the network. A flaky test is a bug.
+- Encode contracts, units, and invariants in types, names, and tests first. Keep code comments sparse
+  and high-signal: document only non-obvious *why* constraints, external/broker/API quirks, subtle
+  failure modes, or unencoded units/invariants—never line-by-line *what* narration or changelog prose.
+  Never leave commented-out dead code, and treat updating or deleting stale comments adjacent to
+  changed code as mandatory in the same diff.
 
-Apply `docs/_EVIDENCE-FIRST.md` to factual claims in answers, planning, diagnosis, review, and
-self-checks.
+## Testing and pushing
 
-1. State the material claim internally and break it into concrete conditions.
-2. Pre-commit evidence that would falsify it and search for that first.
-3. Inspect the highest applicable authority for the exact revision, environment, venue, wallet class,
-   and time window.
-4. Continue when the first source is incomplete, indirect, stale, or scoped to a different target.
-5. Reconcile conflicts explicitly and state only what the evidence supports.
-
-Evidence order is claim-specific:
-
-- **T1:** current repository code/config/schema/lockfiles/tests, reproducible derivations, and scripted
-  system-of-record queries.
-- **T2:** commands, builds, logs, deployments, live APIs, and recorded I/O captured now.
-- **T3:** repository specifications and exact-version official primary documentation read now.
-- **T4:** indirect sources, summaries, prior-session recollection, and intuition; use only when higher
-  applicable authority cannot resolve the claim and expose the limitation.
-
-Hypotheses may guide investigation; they are not conclusions. A test proves only the failure modes it
-actually exercises. Current checkout code proves that revision's implementation; deployed state
-proves the target environment; specifications prove intended contracts. None substitutes for another.
-
-When proof is blocked, report:
-
-1. **Checked:** exact sources/commands inspected.
-2. **Showed:** what they establish.
-3. **Unknown:** what remains unresolved and why.
-4. **Needed:** the exact evidence or access that would resolve it.
-
-## Engineering decision standard
-
-Apply these principles together and in order:
-
-1. **Preserve intent fidelity.** Implement the stated behavior and observable acceptance criteria;
-   preserve explicit non-goals.
-2. **Require evidence-backed correctness.** Material assumptions and contracts must agree with
-   current code, schema, config, tests, runtime evidence, and the rest of the change.
-3. **Make the minimum complete deployable change.** Include all required consumers, event/replay
-   effects, data transitions, invalidation, config, failure behavior, observability, rollout,
-   recovery, documentation, and focused proof proportionate to risk.
-4. **Reuse the correct semantic owner.** Extend existing crates, traits, types, flows, clients,
-   config, scripts, and tests only when their contracts genuinely fit.
-5. **Follow repository precedent when reuse is impossible.** Prefer explicit invariants and canonical
-   current owners over frequently repeated legacy shapes. Justify every new durable surface.
-6. **Optimize the scoped whole system.** Compare the strongest simpler repository-native alternative
-   for material non-obvious choices.
-7. **Prefer structural simplicity.** Minimize durable surfaces, states, contracts, indirection, and
-   control paths; keep one authoritative owner.
-8. **Define elegance as clarity.** Prefer explicit state/failure semantics, clean boundaries, and a
-   minimal exposed API. Elegance never licenses unrelated refactoring.
-9. **Reject over-engineering and under-engineering equally.** Avoid speculative abstraction, but do
-   not omit correctness, financial safety, replay, compatibility, recovery, operations, or proof.
-
-## Architecture and domain invariants
-
-The workspace uses small crates and strict dependency direction:
-
-```text
-core-types
-  -> config, event-log, resolver-card, source-core, venue-core
-      -> source-* and venue-*
-      -> model-core and model-*
-      -> strategy-core, trader-index, copy-signal-engine, kelly-sizer,
-         strategy-winner-follow, execution-core, risk-engine
-      -> replay, service, cli
-```
-
-Hard rules:
-
-- Source crates cannot depend on venue crates. Venue crates cannot depend on strategy crates.
-- Strategies emit `OrderIntent`; only execution routers submit orders.
-- `risk-engine` is pure and deterministic with no network or database I/O.
-- Production and replay use the same crates. Every live decision must be reproducible from recorded
-  inputs, hashes, config, resolver/model artifacts, and adapter versions.
-- Every external input retains the raw payload hash, source ID, source/observed timestamps, schema
-  version, and parser version required for replay and audit.
-- First-party production services, clients, parsers, models, replay tools, CLIs, and test harnesses
-  are Rust 2024 on pinned Rust 1.95.0. Research/operational scripts may remain tooling; do not
-  introduce Python, Node, or browser automation into the production hot path.
-- No production `unwrap`, `expect`, unchecked `panic!`, or `unsafe`. A reviewed per-crate unsafe
-  exception must be explicit; workspace `unsafe_code = "forbid"` is the default.
-- No raw `f64` for money, prices, probability, quantity, fees, slippage, or balances. Use
-  `rust_decimal` or validated integer ticks/cents/bps. Avoid narrowing `as` casts.
-- No unbounded hot-path channels. Declare backpressure, retry, and drop behavior.
-- Prefer typed state machines, pure risk/ranking/sizing/classification functions, explicit errors,
-  deterministic fixtures, property tests, replay tests, and scenario tests.
-
-Domain constraints:
-
-- Wallet, trader, leader, and candidate are distinct. Ranking and concentration accounting are
-  per-wallet, as defined in `_GLOSSARY.md` and `19-`.
-- Wallet-to-operator clustering and on-chain funder discovery were removed in #326. Do not treat the
-  archived machinery as a current semantic owner or live-decision input.
-- Public Kalshi trades are anonymous. Do not attribute them to a leaderboard trader without official
-  trader-level data or explicitly authorized portfolio access.
-- CrowdIntel/UI scraping and opaque third-party cluster scores are research inspiration, not live
-  production inputs.
-- Resolver evidence is mandatory before trading. Missing, stale, ambiguous, or deferred evidence
-  fails closed.
-- Kelly cost/price inputs use the canonical net-of-fees, slippage, and adverse-selection semantics;
-  do not size from a stale probability merely because the resulting fraction is positive.
-- Risk approvals, Kelly ceilings, idempotency shape, promotion/demotion criteria, halt scope, and
-  runtime config ownership come from `_GLOSSARY.md` and `19-`; do not reproduce values from memory.
-
-## Working method and mutation boundaries
-
-- Before planning or editing, identify the semantic owner, consumers, nearest healthy precedent,
-  persistence/external effects, failure behavior, replay/risk impact, and verification path.
-- Trace material changes end to end rather than reasoning from one file or a happy path.
-- Preserve existing user work and unrelated changes. Never reset, force, broadly clean, or overwrite
-  them to simplify the task.
-- Keep production and external-system investigation read-only unless the user explicitly authorizes
-  the exact mutation or the selected workflow clearly includes it. A development workflow never
-  authorizes live trading.
-- Use read-only helper agents selectively for bounded independent discovery or adversarial review
-  when an applicable skill requests them and they materially improve coverage or latency. The primary
-  reads load-bearing sources, verifies results, owns writes, and reconciles disagreements.
-- Ask only when an unresolved choice changes behavior, permissions, persisted/external contracts,
-  lifecycle, rollout, verification policy, or consequential risk acceptance. Otherwise use and state
-  the repository-native reversible default.
-- Run focused verification first, then broader checks required by blast radius and the selected
-  workflow. Inspect the final diff and repository state before declaring completion.
-
-## Build, test, and workflow gates
-
-Before every push, this must exit 0 on the exact commit being pushed:
+While working, run the narrowest test: `cargo nextest run -p <crate> <name>`. Before **every** push, on the
+exact commit you push, this must exit 0:
 
 ```bash
 python3 scripts/run_ci_suites.py local
 ```
 
-It runs every suite CI would run for the change: the Rust gate below, the Python drift guards, the
-Postgres scenarios in a throwaway container, the activation suites, the site build and the workflow
-contracts. Add new checks to that script. It needs Docker, `psql`, the cargo tools and Node; start it
-with a Python environment prepared like the analytics step in `.github/workflows/ci.yml`.
+It picks the checks your change can affect, as GitHub does for the pull request, and it has no exceptions. It
+needs the Python environment that `README.md` sets up. New checks belong in that script and run beside the
+others. Branch as `feat/<short-name>` from a fresh `origin/main` in its own worktree; never work in the main
+checkout. Never merge while a check is red or still running.
 
-The Rust gate is:
+## Skills
 
-```bash
-rustc --version                                                        # must contain 1.95.0
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo nextest run --workspace --all-features
-cargo deny check
-cargo audit
-cargo metadata --locked --format-version 1 > /dev/null
-```
+If the owner names one of these, or the request fits one, read its `SKILL.md` completely and follow it.
 
-Run a targeted test first with `cargo nextest run -p <crate> <test_name>`.
+| Skill | Use it to |
+|---|---|
+| `feature-dev` | turn a request into a reviewed plan in a GitHub issue |
+| `plan-review` | judge and improve a plan before anything is built |
+| `dev-cycle` | take a change through code, review, merge and deployment |
+| `operate` | check, deploy, restart or repair anything in production |
 
-Tests must be deterministic and proportional to behavior: pure/property tests for rules, replay tests
-for production/replay parity, and scenarios for externally observable wiring, recovery, or risk. Use
-fixed clocks/RNG and recorded fixtures; no live network in tests.
+They live in `.agents/skills`. `.claude/skills` holds links to them, made by
+`bash scripts/check_skill_parity.sh --sync`. Keep them free of any one tool's names.
 
-Docs/skills/tooling-only changes use their relevant contract/syntax/parity checks and `git diff
---check`; do not run the Cargo gate merely because a workflow advanced. Agent workflow changes must
-pass:
+## Documents
 
-```bash
-bash scripts/check_skill_parity.sh
-python3 scripts/check_agent_workflow_contract.py
-git diff --check
-```
+| Read | When you touch |
+|---|---|
+| `docs/16-RUST-WORKSPACE-ARCHITECTURE.md` | anything you don't know yet: programs, hosts, crates, data flow |
+| `docs/19-WINNER-FOLLOW-STRATEGY.md` | whom we follow, what we copy, size, risk, live mode |
+| `docs/15-SOURCES.md` | any outside service |
+| `docs/26-DATA-REFRESH-AND-REOPTIMIZATION-RUNBOOK.md` | the ranking loop on Forge |
+| `docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md` | `pe-service` in production: deploy, reset, recover |
+| `docs/36-POLYMARKET-V2-CANARY-RUNBOOK.md` | the separate live test program |
+| `docs/_GLOSSARY.md` | a word you don't recognize |
+| `site/README.md` | the website |
 
-## Git, commits, and pull requests
-
-- Use isolated `feat/<short-name>` worktrees from fresh `origin/main` for implementation cycles. Do
-  not mix task edits into the primary checkout while that worktree is active.
-- Inspect open PRs, remote branches, and worktrees before claiming scope. Coordinate semantic overlap;
-  filename overlap alone is not the contract.
-- Commit concise imperative summaries, optionally with a scoped prefix. Bodies explain why.
-- Never push a failing or stale-gate head. Bind verification and review to the exact commit SHA; a
-  code/test edit or base merge invalidates affected evidence.
-- PRs include summary, source issue, scope/files, exact tests and results, scenario evidence, gate
-  exceptions, review outcomes, replay impact, risk/financial impact, API/source docs checked,
-  deployment/config/migration impact, rollback, and shortcuts/hacks.
-- Add screenshots only for visual changes.
-- Update `docs/15-SOURCES.md` `Last checked` entries when venue/source contracts are re-verified.
-- Wait for required CI on the current PR head, resync `main`, rerun affected gates/review, then
-  squash-merge with an expected-head guard. Verify the merge's `main` CI before cleanup.
-- Clean up only after remote merge state and post-merge CI are confirmed. Preserve the PR, branch,
-  and worktree when merge or remote state is ambiguous.
-
-## Security and configuration
-
-Do not commit secrets, API keys, credentials, private datasets, live trading configuration, or copied
-production data. Prefer official APIs and primary documentation over scraping or opaque scores.
-Validate configuration at the owning boundary, fail closed where required, and make rollout/rollback
-and audit behavior explicit for risk-bearing changes.
-
-## Communication
-
-Lead with the conclusion, delivered behavior, decision, or blocker. Be precise and direct. Distinguish
-verified fact, inference, judgment, and unknown. Explain enough evidence and reasoning to reproduce
-material conclusions without narrating irrelevant scratch work.
-
-In implementation summaries, report tests, review decisions, replay/risk/deployment impact, skipped
-checks, temporary workarounds, and unresolved concerns. State `none` when a selected workflow requires
-explicit shortcut accounting and there were none.
+A document says what the repository does now. It holds no plans and no history, and it changes in the
+same pull request as the code. A default lives in the code with its reason beside it; documents name it
+instead of copying it.

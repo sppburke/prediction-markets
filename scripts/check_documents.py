@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Checks AGENTS.md, the documents and the skills: every file they name exists, and every skill can be loaded."""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILLS = ROOT / ".agents/skills"
+DOCUMENTS = [ROOT / "README.md", ROOT / "AGENTS.md", *ROOT.glob("docs/**/*.md"), *ROOT.glob("site/*.md"),
+             *ROOT.glob("site/deploy/*.md"), *ROOT.glob("deploy/**/*.md"), *SKILLS.glob("**/*.md")]
+# A path starts with a top-level folder of the repository, in the text or in a command; `docs/26` is short for the
+# document with that number. Not checked: placeholders (<name>), shell variables, and what programs write under data/.
+NAMED = re.compile(r"(?<![\w./~}>-])(?<!\]\()((?:\.agents|\.claude|\.github|crates|deploy|docs|scripts|site|smoke-test|third_party)"
+                   r"/[\w./*@\[\]-]*)(?![\w<$({])")
+LINKED = re.compile(r"\]\((?!https?:|mailto:|#)([^)\s#]+)")
+
+
+def missing_files(document):
+    text = document.read_text(encoding="utf-8")
+    named = {(ROOT, path) for path in NAMED.findall(text)} | {(document.parent, path) for path in LINKED.findall(text)}
+    for base, path in sorted(named, key=lambda item: item[1]):
+        file = re.sub(r"^(docs/\d\d)$", r"\1-*.md", path.rstrip("./"))
+        if not (base / file).exists() and not any(base.glob(file)):
+            yield f"{document.relative_to(ROOT)} names {path}, which does not exist"
+
+
+def skill_problems(folder):
+    """The part of the format that agents need to find a skill: https://agentskills.io/specification"""
+    skill = folder / "SKILL.md"
+    header = re.match(r"---\n(.*?)\n---\n", skill.read_text(encoding="utf-8") if skill.is_file() else "", re.S)
+    fields = dict(re.findall(r"^(\w+):((?:.*)(?:\n[ \t]+.*)*)", header[1], re.M)) if header else {}
+    description = " ".join(fields.get("description", "").split())
+    if fields.get("name", "").strip() != folder.name or len(re.findall(r"\w", description)) < 20 or len(description) > 1000:
+        yield f"{skill.relative_to(ROOT)} needs a header with its folder's name and a description of 20 to 1,000 characters"
+
+
+problems = [problem for document in DOCUMENTS for problem in missing_files(document)]
+problems += [problem for folder in SKILLS.iterdir() for problem in skill_problems(folder)]
+print("\n".join(problems) or f"OK: {len(DOCUMENTS)} documents name only files that exist; {len(list(SKILLS.iterdir()))} skills load")
+sys.exit(bool(problems))

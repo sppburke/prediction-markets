@@ -1435,7 +1435,7 @@ fn aggregate_group(
 }
 
 /// The venue sometimes lists a transaction's fills a second time, every row
-/// repeated 1-8 s later (docs/08, #747). When each later time repeats the
+/// repeated 1-8 s later (#747). When each later time repeats the
 /// earliest time's rows exactly, the group is that earliest listing; any other
 /// mix of times stays causally ambiguous (#544). Rows sharing a time are never
 /// compared, so equal real fills in one transaction still sum.

@@ -160,8 +160,7 @@ fn is_action_eligible(
 
 /// `quality ∈ [0, 100]` → `ppm ∈ [0, 1_000_000]`.
 ///
-/// Linear proxy for reconstruction fidelity. Model-calibrated weights
-/// are deferred to `03-PHASE-MODEL-ENGINE.md`.
+/// Linear proxy for reconstruction fidelity.
 fn confidence_from_quality(quality: ReconstructionQuality) -> ProbabilityPpm {
     ProbabilityPpm(quality.get() as u32 * 10_000)
 }

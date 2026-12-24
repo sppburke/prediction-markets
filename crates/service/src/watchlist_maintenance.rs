@@ -36,8 +36,7 @@
 //!   restore a prepared structural wallet that was excluded from live at boot.
 //! * [`MembershipMode::FullRerank`] — the ranker owns membership at every batch: on a batch
 //!   TRANSITION the newest `latest_ranking` top-`cap` wholesale-REPLACES the live set
-//!   ([`apply_full_rerank_swap`]) — wallets re-earn their slot each push (run28 `docs/33` §5:
-//!   the knockout-only policy was the worst tested; full re-rank the most robust). Memoryless
+//!   ([`apply_full_rerank_swap`]) — wallets re-earn their slot each push. Memoryless
 //!   by design: the ranker's verdict overrides live demotion memory at each batch (the evicted
 //!   set clears), while the knockout above still runs BETWEEN batches as the intra-cycle
 //!   safety rail — a readmitted bleeder is re-demotable on the next tick. In this mode it

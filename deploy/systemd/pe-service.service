@@ -1,0 +1,22 @@
+[Unit]
+Description=pe-service paper trader
+After=network.target
+
+[Service]
+Type=simple
+User=sean
+WorkingDirectory=/home/sean/prediction-markets
+# .env uses bash ${VAR} expansion (e.g. PE_POLYGON_HTTP_URL=${PE_POLYGON_HTTP_URL_SPPBURKE}),
+# which systemd's EnvironmentFile does NOT perform. Source it through bash so the vars
+# expand exactly as they do in an interactive shell, then exec the binary as the main PID.
+ExecStart=/bin/bash -c 'set -a; source /home/sean/prediction-markets/.env; set +a; exec /home/sean/prediction-markets/target/release/pe-service smoke-test/service.toml'
+Restart=on-failure
+RestartSec=10
+# The service installs a graceful-shutdown handler for SIGINT (ctrl_c), not SIGTERM.
+# Tell systemd to stop it with SIGINT so restarts/reboots flush state cleanly
+# (otherwise the default SIGTERM hard-kills it — recoverable, but not clean).
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

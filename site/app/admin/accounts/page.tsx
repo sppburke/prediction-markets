@@ -31,7 +31,7 @@ export default async function AccountsAdminPage() {
     supabase
       .from("account_credentials")
       .select("account_id, bundle_version, key_id, fingerprint, updated_at"),
-    readServiceReady(process.env.PE_SERVICE_READY_URL),
+    readServiceReady(),
   ]);
 
   const loadError = accountsResult.error ?? credentialsResult.error;

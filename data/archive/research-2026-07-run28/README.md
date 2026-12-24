@@ -1,5 +1,8 @@
 # run28 — 2026 weekly full-grid bake-off (archived artifacts)
 
+The documents named below were removed from the repository in December 2026; read them with
+`git show 522f1f0:docs/<name>`.
+
 Findings document: `docs/33-RUN28-2026-WEEKLY-BAKEOFF-RESULTS.md`. Evidence class:
 **bench-composition / descriptive only** per `docs/32` §1 (amendment A4) — never
 certification.
