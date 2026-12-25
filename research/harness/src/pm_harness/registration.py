@@ -1,12 +1,148 @@
 """Fail-closed pack registration locking, causality verification, delay, and plateau checks."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 REQUIRED_REGISTERED_FILES = ("REGISTRATION.md", "HYPOTHESIS.md", "strategy.py")
+
+MECHANISM_GATE_HEADER = "## Explain the Mechanism First"
+REQUIRED_MECHANISM_SUBSECTIONS = (
+    "### 1. Interaction with Live Alpha",
+    "### 2. Economic Mechanism and Counterparty",
+    "### 3. Regime-Shift Survival",
+    "### 4. Non-Overlap with Closed Dead Ends",
+)
+_OOS_LEAK_PATTERNS = (
+    (re.compile(r"\b2026-12-(?:0[1-9]|[12][0-9]|30)\b"), "unseen Dec-2026 private_exam/holdout date"),
+    (re.compile(r"\b2027-\d{2}-\d{2}\b"), "future post-dev_train date"),
+    (re.compile(r"\b(?:EXAM_PASS|EXAM_FAIL|EXAM_COMPLETE|HOLDOUT_PASS|HOLDOUT_VETO)\b", re.I), "exam/holdout verdict marker"),
+    (re.compile(r"\b(?:tickfoundry-kalshi|native-live)\b", re.I), "sealed holdout dataset path"),
+)
+_PLACEHOLDER_RE = re.compile(r"<[a-z][^>\n]{1,300}>|\b(?:TODO|TBD)\b")
+
+
+def find_oos_leaks(text: str) -> list[str]:
+    """Detect forbidden private_exam or sealed_holdout leakage inside design-only artifacts."""
+    hits: list[str] = []
+    for pat, label in _OOS_LEAK_PATTERNS:
+        m = pat.search(text)
+        if m:
+            hits.append(f"{label} ({m.group(0)!r})")
+    return hits
+
+
+def _extract_section_body(text: str, heading: str) -> str | None:
+    lines = text.splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip().startswith(heading):
+            start = idx + 1
+            break
+    if start is None:
+        return None
+    body: list[str] = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if stripped.startswith("## ") or stripped.startswith("### "):
+            break
+        body.append(line)
+    return "\n".join(body).strip()
+
+
+def _inspect_param_grid(strategy_path: Path, *, max_free_params: int, max_arms: int) -> list[str]:
+    errors: list[str] = []
+    try:
+        tree = ast.parse(strategy_path.read_text(encoding="utf-8"), filename=str(strategy_path))
+    except SyntaxError as exc:
+        return [f"strategy.py syntax error: {exc}"]
+    grid_node = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "PARAM_GRID":
+                    grid_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PARAM_GRID":
+            grid_node = node.value
+    if grid_node is None:
+        return []
+    try:
+        grid = ast.literal_eval(grid_node)
+    except (ValueError, SyntaxError):
+        return ["strategy.py PARAM_GRID must be a static literal list/tuple of parameter dicts"]
+    if not isinstance(grid, (list, tuple)) or not grid:
+        return ["strategy.py PARAM_GRID must be a non-empty list/tuple"]
+    if len(grid) > max_arms:
+        errors.append(f"strategy.py PARAM_GRID has {len(grid)} arms (max {max_arms})")
+    for i, arm in enumerate(grid):
+        if not isinstance(arm, dict):
+            errors.append(f"strategy.py PARAM_GRID[{i}] must be a dict")
+        elif len(arm) > max_free_params:
+            errors.append(
+                f"strategy.py PARAM_GRID[{i}] has {len(arm)} free parameters (max {max_free_params})"
+            )
+    return errors
+
+
+def validate_mechanism_first(
+    pack_dir: str | Path,
+    *,
+    max_free_params: int = 2,
+    max_arms: int = 6,
+    min_section_chars: int = 40,
+) -> list[str]:
+    """Validate mandatory pre-code 'Explain the Mechanism First' gate for a strategy pack."""
+    root = Path(pack_dir)
+    if root.is_symlink() or not root.is_dir():
+        return [f"Invalid pack directory: {root}"]
+    root_real = root.resolve(strict=True)
+    hyp = root / "HYPOTHESIS.md"
+    if hyp.is_symlink() or not hyp.is_file():
+        return [f"Missing or symlinked HYPOTHESIS.md in {root}"]
+    if not hyp.resolve(strict=True).is_relative_to(root_real):
+        return ["HYPOTHESIS.md escapes pack root"]
+
+    text = hyp.read_text(encoding="utf-8")
+    errors: list[str] = []
+    if MECHANISM_GATE_HEADER not in text:
+        errors.append(f"HYPOTHESIS.md missing required header {MECHANISM_GATE_HEADER!r}")
+    for sub in REQUIRED_MECHANISM_SUBSECTIONS:
+        body = _extract_section_body(text, sub)
+        if body is None:
+            errors.append(f"HYPOTHESIS.md missing required subsection {sub!r}")
+            continue
+        cleaned = re.sub(r"[^A-Za-z0-9]+", "", body)
+        if len(cleaned) < min_section_chars:
+            errors.append(
+                f"HYPOTHESIS.md subsection {sub!r} is too brief ({len(cleaned)} < {min_section_chars} alphanumeric chars)"
+            )
+        ph = _PLACEHOLDER_RE.search(body)
+        if ph:
+            errors.append(f"HYPOTHESIS.md subsection {sub!r} still contains template placeholder {ph.group(0)!r}")
+
+    for leak in find_oos_leaks(text):
+        errors.append(f"HYPOTHESIS.md contains forbidden OOS/holdout leak: {leak}")
+
+    strat = root / "strategy.py"
+    if strat.exists() and not strat.is_symlink() and strat.is_file():
+        errors.extend(_inspect_param_grid(strat, max_free_params=max_free_params, max_arms=max_arms))
+    return errors
+
+
+def assert_mechanism_first(
+    pack_dir: str | Path,
+    *,
+    max_free_params: int = 2,
+    max_arms: int = 6,
+) -> None:
+    """Fail-closed enforcement of the pre-code Explain-the-Mechanism-First gate."""
+    errors = validate_mechanism_first(pack_dir, max_free_params=max_free_params, max_arms=max_arms)
+    if errors:
+        raise ValueError("Explain-the-Mechanism-First gate failed:\n- " + "\n- ".join(errors))
 
 
 def write_registration_manifest(
@@ -14,11 +150,14 @@ def write_registration_manifest(
     extra_files: Sequence[str] = (),
     *,
     chmod_readonly: bool = True,
+    check_mechanism: bool = True,
 ) -> dict[str, str]:
     """Hash required registered files into REGISTRATION.sha256 and optionally chmod 0444."""
     root = Path(pack_dir)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"Invalid pack directory: {root}")
+    if check_mechanism:
+        assert_mechanism_first(root)
     root_real = root.resolve(strict=True)
     rel_paths = list(dict.fromkeys([*REQUIRED_REGISTERED_FILES, *extra_files]))
     digests: dict[str, str] = {}
@@ -46,7 +185,7 @@ def write_registration_manifest(
     return digests
 
 
-def verify_registration_manifest(pack_dir: str | Path) -> dict[str, str]:
+def verify_registration_manifest(pack_dir: str | Path, *, check_mechanism: bool = True) -> dict[str, str]:
     """Verify REGISTRATION.sha256 byte-for-byte; reject symlinks, path escapes, or post-lock edits."""
     root = Path(pack_dir)
     if root.is_symlink() or not root.is_dir():
@@ -80,6 +219,8 @@ def verify_registration_manifest(pack_dir: str | Path) -> dict[str, str]:
     for req in REQUIRED_REGISTERED_FILES:
         if req not in verified:
             raise ValueError(f"REGISTRATION.sha256 must cover {req}")
+    if check_mechanism:
+        assert_mechanism_first(root)
     return verified
 
 

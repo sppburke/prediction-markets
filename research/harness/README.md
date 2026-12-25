@@ -15,6 +15,8 @@ High-throughput, fail-closed offline research and backtesting harness for **Kals
 
 ## Directory Layout
 
+- `research/memory/RESEARCH_PRIORS.md` — shared design-slice memory pinned with `## How Our Live Alpha Works` (`<= 80` lines, `dev_train`-only), top untested `<= 2`-parameter hypotheses, closed dead ends, and distilled round lessons.
+- `research/memory/ALPHA_ANATOMY.md` — full verified design-slice (`<= 2026-11-30`) baseline Alpha Anatomy forensic study and living refresh protocol.
 - `research/harness/configs/datasets.json` — canonical local dataset roots and 3-way split boundaries (`dev_train`, `private_exam`, `sealed_holdout`).
 - `research/harness/configs/venue_physics.json` — post-Dec-31 standard venue fees, settlement averaging windows, markout ceilings, and impact constants.
 - `research/harness/configs/aum_tiers.json` — Tier 0 (`$3k`) through Tier 5 (`$300M+`) capital allocations, correlation caps, and closed dead-ends registry.
@@ -38,7 +40,8 @@ CARGO_TARGET_DIR=/mnt/data/cargo-target/pm-research-engine cargo run --release -
 # Query the read-only academic papers library
 python3 -B research/harness/scripts/query_papers_ro.py research-brief --query "EMOS weather calibration binary options"
 
-# Reserve/complete a dev_train trial and update FRONTIER_BRIEF.md (set PM_RESEARCH_LEDGER to share across worktrees)
+# Validate pre-code Explain-the-Mechanism-First gate & render anatomy-pinned frontier brief
+PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>
 PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --markdown
 PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --write /tmp/FRONTIER_BRIEF.md
 

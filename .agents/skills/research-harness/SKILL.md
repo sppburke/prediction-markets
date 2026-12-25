@@ -72,8 +72,8 @@ boundaries enforced by `pm_harness.firewall.validate_path_for_stage(path, stage)
 | `firewall.py` + `configs/datasets.json` | Fail-closed stage/path enforcement (`validate_path_for_stage`) and closed-key `execution_physics.v1` schema validator | Rejects any path crossing into `private_exam`, `sealed_holdout`, `.env*`, or live PnL/win-rate/equity fields |
 | `evidence.py` | Content-addressed immutable `EvidenceEnvelope` (`pm-research-evidence/v1`, canonical JSON, length-prefixed SHA-256, `ArtifactRef` symlink/escape rejection, atomic `0444`) and file-locked hash-chained `TrialLedger` | Never overwrite completed envelopes; verify chain integrity and `0` open/uncompleted trials |
 | `stats.py` | Brier score, log-loss, ECE, deterministic circular-block bootstrap (`B >= max(1000, ceil(10·s·(s+1)))`), step-up Benjamini-Hochberg (`q <= 0.05`), Romano-Wolf `maxT` (`alpha_s = 0.10 / (s·(s+1))`), per-book independence (`max(|rho_daily|, |rho_trade|) <= 0.35`), spectral `N_eff`, Quarter-Kelly & simplex collateral cap | Reject non-finite inputs; enforce individual per-book correlation separately (never pooled) |
-| `registration.py` | `REGISTRATION.sha256` generator/verifier (rejects symlinks, escapes, post-lock edits), causality verifier (`verify_causality_suite`: future-truncation + future-perturbation + negative peeking probe), latency-delay & `±15%` plateau checks | Any edit after hashing invalidates exam submission |
-| `ledger.py` + `configs/aum_tiers.json` | Host-owned campaign ledger & frontier allocator (shared `flock`, hash-chained reservations, mechanism deduplication, closed dead-ends registry, stagnation tracking, AUM Tier 0–5 allocation/cap rules, dev-train-safe `FRONTIER_BRIEF.md` renderer) | Never reset family trial counts; keep private exam & holdout ledgers physically separated from Stage-1 workers |
+| `registration.py` | `REGISTRATION.sha256` generator/verifier (rejects symlinks, escapes, post-lock edits), fail-closed pre-code Explain-the-Mechanism-First gate (`validate_mechanism_first`: 4 required sections, `<= 2` free parameters, `<= 6` arms, zero OOS/holdout date or verdict leaks), causality verifier (`verify_causality_suite`), latency-delay & `±15%` plateau checks | Any edit after hashing or missing/leaking mechanism justification invalidates reservation and exam submission |
+| `ledger.py` + `configs/aum_tiers.json` + `research/memory/RESEARCH_PRIORS.md` | Host-owned campaign ledger, shared design-slice priors/memory (`ALPHA_ANATOMY.md`, `RESEARCH_PRIORS.md`), frontier allocator (shared `flock`, hash-chained reservations, `<= 2` parameter cap, mechanism deduplication, closed dead-ends registry, stagnation tracking, AUM Tier 0–5 rules, `FRONTIER_BRIEF.md` renderer pinned with `## How Our Live Alpha Works`, and leak-checked `append_design_lesson`) | Never reset family trial counts; keep private exam & holdout ledgers and results physically separated from Stage-1 memory and workers |
 
 ## 4. Standard verification commands
 
@@ -85,7 +85,8 @@ PYTHONPATH=research/harness/src python3 -B -m unittest discover -s research/harn
 bash -n research/harness/scripts/sandbox.sh
 python3 -B research/harness/scripts/query_papers_ro.py stats
 
-# Verify a strategy pack lock and trial ledger integrity
+# Verify pre-code Mechanism-First gate, strategy pack lock, and trial ledger integrity
+PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>
 PYTHONPATH=research/harness/src python3 -B -m pm_harness verify-pack research/packs/<pack>
 PYTHONPATH=research/harness/src python3 -B -m pm_harness verify-ledger <path/to/trials.jsonl>
 ```

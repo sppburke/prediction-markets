@@ -58,21 +58,43 @@ hypothesis concentration:
 - **Surge tier (`13+` concurrent workers):** Fan out deduplicated pathway matrices across distinct causal
   mechanisms under strict memory (`MemAvailable >= 8 GiB`) and disk (`>= 255 GiB` free) admission guards.
 
-## 3. Mandatory literature mining (`~/git/academic-papers`)
+## 3. Mandatory Alpha Anatomy, Explain-the-Mechanism-First gate & literature mining
 
-Before writing `HYPOTHESIS.md` or strategy code, query the local read-only `~/git/academic-papers` RAG
-database (`0.1s`, zero WAL writes inside sandboxes):
+1. **Read shared live alpha anatomy FIRST:** Before reading closed dead-ends, querying literature, or
+   designing any rule, read `research/memory/RESEARCH_PRIORS.md` (pinned `## How Our Live Alpha Works`,
+   strictly `dev_train <= 2026-11-30`) and `research/memory/ALPHA_ANATOMY.md` so you know exactly how
+   active/baseline sleeves earn edge, where adverse markouts or collateral lockups destroy return, and
+   which market states remain unharvested.
+2. **Mandatory literature mining (`~/git/academic-papers`):** Query the local read-only RAG database
+   (`0.1s`, zero WAL writes inside sandboxes):
 
 ```bash
 python3 -B research/harness/scripts/query_papers_ro.py query --query "<mechanism, pricing, execution, or sizing question>" --top-k 8
 python3 -B research/harness/scripts/query_papers_ro.py research-brief --query "<hypothesis topic>" --top-k 12
 ```
 
-Every `research/packs/<pack>/HYPOTHESIS.md` must record: (a) the causal economic/physical mechanism and
-**who takes the losing side**; (b) retrieved citations (`title`, `category`, `path`, `page_start-page_end`)
-or the exact query run when none matched; (c) the target venue, contract family and AUM tier
-(`research/harness/configs/aum_tiers.json`); and (d) explicit pre-registered falsifier / kill conditions
-written **before** scoring `dev_train`.
+3. **Mandatory pre-code "Explain the Mechanism First" gate:** **Before writing `strategy.py` or running
+   any `dev_train` sweep**, complete `## Explain the Mechanism First` inside
+   `research/packs/<pack>/HYPOTHESIS.md` answering all four questions:
+   - **`### 1. Interaction with Live Alpha`:** How active/baseline sleeves behave in this market/window,
+     and how this idea avoids displacing higher-earning baseline legs (or explicitly beats the displaced
+     leg's return-per-collateral-hour budget) and avoids SMP collisions on shared tickers.
+   - **`### 2. Economic Mechanism and Counterparty`:** Who is taking the losing side, and why that flow
+     produces persistent net edge after realistic execution delay and post-Dec-31 standard venue fees.
+   - **`### 3. Regime-Shift Survival` (`<= 2` free parameters):** Why the edge holds across changing
+     volatility, spread, and session/synoptic regimes without clock-phase fragility or stacked thresholds.
+   - **`### 4. Non-Overlap with Closed Dead Ends`:** Why already-falsified ideas in
+     `research/harness/configs/aum_tiers.json` and `research/memory/RESEARCH_PRIORS.md` do not already
+     rule this out.
+   Also record retrieved citations (`title`, `category`, `path`, `page_start-page_end`), target venue/tier,
+   and pre-registered falsifiers. Validate fail-closed BEFORE coding or reserving:
+
+```bash
+PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>
+```
+
+   Both `pm_harness reserve --pack-dir ...` and `pm_harness lock-pack` enforce this gate fail-closed
+   (including `<= 2` free parameters and zero `private_exam` / `sealed_holdout` date or verdict leaks).
 
 ## 4. Honest Stage-1 development screening
 
@@ -124,7 +146,11 @@ Only when a candidate clears **every** Stage-1 check above:
    (writes `REGISTRATION.sha256` covering `REGISTRATION.md`, `HYPOTHESIS.md`, and `strategy.py` and sets
    read-only `0444` on locked artifacts).
 3. **Stop immediately at lock.** Never edit registered files after hashing, never inspect `private_exam`
-   or `sealed_holdout` data, and hand off to `.agents/skills/strategy-portfolio/SKILL.md`.
+   or `sealed_holdout` data, distill your verified design-slice lesson into
+   `research/memory/RESEARCH_PRIORS.md` via `pm_harness complete --distill-priors` (zero exam/holdout
+   content), and hand off to `.agents/skills/strategy-portfolio/SKILL.md`.
 
 If no candidate clears Stage 1, leave no `REGISTRATION.sha256`, record all tested mechanisms and kill
-diagnostics truthfully in `RESULT.md`, close the reservation in `ledger.py`, and clean all scratch files.
+diagnostics truthfully in `RESULT.md`, close the reservation in `ledger.py` with `--distill-priors` so
+the verified design-slice lesson compounds in `research/memory/RESEARCH_PRIORS.md`, and clean all scratch
+files.

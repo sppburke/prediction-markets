@@ -4,6 +4,9 @@ Workspace for exploratory research, offline backtesting, and strategy design for
 Perpetuals)**, **Polymarket US**, and **Crypto.com Exchange US**.
 
 - **Master plan:** [research/ROADMAP_AND_EXECUTION_PLAN.md](ROADMAP_AND_EXECUTION_PLAN.md).
+- **Shared design-slice memory & Alpha Anatomy:** [research/memory/RESEARCH_PRIORS.md](memory/RESEARCH_PRIORS.md)
+  (pinned `How Our Live Alpha Works`, untested low-parameter hypotheses, closed dead-ends, and distilled
+  round lessons — strictly `dev_train <= 2026-11-30`) and [research/memory/ALPHA_ANATOMY.md](memory/ALPHA_ANATOMY.md).
 - **Research harness:** [research/harness/README.md](harness/README.md) and
   [research/harness/PLAYBOOK.md](harness/PLAYBOOK.md) (pure-Python governance, 3-way split firewall,
   exact `Decimal` venue physics, tamper-evident campaign ledger, and kernel-isolated `sandbox.sh`), paired

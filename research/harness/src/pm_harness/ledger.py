@@ -6,15 +6,21 @@ uncrowded orthogonal frontier instead of repeating dead ends or correlated cousi
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 from typing import Any
 
+from . import registration
 from .evidence import TrialLedger, canonical_json_bytes
 
 AUM_TIERS_PATH = Path(__file__).resolve().parents[2] / "configs" / "aum_tiers.json"
+DEFAULT_PRIORS_PATH = Path(__file__).resolve().parents[3] / "memory" / "RESEARCH_PRIORS.md"
+LIVE_ALPHA_HEADING = "## How Our Live Alpha Works"
+DISTILLED_LESSONS_HEADING = "## Distilled Design-Slice Round Lessons"
+MAX_LIVE_ALPHA_LINES = 80
 DEFAULT_DEV_LEDGER = Path(
     os.environ.get("PM_RESEARCH_LEDGER")
     or (Path(__file__).resolve().parents[2] / "ledger" / "dev_trials.jsonl")
@@ -52,6 +58,73 @@ def load_aum_config(path: Path = AUM_TIERS_PATH) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def extract_live_alpha_section(priors_path: str | Path = DEFAULT_PRIORS_PATH) -> str:
+    """Read the pinned dev-train-only 'How Our Live Alpha Works' section (< 80 lines)."""
+    p = Path(priors_path)
+    if not p.is_file():
+        return ""
+    lines = p.read_text(encoding="utf-8").splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip() == LIVE_ALPHA_HEADING:
+            start = idx
+            break
+    if start is None:
+        return ""
+    out = [lines[start]]
+    for line in lines[start + 1 :]:
+        if line.startswith("## "):
+            break
+        out.append(line)
+    section = "\n".join(out).strip()
+    if len(out) > MAX_LIVE_ALPHA_LINES:
+        raise ValueError(
+            f"{LIVE_ALPHA_HEADING} in {p} is {len(out)} lines (must stay <= {MAX_LIVE_ALPHA_LINES} lines)"
+        )
+    leaks = registration.find_oos_leaks(section)
+    if leaks:
+        raise PermissionError(f"OOS/holdout leak detected in {p}: {', '.join(leaks)}")
+    return section
+
+
+def append_design_lesson(
+    priors_path: str | Path,
+    *,
+    trial_id: str,
+    family: str,
+    verdict: str,
+    lesson: str,
+) -> bool:
+    """Atomically append one verified design-slice lesson to shared RESEARCH_PRIORS.md."""
+    clean_lesson = " ".join(lesson.strip().splitlines()).strip()
+    if not clean_lesson:
+        raise ValueError("Design-slice lesson must be non-empty")
+    leaks = registration.find_oos_leaks(clean_lesson)
+    if leaks:
+        raise PermissionError(f"Refused to append OOS/holdout leak to priors: {', '.join(leaks)}")
+
+    p = Path(priors_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.with_suffix(p.suffix + ".lock")
+    bullet = f"- `{trial_id}` (`{family}` -> `{verdict}`): {clean_lesson}"
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            text = p.read_text(encoding="utf-8") if p.exists() else f"# Research Priors\n\n{DISTILLED_LESSONS_HEADING}\n"
+            if f"- `{trial_id}` (" in text:
+                return False
+            if DISTILLED_LESSONS_HEADING not in text:
+                text = text.rstrip() + f"\n\n{DISTILLED_LESSONS_HEADING}\n\n{bullet}\n"
+            else:
+                text = text.rstrip() + f"\n{bullet}\n"
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, p)
+            return True
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def mechanism_fingerprint(mechanism_key: str, venue: str, asset_class: str, params: dict[str, Any]) -> str:
     payload = {
         "mechanism_key": mechanism_key.strip().lower(),
@@ -85,6 +158,7 @@ class CampaignLedger:
         params: dict[str, Any],
         hypothesis_summary: str,
         literature_refs: list[str],
+        pack_dir: str | Path | None = None,
     ) -> dict[str, Any]:
         """Atomically pre-register a Stage-1 dev_train trial under exclusive flock."""
         dead = self.closed_dead_ends()
@@ -93,6 +167,13 @@ class CampaignLedger:
         valid_fams = {f[0] for f in FRONTIER_FAMILIES}
         if family not in valid_fams:
             raise ValueError(f"Unknown family {family!r}; expected one of {sorted(valid_fams)}")
+        if len(params) > 2:
+            raise ValueError(f"Free-parameter cap exceeded: {len(params)} > 2 ({sorted(params.keys())})")
+        leaks = registration.find_oos_leaks(hypothesis_summary)
+        if leaks:
+            raise PermissionError(f"OOS/holdout leak in hypothesis_summary: {', '.join(leaks)}")
+        if pack_dir is not None:
+            registration.assert_mechanism_first(pack_dir)
 
         fp = mechanism_fingerprint(mechanism_key, venue, asset_class, params)
 
@@ -278,19 +359,24 @@ class CampaignLedger:
             "frontier": frontier,
         }
 
-    def render_frontier_brief(self) -> str:
-        """Generate a dev-train-safe Markdown brief for the next autonomous research agent."""
+    def render_frontier_brief(self, *, priors_path: str | Path = DEFAULT_PRIORS_PATH) -> str:
+        """Generate a dev-train-safe Markdown brief pinned with live alpha anatomy first."""
         s = self.summarize()
         lines = [
             "# Research Frontier Brief (Dev-Train Safe — Zero Exam/Holdout Data)",
             "",
             f"- Ledger integrity: `{s['chain_msg']}` | Total trials: `{s['total_trials']}` | Open: `{len(s['open_trials'])}` | Dev survivors: `{len(s['survivors'])}`",
             "",
+        ]
+        live_alpha = extract_live_alpha_section(priors_path)
+        if live_alpha:
+            lines.extend([live_alpha, ""])
+        lines.extend([
             "## Priority Frontier Queue (Attack Top Uncrowded Families First)",
             "",
             "| Priority | Tier | Family | Survived / Total | Consec. Nulls | Status | Description |",
             "|---:|---|---|---:|---:|---|---|",
-        ]
+        ])
         for idx, f in enumerate(s["frontier"], start=1):
             status = "STAGNATION AUTOPSY DUE" if f["stagnation_breaker_due"] else ("UNEXPLORED" if f["total"] == 0 else "ACTIVE")
             lines.append(

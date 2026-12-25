@@ -41,6 +41,16 @@ def main(argv: list[str] | None = None) -> int:
     p_cap.add_argument("--daily-vol-pct", type=float, required=True)
     p_cap.add_argument("--daily-volume-usd", type=float, required=True)
 
+    p_cm = sub.add_parser("check-mechanism", help="Verify pre-code Explain-the-Mechanism-First gate on a pack")
+    p_cm.add_argument("pack_dir", type=Path)
+
+    p_dl = sub.add_parser("distill-lesson", help="Append one verified dev_train lesson to RESEARCH_PRIORS.md")
+    p_dl.add_argument("--priors", type=Path, default=camp_ledger.DEFAULT_PRIORS_PATH)
+    p_dl.add_argument("--trial-id", required=True)
+    p_dl.add_argument("--family", required=True, choices=[f[0] for f in camp_ledger.FRONTIER_FAMILIES])
+    p_dl.add_argument("--verdict", required=True, choices=sorted(camp_ledger.VERDICTS))
+    p_dl.add_argument("--lesson", required=True)
+
     p_res = sub.add_parser("reserve", help="Atomically pre-register a dev_train trial in the campaign ledger")
     p_res.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
     p_res.add_argument("--trial-id", required=True)
@@ -53,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--params-json", default="{}")
     p_res.add_argument("--hypothesis", required=True)
     p_res.add_argument("--lit-ref", action="append", default=[])
+    p_res.add_argument("--pack-dir", type=Path, default=None, help="Enforce Explain-the-Mechanism-First on pack before reserving")
 
     p_cmp = sub.add_parser("complete", help="Atomically close an open dev_train trial in the campaign ledger")
     p_cmp.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
@@ -62,9 +73,12 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--kill-reason", default="")
     p_cmp.add_argument("--lesson", default="")
     p_cmp.add_argument("--registration-sha256", default="")
+    p_cmp.add_argument("--distill-priors", action="store_true", help="Also append sanitized design-slice lesson to RESEARCH_PRIORS.md")
+    p_cmp.add_argument("--priors", type=Path, default=camp_ledger.DEFAULT_PRIORS_PATH)
 
     p_st = sub.add_parser("frontier", help="Show campaign ledger summary or render FRONTIER_BRIEF.md")
     p_st.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
+    p_st.add_argument("--priors", type=Path, default=camp_ledger.DEFAULT_PRIORS_PATH)
     p_st.add_argument("--markdown", action="store_true")
     p_st.add_argument("--write", type=Path, default=None, help="Write rendered Markdown brief atomically to path")
 
@@ -124,6 +138,22 @@ def main(argv: list[str] | None = None) -> int:
         }, indent=2))
         return 0
 
+    if args.cmd == "check-mechanism":
+        errors = registration.validate_mechanism_first(args.pack_dir)
+        print(json.dumps({"passed": not errors, "pack_dir": str(args.pack_dir), "errors": errors}, indent=2))
+        return 0 if not errors else 1
+
+    if args.cmd == "distill-lesson":
+        added = camp_ledger.append_design_lesson(
+            args.priors,
+            trial_id=args.trial_id,
+            family=args.family,
+            verdict=args.verdict,
+            lesson=args.lesson,
+        )
+        print(json.dumps({"appended": added, "priors": str(args.priors), "trial_id": args.trial_id}, indent=2))
+        return 0
+
     if args.cmd == "reserve":
         cl = camp_ledger.CampaignLedger(args.ledger)
         rec = cl.reserve(
@@ -137,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
             params=json.loads(args.params_json),
             hypothesis_summary=args.hypothesis,
             literature_refs=args.lit_ref,
+            pack_dir=args.pack_dir,
         )
         print(json.dumps(rec, indent=2))
         return 0
@@ -151,20 +182,34 @@ def main(argv: list[str] | None = None) -> int:
             lessons_learned=args.lesson,
             registration_sha256=args.registration_sha256,
         )
+        if args.distill_priors and (args.lesson or args.kill_reason):
+            # Look up family from ledger reservation so the distilled bullet stays canonical.
+            fam = next(
+                (r["payload"]["family"] for r in cl.ledger.read_all()
+                 if r.get("event") == "PRE_REGISTERED" and r.get("payload", {}).get("trial_id") == args.trial_id),
+                "unknown",
+            )
+            camp_ledger.append_design_lesson(
+                args.priors,
+                trial_id=args.trial_id,
+                family=fam,
+                verdict=args.verdict,
+                lesson=args.lesson or args.kill_reason,
+            )
         print(json.dumps(rec, indent=2))
         return 0
 
     if args.cmd == "frontier":
         cl = camp_ledger.CampaignLedger(args.ledger)
         if args.write is not None:
-            brief = cl.render_frontier_brief()
+            brief = cl.render_frontier_brief(priors_path=args.priors)
             args.write.parent.mkdir(parents=True, exist_ok=True)
             tmp = args.write.with_suffix(args.write.suffix + ".tmp")
             tmp.write_text(brief, encoding="utf-8")
             tmp.replace(args.write)
             print(json.dumps({"wrote": str(args.write), "bytes": len(brief.encode("utf-8"))}))
         elif args.markdown:
-            print(cl.render_frontier_brief(), end="")
+            print(cl.render_frontier_brief(priors_path=args.priors), end="")
         else:
             print(json.dumps(cl.summarize(), indent=2))
         return 0
