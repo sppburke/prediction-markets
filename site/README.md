@@ -24,7 +24,7 @@ of the build) or an account's `login_email`.
   have survived the ranking. The tab of watched wallets also shows wallets we no longer follow while a copy of
   theirs is open.
 - **Numbers on one page can differ in age.** Results per wallet come from a table that the database refreshes
-  every 20 seconds (`scripts/supabase_wallet_live_stats_mv.sql`), the number of open copies included; the
+  every 20 seconds (`strategies/copy-trade/db/supabase_wallet_live_stats_mv.sql`), the number of open copies included; the
   calendar and unrealized results come from the copies themselves; the time of the newest ranking is a third
   read.
 - **A failed read is not a zero.** If the copies cannot be read, the calendar shows an error and unrealized

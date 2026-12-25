@@ -23,7 +23,7 @@ alerts the owner.
 
 | Question | Command (all read-only) | Good answer |
 |---|---|---|
-| Is the trading service ready? | `curl -s http://82.22.32.225:8080/health/ready` | `"ready":true`. Otherwise it names reasons; `docs/35` explains them. Ready does not mean that a wallet has traded: see the last copy |
+| Is the trading service ready? | `curl -s http://82.22.32.225:8080/health/ready` | `"ready":true`. Otherwise it names reasons; `strategies/copy-trade/docs/service-runbook.md` explains them. Ready does not mean that a wallet has traded: see the last copy |
 | Which version runs, since when? | `ssh -i ~/.ssh/id_personal sean@82.22.32.225 'systemctl show pe-service -p ActiveState -p NRestarts -p ExecMainStartTimestamp; "/proc/$(systemctl show pe-service -p MainPID --value)/exe" --version'` | `active`, the revision you expect |
 | Is the ranking loop running? | `ssh forge 'systemctl --user is-active pe-rank-loop-15m5m; journalctl --user -u pe-rank-loop-15m5m -n 5 -o short-iso --no-pager'` | `active`, a line from the last hours |
 | When was the last ranking published? | database: `select batch_id, created_at, universe_size from ranking_batches order by batch_id desc limit 3` | the usual gap, no sudden drop in `universe_size` |
@@ -35,7 +35,7 @@ Database queries run from the main checkout, in a read-only session with a time 
 stays out of the process list:
 
 ```bash
-( set -a; . ./.env; set +a; . scripts/deploy/generation_common.sh
+( set -a; . ./.env; set +a; . strategies/copy-trade/deploy/generation_common.sh
 psql_service_db -X -c "SET default_transaction_read_only = on" -c "SET statement_timeout = '15s'" -c "<query>" )
 ```
 
@@ -60,14 +60,14 @@ neither list; only the daily check finds that, by comparing with Polymarket's ow
 
 | Changed | Goes to | Procedure |
 |---|---|---|
-| `crates/` that `pe-service` uses | trading server | `docs/35`, "Deploy a release" |
-| `smoke-test/service.toml` and other settings | trading server, Supabase | `docs/35`, "Change a setting"; needs the owner's words |
+| crates that `pe-service` uses (`platform/`, `venues/`, `strategies/copy-trade/crates/`) | trading server | `strategies/copy-trade/docs/service-runbook.md`, "Deploy a release" |
+| `smoke-test/service.toml` and other settings | trading server, Supabase | `strategies/copy-trade/docs/service-runbook.md`, "Change a setting"; needs the owner's words |
 | the website's code in `site/` | trading server | `site/deploy/README.md` |
-| `deploy/systemd/`, and the unit, launcher and nginx file in `site/deploy/` | the host's installed copy | the README beside the file |
-| `crates/bootstrap` and what it uses, the ranking scripts | Forge | `docs/26`, "Install a release between cycles" |
-| `scripts/pe_watchdog.py`, `scripts/missed_copy_check.py` | merlin | `docs/35`, "Watchdog and daily missed-copy check on merlin" |
-| `scripts/supabase_*.sql`, `scripts/migrate_*.sql` | Supabase: what the new program needs before it is deployed, what only the old one used after it | the header of the file; needs the owner's words if it changes or deletes rows |
-| tests, documents, CI | nowhere | |
+| `strategies/copy-trade/deploy/systemd/`, and the unit, launcher and nginx file in `site/deploy/` | the host's installed copy | the README beside the file |
+| `strategies/copy-trade/crates/bootstrap` and what it uses, the ranking scripts | Forge | `strategies/copy-trade/docs/ranking-runbook.md`, "Install a release between cycles" |
+| `strategies/copy-trade/monitoring/pe_watchdog.py`, `strategies/copy-trade/monitoring/missed_copy_check.py` | merlin | `strategies/copy-trade/docs/service-runbook.md`, "Watchdog and daily missed-copy check on merlin" |
+| `strategies/copy-trade/db/supabase_*.sql`, `strategies/copy-trade/db/migrate_*.sql` | Supabase: what the new program needs before it is deployed, what only the old one used after it | the header of the file; needs the owner's words if it changes or deletes rows |
+| tests, documents, CI, `research/` | nowhere | |
 
 1. Say on the issue, or on the pull request if there is none, what you are about to install and where. If another
    agent is deploying, wait.

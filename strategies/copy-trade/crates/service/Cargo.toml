@@ -1,0 +1,79 @@
+[package]
+name = "pe-service"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pe-service"
+path = "src/main.rs"
+
+[[bin]]
+name = "pe-service-live-canary"
+path = "src/bin/pe-service-live-canary.rs"
+
+[lib]
+name = "pe_service"
+path = "src/lib.rs"
+
+[features]
+# Deterministic scenario seams (in-process activity websocket peers, orchestrator age clock and
+# one-shot faults); enables the source crate's matching seam so both exist only in scenario builds.
+scenario = ["pe-source-polymarket-public/scenario", "pe-event-log/scenario", "pe-venue-polymarket/scenario", "pe-execution-core/scenario"]
+
+[lints]
+workspace = true
+
+[dependencies]
+age = { version = "0.11", features = ["armor"] }
+pe-core-types               = { path = "../../../../platform/core-types",                 version = "0.1.0" }
+pe-copy-signal-engine       = { path = "../copy-signal-engine",         version = "0.1.0" }
+pe-event-log                = { path = "../../../../platform/event-log",                  version = "0.1.0" }
+pe-kelly-sizer              = { path = "../../../../platform/kelly-sizer",                version = "0.1.0" }
+pe-risk-engine              = { path = "../../../../platform/risk-engine",                version = "0.1.0" }
+pe-resolver-card            = { path = "../../../../platform/resolver-card",              version = "0.1.0" }
+pe-source-core              = { path = "../../../../platform/source-core",                version = "0.1.0" }
+pe-source-polymarket-public = { path = "../../../../venues/polymarket-intl/source",   version = "0.1.0" }
+pe-strategy-winner-follow   = { path = "../strategy-winner-follow",     version = "0.1.0" }
+pe-trader-index             = { path = "../trader-index",               version = "0.1.0" }
+pe-position-ledger          = { path = "../position-ledger",            version = "0.1.0" }
+pe-venue-core               = { path = "../../../../platform/venue-core",                 version = "0.1.0" }
+pe-venue-polymarket         = { path = "../../../../venues/polymarket-intl/venue",           version = "0.1.0" }
+pe-execution-core           = { path = "../execution-core",             version = "0.1.0" }
+pe-paper-state              = { path = "../paper-state",                version = "0.1.0" }
+pe-paper-pnl                = { path = "../paper-pnl",                  version = "0.1.0" }
+
+anyhow          = { workspace = true }
+blake3          = { workspace = true }
+arc-swap        = { workspace = true }
+axum            = { workspace = true }
+hyper           = { version = "1.9.0", features = ["http1", "server"] }
+hyper-util      = { version = "0.1.20", features = ["http1", "tokio", "service", "server-graceful"] }
+figment         = { workspace = true }
+futures         = { workspace = true }
+imbl            = { workspace = true }
+fs2             = { workspace = true }
+toml            = { workspace = true }
+reqwest         = { workspace = true }
+rust_decimal    = { workspace = true }
+rustix          = { version = "1.1.4", features = ["process", "fs"] }
+serde           = { workspace = true, features = ["rc"] }
+serde_json      = { workspace = true }
+thiserror       = { workspace = true }
+tikv-jemallocator = "0.6.1"
+time            = { workspace = true }
+tokio           = { workspace = true }
+tracing         = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+pe-event-log = { path = "../../../../platform/event-log", version = "0.1.0", features = ["scan-metrics"] }
+rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }
+# Paused-clock scenario tests drive the reader timers with the production constants (#546).
+tokio = { workspace = true, features = ["test-util"] }
+rust_decimal_macros = { workspace = true }
+tempfile = { workspace = true }
+# Live-Postgres parity + AC9 concurrency harness (issue #397 follow-up), `scenario` feature;
+# the test self-skips when PE_TEST_PG_URL is unset (CI sets it to the postgres service).
+tokio-postgres = { workspace = true }

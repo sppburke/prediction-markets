@@ -1,0 +1,35 @@
+[package]
+name = "pe-paper-state"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "pe_paper_state"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[features]
+scenario = []
+
+[dependencies]
+blake3 = { workspace = true }
+pe-core-types = { path = "../../../../platform/core-types", version = "0.1.0" }
+pe-event-log = { path = "../../../../platform/event-log", version = "0.1.0" }
+# rusqlite is declared per-crate (matching `bootstrap`) rather than as a
+# workspace dependency: it is the only crate that links SQLite, and `bundled`
+# vendors the C library so the build is hermetic. Already gate-clean (MIT).
+rusqlite = { version = "0.39", features = ["bundled", "trace"] }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tempfile = { workspace = true }
+rust_decimal_macros = { workspace = true }

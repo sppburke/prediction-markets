@@ -29,27 +29,30 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 DRIFT_SUITES = (
-    "check_sql_unfiltered_dml.py",
-    "test_run_ci_suites.py",
-    "test_push_ranking_filter.py",
-    "test_ranker_decay.py",
-    "test_rank_72hr_consolidated.py",
-    "test_clob_reconciliation.py",
-    "test_rank_cycle_manifest.py",
-    "test_rank_and_push_loop.py",
-    "test_pe_watchdog.py",
-    "test_missed_copy_check.py",
-    "test_ranker_duck_parity.py",
-    "test_latency_shift_ref_oracle.py",
-    "test_probe_gamma_ua.py",
+    "scripts/check_sql_unfiltered_dml.py",
+    "scripts/test_run_ci_suites.py",
+    "strategies/copy-trade/ranking/test_push_ranking_filter.py",
+    "strategies/copy-trade/ranking/test_ranker_decay.py",
+    "strategies/copy-trade/ranking/test_rank_72hr_consolidated.py",
+    "strategies/copy-trade/tools/test_clob_reconciliation.py",
+    "strategies/copy-trade/ranking/test_rank_cycle_manifest.py",
+    "strategies/copy-trade/ranking/test_rank_and_push_loop.py",
+    "strategies/copy-trade/monitoring/test_pe_watchdog.py",
+    "strategies/copy-trade/monitoring/test_missed_copy_check.py",
+    "strategies/copy-trade/ranking/test_ranker_duck_parity.py",
+    "strategies/copy-trade/ranking/test_latency_shift_ref_oracle.py",
+    "strategies/copy-trade/tools/test_probe_gamma_ua.py",
 )
-DRIFT_SHARDS = {"test_rank_and_push.py": 4}
+DRIFT_SHARDS = {"strategies/copy-trade/ranking/test_rank_and_push.py": 4}
 CONTRACTS = {
     "skill projections": "bash scripts/check_skill_parity.sh && bash scripts/check_skill_parity.sh --sync"
                          " && git diff --exit-code -- .claude CLAUDE.md",
     "documents": "python3 scripts/check_documents.py",
     # `bash -n a.sh b.sh` checks only the first file, so each script gets its own call.
-    "shell syntax": "for script in scripts/*.sh scripts/*/*.sh site/deploy/*.sh; do bash -n \"$script\" || exit 1; done",
+    "shell syntax": "for script in scripts/*.sh strategies/copy-trade/ranking/*.sh"
+                    " strategies/copy-trade/deploy/*.sh strategies/copy-trade/db/*.sh"
+                    " strategies/copy-trade/db/paper_reset/*.sh site/deploy/*.sh;"
+                    " do bash -n \"$script\" || exit 1; done",
 }
 LINT = {
     "toolchain": "rustc --version | grep -F 1.95.0",
@@ -58,30 +61,32 @@ LINT = {
     "dependency policy": "cargo deny check",
     "advisories": "cargo audit",
     "lockfile": "cargo metadata --locked --format-version 1 > /dev/null",
+    "layer boundaries": "python3 scripts/check_layer_boundaries.py",
     "vendored SDK": "bash scripts/check_polymarket_sdk_vendor.sh",
 }
 NEXTEST = {"nextest": "cargo nextest run --workspace --all-features"}
 SITE = {"site": "cd site && npm ci && npm run lint && npm run test && npm run build"}
 SITE_FILES = r"site/|\.github/workflows/site\.yml$"
 ACTIVATION = {
-    "generation": "scripts/deploy/test_activate_generation.sh",
-    "financial": "scripts/paper_reset/test_activate_financial_era.sh",
+    "generation": "strategies/copy-trade/deploy/test_activate_generation.sh",
+    "financial": "strategies/copy-trade/db/paper_reset/test_activate_financial_era.sh",
 }
 SHARDS = {name: [f"{index}/{total}" for index in range(1, total + 1)]
           for name, total in {"nextest": 4, "generation": 3, "financial": 8}.items()}
 
 # A suite is skipped only when every changed file is one it cannot read, so a new kind of file runs it.
-NO_SUITE_READS = SITE_FILES + r"|\.agents/|\.claude/|docs/.*\.md$|[^/]+\.md$"
+NO_SUITE_READS = SITE_FILES + r"|\.agents/|\.claude/|docs/.*\.md$|strategies/[^/]+/docs/.*\.md$|research/.*|[^/]+\.md$"
 CANNOT_READ = {
-    "rust": NO_SUITE_READS + r"|deploy/systemd/"
-            r"|scripts/(test_)?(pe_watchdog|missed_copy_check)\.py$",
+    "rust": NO_SUITE_READS + r"|strategies/copy-trade/deploy/systemd/"
+            r"|strategies/copy-trade/monitoring/(test_)?(pe_watchdog|missed_copy_check)\.py$",
     "drift": NO_SUITE_READS,
 }
 # The activation suites read only these files. The workflow is listed because it defines their jobs.
 READS = {
-    "generation": r"scripts/(deploy|paper_reset)/|\.github/workflows/ci\.yml$",
-    "financial": r"scripts/(deploy|paper_reset)/|scripts/(supabase_\w+|migrate_service_config_545)\.sql$"
-                 r"|crates/service/src/disk_monitor\.rs$|\.github/workflows/ci\.yml$",
+    "generation": r"strategies/copy-trade/(deploy/(?!systemd/|vps_grant_pe_service_sudo\.sh$)|db/paper_reset/)|\.github/workflows/ci\.yml$",
+    "financial": r"strategies/copy-trade/(deploy/(?!systemd/|vps_grant_pe_service_sudo\.sh$)|db/paper_reset/)"
+                 r"|strategies/copy-trade/db/(supabase_\w+|migrate_service_config_545)\.sql$"
+                 r"|strategies/copy-trade/crates/service/src/disk_monitor\.rs$|\.github/workflows/ci\.yml$",
 }
 
 
@@ -159,10 +164,10 @@ def commands(group):
 
 
 def drift_suites():
-    return ([(f"{name} {index}/{total}", [sys.executable, str(ROOT / "scripts" / name)],
+    return ([(f"{Path(path).name} {index}/{total}", [sys.executable, str(ROOT / path)],
               {"SHARD": f"{index}/{total}"}, None)
-             for name, total in DRIFT_SHARDS.items() for index in range(1, total + 1)]
-            + [(name, [sys.executable, str(ROOT / "scripts" / name)], {}, None) for name in DRIFT_SUITES])
+             for path, total in DRIFT_SHARDS.items() for index in range(1, total + 1)]
+            + [(Path(path).name, [sys.executable, str(ROOT / path)], {}, None) for path in DRIFT_SUITES])
 
 
 def psql(url, *arguments):
@@ -188,20 +193,20 @@ def postgres_suites(stack):
     # The multi-account schema loads twice to prove it can be applied again.
     for schema in ("schema", "paper_state_schema", "wallet_live_stats_mv", "multi_account_live_schema",
                    "multi_account_live_schema"):
-        psql(template, "-f", f"scripts/supabase_{schema}.sql")
+        psql(template, "-f", f"strategies/copy-trade/db/supabase_{schema}.sql")
     urls = {name: f"{server}/pe_ci_{name}" for name in ("multi_account", "ranking", "wallet_live_stats")}
     for name in urls:
         psql(admin, "-c", f"create database pe_ci_{name} template pe_ci_template")
     return [
-        ("legacy-to-financial", ["bash", str(ROOT / "scripts/deploy/test_legacy_to_financial_pg.sh")],
+        ("legacy-to-financial", ["bash", str(ROOT / "strategies/copy-trade/deploy/test_legacy_to_financial_pg.sh")],
          {"PG_ADMIN_URL": admin, "PG_LEGACY_URL": f"{server}/pe_legacy_545"}, None),
-        ("multi-account", ["bash", str(ROOT / "scripts/test_multi_account_schema.sh"), urls["multi_account"]],
+        ("multi-account", ["bash", str(ROOT / "strategies/copy-trade/db/test_multi_account_schema.sh"), urls["multi_account"]],
          {"PE_MULTI_ACCOUNT_TEST_DISPOSABLE": "1"}, None),
         ("pg_parity", ["cargo", "nextest", "run", "-p", "pe-service", "--features", "scenario", "--test", "pg_parity",
                        "--test-threads", "8"], {"PE_TEST_PG_URL": template}, ROOT),
-        ("ranking-publication", [sys.executable, str(ROOT / "scripts/test_ranking_publish_rpc.py")],
+        ("ranking-publication", [sys.executable, str(ROOT / "strategies/copy-trade/ranking/test_ranking_publish_rpc.py")],
          {"PE_TEST_PG_URL": urls["ranking"]}, None),
-        ("wallet-live-stats", ["bash", str(ROOT / "scripts/test_wallet_live_stats_pg.sh"), urls["wallet_live_stats"]],
+        ("wallet-live-stats", ["bash", str(ROOT / "strategies/copy-trade/db/test_wallet_live_stats_pg.sh"), urls["wallet_live_stats"]],
          {"PE_WALLET_STATS_TEST_DISPOSABLE": "1"}, None),
     ]
 

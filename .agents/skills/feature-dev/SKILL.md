@@ -27,7 +27,7 @@ a GitHub issue. Write no production code here; short throw-away experiments are 
   command, query.
 - Settle every open point now, with read-only checks or isolated experiments. A finished plan has no
   "to be verified". Remove the experiments.
-- If an outside service is involved, open its official documentation. Where `docs/15-SOURCES.md` differs, the
+- If an outside service is involved, open its official documentation. Where `docs/sources.md` differs, the
   plan corrects it.
 
 ## 3. Choose the design

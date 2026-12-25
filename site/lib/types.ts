@@ -1,6 +1,6 @@
 import type { Numeric } from "./format";
 
-// One row of the Supabase `wallet_live_stats` view (scripts/supabase_schema.sql).
+// One row of the Supabase `wallet_live_stats` view (strategies/copy-trade/db/supabase_schema.sql).
 // NUMERIC columns arrive from supabase-js as strings; counts as numbers. Both are
 // modelled as `Numeric` and rendered through lib/format.ts.
 export interface WalletLiveStats {

@@ -6,11 +6,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / ".agents/skills"
-DOCUMENTS = [ROOT / "README.md", ROOT / "AGENTS.md", *ROOT.glob("docs/**/*.md"), *ROOT.glob("site/*.md"),
-             *ROOT.glob("site/deploy/*.md"), *ROOT.glob("deploy/**/*.md"), *SKILLS.glob("**/*.md")]
-# A path starts with a top-level folder of the repository, in the text or in a command; `docs/26` is short for the
-# document with that number. Not checked: placeholders (<name>), shell variables, and what programs write under data/.
-NAMED = re.compile(r"(?<![\w./~}>-])(?<!\]\()(?:\./)?((?:\.agents|\.claude|\.github|crates|deploy|docs|scripts|site|smoke-test|third_party)"
+DOCUMENTS = [ROOT / "README.md", ROOT / "AGENTS.md", *ROOT.glob("docs/**/*.md"), *ROOT.glob("research/**/*.md"),
+             *ROOT.glob("strategies/**/*.md"), *ROOT.glob("site/*.md"), *ROOT.glob("site/deploy/*.md"),
+             *SKILLS.glob("**/*.md")]
+# A path starts with a top-level folder of the repository, in the text or in a command. Not checked:
+# placeholders (<name>), shell variables, and what programs write under data/. Legacy roots (`crates`,
+# `deploy`) stay listed so stale references fail immediately.
+NAMED = re.compile(r"(?<![\w./~}>-])(?<!\]\()(?:\./)?((?:\.agents|\.claude|\.github|crates|deploy|docs|platform|research|scripts|site|smoke-test|strategies|third_party|venues)"
                    r"/[\w./*@\[\]-]*)(?![\w<$({])")
 LINKED = re.compile(r"\]\((?!https?:|mailto:|#)([^)\s#]+)")
 
@@ -19,7 +21,7 @@ def missing_files(document):
     text = document.read_text(encoding="utf-8")
     named = {(ROOT, path) for path in NAMED.findall(text)} | {(document.parent, path) for path in LINKED.findall(text)}
     for base, path in sorted(named, key=lambda item: item[1]):
-        file = re.sub(r"^(docs/\d\d)$", r"\1-*.md", path.rstrip("./"))
+        file = path.rstrip("./")
         if not (base / file).exists() and not any(base.glob(file)):
             yield f"{document.relative_to(ROOT)} names {path}, which does not exist"
 
