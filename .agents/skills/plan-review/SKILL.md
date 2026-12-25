@@ -2,62 +2,149 @@
 name: plan-review
 description: >-
   Use when a plan, spec, design or issue that has not been built yet must be judged or improved before
-  anyone writes code: "plan review", "is this ready", "review the issue". Not for reviewing code, a
-  branch or a pull request.
+  anyone writes code: "plan review", "is this ready", "review the issue". Strictly read-only: returns an
+  evidence-backed verdict and exact deltas. Not for reviewing code, a branch or a pull request.
 ---
 
 # Plan review
 
-There are two roles. A **reviewer** reads and reports: it changes nothing, posts nothing and starts no
-other reviewers. The **caller** checks the findings, improves the plan and decides when it is done. If
-another agent started you, you are a reviewer.
+Strictly read-only adversarial adjudication of one exact, unimplemented plan (a hosted GitHub issue or a
+local draft). Never edit repository files, rewrite the artifact in place, mutate GitHub issues, touch
+production or sealed holdout data, or recursively launch another plan review. Isolated temporary read-only
+probes outside the repository are permitted to settle a factual claim and must be removed immediately.
+`AGENTS.md` applies without restatement.
 
-## Reviewer
+Two roles exist: a **reviewer** inspects and reports only; the **caller** verifies findings, consolidates
+accepted deltas into the plan and decides convergence. If another agent launched you, you are a reviewer.
 
-Read `AGENTS.md`, the plan with its comments, and the code it touches. Answer with evidence: file and
-line, or a command and its output.
+## 1. Bind the exact artifact
 
-1. Is it already done, merged but not deployed, or no longer needed?
-2. **Can we accomplish the goal with the tools and data already available?** Name the smallest change that
-   would do it.
-3. Does the plan solve the whole class behind the request, and nothing else?
-4. Is every fact in it true at the current `origin/main`? Check each cited file, line, name, number and
-   command. Look first for what would disprove the plan's main claim.
-5. What can be removed, from the plan and from the code it touches?
-6. What breaks: callers, stored data, replay, money, an interruption halfway, another agent deploying at
-   the same time?
-7. Could someone build, test, deploy and undo this from the text alone? Does each acceptance check prove
-   what it claims?
+1. Read `AGENTS.md`, the consolidated plan body, all comments and the code/docs/tests it touches.
+2. Compute and record `artifact_sha256`, local `HEAD`, `origin/main` and clean-tree state.
+3. Comments are context or review receipts, never authority over contradictory body text; contradictory
+   append-only amendments cannot earn `approve` until consolidated into the body. Missing body means
+   `blocked`.
+4. If a `plan-review-receipt/v1` comment already exists, check whether its `artifact_sha256` and
+   `repo_head` still match the current body and blast radius.
 
-Report a finding only if you can show it: the claim, the evidence, what goes wrong in practice, the
-smallest fix. Taste, wording, "consider also", and guards against failures nobody has seen are not
-findings. Finish the whole list even after you find a serious defect.
+## 2. Complete both inventories before issuing a verdict
+
+Finish both inventories completely even after finding a verdict-determining defect:
+
+1. **Material-claim ledger (`N = S + C + G`):** enumerate every premise that can alter behavior, ownership,
+   contracts, venue fees/settlement, money/risk, replay, research firewall/holdout integrity, CI, operator
+   downtime or proof. Precommit a falsifier and resolve each row once to `supported`, `contradicted` or
+   `evidence-gap` from primary evidence. Check set claims per member.
+2. **Named-surface inventory (`X/Y`):** verify every cited path, crate, symbol, CLI command, config key,
+   schema, package, workflow and numeric claim against disk or live read-only probe. Promote consequential
+   mismatches into the material ledger.
+
+On a valid delta re-review (§5), both inventories cover only the admitted delta and directly affected
+integration invariants.
+
+## 3. Challenge reuse, simplicity, safeguards and proof
+
+Answer explicitly: **Can we accomplish the goal with the tools and data already available?**
+
+- Compare against (a) the strongest simpler repository-native reuse and (b) the strongest complete
+  class-level design when the proposal risks hard-coding an example or splitting ownership.
+- **Cut bloat & speculative hardening:** Challenge every new crate, file, abstraction, script, wrapper,
+  fallback, retry, config knob, phase and follow-up. A safeguard without a binding contract or direct
+  current-revision evidence (`path:line`, reproduction or observed failure) is over-engineering.
+- **Blast-radius cleanup:** Identify dead code, stale comments or duplicate paths inside the blast radius
+  that should be deleted alongside the change.
+- **Integrated proof bar:** Any runtime- or workflow-changing plan must name a concrete non-live
+  end-to-end command, representative inputs and asserted goal-bearing outputs through real owners and
+  consumers (imports, unit tests or exit codes alone are `Blocking`).
+- **Dependency bar:** Any proposed third-party crate or package requires necessity over stdlib/existing
+  deps, lockfile owner and planned `cargo deny` / compile / import acceptance proof.
+
+## 4. Apply proportional domain gates
+
+Audit only domains the plan touches:
+
+- **Workspace architecture & Rust hygiene:** `scripts/check_layer_boundaries.py`, `rust_decimal` / whole
+  units (zero floats on money/prices/probabilities/fees), no narrowing `as` casts, bounded channels with
+  full policy, zero blocking work on async workers, `scripts/run_ci_suites.py` coverage.
+- **Venue & market-physics correctness (Kalshi Events/Perps, Polymarket US, Crypto.com US):** exact live
+  fee schedules (post-Dec-31 standard rates, zero promo dependence), settlement clock & averaging windows
+  (e.g., Kalshi `[T-60, T]` vs PM US `[T-60, T-1]` BRTI), maker vs taker queue/markout realism, tick/size
+  rounding, self-match prevention (`taker_at_cross` / FIX / `stp_id`), centralized risk/netting writer,
+  and signed Equivalence Certificates before any cross-venue basis arb.
+- **Replay, logging & state:** append-only hash-chained `platform/event-log`, exact recorded inputs
+  (source, venue time, receive time, format/code version, payload hash), crash recovery without duplicate
+  order sends, zero live-production activation without explicit owner words.
+- **Research harness & statistical integrity (`research/harness/`):** 3-way physical data firewall
+  (`dev_train` / `private_exam` / `sealed_holdout`), `sandbox.sh` isolation & `255 GiB` disk floor,
+  `REGISTRATION.sha256` lock, causal truncation/perturbation tests, honest trial counts, multiple-testing
+  control (BH / Romano-Wolf), per-book correlation `<= 0.35`, and outcome-blind `execution_physics.v1`.
+- **Docs & skill contracts:** `scripts/check_documents.py` (every named path exists), host-neutral skills
+  synced via `scripts/check_skill_parity.sh --sync`, and `docs/` describing current reality only.
+
+## 5. Anti-churn convergence rules
+
+Apply and report compliance in every round:
+
+1. **Realistic-impact calibration:** Grade `Blocking` ONLY for concrete, reachable failures on well-formed
+   inputs or ordinary failures with material consequence to correctness, money, risk, replay, live safety,
+   research or holdout integrity, contracts or proof. Contrived faults, never-observed malformed inputs and
+   synthetic harness attacks are at most `Consider` (never `Blocking` or `Should Fix`) unless they show a
+   realistic path to capital loss, secret exposure or holdout corruption.
+2. **Delta-only re-reviews:** Round 1 is full. Later rounds require the predecessor bundle (prior artifact,
+   prior findings and dispositions) and review ONLY prior dispositions, the exact net delta and unchanged
+   text whose meaning the delta alters. Settled sections stay settled unless the delta alters scope,
+   architecture, authority or a shared contract.
+3. **Explicit declined dispositions:** Every finding ends as `accepted`, `declined` (one-line evidence
+   reason) or `deferred`. Declined items stay closed unless new primary evidence disproves the decline.
+4. **Anti-wrapper churn:** Fix owning behavior directly; reject wrapper shells, duplicate validators or
+   defensive patches stacked to appease prior comments.
+5. **Surface-budget drift check:** Round 1 sets the justified surface budget. Flag scope/file/mechanism
+   creep on re-reviews; if two consecutive delta rounds mainly debate prior-round additions, stop looping
+   and recommend simplifying or cutting scope.
+
+## 6. Severities, deltas and verdict precedence
+
+- **Blocking:** proved material defect in intent, correctness, money/risk, replay, live safety, holdout
+  integrity, contracts, rollback or authoritative proof. Every contradicted material claim is `Blocking`.
+- **Should Fix:** non-material exact correction to clarity, ownership, comment consolidation or handoff.
+- **Consider:** optional simplification, trade-off or non-realistic synthetic observation (non-gating).
+- **Evidence Gap:** unresolved proof state (`Checked / Showed / Unknown / Needed`), tracked separately.
+
+Every `Blocking` and `Should Fix` finding cites primary evidence and supplies one minimal structured delta
+(`operation: add|replace|delete|move`, `target`, `supersedes`, `replacement`) that itself passes reuse and
+simplicity checks.
+
+Apply exact verdict precedence after both inventories finish:
+
+1. any `Blocking` finding or contradicted material claim → **`reject`**;
+2. else any exhausted material `Evidence Gap` → **`blocked`**;
+3. else any `Should Fix` → **`approve with revisions`**;
+4. else → **`approve`**.
+
+## 7. Reviewer output format
 
 ```text
-VERDICT: approve | approve with changes | reject
-1. [blocks | should fix] claim — evidence — consequence — smallest fix
-CAN BE REMOVED: ...
-CHECKED AND CORRECT: ...
-COULD NOT CHECK: what, why, and what would settle it
+COVERAGE: material_claims N = S + C + G | named_surfaces X/Y | artifact_sha256 <sha> | repo_head <sha> | round <full|delta>
+VERDICT: approve | approve with revisions | reject | blocked — one-sentence precedence reason
+REUSE_AND_SIMPLICITY: answer to existing-tools/data check; strongest simpler alternative; complexity (under-engineered|minimum-complete|over-engineered); removable bloat
+BLOCKING:         # omit if empty
+1. [claim] — evidence — trigger & realistic consequence — delta (op/target/supersedes/replacement)
+SHOULD_FIX:       # omit if empty
+1. [claim] — evidence — delta (op/target/supersedes/replacement)
+CONSIDER:         # omit if empty
+1. [tradeoff/simplification]
+EVIDENCE_GAPS: None | Checked / Showed / Unknown / Needed
+ANTI_CHURN: round, reviewed delta fingerprint, dispositions/declines, surface-budget drift
 ```
 
-"Blocks" means built as written it would do the wrong thing, lose money or data, or fail.
+## 8. Caller convergence procedure
 
-## Caller
-
-1. Pick reviewers by risk: one for ordinary changes, documents included; two, working independently, for
-   money, live orders, stored data, concurrency and deployment scripts. Give them the plan, the questions above and the rule
-   that they change nothing. Do not give them your conclusion.
-2. Check every finding yourself. Accept what is shown. Decline guesses, taste and added scope in one line
-   each. If a finding shows that a part is fragile, try to delete or simplify that part before you patch
-   it.
-3. Change the plan itself, so that it never holds both the old and the new version. Do it without being
-   asked, unless the owner wanted the verdict only.
-4. Run the next round on **the changed parts only**, with the earlier findings and what you did about
-   each. Settled points stay settled.
-5. Finish when every reviewer and you approve independently. "Approve with changes" counts once exactly
-   those changes are in.
-6. If a third round still finds blocking defects, the design is too complicated. Go back and simplify it
-   instead of patching on.
-7. If the plan has an issue, read its newest comments, then put the approved text there. Otherwise hand it back
-   to `feature-dev`.
+1. Assign reviewers by risk (one for ordinary/doc changes; two independent reviewers for money, live
+   orders, venue adapters, risk/netting/SMP, stored data, concurrency, research firewalls or deployment).
+2. Verify every finding yourself against primary evidence. Accept what is proved; decline guesses, taste
+   and speculative guards in one line each. When a finding exposes fragility, simplify or delete before
+   patching.
+3. Consolidate accepted edits into the plan body so old and new versions never coexist.
+4. Run delta-only re-reviews with the predecessor bundle until every reviewer and you independently reach
+   `approve` on the exact final bytes. If a third round still finds blocking defects, stop patching and
+   redesign simpler (or escalate the exact trade-off to the owner).

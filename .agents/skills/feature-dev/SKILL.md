@@ -6,64 +6,124 @@ description: >-
   issue for X". Not for writing code, and not for judging a plan that already exists.
 ---
 
-# Feature spec
+# Feature specification
 
-Turn a request into one plan that someone else could build without asking you anything. The plan lives in
-a GitHub issue. Write no production code here; short throw-away experiments are fine.
+Turn a request into one self-contained, evidence-backed, implementation-ready plan that another agent can
+build without guessing. Stop at the first applicable endpoint:
 
-## 1. Understand the request
+1. one independently reviewed GitHub issue filed or updated on this repository;
+2. an existing open issue or pull request verified to cover the request;
+3. an evidence-backed no-change conclusion when current code, tools or data already satisfy the goal;
+4. the exact reviewed title, body and filing blocker if GitHub publication is unavailable or out of scope.
 
-- Write one sentence: what is true afterwards that is not true now. It heads the plan, and every part of
-  the plan has to serve it.
-- Treat a named wallet, market or error as an example. Find the class it belongs to and measure it: how
-  often, since when, at what cost.
-- Check whether it is already done: `origin/main`, open pull requests, recent issues, and the version
-  production runs. If it only needs deploying, or no longer happens, say so and stop.
+Write no production code here. Short, isolated read-only probes or throwaway experiments outside the
+repository (cleaned up immediately after) are allowed only to settle a material fact. Never touch
+production state, live credentials, sealed holdout data or brokerage/exchange orders. `AGENTS.md` applies
+without restatement.
 
-## 2. Find the facts
+## 1. Bind state and understand the request
 
-- Follow the behavior through the code from input to effect, and read every caller of what would change.
-- For each fact the plan rests on, look first for evidence against it. Note the source: file and line,
-  command, query.
-- Settle every open point now, with read-only checks or isolated experiments. A finished plan has no
-  "to be verified". Remove the experiments.
-- If an outside service is involved, open its official documentation. Where `docs/sources.md` differs, the
-  plan corrects it.
+1. Record local `HEAD`, `origin/main`, clean-tree status, active worktrees and open issues/pull requests.
+   (If the active `gh` account cannot resolve the repository, retry the single read with an ephemeral token
+   for the repository owner account without printing or persisting it.)
+2. Write one crisp sentence naming the observable after-state: what is true afterwards that is not true
+   now. Preserve the original intent and spirit of the request.
+3. Treat a named market, series, wallet, venue quirk or error as an example. Identify the whole class it
+   belongs to and measure its scope from primary evidence.
+4. Check whether `origin/main`, an open pull request, an active worktree or an un-deployed merge already
+   solves it. If so, report the evidence and stop.
+5. Answer explicitly before designing: **Can we accomplish the goal with the tools and data already
+   available?** Name the strongest simpler repository-native reuse and, when underfit is a risk, the
+   strongest complete class-level alternative.
 
-## 3. Choose the design
+## 2. Close every evidence gap before designing
 
-- Ask first: can we reach the goal with the tools and data we already have? Then: what can be deleted?
-- Take the smallest set of changes that solves the whole class, including tests, documents, deployment
-  and undo. Leave out extras. One plan, no follow-ups, no phases unless one part must be live before the
-  next can start.
-- Compare it with the strongest simpler design and write down why that one falls short. If you can't,
-  use the simpler one.
-- Plan a guard, fallback or retry only for a failure that the code, a reproduction or a failing test proves.
-- Ask the owner only what evidence cannot settle and what changes behavior, money or risk. Decide the
-  rest and note it.
+Inspect the highest applicable authority first (code/tests/config/schema at `origin/main` → live read-only
+state/logs → checked-in docs & official vendor specifications → secondary sources only when unavoidable).
+Follow behavior end to end from input through every caller, consumer, persisted store and replay path.
 
-## 4. Write the plan
+Complete both inventories defined in `.agents/skills/plan-review/SKILL.md` before finalizing the design:
 
-Keep it short and dense. Use these parts:
+- **Material-claim ledger:** every premise that can change behavior, ownership, contracts, money, risk,
+  venue fees/settlement, replay determinism, research firewall/holdout isolation, CI or operator impact —
+  each paired with a falsifier and primary evidence (`path:line`, command or query).
+- **Named-surface inventory:** every referenced path, crate, symbol, CLI flag, config key, schema, script,
+  test, package, workflow and numeric claim verified directly. When a rule targets a concrete set of
+  markets, series, accounts or datasets, verify each member's own state rather than assuming uniformity.
 
-1. **Goal**: the sentence from step 1, and what the owner will notice.
-2. **Evidence**: numbered facts with their sources.
-3. **Design**: changes by file, what is reused, what is deleted, the simpler design you rejected and why.
-4. **Acceptance checks**: things one can observe, each with the command or query that shows it. One runs
-   the change from end to end before the merge; one shows it working in production after the deployment.
-5. **Operator steps**: who runs what and where, how to resume after an interruption, how to undo. Look for a
-   way that never stops production; if there is none, make each stop as short as it can be and say how long it
-   lasts. Prefer steps an agent may do itself. Write "none" if there are none.
-6. **Impact**: money and risk, replay, stored data, other open work.
-7. **Out of scope**: only what a reader would otherwise expect.
+Delete temporary probes before finishing. Record genuinely unavailable proof honestly as
+`Checked / Showed / Unknown / Needed`.
 
-Then step back: is this the best design, or the first one that worked? Delete every sentence a builder
-does not need.
+## 3. Choose the minimum-complete, class-level design
 
-## 5. Review and file
+Optimize together for intent fidelity, correctness, reuse, repository precedent, structural simplicity and
+clarity — rejecting over-engineering and shortcuts equally:
 
-1. Run `plan-review` on it until every reviewer and you approve.
-2. Search the open issues for the same goal. File the plan with `gh issue create --body-file <file>`, or
-   update the existing issue.
-3. Tell the owner in a few plain lines what will change and what it costs, with the link. Continue with
-   `dev-cycle` if the owner asked for the change itself.
+- **Smallest complete class fix:** Extend the right semantic owner and every affected consumer. Delete
+  dead code, redundant fallbacks, duplicate owners and stale comments inside the blast radius.
+- **No speculative hardening:** Add a guard, retry, fallback, wrapper or config knob only when required by
+  a binding contract or direct current-revision evidence (reproduction, call path or observed failure).
+- **Respect repository invariants (`AGENTS.md`):**
+  - Layer boundaries (`scripts/check_layer_boundaries.py`): `platform/` never depends on `venues/` or
+    `strategies/`; `venues/<venue>/` never depends on `strategies/` or another venue; `source-*` never
+    depends on `venue-*`; strategies never depend on each other; production never depends on `research/`.
+  - Rust production paths use `rust_decimal` or whole units (never floats) for money, prices,
+    probabilities, quantities and fees; no narrowing `as` casts; bounded channels with explicit full policy;
+    no blocking I/O or heavy compute on async workers.
+  - Paper, shadow and live share one signal, one risk/sizing path and deterministic replay inputs.
+  - Any new third-party dependency requires explicit justification against stdlib/existing crates, lockfile
+    ownership (`Cargo.toml`/`Cargo.lock` or Python requirements), and `cargo deny` / import acceptance proof.
+- **One consolidated plan:** Deliver in one phase unless a proved deployment, migration, compatibility or
+  owner-authorization boundary forces a split where every intermediate phase is independently verifiable
+  and safe.
+- **Ask only owner-owned decisions:** Settle technical facts from evidence. Ask the owner (numbered
+  questions, lettered options, one marked recommendation, plain words) only when a choice changes
+  behavior, capital/risk, live activation, protected access, sealed holdout policy or external spend.
+
+## 4. Write the consolidated plan
+
+Keep it dense and free of filler; delete every sentence an implementer does not need. Include:
+
+1. **Goal & non-goals:** observable after-state, user/operator impact and explicit exclusions.
+2. **Reuse check:** answer to *"Can we accomplish this with existing tools and data?"*, strongest simpler
+   alternative rejected (and why), and blast-radius deletions/simplifications.
+3. **Verified evidence & resolved decisions:** numbered primary-source facts, resolved defaults and any
+   remaining `Checked / Showed / Unknown / Needed` gaps.
+4. **Design & surface budget:** exact owned files/crates/schemas, contracts, dependency changes (if any),
+   failure/recovery semantics, documentation updates (in the same PR) and affected consumers.
+5. **Acceptance checks & verification:** concrete observable checks with exact commands, inputs and
+   asserted goal-bearing outputs — including representative non-live end-to-end proof (imports, unit tests
+   or exit codes alone are insufficient), `python3 scripts/run_ci_suites.py local`, and post-deploy live
+   checks where applicable.
+6. **Operator steps & rollback:** exact minimal-downtime, resumable steps (prefer non-quiescent options
+   and agent-executable steps) plus rollback; write `none` if none apply. Respect the standing rule that
+   production trading services stay off unless the owner explicitly directs starting them.
+7. **Impact:** capital/risk, venue fees/settlement, replay determinism, stored data, research firewall and
+   overlap with open work.
+
+## 5. Independent review and byte-safe filing
+
+1. Step back and audit the draft: is this the simplest, cleanest minimum-complete design, or just the first
+   one that worked? Cut excess surfaces and prose.
+2. Run independent read-only adversarial review bound by path to `.agents/skills/plan-review/SKILL.md`
+   (one reviewer for routine/doc work; two independent reviewers for money, live orders, venue adapters,
+   risk/netting/SMP, stored data, concurrency, research firewalls or deployment scripts). Withhold any
+   desired verdict.
+3. Verify every finding directly, consolidate accepted changes into one clean body (never contradictory
+   append-only comments), and run delta-only follow-up rounds per `plan-review` anti-churn rules until
+   every assigned reviewer and you approve the exact final bytes. If two consecutive delta rounds mainly
+   debate prior-round additions, simplify or cut scope instead of looping.
+4. Recheck open/closed issues and pull requests for duplicates immediately before filing. Write the exact
+   approved body to a temporary file outside the repository, file or update via `gh issue create --body-file`
+   (or `gh issue edit --body-file`), verify the hosted body SHA-256 matches the approved body, remove the
+   temporary file, and post a compact receipt comment:
+
+```text
+plan-review-receipt/v1
+artifact_sha256: <SHA-256 of exact issue body bytes>
+repo_head: <reviewed git HEAD>
+verdict: approve
+```
+
+5. Summarize for the owner in a few plain lines: what changes, what it risks or costs, and the issue link.
+   Stop unless the owner also asked to execute `dev-cycle`.

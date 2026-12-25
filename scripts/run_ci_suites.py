@@ -48,10 +48,13 @@ CONTRACTS = {
     "skill projections": "bash scripts/check_skill_parity.sh && bash scripts/check_skill_parity.sh --sync"
                          " && git diff --exit-code -- .claude CLAUDE.md",
     "documents": "python3 scripts/check_documents.py",
+    "research harness": "PYTHONPATH=research/harness/src python3 -B -m unittest discover"
+                        " -s research/harness/tests",
     # `bash -n a.sh b.sh` checks only the first file, so each script gets its own call.
     "shell syntax": "for script in scripts/*.sh strategies/copy-trade/ranking/*.sh"
                     " strategies/copy-trade/deploy/*.sh strategies/copy-trade/db/*.sh"
-                    " strategies/copy-trade/db/paper_reset/*.sh site/deploy/*.sh;"
+                    " strategies/copy-trade/db/paper_reset/*.sh site/deploy/*.sh"
+                    " research/harness/scripts/*.sh;"
                     " do bash -n \"$script\" || exit 1; done",
 }
 LINT = {
