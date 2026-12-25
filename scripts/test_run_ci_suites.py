@@ -43,6 +43,7 @@ class Selection(unittest.TestCase):
             "strategies/copy-trade/docs/service-runbook.md": (),
             "docs/.gitattributes": ("rust", "drift"),
             "strategies/copy-trade/deploy/systemd/pe-service.service": ("drift",),
+            "strategies/copy-trade/deploy/vps_grant_pe_service_sudo.sh": ("rust", "drift"),
             "strategies/copy-trade/ranking/ever-infra-wallets.txt": ("rust", "drift"),
             "strategies/copy-trade/monitoring/pe_watchdog.py": ("drift",),
             "strategies/copy-trade/monitoring/test_missed_copy_check.py": ("drift",),

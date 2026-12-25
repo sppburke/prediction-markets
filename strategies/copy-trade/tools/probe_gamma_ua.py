@@ -7,7 +7,7 @@ and closed requests. This probe compares that shape with comma-separated IDs and
 checks the effect of different User-Agent headers.
 
 It is a one-shot DIAGNOSTIC, not a regression test — it makes live network calls and is never run
-in CI. The reusable pure logic (`build_url`, `demux`) is covered by `scripts/test_probe_gamma_ua.py`
+in CI. The reusable pure logic (`build_url`, `demux`) is covered by `strategies/copy-trade/tools/test_probe_gamma_ua.py`
 (no network), which IS run in CI.
 
 The probe records the following comparisons.
@@ -17,8 +17,8 @@ The probe records the following comparisons.
   - A larger plain batch to probe response caps, and comma-separated IDs as a control.
   - Returned counts and requested-ID coverage under the configured limit.
 
-Run: `python3 scripts/probe_gamma_ua.py`            (pulls anchor ids from data/wallet_cache.db)
-  or: `python3 scripts/probe_gamma_ua.py --resolved 0x.. --open 0x..`
+Run: `python3 strategies/copy-trade/tools/probe_gamma_ua.py`            (pulls anchor ids from data/wallet_cache.db)
+  or: `python3 strategies/copy-trade/tools/probe_gamma_ua.py --resolved 0x.. --open 0x..`
 """
 from __future__ import annotations
 

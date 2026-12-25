@@ -10092,9 +10092,9 @@ mod tests {
             receipt,
         };
         for payload in [
-            include_bytes!("../tests/fixtures/london_closed_mark/prices_history_120s.json")
+            include_bytes!("../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/prices_history_120s.json")
                 .as_slice(),
-            include_bytes!("../tests/fixtures/london_closed_mark/prices_history_13d.json")
+            include_bytes!("../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/prices_history_13d.json")
                 .as_slice(),
         ] {
             let source = source_envelope(

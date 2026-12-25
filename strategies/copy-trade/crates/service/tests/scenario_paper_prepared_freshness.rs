@@ -7253,8 +7253,8 @@ async fn boot_poll_freshness_floor() {
     // Exercise the actual environment provider in an isolated process.
     if let Ok(expected) = std::env::var("PE_SCENARIO_POLL_INTERVAL_EXPECTED") {
         let expected: u64 = expected.parse().unwrap();
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../smoke-test/service.toml");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../smoke-test/service.toml");
         let default = pe_service::config::load(None)
             .unwrap()
             .trade_poll_interval_secs;

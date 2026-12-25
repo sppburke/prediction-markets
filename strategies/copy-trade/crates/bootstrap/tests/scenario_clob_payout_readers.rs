@@ -12,10 +12,12 @@ use pe_source_polymarket_public::{ClobPayoutResolution, FixtureFetcher};
 use tempfile::TempDir;
 
 const BASE_URL: &str = "https://clob.example";
-const HALF: &str =
-    include_str!("../../../../../venues/polymarket-intl/source/tests/fixtures/clob_market_5050.json");
-const WINNER: &str =
-    include_str!("../../../../../venues/polymarket-intl/source/tests/fixtures/clob_market_winner.json");
+const HALF: &str = include_str!(
+    "../../../../../venues/polymarket-intl/source/tests/fixtures/clob_market_5050.json"
+);
+const WINNER: &str = include_str!(
+    "../../../../../venues/polymarket-intl/source/tests/fixtures/clob_market_winner.json"
+);
 const HALF_ID: &str = "0x0fbd0991b8cd88bebb6b48441c549d32a1eedb1e5ce47a5730829cec02c0e635";
 const WINNER_ID: &str = "0x12a0cb60174abc437bf1178367c72d11f069e1a3add20b148fb0ab4279b772b2";
 

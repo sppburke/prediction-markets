@@ -45,7 +45,11 @@ if [[ -z $py ]]; then py=.venv-analysis/bin/python3; [[ -x $py ]] || py=.venv/bi
 query() { "$py" -c 'import sqlite3, sys
 for row in sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True).execute(sys.argv[2]): '\
 'print(*row, sep=" | ")' "$1" "$2"; }
-forge_control() { bash strategies/copy-trade/deploy/forge_pause.sh "$1"; }
+forge_control() {
+  local helper
+  helper=$(git ls-files '*forge_pause.sh')
+  [[ -n $helper && -f $helper ]] && bash "$helper" "$1"
+}
 rank_flag() (
   [[ $1 == run || $1 == stop ]] && tmp=$(mktemp "$results/.rank_and_push.loop.XXXXXXXX") &&
     printf '%s\n' "$1" > "$tmp" && mv -T -- "$tmp" "$flag"
@@ -166,6 +170,13 @@ install_pair() (
   check_hash "$3" "$tmp"
   mv -T "$tmp" "$boot"
   check_hash "$3" "$boot"
+  unit_src=$(git ls-files "*/$unit")
+  test -f "$unit_src"
+  if ! cmp -s "$unit_src" "$HOME/.config/systemd/user/$unit"; then
+    systemd-analyze --user --recursive-errors=yes verify "$unit_src"
+    install -D -m 644 "$unit_src" "$HOME/.config/systemd/user/$unit"
+    systemctl --user daemon-reload
+  fi
   git rev-parse HEAD; git status --porcelain --untracked-files=no
   "$boot" pipeline-versions
 )
@@ -205,7 +216,9 @@ To revert, drain, resolve work and pause if running. Check the saved release can
 loses no infrastructure mark: if the comparison prints one, the block installs nothing; ship a correction instead.
 ```bash
 old='<recorded-old-commit>' backup='<recorded-backup-path>' oldsum='<recorded-installed-sha256>'
-git diff --exit-code "$old" HEAD -- strategies/copy-trade/ranking/ever-infra-wallets.txt && install_pair "$old" "$backup" "$oldsum"
+old_infra=$(git ls-tree -r --name-only "$old" | grep -E '(^|/)ever-infra-wallets\.txt$') &&
+  git diff --exit-code "$old:$old_infra" "HEAD:strategies/copy-trade/ranking/ever-infra-wallets.txt" &&
+  install_pair "$old" "$backup" "$oldsum"
 ```
 Check the saved pair on rollback. Keep the cache and batches. After either verified install restore
 the loop. Match the first cycle's `pipeline_versions.json` and published `git_sha` to the release.
@@ -384,7 +397,7 @@ find `run` and `side` as in Health and progress. Before publishing compare the s
 "$py" "$tool" drops-cover --source "$source_db" --target "$side" &&
 before=$("$py" "$tool" participant-series --db "$source_db") &&
 after=$("$py" "$tool" participant-series --db "$side") &&
-PYTHONPATH=scripts "$py" - "$source_db" "$side" "$before" "$after" <<'PY'
+PYTHONPATH=strategies/copy-trade/ranking "$py" - "$source_db" "$side" "$before" "$after" <<'PY'
 import sqlite3, sys
 from ever_infra_wallets import ever_infra_wallets
 def marks(db):

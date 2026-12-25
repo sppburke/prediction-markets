@@ -918,8 +918,7 @@ fn recorded_v2_rows_parse_like_the_page_reader_and_envelope_errors_reject() {
 #[test]
 fn v1_evidence_serialization_and_receipt_commitment_digest_are_unchanged() {
     // Frozen before v2: use the existing service receipt preimage, including its old evidence.
-    let preimage =
-        include_bytes!("../../../../strategies/copy-trade/crates/service/tests/fixtures/activity_read_commitment_v1_preimage.json");
+    let preimage = include_bytes!("fixtures/activity_read_commitment_v1_preimage.json");
     let mut value: serde_json::Value = serde_json::from_slice(preimage).unwrap();
     let legacy = value["pages"][0][1].clone();
     let evidence: ReconciliationPageEvidence = serde_json::from_value(legacy.clone()).unwrap();

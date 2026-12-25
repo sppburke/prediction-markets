@@ -83,8 +83,8 @@ CANNOT_READ = {
 }
 # The activation suites read only these files. The workflow is listed because it defines their jobs.
 READS = {
-    "generation": r"strategies/copy-trade/(deploy/(?!systemd/)|db/paper_reset/)|\.github/workflows/ci\.yml$",
-    "financial": r"strategies/copy-trade/(deploy/(?!systemd/)|db/paper_reset/)"
+    "generation": r"strategies/copy-trade/(deploy/(?!systemd/|vps_grant_pe_service_sudo\.sh$)|db/paper_reset/)|\.github/workflows/ci\.yml$",
+    "financial": r"strategies/copy-trade/(deploy/(?!systemd/|vps_grant_pe_service_sudo\.sh$)|db/paper_reset/)"
                  r"|strategies/copy-trade/db/(supabase_\w+|migrate_service_config_545)\.sql$"
                  r"|strategies/copy-trade/crates/service/src/disk_monitor\.rs$|\.github/workflows/ci\.yml$",
 }

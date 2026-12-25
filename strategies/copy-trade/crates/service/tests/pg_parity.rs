@@ -102,9 +102,7 @@ async fn pg_database(url: &str) -> PgDatabase {
 /// database function body. The prerequisite shared schema is still installed by CI/the operator.
 async fn load_financial_schema(client: &Client) {
     client
-        .batch_execute(include_str!(
-            "../../../db/supabase_paper_state_schema.sql"
-        ))
+        .batch_execute(include_str!("../../../db/supabase_paper_state_schema.sql"))
         .await
         .expect("load checked-in paper financial schema");
 }

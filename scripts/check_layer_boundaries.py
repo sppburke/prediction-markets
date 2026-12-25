@@ -5,7 +5,7 @@
 - `platform/` never depends on `venues/` or `strategies/`.
 - `venues/<venue>/` never depends on `strategies/` or another venue; `source-*` never depends on `venue-*`.
 - `strategies/<strategy>/` never depends on another strategy.
-- Nothing in the workspace lives under or depends on `research/`.
+- Nothing in the workspace lives under or depends on `research/` (or any non-workspace local path outside `third_party/`).
 """
 
 from __future__ import annotations
@@ -50,9 +50,22 @@ def check_graph(packages: list[dict], root: Path) -> list[str]:
         src_layer, src_scope, src_rel = by_name[name]
         for dep in pkg.get("dependencies", []):
             dep_name = dep["name"]
-            if dep_name not in by_name:
+            if dep_name in by_name:
+                dst_layer, dst_scope, dst_rel = by_name[dep_name]
+            elif dep.get("path"):
+                dep_path = Path(dep["path"]).resolve()
+                if not dep_path.is_relative_to(root):
+                    continue
+                dst_rel = dep_path.relative_to(root).as_posix()
+                if Path(dst_rel).parts[:1] == ("third_party",):
+                    continue
+                dst_layer, dst_scope = classify(dst_rel)
+                if dst_layer == "invalid":
+                    errors.append(f"{name} ({src_rel}) must not depend on non-layer local path {dep_name} ({dst_rel})")
+                    continue
+            else:
                 continue
-            dst_layer, dst_scope, dst_rel = by_name[dep_name]
+
             if src_layer == "platform" and dst_layer != "platform":
                 errors.append(f"{name} ({src_rel}) must not depend on {dep_name} ({dst_rel})")
             elif src_layer == "venue":
@@ -71,9 +84,15 @@ def self_test() -> None:
     fake_root = Path("/repo")
     bad = [
         {"name": "pe-core-types", "manifest_path": "/repo/platform/core-types/Cargo.toml",
-         "dependencies": [{"name": "pe-venue-kalshi"}]},
+         "dependencies": [
+             {"name": "pe-venue-kalshi"},
+             {"name": "pe-research-exp", "path": "/repo/research/exp"},
+         ]},
         {"name": "pe-venue-kalshi", "manifest_path": "/repo/venues/kalshi/venue/Cargo.toml",
-         "dependencies": [{"name": "pe-strategy-a"}]},
+         "dependencies": [
+             {"name": "pe-strategy-a"},
+             {"name": "vendored-sdk", "path": "/repo/third_party/sdk"},
+         ]},
         {"name": "pe-source-kalshi", "manifest_path": "/repo/venues/kalshi/source/Cargo.toml",
          "dependencies": [{"name": "pe-venue-kalshi"}]},
         {"name": "pe-strategy-a", "manifest_path": "/repo/strategies/a/crates/a/Cargo.toml",
@@ -83,8 +102,8 @@ def self_test() -> None:
         {"name": "pe-exp", "manifest_path": "/repo/research/exp/Cargo.toml", "dependencies": []},
     ]
     found = check_graph(bad, fake_root)
-    if len(found) != 5:
-        raise RuntimeError(f"self-test expected 5 violations, got {len(found)}: {found!r}")
+    if len(found) != 6:
+        raise RuntimeError(f"self-test expected 6 violations, got {len(found)}: {found!r}")
 
 
 def main() -> int:

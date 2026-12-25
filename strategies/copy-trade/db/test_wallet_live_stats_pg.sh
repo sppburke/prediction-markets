@@ -1,15 +1,15 @@
 #!/bin/bash
 # wallet_live_stats economics suite: the site's realized P&L deducts recorded fees.
 #
-# Runs against a disposable Postgres cloned from the CI template, where scripts/supabase_schema.sql,
-# scripts/supabase_paper_state_schema.sql and scripts/supabase_wallet_live_stats_mv.sql are loaded in
+# Runs against a disposable Postgres cloned from the CI template, where strategies/copy-trade/db/supabase_schema.sql,
+# strategies/copy-trade/db/supabase_paper_state_schema.sql and strategies/copy-trade/db/supabase_wallet_live_stats_mv.sql are loaded in
 # that order. Verifies that the view's realized P&L, wins, win rate and edge follow
 # `pe_paper_pnl::realized_edge` (BUY payout − principal − fee, SELL principal − payout − fee), that a
 # row without principal/fee keeps the notional formula, that the column contract and security_invoker
 # option are unchanged, and that re-applying either schema file alone keeps the same results in the
 # view and in the refreshed materialized view.
 #
-# Usage: PE_WALLET_STATS_TEST_DISPOSABLE=1 bash scripts/test_wallet_live_stats_pg.sh "$PG_URL"
+# Usage: PE_WALLET_STATS_TEST_DISPOSABLE=1 bash strategies/copy-trade/db/test_wallet_live_stats_pg.sh "$PG_URL"
 # The target must have empty paper_fills and settled_markets; use a new disposable database per run.
 set -u
 URL="${1:?pass a disposable Postgres URL}"
@@ -86,12 +86,12 @@ verify "template (CI order)"
 if psql "$URL" -X -v ON_ERROR_STOP=1 -q -f "$SCRIPT_DIR/supabase_schema.sql" >/dev/null 2>&1; then
   verify "base file re-applied alone"
 else
-  echo "FAIL: re-applying scripts/supabase_schema.sql"; fails=$((fails+1))
+  echo "FAIL: re-applying strategies/copy-trade/db/supabase_schema.sql"; fails=$((fails+1))
 fi
 if psql "$URL" -X -v ON_ERROR_STOP=1 -q -f "$SCRIPT_DIR/supabase_paper_state_schema.sql" >/dev/null 2>&1; then
   verify "paper-state file re-applied alone"
 else
-  echo "FAIL: re-applying scripts/supabase_paper_state_schema.sql"; fails=$((fails+1))
+  echo "FAIL: re-applying strategies/copy-trade/db/supabase_paper_state_schema.sql"; fails=$((fails+1))
 fi
 
 if [ "$fails" -gt 0 ]; then echo "wallet_live_stats suite: $fails failure(s)"; exit 1; fi

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Multi-account live schema acceptance suite.
 #
-# Runs against a disposable Postgres that has loaded scripts/supabase_multi_account_live_schema.sql
+# Runs against a disposable Postgres that has loaded strategies/copy-trade/db/supabase_multi_account_live_schema.sql
 # (plus the Supabase roles). Verifies the SQL-layer contracts: slug grammar, at-most-one
 # primary, identity immutability, login_email normalization/uniqueness,
 # RPC atomicity (one sanitized event per state transition, none for an unchanged effective mode),
@@ -10,7 +10,7 @@
 # accounts DELETE (events survive; a ledgered account is RESTRICTed), and the live_fills
 # idempotent insert-only ledger.
 #
-# Usage: PE_MULTI_ACCOUNT_TEST_DISPOSABLE=1 bash scripts/test_multi_account_schema.sh "$PG_URL"
+# Usage: PE_MULTI_ACCOUNT_TEST_DISPOSABLE=1 bash strategies/copy-trade/db/test_multi_account_schema.sh "$PG_URL"
 # CI runs it after loading the schema twice (idempotency). The target must have
 # empty account/live tables; use a new disposable database for every run.
 set -u

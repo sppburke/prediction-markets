@@ -1038,8 +1038,7 @@ mod tests {
 
     #[test]
     fn gamma_closed_time_parses_the_recorded_london_format() {
-        let raw =
-            include_bytes!("../../../../strategies/copy-trade/crates/service/tests/fixtures/london_closed_mark/gamma_closed.json");
+        let raw = include_bytes!("../tests/fixtures/london_closed_mark/gamma_closed.json");
         let rows: Vec<GammaMarketRaw> = serde_json::from_slice(raw).unwrap();
         let market = gamma_market(rows.into_iter().next().unwrap());
         assert!(market.closed);

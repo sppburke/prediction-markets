@@ -12863,7 +12863,7 @@ mod tests {
         for closed in [false, true] {
             let value = if closed { dec!(0.0005) } else { dec!(0.4) };
             let history = if closed {
-                include_bytes!("../tests/fixtures/london_closed_mark/prices_history_13d.json")
+                include_bytes!("../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/prices_history_13d.json")
                     .to_vec()
             } else {
                 format!(r#"{{"history":[{{"t":{},"p":0.4}}]}}"#, cutoff - 60).into_bytes()
@@ -12885,7 +12885,9 @@ mod tests {
                 GAMMA_MARKETS_SOURCE_ID,
                 GAMMA_MARKETS_SCHEMA_VERSION,
                 GAMMA_MARKETS_PARSER_VERSION,
-                include_bytes!("../tests/fixtures/london_closed_mark/gamma_closed.json"),
+                include_bytes!(
+                    "../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/gamma_closed.json"
+                ),
             );
             let history = source_observation(
                 4,
@@ -12934,7 +12936,7 @@ mod tests {
                 assert!(verify_mark(&invalid, &financial, &source).await.is_err());
                 for mutation in ["open", "later", "unknown", "wrong_condition"] {
                     let mut row: serde_json::Value = serde_json::from_slice(include_bytes!(
-                        "../tests/fixtures/london_closed_mark/gamma_closed.json"
+                        "../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/gamma_closed.json"
                     ))
                     .unwrap();
                     match mutation {

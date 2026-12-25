@@ -31,10 +31,12 @@ use pe_source_core::SourceError;
 use pe_source_polymarket_public::PageFetcher;
 use tempfile::TempDir;
 
-const HALF: &str =
-    include_str!("../../../../../venues/polymarket-intl/source/tests/fixtures/clob_market_5050.json");
-const WINNER: &str =
-    include_str!("../../../../../venues/polymarket-intl/source/tests/fixtures/clob_market_winner.json");
+const HALF: &str = include_str!(
+    "../../../../../venues/polymarket-intl/source/tests/fixtures/clob_market_5050.json"
+);
+const WINNER: &str = include_str!(
+    "../../../../../venues/polymarket-intl/source/tests/fixtures/clob_market_winner.json"
+);
 
 /// How the fetcher fails for its first `fail_n` calls.
 #[derive(Clone, Copy)]

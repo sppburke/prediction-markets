@@ -1,12 +1,12 @@
 -- Materialized view for the analytics site — read-side optimization.
 --
--- `wallet_live_stats` (scripts/supabase_schema.sql) is a FULL OUTER JOIN + aggregation over
+-- `wallet_live_stats` (strategies/copy-trade/db/supabase_schema.sql) is a FULL OUTER JOIN + aggregation over
 -- ALL `paper_fills` recomputed on EVERY query; the site hit it on every page view, so cost
 -- grew with the fills table. This materializes the view's output and refreshes it on a
 -- schedule, so the expensive query runs once per refresh instead of once per page view.
 --
--- Prerequisite: scripts/supabase_schema.sql (defines `wallet_live_stats`). Idempotent.
--- Apply via: psql "$SUPABASE_DB_URL" -f scripts/supabase_wallet_live_stats_mv.sql
+-- Prerequisite: strategies/copy-trade/db/supabase_schema.sql (defines `wallet_live_stats`). Idempotent.
+-- Apply via: psql "$SUPABASE_DB_URL" -f strategies/copy-trade/db/supabase_wallet_live_stats_mv.sql
 
 -- The matview caches the existing view's output (no query duplication). It is refreshed by the
 -- owner, so the `security_invoker` view sees all rows; anon reads the materialized result

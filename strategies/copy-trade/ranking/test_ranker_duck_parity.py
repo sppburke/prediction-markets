@@ -29,8 +29,8 @@ Ranking fixtures use fixed windows, as-of values and timestamps. Snapshot-age te
 use the current clock to construct stale files.
 Requires duckdb (skips with a clear message if unavailable).
 
-Run: `python3 scripts/test_ranker_duck_parity.py`
-  or: `pytest scripts/test_ranker_duck_parity.py -v`
+Run: `python3 strategies/copy-trade/ranking/test_ranker_duck_parity.py`
+  or: `pytest strategies/copy-trade/ranking/test_ranker_duck_parity.py -v`
 """
 from __future__ import annotations
 

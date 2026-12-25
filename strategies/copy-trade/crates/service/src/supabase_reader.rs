@@ -867,7 +867,7 @@ fn lifecycle_demote_body(
 /// Append a best-effort `demote` audit row to `wallet_lifecycle_events`.
 ///
 /// The service-role secret bypasses RLS (the table is RLS-enabled with no anon policy — see
-/// `scripts/supabase_schema.sql`); with only the anon key this POST is rejected and the caller
+/// `strategies/copy-trade/db/supabase_schema.sql`); with only the anon key this POST is rejected and the caller
 /// logs and continues because the membership change has already been published.
 ///
 /// `POST {base_url}/rest/v1/wallet_lifecycle_events`.

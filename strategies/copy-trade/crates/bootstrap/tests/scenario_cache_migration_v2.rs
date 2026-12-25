@@ -15684,7 +15684,7 @@ async fn real_wrapper_publications(scenario: PublicationScenario) {
         // Equal-length mirror damage changes no publication input.
         let read = || {
             Command::new("python3").current_dir(&repository).args(["-c",
-            "import sys; sys.path.insert(0, 'scripts'); from test_ranker_duck_parity import certified_publication_history; print(certified_publication_history(sys.argv[1], sys.argv[2], int(sys.argv[3])))"])
+            "import sys; sys.path.insert(0, 'strategies/copy-trade/ranking'); from test_ranker_duck_parity import certified_publication_history; print(certified_publication_history(sys.argv[1], sys.argv[2], int(sys.argv[3])))"])
             .arg(&fixed).arg(WALLET).arg(now.to_string()).output().unwrap()
         };
         let before = read();
@@ -23721,7 +23721,8 @@ async fn real_wrapper_seeded_publication(supersession: bool, stage2_comparison: 
             );
         }
         // Materialize a pre-release request with the baseline wrapper and oracle.
-        // The historical 4738962 wrapper expects scripts/ and deploy/forge/ in the repo root.
+        // The historical 4738962 wrapper expects scripts/ in the repo root; today's
+        // ever_infra_wallets.py reads the sibling ever-infra-wallets.txt copied alongside it.
         assert!(
             Command::new("cp")
                 .arg("-a")
@@ -23731,12 +23732,6 @@ async fn real_wrapper_seeded_publication(supersession: bool, stage2_comparison: 
                 .unwrap()
                 .success()
         );
-        std::fs::create_dir_all(dir.path().join("deploy/forge")).unwrap();
-        std::fs::copy(
-            repository.join("strategies/copy-trade/ranking/ever-infra-wallets.txt"),
-            dir.path().join("deploy/forge/ever-infra-wallets.txt"),
-        )
-        .unwrap();
         let baseline_scripts = [
             "rank_and_push.sh",
             "rank_cycle_manifest.py",
@@ -23792,7 +23787,6 @@ async fn real_wrapper_seeded_publication(supersession: bool, stage2_comparison: 
                 .unwrap();
         assert_eq!(manifest["oracle_version"], 8);
         std::fs::remove_dir_all(dir.path().join("scripts")).unwrap();
-        std::fs::remove_dir_all(dir.path().join("deploy")).unwrap();
         let request = out.join("ranking_publish_request.json");
         let pending = data.join("eval-results/rank_and_push.pending");
         let original_bytes = std::fs::read(&request).unwrap();
@@ -27461,7 +27455,7 @@ fn stage2_ready_compare_retained_cycle(
         let bridge = Command::new("bash").current_dir(root).env_remove("PYTHONPATH")
             .env("PE_RANKER_ENGINE", "duck").env("PE_RANKER_PARQUET_DIR", &parquet)
             .args(["-c", "set -a; source ./.env; set +a; exec python3 -B -c \"$0\" \"$@\"",
-                "import json, sys; sys.path.insert(0, 'scripts'); from test_ranker_duck_parity import retained_cycle_publication; a=json.load(open(sys.argv[1])); retained_cycle_publication(**a, overlapped=sys.argv[2]=='true')"])
+                "import json, sys; sys.path.insert(0, 'strategies/copy-trade/ranking'); from test_ranker_duck_parity import retained_cycle_publication; a=json.load(open(sys.argv[1])); retained_cycle_publication(**a, overlapped=sys.argv[2]=='true')"])
             .arg(&spec).arg(overlapped.to_string()).output().unwrap();
         assert!(
             bridge.status.success(),

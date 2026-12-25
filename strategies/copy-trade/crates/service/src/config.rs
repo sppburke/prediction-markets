@@ -702,7 +702,8 @@ mode = "shadow"
         // The version-two migration imports the captured legacy history once
         // from this boot-owned path; the production service keeps the file
         // under `smoke-test/`, not at the working-directory default.
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../smoke-test/service.toml");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../smoke-test/service.toml");
         // The checked-in file alone, without the environment overlay `load` applies.
         let cfg: ServiceConfig = Figment::new().merge(Toml::file(&path)).extract().unwrap();
         assert_eq!(
@@ -768,8 +769,8 @@ mode = "shadow"
         // New installs seed exactly the mandatory hot snapshot. Restart-owned values retain
         // their ServiceConfig TOML/env contracts but have no service_config rows.
         let manifest = env!("CARGO_MANIFEST_DIR");
-        let sql = std::fs::read_to_string(format!("{manifest}/../../db/supabase_schema.sql"))
-            .unwrap();
+        let sql =
+            std::fs::read_to_string(format!("{manifest}/../../db/supabase_schema.sql")).unwrap();
         let seed = parse_service_config_seed(&sql);
         let expected: std::collections::BTreeSet<_> = crate::runtime_config::HOT_CONFIG_KEYS
             .into_iter()

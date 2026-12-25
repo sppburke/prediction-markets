@@ -260,7 +260,7 @@ mod tests {
         let condition = "0x50365ef0731cfa26e35d89b66a91bca5ef1ee8090b02d1ced099acc738868e87";
         let token = "27556300168112004153063282106116891181228462668915873615116883805553394180154";
         let manifest: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../tests/fixtures/london_closed_mark/MANIFEST.json"
+            "../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/MANIFEST.json"
         ))
         .unwrap();
         let paths = [
@@ -271,12 +271,12 @@ mod tests {
         .map(|name| reqwest::Url::parse(manifest[name]["url"].as_str().unwrap()).unwrap())
         .map(|url| format!("{}?{}", url.path(), url.query().unwrap()));
         assert!(paths[2].contains(&format!("startTs={}", cutoff - CLOSED_MARK_LOOKBACK_SECS)));
-        let short = include_bytes!("../tests/fixtures/london_closed_mark/prices_history_120s.json")
+        let short = include_bytes!("../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/prices_history_120s.json")
             .to_vec();
         let long =
-            include_bytes!("../tests/fixtures/london_closed_mark/prices_history_13d.json").to_vec();
+            include_bytes!("../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/prices_history_13d.json").to_vec();
         let gamma =
-            include_bytes!("../tests/fixtures/london_closed_mark/gamma_closed.json").to_vec();
+            include_bytes!("../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/gamma_closed.json").to_vec();
         for mutation in [
             "closed",
             "open",

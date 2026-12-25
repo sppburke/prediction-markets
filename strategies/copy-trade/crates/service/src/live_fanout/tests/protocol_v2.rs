@@ -8,13 +8,15 @@ use serde_json::{Value, json};
 const GAMMA: &[u8] = include_bytes!(
     "../../../../../../../venues/polymarket-intl/venue/tests/fixtures/protocol_v2/gamma-active-admission.json"
 );
-const LONG: &[u8] =
-    include_bytes!("../../../../../../../venues/polymarket-intl/venue/tests/fixtures/protocol_v2/clob-active-long.json");
+const LONG: &[u8] = include_bytes!(
+    "../../../../../../../venues/polymarket-intl/venue/tests/fixtures/protocol_v2/clob-active-long.json"
+);
 const COMPACT: &[u8] = include_bytes!(
     "../../../../../../../venues/polymarket-intl/venue/tests/fixtures/protocol_v2/clob-active-compact.json"
 );
-const BOOK: &[u8] =
-    include_bytes!("../../../../../../../venues/polymarket-intl/venue/tests/fixtures/protocol_v2/clob-active-book.json");
+const BOOK: &[u8] = include_bytes!(
+    "../../../../../../../venues/polymarket-intl/venue/tests/fixtures/protocol_v2/clob-active-book.json"
+);
 const PUBLIC_FILL: &[u8] = include_bytes!(
     "../../../../../../../venues/polymarket-intl/venue/tests/fixtures/protocol_v2/polygon-fill-receipt.json"
 );
@@ -798,8 +800,9 @@ async fn live_protocol_fill_and_reserve() {
     assert_eq!(dec!(10) - derived.economic_cash.unwrap(), dec!(5.12498));
 }
 
-const CLOSED: &[u8] =
-    include_bytes!("../../../../../../../venues/polymarket-intl/venue/tests/fixtures/protocol_v2/clob-closed.json");
+const CLOSED: &[u8] = include_bytes!(
+    "../../../../../../../venues/polymarket-intl/venue/tests/fixtures/protocol_v2/clob-closed.json"
+);
 
 // Decode the fixture condition independently of the production layout validator.
 fn layout_position_ids(condition: &PolymarketConditionId) -> [String; 2] {

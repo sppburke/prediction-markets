@@ -3225,9 +3225,12 @@ mod tests {
         let cutoff = 1_790_985_600;
         let condition = "0x50365ef0731cfa26e35d89b66a91bca5ef1ee8090b02d1ced099acc738868e87";
         let token = "27556300168112004153063282106116891181228462668915873615116883805553394180154";
-        let history =
-            include_bytes!("../tests/fixtures/london_closed_mark/prices_history_13d.json");
-        let closure = include_bytes!("../tests/fixtures/london_closed_mark/gamma_closed.json");
+        let history = include_bytes!(
+            "../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/prices_history_13d.json"
+        );
+        let closure = include_bytes!(
+            "../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/gamma_closed.json"
+        );
         let mut price = crate::paper_recovery::PaperMarkPrice {
             market_id: condition.to_owned(),
             outcome_id: 0,
@@ -3308,8 +3311,9 @@ mod tests {
         let cutoff = 1_790_985_600;
         let condition = "0x50365ef0731cfa26e35d89b66a91bca5ef1ee8090b02d1ced099acc738868e87";
         let token = "27556300168112004153063282106116891181228462668915873615116883805553394180154";
-        let closure_payload =
-            include_bytes!("../tests/fixtures/london_closed_mark/gamma_closed.json");
+        let closure_payload = include_bytes!(
+            "../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/gamma_closed.json"
+        );
         let url = format!(
             "https://offline.invalid/markets?condition_ids={condition}&closed=true&limit={GAMMA_BATCH_LIMIT_PARAM}"
         );
@@ -3410,7 +3414,7 @@ mod tests {
             "https://offline.invalid".to_owned(),
             FixtureFetcher::new(HashMap::from([(
                 url,
-                include_bytes!("../tests/fixtures/london_closed_mark/gamma_closed.json").to_vec(),
+                include_bytes!("../../../../../venues/polymarket-intl/source/tests/fixtures/london_closed_mark/gamma_closed.json").to_vec(),
             )])),
         )
         .fetch_markets_with_pages(

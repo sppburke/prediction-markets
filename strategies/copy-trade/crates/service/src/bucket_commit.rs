@@ -9034,8 +9034,9 @@ pub(crate) mod continuation_v3_tests {
     fn parent_v1_commitment_bytes_and_digest_are_unchanged() {
         let (continuation, payload) = committed_empty_read();
         let expected = include_bytes!("../tests/fixtures/activity_read_commitment_v1.json");
-        let preimage =
-            include_bytes!("../tests/fixtures/activity_read_commitment_v1_preimage.json");
+        let preimage = include_bytes!(
+            "../../../../../venues/polymarket-intl/source/tests/fixtures/activity_read_commitment_v1_preimage.json"
+        );
         let digest = include_str!("../tests/fixtures/activity_read_commitment_v1.digest");
         // The v1 digest covers the domain followed by sorted-key JSON of
         // wallet, fixed_end and joined page pairs, without bindings.
