@@ -1,8 +1,9 @@
 # Result Log: `<pack_name>`
 
 - **Status:** `IN_PROGRESS | SURVIVED_DEV | KILLED | NULL`
-- **Dev-train window:** `<YYYY-MM-DD .. YYYY-MM-DD>`
+- **Dev-train window:** `<YYYY-MM-DD .. YYYY-MM-DD>` (strictly `<= 2026-11-30`)
 - **Total trials evaluated (honest count):** `0`
+- **Mechanism-first gate verified:** `PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>`
 
 ## Summary Table
 
@@ -10,6 +11,8 @@
 |---|---:|---:|---:|---|---:|---|---|---|
 | `arm_0` | — | — | — | — | — | — | — | — |
 
-## Failure Diagnostics / Lessons Learned
+## Failure Diagnostics & Distilled Design-Slice Lesson
 
-Record every killed arm and failure cause so subsequent research agents never repeat this cell.
+Record every killed arm, failure cause, and proposed design-slice lesson truthfully here (never exam/holdout
+data); the host coordinator then closes the trial and distills it into `research/memory/RESEARCH_PRIORS.md`
+via `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --distill-priors`.

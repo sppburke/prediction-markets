@@ -3,17 +3,28 @@
 End-to-end discipline for discovering, validating, locking, examining, and graduating quantitative trading
 strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
 
-## Phase 0 — Frontier Selection & Pre-Registration
+## Phase 0 — Alpha Anatomy, Mechanism-First Gate & Pre-Registration
 
-1. Read the current dev-train-safe frontier brief (`python3 -B -m pm_harness frontier --markdown`) to pick
-   an uncrowded, active-tier orthogonal family (`weather_emos`, `crypto_15m_maker`, `metals_fix_15m`,
+1. Read `research/memory/RESEARCH_PRIORS.md` (pinned `## How Our Live Alpha Works` at the top, strictly
+   `dev_train <= 2026-11-30`), `research/memory/ALPHA_ANATOMY.md`, and the dev-train-safe frontier brief
+   (`PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --markdown`) to pick an uncrowded,
+   active-tier orthogonal family (`weather_emos`, `crypto_15m_maker`, `metals_fix_15m`,
    `intra_venue_structural_arb`, `sports_sharp_pregame`, etc.) and verify the mechanism is NOT in
    `research/harness/configs/aum_tiers.json` `closed_dead_ends`.
-2. Mine `~/git/academic-papers` via `research/harness/scripts/query_papers_ro.py` and record citations,
-   the economic mechanism (who takes the losing side), and explicit falsifiers in
-   `research/packs/<pack>/HYPOTHESIS.md`.
-3. Reserve `(mechanism_key, venue, asset_class, params)` in `CampaignLedger` BEFORE running any backtest
-   so duplicate cells are rejected at zero compute cost.
+2. Mine `~/git/academic-papers` via `research/harness/scripts/query_papers_ro.py` and complete ALL FOUR
+   required subsections under `## Explain the Mechanism First` in `research/packs/<pack>/HYPOTHESIS.md`
+   (interaction with live alpha & capital displacement, economic mechanism & counterparty, regime-shift
+   survival with `<= 2` free parameters, and non-overlap with closed dead ends) plus citations and explicit
+   falsifiers BEFORE writing `strategy.py`.
+3. Validate the gate (`PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>`).
+   Then the **host coordinator** reserves `(mechanism_key, venue, asset_class, params)` in `CampaignLedger`
+   (`PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> ...`)
+   outside the read-only sandbox BEFORE running any backtest so ungrounded ideas and duplicate cells fail at
+   zero compute cost.
+4. On round completion, the worker records the design-slice lesson in `RESULT.md` and the **host
+   coordinator** closes the trial and distills verified design-slice lessons (never exam/holdout answers)
+   back into `research/memory/RESEARCH_PRIORS.md` via
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --distill-priors ...`.
 
 ## Phase 1 — Stage-1 `dev_train` Discovery (`sandbox.sh --mode=agent --stage=dev_train`)
 

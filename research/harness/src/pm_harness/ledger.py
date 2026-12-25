@@ -6,15 +6,22 @@ uncrowded orthogonal frontier instead of repeating dead ends or correlated cousi
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
+from . import registration
 from .evidence import TrialLedger, canonical_json_bytes
 
 AUM_TIERS_PATH = Path(__file__).resolve().parents[2] / "configs" / "aum_tiers.json"
+DEFAULT_PRIORS_PATH = Path(__file__).resolve().parents[3] / "memory" / "RESEARCH_PRIORS.md"
+LIVE_ALPHA_HEADING = "## How Our Live Alpha Works"
+DISTILLED_LESSONS_HEADING = "## Distilled Design-Slice Round Lessons"
+MAX_LIVE_ALPHA_LINES = 79
 DEFAULT_DEV_LEDGER = Path(
     os.environ.get("PM_RESEARCH_LEDGER")
     or (Path(__file__).resolve().parents[2] / "ledger" / "dev_trials.jsonl")
@@ -52,6 +59,119 @@ def load_aum_config(path: Path = AUM_TIERS_PATH) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def extract_live_alpha_section(priors_path: str | Path = DEFAULT_PRIORS_PATH) -> str:
+    """Read the pinned dev-train-only 'How Our Live Alpha Works' section (< 80 lines)."""
+    p = Path(priors_path)
+    if not p.is_file():
+        return ""
+    lines = p.read_text(encoding="utf-8").splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip() == LIVE_ALPHA_HEADING:
+            start = idx
+            break
+    if start is None:
+        return ""
+    out = [lines[start]]
+    for line in lines[start + 1 :]:
+        if line.startswith("## "):
+            break
+        out.append(line)
+    section = "\n".join(out).strip()
+    if len(out) > MAX_LIVE_ALPHA_LINES:
+        raise ValueError(
+            f"{LIVE_ALPHA_HEADING} in {p} is {len(out)} lines (must stay <= {MAX_LIVE_ALPHA_LINES} lines)"
+        )
+    leaks = registration.find_oos_leaks(section)
+    if leaks:
+        raise PermissionError(f"OOS/holdout leak detected in {p}: {', '.join(leaks)}")
+    return section
+
+
+def append_design_lesson(
+    priors_path: str | Path,
+    *,
+    trial_id: str,
+    family: str,
+    verdict: str,
+    lesson: str,
+) -> bool:
+    """Atomically append one verified design-slice lesson to shared RESEARCH_PRIORS.md."""
+    clean_lesson = " ".join(lesson.strip().splitlines()).strip()
+    if not clean_lesson:
+        raise ValueError("Design-slice lesson must be non-empty")
+    leaks = registration.find_oos_leaks(clean_lesson)
+    if leaks:
+        raise PermissionError(f"Refused to append OOS/holdout leak to priors: {', '.join(leaks)}")
+
+    p = Path(priors_path)
+    if p.is_symlink():
+        raise ValueError(f"Refusing to write symlinked priors file: {p}")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.with_suffix(p.suffix + ".lock")
+    bullet = f"- `{trial_id}` (`{family}` -> `{verdict}`): {clean_lesson}"
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            text = p.read_text(encoding="utf-8") if p.exists() else f"# Research Priors\n\n{DISTILLED_LESSONS_HEADING}\n"
+            lines = text.splitlines()
+            sec_idx = next((i for i, ln in enumerate(lines) if ln.strip() == DISTILLED_LESSONS_HEADING), None)
+            if sec_idx is None:
+                new_text = text.rstrip() + f"\n\n{DISTILLED_LESSONS_HEADING}\n\n{bullet}\n"
+            else:
+                ins_idx = len(lines)
+                for j in range(sec_idx + 1, len(lines)):
+                    if lines[j].startswith("## "):
+                        ins_idx = j
+                        break
+                section_slice = "\n".join(lines[sec_idx:ins_idx])
+                if f"- `{trial_id}` (" in section_slice:
+                    return False
+                # Trim trailing blank lines immediately before insertion point to keep list compact.
+                while ins_idx > sec_idx + 1 and not lines[ins_idx - 1].strip():
+                    ins_idx -= 1
+                if ins_idx == sec_idx + 1:
+                    lines.insert(ins_idx, "")
+                    ins_idx += 1
+                lines.insert(ins_idx, bullet)
+                new_text = "\n".join(lines).rstrip() + "\n"
+            tmp_name: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=p.parent,
+                    prefix=f".{p.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tf:
+                    tf.write(new_text)
+                    tmp_name = tf.name
+                os.replace(tmp_name, p)
+                tmp_name = None
+            finally:
+                if tmp_name is not None and os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+            return True
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _flatten_strings(obj: Any) -> str:
+    """Recursively extract raw unescaped strings from nested JSON-like metrics for OOS leak checks."""
+    parts: list[str] = []
+    if isinstance(obj, str):
+        parts.append(obj)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            parts.append(str(k))
+            parts.append(_flatten_strings(v))
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            parts.append(_flatten_strings(item))
+    return "\n".join(p for p in parts if p)
+
+
 def mechanism_fingerprint(mechanism_key: str, venue: str, asset_class: str, params: dict[str, Any]) -> str:
     payload = {
         "mechanism_key": mechanism_key.strip().lower(),
@@ -85,6 +205,7 @@ class CampaignLedger:
         params: dict[str, Any],
         hypothesis_summary: str,
         literature_refs: list[str],
+        pack_dir: str | Path,
     ) -> dict[str, Any]:
         """Atomically pre-register a Stage-1 dev_train trial under exclusive flock."""
         dead = self.closed_dead_ends()
@@ -93,6 +214,17 @@ class CampaignLedger:
         valid_fams = {f[0] for f in FRONTIER_FAMILIES}
         if family not in valid_fams:
             raise ValueError(f"Unknown family {family!r}; expected one of {sorted(valid_fams)}")
+        if not isinstance(params, dict):
+            raise ValueError("params must be a JSON object mapping parameter names to values")
+        if len(params) > 2:
+            raise ValueError(f"Free-parameter cap exceeded: {len(params)} > 2 ({sorted(params.keys())})")
+        leaks = registration.find_oos_leaks(hypothesis_summary)
+        if leaks:
+            raise PermissionError(f"OOS/holdout leak in hypothesis_summary: {', '.join(leaks)}")
+        pdir = Path(pack_dir)
+        if pdir.name != pack_id:
+            raise ValueError(f"pack_dir basename {pdir.name!r} must match pack_id {pack_id!r}")
+        registration.assert_mechanism_first(pdir)
 
         fp = mechanism_fingerprint(mechanism_key, venue, asset_class, params)
 
@@ -138,6 +270,14 @@ class CampaignLedger:
         """Atomically record terminal dev_train result for an open reservation under exclusive flock."""
         if verdict not in VERDICTS:
             raise ValueError(f"Invalid verdict {verdict!r}; expected one of {sorted(VERDICTS)}")
+        for field_name, field_val in (
+            ("kill_reason", kill_reason),
+            ("lessons_learned", lessons_learned),
+            ("dev_metrics", _flatten_strings(dev_metrics)),
+        ):
+            leaks = registration.find_oos_leaks(field_val)
+            if leaks:
+                raise PermissionError(f"OOS/holdout leak in {field_name}: {', '.join(leaks)}")
         event = "COMPLETED" if verdict == "SURVIVED_DEV" else ("FAILED" if verdict == "FAILED" else "KILLED")
 
         def _validate(recs: list[dict[str, Any]]) -> None:
@@ -278,19 +418,24 @@ class CampaignLedger:
             "frontier": frontier,
         }
 
-    def render_frontier_brief(self) -> str:
-        """Generate a dev-train-safe Markdown brief for the next autonomous research agent."""
+    def render_frontier_brief(self, *, priors_path: str | Path = DEFAULT_PRIORS_PATH) -> str:
+        """Generate a dev-train-safe Markdown brief pinned with live alpha anatomy first."""
         s = self.summarize()
         lines = [
             "# Research Frontier Brief (Dev-Train Safe — Zero Exam/Holdout Data)",
             "",
             f"- Ledger integrity: `{s['chain_msg']}` | Total trials: `{s['total_trials']}` | Open: `{len(s['open_trials'])}` | Dev survivors: `{len(s['survivors'])}`",
             "",
+        ]
+        live_alpha = extract_live_alpha_section(priors_path)
+        if live_alpha:
+            lines.extend([live_alpha, ""])
+        lines.extend([
             "## Priority Frontier Queue (Attack Top Uncrowded Families First)",
             "",
             "| Priority | Tier | Family | Survived / Total | Consec. Nulls | Status | Description |",
             "|---:|---|---|---:|---:|---|---|",
-        ]
+        ])
         for idx, f in enumerate(s["frontier"], start=1):
             status = "STAGNATION AUTOPSY DUE" if f["stagnation_breaker_due"] else ("UNEXPLORED" if f["total"] == 0 else "ACTIVE")
             lines.append(
@@ -302,5 +447,10 @@ class CampaignLedger:
         if s["recent_lessons"]:
             lines.extend(["", "## Recent Lessons Learned (Avoid Repeating)", ""])
             for item in s["recent_lessons"]:
+                lesson_leaks = registration.find_oos_leaks(str(item["lesson"]))
+                if lesson_leaks:
+                    raise PermissionError(
+                        f"OOS/holdout leak detected in lesson for {item['trial_id']!r}: {', '.join(lesson_leaks)}"
+                    )
                 lines.append(f"- `{item['trial_id']}` (`{item['family']}` -> `{item['verdict']}`): {item['lesson']}")
         return "\n".join(lines) + "\n"

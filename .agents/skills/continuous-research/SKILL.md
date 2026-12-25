@@ -49,13 +49,27 @@ Preserve the `40 / 40 / 20 + Forensics` portfolio diversity split at EVERY worke
 1. **Individual task refill (never polling crons):** Launch each research pack as an isolated background
    worker with its own PID, log, exit file and scratch directory, and refill each slot individually upon
    completion notification rather than burning idle polling loops.
-2. **Pre-admission registration & deduplication:** Reserve every candidate's normalized `(mechanism_key,
-   venue, asset_class, params)` in `ledger.py` BEFORE running `dev_train` sweeps so duplicate mechanisms
-   and closed dead-ends are rejected at `$0` compute cost. Read `python3 -B -m pm_harness frontier --markdown`
-   at the start of every new slot to pick the highest-priority uncrowded family.
-3. **Mandatory cleanup on exit:** Every worker cleans its temporary scratch directory via `trap` on exit,
-   never leaves orphan processes, and respects `sandbox.sh` caps (`CPUQuota=400%`, `MemoryMax=8G`,
-   `MemorySwapMax=0`, `/mnt/data >= 255 GiB` free, `MemAvailable >= 8 GiB`).
+2. **Anatomy-first worker briefing, pre-code mechanism gate & deduplication:** Every worker launch brief
+   must start with `research/memory/RESEARCH_PRIORS.md` (pinned `## How Our Live Alpha Works` at the top)
+   and `PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --markdown` (which embeds that
+   section BEFORE the frontier queue and closed dead-ends). Because `sandbox.sh --mode=agent --pack <pack>`
+   grants write access ONLY to `research/packs/<pack>` and `/tmp`, keep shared-state writes on the **host
+   coordinator**:
+   - The worker drafts `research/packs/<pack>/HYPOTHESIS.md` and validates it inside the sandbox via
+     `PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>` (all 4
+     Explain-the-Mechanism-First sections, `<= 2` free parameters, zero OOS/holdout leaks).
+   - The **host coordinator** runs
+     `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> ...`
+     BEFORE granting `strategy.py` sweeps so ungrounded ideas, duplicate mechanisms, and closed dead-ends
+     fail at `$0` compute cost.
+3. **Self-compounding design-slice memory & mandatory cleanup on exit:** After every completed round
+   (survivor, kill or null), the **host coordinator** closes the reservation and distills newly verified
+   `dev_train`-only lessons (never `private_exam` or `sealed_holdout` answers) back into
+   `research/memory/RESEARCH_PRIORS.md` via
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --distill-priors ...` (or
+   `distill-lesson`). Every worker cleans its temporary scratch directory via `trap` on exit, never leaves
+   orphan processes, and respects `sandbox.sh` caps (`CPUQuota=400%`, `MemoryMax=8G`, `MemorySwapMax=0`,
+   `/mnt/data >= 255 GiB` free, `MemAvailable >= 8 GiB`).
 4. **Immediate lead handoff:** As soon as a Stage-1 pack writes a valid `REGISTRATION.sha256`, queue it
    immediately for lead-only `strategy-portfolio` private unseen exam and zero-shared-code P0 audit (never
    wait for an entire wave to finish before grading verified locks).

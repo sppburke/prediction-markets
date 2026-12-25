@@ -1,12 +1,224 @@
 """Fail-closed pack registration locking, causality verification, delay, and plateau checks."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 REQUIRED_REGISTERED_FILES = ("REGISTRATION.md", "HYPOTHESIS.md", "strategy.py")
+
+MECHANISM_GATE_HEADER = "## Explain the Mechanism First"
+REQUIRED_MECHANISM_SUBSECTIONS = (
+    "### 1. Interaction with Live Alpha",
+    "### 2. Economic Mechanism and Counterparty",
+    "### 3. Regime-Shift Survival",
+    "### 4. Non-Overlap with Closed Dead Ends",
+)
+_OOS_LEAK_PATTERNS = (
+    (re.compile(r"(?<!\d)2026-12-(?:0[1-9]|[12][0-9]|30)(?!\d)"), "unseen Dec-2026 private_exam/holdout date"),
+    (re.compile(r"(?<!\d)2027-\d{2}-\d{2}(?!\d)"), "future post-dev_train date"),
+    (
+        re.compile(r"\b(?:EXAM_START|EXAM_PASS|EXAM_FAIL|EXAM_FAILED|EXAM_COMPLETE|HOLDOUT_PASS|HOLDOUT_VETO)\b", re.I),
+        "exam/holdout verdict marker",
+    ),
+    (re.compile(r"\b(?:tickfoundry-kalshi|native-live)\b", re.I), "sealed holdout dataset path"),
+)
+_PLACEHOLDER_RE = re.compile(
+    r"<fill in:[^>]{1,400}>|(?<![A-Za-z0-9_])<(?!https?://)[a-z][^<>]{2,400}>|\b(?:TODO|TBD)\b",
+    re.I,
+)
+
+
+def find_oos_leaks(text: str) -> list[str]:
+    """Detect forbidden private_exam or sealed_holdout leakage inside design-only artifacts."""
+    hits: list[str] = []
+    for pat, label in _OOS_LEAK_PATTERNS:
+        m = pat.search(text)
+        if m:
+            hits.append(f"{label} ({m.group(0)!r})")
+    return hits
+
+
+def _extract_h2_section(text: str, heading: str) -> str | None:
+    lines = text.splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip() == heading:
+            start = idx + 1
+            break
+    if start is None:
+        return None
+    body: list[str] = []
+    for line in lines[start:]:
+        if line.strip().startswith("## "):
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def _extract_section_body(section_text: str, heading: str) -> str | None:
+    lines = section_text.splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip().startswith(heading):
+            start = idx + 1
+            break
+    if start is None:
+        return None
+    body: list[str] = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if stripped.startswith("## ") or stripped.startswith("### "):
+            break
+        body.append(line)
+    return "\n".join(body).strip()
+
+
+def _root_name(node: ast.AST) -> str | None:
+    while isinstance(node, (ast.Subscript, ast.Attribute)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _inspect_param_grid(strategy_path: Path, *, max_free_params: int, max_arms: int) -> list[str]:
+    errors: list[str] = []
+    try:
+        tree = ast.parse(strategy_path.read_text(encoding="utf-8"), filename=str(strategy_path))
+    except SyntaxError as exc:
+        return [f"strategy.py syntax error: {exc}"]
+    top_grid_nodes: list[ast.AST] = []
+    all_grid_assigns = 0
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "PARAM_GRID":
+                    top_grid_nodes.append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PARAM_GRID":
+            if node.value is not None:
+                top_grid_nodes.append(node.value)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "PARAM_GRID":
+                    all_grid_assigns += 1
+                elif _root_name(tgt) == "PARAM_GRID":
+                    errors.append("strategy.py must not mutate PARAM_GRID via subscript/attribute assignment")
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "PARAM_GRID":
+                all_grid_assigns += 1
+            elif _root_name(node.target) == "PARAM_GRID":
+                errors.append("strategy.py must not mutate PARAM_GRID via annotated assignment")
+        elif isinstance(node, ast.AugAssign) and _root_name(node.target) == "PARAM_GRID":
+            errors.append("strategy.py must not mutate PARAM_GRID via augmented assignment")
+        elif isinstance(node, ast.Delete) and any(_root_name(t) == "PARAM_GRID" for t in node.targets):
+            errors.append("strategy.py must not mutate PARAM_GRID via del")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and _root_name(node.func.value) == "PARAM_GRID"
+            and node.func.attr in {"append", "extend", "insert", "pop", "clear", "remove", "sort", "reverse", "update", "setdefault"}
+        ):
+            errors.append(f"strategy.py must not mutate PARAM_GRID via .{node.func.attr}()")
+    if len(top_grid_nodes) != 1 or all_grid_assigns != 1:
+        return errors + ["strategy.py must define exactly one static top-level PARAM_GRID assignment"]
+    grid_node = top_grid_nodes[0]
+    try:
+        grid = ast.literal_eval(grid_node)
+    except (ValueError, SyntaxError):
+        return ["strategy.py PARAM_GRID must be a static literal list/tuple of parameter dicts"]
+    if not isinstance(grid, (list, tuple)) or not grid:
+        return ["strategy.py PARAM_GRID must be a non-empty list/tuple"]
+    if len(grid) > max_arms:
+        errors.append(f"strategy.py PARAM_GRID has {len(grid)} arms (max {max_arms})")
+    all_keys: set[str] = set()
+    for i, arm in enumerate(grid):
+        if not isinstance(arm, dict):
+            errors.append(f"strategy.py PARAM_GRID[{i}] must be a dict")
+        else:
+            all_keys.update(str(k) for k in arm.keys())
+            if len(arm) > max_free_params:
+                errors.append(
+                    f"strategy.py PARAM_GRID[{i}] has {len(arm)} free parameters (max {max_free_params})"
+                )
+    if len(all_keys) > max_free_params:
+        errors.append(
+            f"strategy.py PARAM_GRID spans {len(all_keys)} distinct free parameters across arms (max {max_free_params}: {sorted(all_keys)})"
+        )
+    return errors
+
+
+def validate_mechanism_first(
+    pack_dir: str | Path,
+    *,
+    max_free_params: int = 2,
+    max_arms: int = 6,
+    min_section_chars: int = 40,
+) -> list[str]:
+    """Validate mandatory pre-code 'Explain the Mechanism First' gate for a strategy pack."""
+    root = Path(pack_dir)
+    if root.is_symlink() or not root.is_dir():
+        return [f"Invalid pack directory: {root}"]
+    root_real = root.resolve(strict=True)
+    hyp = root / "HYPOTHESIS.md"
+    if hyp.is_symlink() or not hyp.is_file():
+        return [f"Missing or symlinked HYPOTHESIS.md in {root}"]
+    if not hyp.resolve(strict=True).is_relative_to(root_real):
+        return ["HYPOTHESIS.md escapes pack root"]
+
+    text = hyp.read_text(encoding="utf-8")
+    errors: list[str] = []
+    mech_section = _extract_h2_section(text, MECHANISM_GATE_HEADER)
+    if mech_section is None:
+        errors.append(f"HYPOTHESIS.md missing required header {MECHANISM_GATE_HEADER!r}")
+    else:
+        for sub in REQUIRED_MECHANISM_SUBSECTIONS:
+            body = _extract_section_body(mech_section, sub)
+            if body is None:
+                errors.append(f"HYPOTHESIS.md missing required subsection {sub!r} inside {MECHANISM_GATE_HEADER!r}")
+                continue
+            cleaned = re.sub(r"[^A-Za-z0-9]+", "", body)
+            if len(cleaned) < min_section_chars:
+                errors.append(
+                    f"HYPOTHESIS.md subsection {sub!r} is too brief ({len(cleaned)} < {min_section_chars} alphanumeric chars)"
+                )
+            ph = _PLACEHOLDER_RE.search(body)
+            if ph:
+                errors.append(f"HYPOTHESIS.md subsection {sub!r} still contains template placeholder {ph.group(0)!r}")
+
+    for leak in find_oos_leaks(text):
+        errors.append(f"HYPOTHESIS.md contains forbidden OOS/holdout leak: {leak}")
+
+    for extra_name in ("REGISTRATION.md", "strategy.py"):
+        extra_path = root / extra_name
+        if not extra_path.exists() and not extra_path.is_symlink():
+            continue
+        if extra_path.is_symlink() or not extra_path.is_file():
+            errors.append(f"{extra_name} must be a regular file inside pack root")
+            continue
+        if not extra_path.resolve(strict=True).is_relative_to(root_real):
+            errors.append(f"{extra_name} escapes pack root")
+            continue
+        extra_text = extra_path.read_text(encoding="utf-8")
+        for leak in find_oos_leaks(extra_text):
+            errors.append(f"{extra_name} contains forbidden OOS/holdout leak: {leak}")
+        if extra_name == "strategy.py":
+            errors.extend(_inspect_param_grid(extra_path, max_free_params=max_free_params, max_arms=max_arms))
+    return errors
+
+
+def assert_mechanism_first(
+    pack_dir: str | Path,
+    *,
+    max_free_params: int = 2,
+    max_arms: int = 6,
+) -> None:
+    """Fail-closed enforcement of the pre-code Explain-the-Mechanism-First gate."""
+    errors = validate_mechanism_first(pack_dir, max_free_params=max_free_params, max_arms=max_arms)
+    if errors:
+        raise ValueError("Explain-the-Mechanism-First gate failed:\n- " + "\n- ".join(errors))
 
 
 def write_registration_manifest(
@@ -14,11 +226,14 @@ def write_registration_manifest(
     extra_files: Sequence[str] = (),
     *,
     chmod_readonly: bool = True,
+    check_mechanism: bool = True,
 ) -> dict[str, str]:
     """Hash required registered files into REGISTRATION.sha256 and optionally chmod 0444."""
     root = Path(pack_dir)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"Invalid pack directory: {root}")
+    if check_mechanism:
+        assert_mechanism_first(root)
     root_real = root.resolve(strict=True)
     rel_paths = list(dict.fromkeys([*REQUIRED_REGISTERED_FILES, *extra_files]))
     digests: dict[str, str] = {}
@@ -46,7 +261,7 @@ def write_registration_manifest(
     return digests
 
 
-def verify_registration_manifest(pack_dir: str | Path) -> dict[str, str]:
+def verify_registration_manifest(pack_dir: str | Path, *, check_mechanism: bool = True) -> dict[str, str]:
     """Verify REGISTRATION.sha256 byte-for-byte; reject symlinks, path escapes, or post-lock edits."""
     root = Path(pack_dir)
     if root.is_symlink() or not root.is_dir():
@@ -80,6 +295,8 @@ def verify_registration_manifest(pack_dir: str | Path) -> dict[str, str]:
     for req in REQUIRED_REGISTERED_FILES:
         if req not in verified:
             raise ValueError(f"REGISTRATION.sha256 must cover {req}")
+    if check_mechanism:
+        assert_mechanism_first(root)
     return verified
 
 

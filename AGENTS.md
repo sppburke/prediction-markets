@@ -158,6 +158,7 @@ If the owner names one of these, or the request fits one, read its `SKILL.md` co
 | [`dev-cycle`](.agents/skills/dev-cycle/SKILL.md) | take an approved change through code, adversarial review, CI, merge and deployment |
 | [`deep-review`](.agents/skills/deep-review/SKILL.md) | run a multi-lens, multi-round adversarial panel review on major architecture or money changes |
 | [`research-harness`](.agents/skills/research-harness/SKILL.md) | operate `research/harness/` and `research/engine/` safely under the 3-way split firewall |
+| [`market-data-hub`](.agents/skills/market-data-hub/SKILL.md) | stage, query, compact and clean up datasets from `/mnt/data/market-data/local/` safely |
 | [`strategy-research`](.agents/skills/strategy-research/SKILL.md) | discover Stage-1 `dev_train` alpha and cryptographically lock passing strategy packs |
 | [`strategy-portfolio`](.agents/skills/strategy-portfolio/SKILL.md) | lead-only private unseen exam, zero-shared-code audit, portfolio admission, holdout veto and Rust graduation |
 | [`continuous-research`](.agents/skills/continuous-research/SKILL.md) | run the 10+1 autonomous research and execution-forensics loop under AUM-tier locks |

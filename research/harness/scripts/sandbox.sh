@@ -6,13 +6,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 MODE="quick"
 STAGE="dev_train"
 PACK=""
+BATCH=""
 MIN_DISK_GIB="${PM_HARNESS_MIN_DISK_GIB:-255}"
 MIN_MEM_GIB="${PM_HARNESS_MIN_MEM_GIB:-8}"
 DATA_HUB="${PM_MARKET_DATA_HUB:-/mnt/data/market-data/local}"
 LOCK_FILE="${PM_HARNESS_SWEEP_LOCK:-/tmp/pm-research-harness-sweep.lock}"
 
 usage() {
-  echo "Usage: $0 --mode=<quick|build|sweep|agent> --stage=<dev_train|private_exam|holdout> [--pack <pack>] -- <cmd...>" >&2
+  echo "Usage: $0 --mode=<quick|build|sweep|agent> --stage=<dev_train|private_exam|holdout> [--pack <pack>] [--batch <batch_id>] -- <cmd...>" >&2
   exit 2
 }
 
@@ -22,6 +23,8 @@ while [[ $# -gt 0 ]]; do
     --stage=*) STAGE="${1#*=}"; shift ;;
     --pack) PACK="${2:-}"; shift 2 ;;
     --pack=*) PACK="${1#*=}"; shift ;;
+    --batch) BATCH="${2:-}"; shift 2 ;;
+    --batch=*) BATCH="${1#*=}"; shift ;;
     --) shift; break ;;
     *) usage ;;
   esac
@@ -112,20 +115,46 @@ mask_file "$REPO_ROOT/.env"
 mask_file "/mnt/data/market-data/.env"
 mask_file "/mnt/data/market-data/.env.vendors"
 
-# Enforce stage-specific kernel masks on sealed datasets.
+# Enforce stage-specific kernel masks on Layer-1 raw, Layer-2 clean/, and Layer-3 batches/.
+shopt -s nullglob
 if [[ "$STAGE" == "dev_train" || "$STAGE" == "private_exam" ]]; then
   mask_dir "$DATA_HUB/prediction-markets/tickfoundry-kalshi"
   mask_dir "$DATA_HUB/prediction-markets/native-live"
+  for d in \
+    "$DATA_HUB"/clean/prediction-markets/tickfoundry-* \
+    "$DATA_HUB"/clean/prediction-markets/native-* \
+    "$DATA_HUB"/clean/*/*/date=2026-12-1[89] \
+    "$DATA_HUB"/clean/*/*/date=2026-12-[23]* \
+    "$DATA_HUB"/clean/*/*/date=2027-*; do
+    [[ -d "$d" ]] && mask_dir "$d"
+  done
+  for d in "$DATA_HUB"/batches/*/*holdout*; do
+    [[ -d "$d" ]] && mask_dir "$d"
+    [[ -f "$d" ]] && mask_file "$d"
+  done
 fi
 if [[ "$STAGE" == "dev_train" ]]; then
   mask_dir "$DATA_HUB/crypto/binance-1m/oos_2026_dev"
   mask_dir "$DATA_HUB/crypto/binance-1m/futures_oos_2026_dev"
+  for d in \
+    "$DATA_HUB"/clean/crypto/binance-1m/oos_2026_dev* \
+    "$DATA_HUB"/clean/crypto/binance-1m/futures_oos_2026_dev* \
+    "$DATA_HUB"/clean/*/*/date=2026-12-*; do
+    [[ -d "$d" ]] && mask_dir "$d"
+  done
+  for d in "$DATA_HUB"/batches/*/*private_exam*; do
+    [[ -d "$d" ]] && mask_dir "$d"
+    [[ -f "$d" ]] && mask_file "$d"
+  done
 fi
+shopt -u nullglob
 
 # Grant write access ONLY to the nominated strategy pack when provided.
 if [[ -n "$PACK" ]]; then
-  PACK_DIR="$(readlink -f "$REPO_ROOT/research/packs/$PACK")"
-  [[ -d "$PACK_DIR" ]] || { echo "Pack directory does not exist: $PACK_DIR" >&2; exit 2; }
+  [[ "$PACK" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || { echo "Invalid pack name: $PACK" >&2; exit 2; }
+  PACKS_ROOT="$(readlink -f "$REPO_ROOT/research/packs")"
+  PACK_DIR="$(readlink -f "$PACKS_ROOT/$PACK")"
+  [[ -d "$PACK_DIR" && "$PACK_DIR" == "$PACKS_ROOT/"* ]] || { echo "Pack directory invalid: $PACK_DIR" >&2; exit 2; }
   BWRAP_ARGS+=(--bind "$PACK_DIR" "$PACK_DIR")
 fi
 
@@ -138,6 +167,14 @@ ENV_ARGS=(
   PM_HARNESS_STAGE="$STAGE"
   PYTHONPATH="$REPO_ROOT/research/harness/src"
 )
+
+if [[ -n "$BATCH" ]]; then
+  [[ "$BATCH" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "Invalid batch id: $BATCH" >&2; exit 2; }
+  BATCHES_ROOT="$(readlink -f "$DATA_HUB/batches")"
+  BATCH_DIR="$(readlink -f "$BATCHES_ROOT/$BATCH")"
+  [[ -d "$BATCH_DIR" && "$BATCH_DIR" == "$BATCHES_ROOT/"* ]] || { echo "Batch directory invalid: $BATCH_DIR" >&2; exit 2; }
+  ENV_ARGS+=(PM_MARKET_DATA_BATCH="$BATCH_DIR")
+fi
 
 if command -v bwrap >/dev/null 2>&1 && command -v systemd-run >/dev/null 2>&1; then
   exec systemd-run --user --scope --quiet \

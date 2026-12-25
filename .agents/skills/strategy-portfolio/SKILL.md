@@ -21,9 +21,10 @@ Run strictly by the lead inside `research/harness/scripts/sandbox.sh --mode=swee
 — never inside Stage-1 `dev_train` workers and never leaking exam outcomes back into `strategy-research`
 prompts.
 
-1. **Fail-closed lock verification:** Run `pm_harness.registration.verify_registration_manifest(pack_dir)`
-   byte-for-byte before reading any exam file. Reject symlinks, path escapes, missing files or post-lock
-   edits.
+1. **Fail-closed lock & mechanism verification:** Run
+   `pm_harness.registration.verify_registration_manifest(pack_dir)` byte-for-byte before reading any exam
+   file. Reject symlinks, path escapes, missing files, post-lock edits, missing Explain-the-Mechanism-First
+   sections, `> 2` free parameters, or OOS/holdout leakage markers.
 2. **Zero-retuning frozen scoring:** Evaluate every registered arm (`<= 6`) on the unseen `private_exam`
    window (`2026-12-01..2026-12-17` for Kalshi/PM US/Odds API; `2026-01-01..2026-07-31` for multi-year
    external anchors) with ZERO threshold, feature, direction or asset changes.
@@ -109,3 +110,9 @@ growth under `research/harness/configs/aum_tiers.json`:
 - **Resetting Page-CUSUM auto-shelving (`pm_harness.venue_physics.page_cusum_shelve`):** Monitor live
   realized edge vs. modeled edge; automatically shelve to shadow when cumulative drift breaches threshold
   or live markout exceeds break-even bounds, preserving capital without manual intervention.
+- **Living Alpha Anatomy refresh (design-slice only):** Whenever any strategy graduates into shadow/live
+  baseline or is shelved via Page-CUSUM, the lead runs a fresh `dev_train`-only forensic anatomy update of
+  the active baseline portfolio in `research/memory/ALPHA_ANATOMY.md` and refreshes the pinned (`< 80`
+  lines, enforced `<= 79`) `## How Our Live Alpha Works` section of `research/memory/RESEARCH_PRIORS.md`
+  BEFORE launching the next Stage-1 wave. Strictly zero `private_exam`, `sealed_holdout` or live-PnL
+  numbers may enter either file.
