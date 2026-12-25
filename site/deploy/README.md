@@ -33,7 +33,7 @@ that runs and `sudo -n systemctl restart pe-site`. `NEXT_PUBLIC_*` values are bu
 
 `PE_AGE_RECIPIENT` is the public half of the key that seals account credentials; `pe-service` holds the
 private half. Once an account has been armed, never change either
-([live trading](../../docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md)).
+([live trading](../../strategies/copy-trade/docs/service-runbook.md)).
 
 ## Set up a new server
 
@@ -48,8 +48,8 @@ Google's settings. Change them together.
 4. Copy [`pe-site-run.sh`](pe-site-run.sh) to `/home/sean/`, executable, with the name of that folder in place of
    `<release>`. Then copy [`pe-site.service`](pe-site.service) to `/etc/systemd/system/` and run the command in its
    second line.
-5. Install the units of `pe-service` and of the canary as well ([`deploy/systemd/`](../../deploy/systemd/README.md)),
-   then run `scripts/vps_grant_pe_service_sudo.sh` as its first lines say. It wants to see all three units.
+5. Install the units of `pe-service` and of the canary as well ([`strategies/copy-trade/deploy/systemd/`](../../strategies/copy-trade/deploy/systemd/README.md)),
+   then run `strategies/copy-trade/deploy/vps_grant_pe_service_sudo.sh` as its first lines say. It wants to see all three units.
 6. Issue the certificate with acme.sh and install it as below.
 7. Install [`nginx-pe-site.conf`](nginx-pe-site.conf) as its first lines say.
 
@@ -64,7 +64,7 @@ reloaded, so the renewal has to do that:
   --reloadcmd "sudo -n /usr/bin/systemctl reload nginx"
 ```
 
-`scripts/vps_grant_pe_service_sudo.sh` allows this reload without a password, besides the control of our own units.
+`strategies/copy-trade/deploy/vps_grant_pe_service_sudo.sh` allows this reload without a password, besides the control of our own units.
 Check what visitors get:
 
 ```bash

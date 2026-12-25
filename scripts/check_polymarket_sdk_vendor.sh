@@ -69,7 +69,7 @@ effective_tree_hash=$(
 )
 embedded_tree_hash=$(awk '
     /SDK_EFFECTIVE_VENDOR_TREE_SHA256/ { getline; gsub(/[";]/, ""); gsub(/^[[:space:]]+/, ""); print; exit }
-' "$repo_root/crates/service/src/bin/pe-service-live-canary.rs")
+' "$repo_root/strategies/copy-trade/crates/service/src/bin/pe-service-live-canary.rs")
 [[ $effective_tree_hash == "$embedded_tree_hash" ]] || {
     printf 'effective vendor tree hash mismatch: calculated %s, embedded %s\n' \
         "$effective_tree_hash" "$embedded_tree_hash" >&2

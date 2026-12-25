@@ -1,0 +1,33 @@
+[package]
+name = "pe-strategy-winner-follow"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+scenario = []
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+float_arithmetic = "deny"
+
+[dependencies]
+blake3.workspace = true
+pe-copy-signal-engine = { path = "../copy-signal-engine", version = "0.1.0" }
+pe-core-types = { path = "../../../../platform/core-types", version = "0.1.0" }
+pe-kelly-sizer = { path = "../../../../platform/kelly-sizer", version = "0.1.0" }
+pe-risk-engine = { path = "../../../../platform/risk-engine", version = "0.1.0" }
+pe-venue-core = { path = "../../../../platform/venue-core", version = "0.1.0" }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+pe-source-core = { path = "../../../../platform/source-core", version = "0.1.0" }
+proptest = { workspace = true }
+rust_decimal_macros = { workspace = true }
+time = { workspace = true }

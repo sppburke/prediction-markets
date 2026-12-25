@@ -33,25 +33,29 @@ class Selection(unittest.TestCase):
         every = ("rust", "drift", "generation", "financial")
         for path, groups in {
             "README.md": (),
-            "docs/19-WINNER-FOLLOW-STRATEGY.md": (),
+            "strategies/copy-trade/docs/strategy.md": (),
+            "research/README.md": (),
+            "research/kalshi/notes.py": (),
             "site/app/page.tsx": (),
             ".github/workflows/site.yml": (),
             ".agents/skills/dev-cycle/SKILL.md": (),
             ".claude/settings.json": (),
-            "docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md": (),
+            "strategies/copy-trade/docs/service-runbook.md": (),
             "docs/.gitattributes": ("rust", "drift"),
-            "deploy/systemd/pe-service.service": ("drift",),
-            "deploy/forge/ever-infra-wallets.txt": ("rust", "drift"),
-            "scripts/pe_watchdog.py": ("drift",),
-            "scripts/test_missed_copy_check.py": ("drift",),
-            "scripts/rank_and_push.sh": ("rust", "drift"),
-            "scripts/supabase_schema.sql": ("rust", "drift", "financial"),
-            "scripts/supabase_wallet_live_stats_mv.sql": ("rust", "drift", "financial"),
-            "scripts/migrate_service_config_545.sql": ("rust", "drift", "financial"),
-            "scripts/deploy/activate_generation.sh": every,
-            "scripts/paper_reset/seed_v1_empty.sh": every,
-            "crates/service/src/main.rs": ("rust", "drift"),
-            "crates/service/src/disk_monitor.rs": ("rust", "drift", "financial"),
+            "strategies/copy-trade/deploy/systemd/pe-service.service": ("drift",),
+            "strategies/copy-trade/ranking/ever-infra-wallets.txt": ("rust", "drift"),
+            "strategies/copy-trade/monitoring/pe_watchdog.py": ("drift",),
+            "strategies/copy-trade/monitoring/test_missed_copy_check.py": ("drift",),
+            "strategies/copy-trade/ranking/rank_and_push.sh": ("rust", "drift"),
+            "strategies/copy-trade/db/supabase_schema.sql": ("rust", "drift", "financial"),
+            "strategies/copy-trade/db/supabase_wallet_live_stats_mv.sql": ("rust", "drift", "financial"),
+            "strategies/copy-trade/db/migrate_service_config_545.sql": ("rust", "drift", "financial"),
+            "strategies/copy-trade/deploy/activate_generation.sh": every,
+            "strategies/copy-trade/db/paper_reset/seed_v1_empty.sh": every,
+            "platform/core-types/src/lib.rs": ("rust", "drift"),
+            "venues/polymarket-intl/venue/src/lib.rs": ("rust", "drift"),
+            "strategies/copy-trade/crates/service/src/main.rs": ("rust", "drift"),
+            "strategies/copy-trade/crates/service/src/disk_monitor.rs": ("rust", "drift", "financial"),
             "Cargo.lock": ("rust", "drift"),
             "a-new-kind-of-file": ("rust", "drift"),
             ".github/workflows/ci.yml": every,
@@ -60,7 +64,7 @@ class Selection(unittest.TestCase):
                 self.assertEqual(runner.select([path]), outputs(*groups))
 
     def test_one_file_that_matters_is_enough(self):
-        self.assertEqual(runner.select(["README.md", "scripts/pe_watchdog.py"]), outputs("drift"))
+        self.assertEqual(runner.select(["README.md", "strategies/copy-trade/monitoring/pe_watchdog.py"]), outputs("drift"))
         self.assertEqual(runner.select([]), NOTHING)
 
     def test_local_runs_what_ci_runs(self):
@@ -72,8 +76,9 @@ class Selection(unittest.TestCase):
             "README.md": [],
             "site/app/page.tsx": ["site"],
             ".github/workflows/site.yml": ["site"],
-            "docs/_GLOSSARY.md": [],
-            "crates/service/src/main.rs": rust + drift,
+            "docs/glossary.md": [],
+            "research/kalshi/study.py": [],
+            "strategies/copy-trade/crates/service/src/main.rs": rust + drift,
             ".github/workflows/ci.yml": rust + activation + drift,
         }.items():
             with self.subTest(path=path), mock.patch.object(runner, "changed_files", return_value=[path]) as changed, \
@@ -114,7 +119,7 @@ class Scope(unittest.TestCase):
     def merge(self, path, main_moved=False):
         """Change `path` on a branch and squash it into main; returns main before the merge and the branch head."""
         self.git("switch", "-q", "-c", "change")
-        (self.repo / path).parent.mkdir(exist_ok=True)
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
         (self.repo / path).write_text("changed\n")
         head = self.commit("change")
         self.git("switch", "-q", "main")
@@ -145,7 +150,7 @@ class Scope(unittest.TestCase):
         return f"echo unrelated-tree {head}; echo {self.git('rev-parse', head + '^{tree}')} {head}"
 
     def test_main_runs_one_rust_shard_when_the_same_content_already_passed(self):
-        before, head = self.merge("crates/lib.rs")
+        before, head = self.merge("platform/core-types/src/lib.rs")
         self.assertEqual(self.scope(before, gh=self.green(head)), {**NOTHING, "nextest": ["1/4"]})
 
     def test_main_runs_nothing_for_tested_content_without_rust_inputs(self):
@@ -162,7 +167,7 @@ class Scope(unittest.TestCase):
         self.assertEqual(self.scope(before, gh="exit 1"), EVERYTHING)
 
     def test_a_pull_request_runs_what_its_change_needs(self):
-        before, _ = self.merge("scripts/pe_watchdog.py")
+        before, _ = self.merge("strategies/copy-trade/monitoring/pe_watchdog.py")
         self.assertEqual(self.scope(before, event="pull_request"), {**NOTHING, "drift": True})
 
     def test_a_non_ascii_name_is_recognised(self):
@@ -170,7 +175,7 @@ class Scope(unittest.TestCase):
         self.assertEqual(self.scope(before, event="pull_request"), NOTHING)
 
     def test_a_missing_base_fails_instead_of_skipping_everything(self):
-        self.merge("crates/lib.rs")
+        self.merge("platform/core-types/src/lib.rs")
         with self.assertRaises(subprocess.CalledProcessError):
             self.scope("", event="pull_request")
 

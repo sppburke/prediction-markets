@@ -191,7 +191,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - run: bash scripts/deploy/test_activate_generation.sh
+      - run: bash strategies/copy-trade/deploy/test_activate_generation.sh
         env:
           SHARD: ${{ matrix.shard }}
           PE_ACTIVATION_TEST_VERBOSE: "1"
@@ -213,7 +213,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - run: bash scripts/paper_reset/test_activate_financial_era.sh
+      - run: bash strategies/copy-trade/db/paper_reset/test_activate_financial_era.sh
         env:
           SHARD: ${{ matrix.shard }}
 

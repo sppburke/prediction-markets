@@ -9,11 +9,14 @@ We find Polymarket wallets that win on 15-minute markets and copy their first bu
 
 | Part | Runs on | Code |
 |---|---|---|
-| Ranking: collects the trades of the wallets we know, tests which were worth copying, publishes the result | Forge, a small ARM computer, in a loop | `crates/bootstrap`, `scripts/rank_and_push*.sh` and the Python scripts they call |
-| Copying: follows the wallets that passed, copies on paper and, on accounts the owner has armed, with real money | the trading server (VPS): `pe-service` | `crates/service` and the crates it uses |
+| Shared platform | library crates used across venues and strategies | `platform/` |
+| Exchange adapters | one folder per exchange (currently Polymarket International) | `venues/` |
+| Copy-trade ranking: collects the trades of the wallets we know, tests which were worth copying, publishes the result | Forge, a small ARM computer, in a loop | `strategies/copy-trade/crates/bootstrap`, `strategies/copy-trade/ranking/rank_and_push*.sh` and the Python scripts they call |
+| Copy-trade service: follows the wallets that passed, copies on paper and, on accounts the owner has armed, with real money | the trading server (VPS): `pe-service` | `strategies/copy-trade/crates/service` and the crates it uses |
 | Website: results, settings, accounts | the same server: `pe-site` | `site/` |
-| Monitoring: tells the owner when something breaks, checks every day for missed copies | merlin, another small ARM computer | `scripts/pe_watchdog.py`, `scripts/missed_copy_check.py` |
-| Data: rankings, settings, paper results, accounts | Supabase Postgres | `scripts/supabase_*.sql` |
+| Monitoring: tells the owner when something breaks, checks every day for missed copies | merlin, another small ARM computer | `strategies/copy-trade/monitoring/pe_watchdog.py`, `strategies/copy-trade/monitoring/missed_copy_check.py` |
+| Data: rankings, settings, paper results, accounts | Supabase Postgres | `strategies/copy-trade/db/supabase_*.sql` |
+| Research: exploratory venue and strategy studies | local development machine only | `research/` |
 
 ## How to work
 
@@ -109,6 +112,8 @@ settings, and copy them only where a runbook says so.
 - Ranking math, classification, sizing and risk checks are pure: no network, database or clock inside.
 - Strategies return an `OrderIntent`. Only `execution-core`, through the service's venue adapter, sends an
   order. `source-*` crates never depend on `venue-*` crates, nor `venue-*` on a strategy.
+- Respect layer boundaries: `platform/` never depends on `venues/` or `strategies/`; `venues/` never depends
+  on `strategies/`; strategies never depend on each other; nothing in production depends on `research/`.
 
 ## Code
 
@@ -156,15 +161,16 @@ They live in `.agents/skills`. `.claude/skills` holds links to them, made by
 
 | Read | When you touch |
 |---|---|
-| `docs/16-RUST-WORKSPACE-ARCHITECTURE.md` | anything you don't know yet: programs, hosts, crates, data flow |
-| `docs/19-WINNER-FOLLOW-STRATEGY.md` | whom we follow, what we copy, size, risk, live mode |
-| `docs/15-SOURCES.md` | any outside service |
-| `docs/26-DATA-REFRESH-AND-REOPTIMIZATION-RUNBOOK.md` | the ranking loop on Forge |
-| `docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md` | `pe-service` in production: deploy, reset, recover |
-| `docs/36-POLYMARKET-V2-CANARY-RUNBOOK.md` | the separate live test program |
-| `docs/_GLOSSARY.md` | a word you don't recognize |
+| `docs/architecture.md` | anything you don't know yet: programs, hosts, crates, data flow |
+| `strategies/copy-trade/docs/strategy.md` | whom we follow, what we copy, size, risk, live mode |
+| `docs/sources.md` | any outside service |
+| `strategies/copy-trade/docs/ranking-runbook.md` | the ranking loop on Forge |
+| `strategies/copy-trade/docs/service-runbook.md` | `pe-service` in production: deploy, reset, recover |
+| `strategies/copy-trade/docs/canary-runbook.md` | the separate live test program |
+| `docs/glossary.md` | a word you don't recognize |
 | `site/README.md` | the website |
+| `research/README.md` | exploratory venue and strategy research |
 
 A document says what the repository does now. It holds no plans and no history, and it changes in the
 same pull request as the code. A default lives in the code with its reason beside it; documents name it
-instead of copying it. Only `docs/19` also states the numbers of the strategy, each with the name of its setting.
+instead of copying it. Only `strategies/copy-trade/docs/strategy.md` also states the numbers of the strategy, each with the name of its setting.

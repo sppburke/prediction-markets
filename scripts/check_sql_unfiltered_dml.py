@@ -11,14 +11,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_OWNERS = (
-    ROOT / "scripts/supabase_schema.sql",
-    ROOT / "scripts/supabase_paper_state_schema.sql",
+    ROOT / "strategies/copy-trade/db/supabase_schema.sql",
+    ROOT / "strategies/copy-trade/db/supabase_paper_state_schema.sql",
 )
 # Reviewed reset SQL runs under an exclusive lock and is deliberately unconditional.
 ALLOWLISTED_PATHS = frozenset(
     {
-        (ROOT / "scripts/paper_reset/archive_paper_state.sql").resolve(),
-        (ROOT / "scripts/paper_reset/restore_paper_state.sql").resolve(),
+        (ROOT / "strategies/copy-trade/db/paper_reset/archive_paper_state.sql").resolve(),
+        (ROOT / "strategies/copy-trade/db/paper_reset/restore_paper_state.sql").resolve(),
     }
 )
 CHECKED_PATHS = SCHEMA_OWNERS + tuple(sorted(ALLOWLISTED_PATHS))
@@ -168,7 +168,7 @@ def self_test() -> None:
     nested = violations(NESTED_WHERE_FIXTURE)
     if nested != [(1, "update target_table set")]:
         raise RuntimeError(f"nested WHERE incorrectly filtered the target: {nested!r}")
-    if is_allowlisted(ROOT / "scripts/paper_reset/not_reviewed.sql"):
+    if is_allowlisted(ROOT / "strategies/copy-trade/db/paper_reset/not_reviewed.sql"):
         raise RuntimeError("paper-reset directory was allowlisted beyond the reviewed exact paths")
 
 

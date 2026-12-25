@@ -15,14 +15,15 @@ accounts the owner has armed, with real money.
 | For | Read |
 |---|---|
 | Rules for working here, for people and coding agents | [AGENTS.md](AGENTS.md) |
-| Programs, hosts, data and crates | [docs/16](docs/16-RUST-WORKSPACE-ARCHITECTURE.md) |
-| Whom we follow, what we copy, what stops us | [docs/19](docs/19-WINNER-FOLLOW-STRATEGY.md) |
-| Running the ranking loop | [docs/26](docs/26-DATA-REFRESH-AND-REOPTIMIZATION-RUNBOOK.md) |
-| Running the trading service, the watchdog and live accounts | [docs/35](docs/35-PE-SERVICE-DEPLOY-RUNBOOK.md) |
+| Programs, hosts, data and crates | [architecture](docs/architecture.md) |
+| Whom we follow, what we copy, what stops us | [copy-trade strategy](strategies/copy-trade/docs/strategy.md) |
+| Running the ranking loop | [ranking runbook](strategies/copy-trade/docs/ranking-runbook.md) |
+| Running the trading service, the watchdog and live accounts | [service runbook](strategies/copy-trade/docs/service-runbook.md) |
 | The website | [site/README.md](site/README.md), [deploying it](site/deploy/README.md) |
-| Polymarket and the other services we call | [docs/15](docs/15-SOURCES.md) |
-| The separate live test program | [docs/36](docs/36-POLYMARKET-V2-CANARY-RUNBOOK.md) |
-| A word you don't know | [the glossary](docs/_GLOSSARY.md) |
+| Polymarket and the other services we call | [sources](docs/sources.md) |
+| The separate live test program | [canary runbook](strategies/copy-trade/docs/canary-runbook.md) |
+| Research workspace for new venues and strategies | [research/README.md](research/README.md) |
+| A word you don't know | [the glossary](docs/glossary.md) |
 
 ## Set up a development machine
 
@@ -53,11 +54,12 @@ and rankings in Supabase.
 
 | Folder | Content |
 |---|---|
-| `crates/` | the Rust programs and libraries |
-| `scripts/` | ranking, operations, database schema, and the test runner |
-| `scripts/deploy/`, `scripts/paper_reset/` | putting releases into production; resetting the paper results |
+| `platform/` | shared venue- and strategy-agnostic Rust crates |
+| `venues/` | exchange adapters, one folder per venue (`venues/polymarket-intl/` today) |
+| `strategies/` | strategy-specific crates, pipelines, schemas, deploys, monitoring and runbooks (`strategies/copy-trade/` today) |
+| `research/` | exploratory research and market-data studies for upcoming venues and strategies |
+| `scripts/` | repository-wide CI, document, skill and SQL hygiene checks |
 | `site/` | the website |
-| `deploy/` | system units and lists the hosts need |
 | `smoke-test/` | the settings file `pe-service` starts with |
 | `third_party/` | Polymarket's order-signing library, with our reviewed changes |
 | `data/` | small archived research results; large data never goes into git |

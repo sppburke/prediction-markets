@@ -1,0 +1,39 @@
+[package]
+name = "pe-source-polymarket-public"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "pe_source_polymarket_public"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[features]
+scenario = []
+
+[dependencies]
+alloy-primitives.workspace = true
+blake3 = { workspace = true }
+pe-core-types = { path = "../../../platform/core-types", version = "0.1.0" }
+pe-source-core = { path = "../../../platform/source-core", version = "0.1.0" }
+futures = { workspace = true }
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,32 @@
+[package]
+name = "pe-paper-pnl"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+scenario = []
+
+[dependencies]
+pe-core-types               = { path = "../../../../platform/core-types",                 version = "0.1.0" }
+pe-paper-state              = { path = "../paper-state",                version = "0.1.0" }
+pe-source-core              = { path = "../../../../platform/source-core",                version = "0.1.0" }
+pe-source-polymarket-public = { path = "../../../../venues/polymarket-intl/source",   version = "0.1.0" }
+
+rust_decimal = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+thiserror    = { workspace = true }
+time         = { workspace = true }
+tokio        = { workspace = true }
+tracing      = { workspace = true }
+
+[dev-dependencies]
+pe-core-types       = { path = "../../../../platform/core-types",  version = "0.1.0" }
+pe-paper-state      = { path = "../paper-state", version = "0.1.0" }
+rust_decimal_macros = { workspace = true }
+tempfile            = { workspace = true }
