@@ -77,6 +77,10 @@ them afterwards. When something can't be checked, say what you **checked**, what
 
 ## Production
 
+**Copy trading is switched off (owner, 2026-12-24).** The ranking loop, the trading service, the website and the
+monitoring are stopped on purpose; that is not a fault. Only the owner's explicit words start any of them again.
+Until then, don't deploy to them.
+
 Looking is always allowed if it stays light: no heavy disk reads on the trading server, nothing hungry
 for memory on Forge while a ranking stage runs, no long transactions on the production database.
 
