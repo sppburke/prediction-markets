@@ -1,11 +1,19 @@
 # Research
 
-Workspace for exploratory research, market-data studies, and strategy design for new venues
-(Polymarket US, Crypto.com Exchange, and Kalshi).
+Workspace for exploratory research, offline backtesting, and strategy design for **Kalshi (Events +
+Perpetuals)**, **Polymarket US**, and **Crypto.com Exchange US**.
 
-- Keep experiments, notes, and analysis scripts here rather than in `platform/`, `venues/`, or
-  `strategies/`.
-- Large raw datasets belong under git-ignored `data/`, not in git.
-- Nothing in production (`platform/`, `venues/`, `strategies/`) may depend on `research/`.
-- Once a strategy is designed and ready to run, graduate its production code into
-  `strategies/<strategy-name>/` and its exchange adapter into `venues/<venue-name>/`.
+- **Master plan:** [research/ROADMAP_AND_EXECUTION_PLAN.md](ROADMAP_AND_EXECUTION_PLAN.md).
+- **Research harness:** [research/harness/README.md](harness/README.md) and
+  [research/harness/PLAYBOOK.md](harness/PLAYBOOK.md) (pure-Python governance, 3-way split firewall,
+  exact `Decimal` venue physics, tamper-evident campaign ledger, and kernel-isolated `sandbox.sh`), paired
+  with the standalone zero-dependency compiled Rust L2 replay core in [research/engine/](engine/).
+- **Strategy packs:** Copy [research/packs/_template/](packs/_template/) to `research/packs/<pack>/`
+  and follow `.agents/skills/strategy-research/SKILL.md`.
+- Large raw datasets live under `/mnt/data/market-data/local/` and git-ignored `data/`, never in git.
+- Nothing in production (`platform/`, `venues/`, `strategies/`) may depend on `research/`
+  (`scripts/check_layer_boundaries.py`).
+- Once a strategy clears Stage-1 `dev_train`, lead-only `private_exam`, independent zero-shared-code
+  reproduction, and single-use `sealed_holdout` veto (`.agents/skills/strategy-portfolio/SKILL.md`),
+  graduate its production code into `strategies/` and its venue adapter into `venues/` via
+  `.agents/skills/dev-cycle/SKILL.md`.

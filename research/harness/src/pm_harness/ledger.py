@@ -1,0 +1,306 @@
+"""Campaign research ledger, mechanism deduplication, stagnation breaker, and frontier allocator.
+
+Keeps every completed research attempt, strategy result, kill reason, and AUM-tier coverage gap
+in a tamper-evident hash-chained ledger so every successive research agent attacks the highest-EV
+uncrowded orthogonal frontier instead of repeating dead ends or correlated cousins.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from .evidence import TrialLedger, canonical_json_bytes
+
+AUM_TIERS_PATH = Path(__file__).resolve().parents[2] / "configs" / "aum_tiers.json"
+DEFAULT_DEV_LEDGER = Path(
+    os.environ.get("PM_RESEARCH_LEDGER")
+    or (Path(__file__).resolve().parents[2] / "ledger" / "dev_trials.jsonl")
+)
+
+# Canonical 10 orthogonal causal mechanism families mapped to AUM tiers & slots.
+FRONTIER_FAMILIES = (
+    ("weather_emos", "tier0", "Kalshi Weather EMOS + Intraday ASOS Nowcasting (24+ cities, 0c maker)"),
+    ("crypto_15m_maker", "tier0", "Kalshi / PM US 5m & 15m Crypto 60s BRTI Averaging Skilled Maker"),
+    ("metals_fix_15m", "tier0", "Kalshi KXGOLD15M / KXSILVER15M London 10:30 Fix & Benchmark Maker"),
+    ("intra_venue_structural_arb", "tier0", "Intra-Venue Dutch-Book Baskets & Strike-Ladder Monotonicity"),
+    ("sports_sharp_pregame", "tier1", "Pre-Game Sharp-Book Sports Singles (Shin/Power Devig vs Kalshi/PM US)"),
+    ("fx_fix_15m", "tier1", "Kalshi 15m FX Fixings (Tokyo 09:55 USD/JPY, WM/R 16:00 EUR/GBP)"),
+    ("cross_venue_passive_basis", "tier1", "Passive-Taker Cross-Venue Basis (Kalshi <-> PM US w/ Equivalence Cert)"),
+    ("semantic_proper_betting", "tier1", "Earnings Mentions & Calibrated Proper Betting on Thin Events"),
+    ("kalshi_perps_cta_carry", "tier2", "Kalshi Perpetuals Multi-Speed Trend, Carry & Metals/FX Fixings"),
+    ("options_implied_ladders", "tier2", "Breeden-Litzenberger SPXW/Deribit Options-Implied Strike Ladders"),
+)
+
+VERDICTS = frozenset({
+    "SURVIVED_DEV",
+    "KILLED_FEES",
+    "KILLED_MARKOUT",
+    "KILLED_DELAY",
+    "KILLED_LEAKAGE",
+    "KILLED_CORRELATION",
+    "KILLED_CAPACITY",
+    "KILLED_OVERFIT",
+    "NULL",
+    "FAILED",
+})
+
+
+def load_aum_config(path: Path = AUM_TIERS_PATH) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def mechanism_fingerprint(mechanism_key: str, venue: str, asset_class: str, params: dict[str, Any]) -> str:
+    payload = {
+        "mechanism_key": mechanism_key.strip().lower(),
+        "venue": venue.strip().lower(),
+        "asset_class": asset_class.strip().lower(),
+        "params": params,
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()[:16]
+
+
+class CampaignLedger:
+    """Dev-train-safe research campaign ledger and next-agent frontier allocator."""
+
+    def __init__(self, path: str | Path = DEFAULT_DEV_LEDGER, *, aum_config: dict[str, Any] | None = None) -> None:
+        self.ledger = TrialLedger(path)
+        self.aum_config = aum_config or load_aum_config()
+
+    def closed_dead_ends(self) -> dict[str, str]:
+        return {item["key"]: item["reason"] for item in self.aum_config.get("closed_dead_ends", [])}
+
+    def reserve(
+        self,
+        *,
+        trial_id: str,
+        pack_id: str,
+        mechanism_key: str,
+        family: str,
+        venue: str,
+        asset_class: str,
+        aum_tier: str,
+        params: dict[str, Any],
+        hypothesis_summary: str,
+        literature_refs: list[str],
+    ) -> dict[str, Any]:
+        """Atomically pre-register a Stage-1 dev_train trial under exclusive flock."""
+        dead = self.closed_dead_ends()
+        if mechanism_key in dead:
+            raise ValueError(f"Mechanism {mechanism_key!r} is a closed dead-end: {dead[mechanism_key]}")
+        valid_fams = {f[0] for f in FRONTIER_FAMILIES}
+        if family not in valid_fams:
+            raise ValueError(f"Unknown family {family!r}; expected one of {sorted(valid_fams)}")
+
+        fp = mechanism_fingerprint(mechanism_key, venue, asset_class, params)
+
+        def _validate(recs: list[dict[str, Any]]) -> None:
+            for rec in recs:
+                if rec.get("event") == "PRE_REGISTERED":
+                    p = rec.get("payload", {})
+                    if p.get("trial_id") == trial_id:
+                        raise ValueError(f"Duplicate trial_id: {trial_id!r}")
+                    if p.get("fingerprint") == fp:
+                        raise ValueError(
+                            f"Duplicate mechanism/param fingerprint {fp} already reserved by trial {p.get('trial_id')!r}"
+                        )
+
+        return self.ledger.locked_append(
+            "PRE_REGISTERED",
+            {
+                "trial_id": trial_id,
+                "pack_id": pack_id,
+                "mechanism_key": mechanism_key,
+                "family": family,
+                "venue": venue,
+                "asset_class": asset_class,
+                "aum_tier": aum_tier,
+                "fingerprint": fp,
+                "params": params,
+                "hypothesis_summary": hypothesis_summary,
+                "literature_refs": literature_refs,
+            },
+            validate=_validate,
+        )
+
+    def complete(
+        self,
+        *,
+        trial_id: str,
+        verdict: str,
+        dev_metrics: dict[str, Any],
+        kill_reason: str = "",
+        lessons_learned: str = "",
+        registration_sha256: str = "",
+    ) -> dict[str, Any]:
+        """Atomically record terminal dev_train result for an open reservation under exclusive flock."""
+        if verdict not in VERDICTS:
+            raise ValueError(f"Invalid verdict {verdict!r}; expected one of {sorted(VERDICTS)}")
+        event = "COMPLETED" if verdict == "SURVIVED_DEV" else ("FAILED" if verdict == "FAILED" else "KILLED")
+
+        def _validate(recs: list[dict[str, Any]]) -> None:
+            opened: set[str] = set()
+            closed: set[str] = set()
+            for rec in recs:
+                ev = rec.get("event")
+                tid = rec.get("payload", {}).get("trial_id")
+                if not tid:
+                    continue
+                if ev == "PRE_REGISTERED":
+                    opened.add(tid)
+                elif ev in ("COMPLETED", "KILLED", "FAILED"):
+                    closed.add(tid)
+            if trial_id not in (opened - closed):
+                raise ValueError(f"trial_id {trial_id!r} is not currently open in ledger")
+
+        return self.ledger.locked_append(
+            event,
+            {
+                "trial_id": trial_id,
+                "verdict": verdict,
+                "dev_metrics": dev_metrics,
+                "kill_reason": kill_reason,
+                "lessons_learned": lessons_learned,
+                "registration_sha256": registration_sha256,
+            },
+            validate=_validate,
+        )
+
+    def summarize(self) -> dict[str, Any]:
+        """Aggregate completed trials, survivors, chronological null streaks, and frontier priorities."""
+        recs = self.ledger.read_all()
+        by_id: dict[str, dict[str, Any]] = {}
+        completion_order: list[tuple[str, str]] = []
+
+        for rec in recs:
+            p = rec.get("payload", {})
+            tid = p.get("trial_id")
+            if not tid:
+                continue
+            if rec["event"] == "PRE_REGISTERED":
+                by_id[tid] = {
+                    **p,
+                    "status": "OPEN",
+                    "verdict": None,
+                    "dev_metrics": {},
+                    "kill_reason": "",
+                    "lessons_learned": "",
+                }
+            elif tid in by_id and rec["event"] in ("COMPLETED", "KILLED", "FAILED"):
+                verdict = str(p.get("verdict", ""))
+                by_id[tid].update({
+                    "status": rec["event"],
+                    "verdict": verdict,
+                    "dev_metrics": p.get("dev_metrics", {}),
+                    "kill_reason": p.get("kill_reason", ""),
+                    "lessons_learned": p.get("lessons_learned", ""),
+                    "registration_sha256": p.get("registration_sha256", ""),
+                })
+                completion_order.append((tid, verdict))
+
+        fam_stats: dict[str, dict[str, Any]] = {}
+        for fam, tier, desc in FRONTIER_FAMILIES:
+            fam_stats[fam] = {
+                "family": fam,
+                "tier": tier,
+                "description": desc,
+                "total": 0,
+                "survived": 0,
+                "killed": 0,
+                "open": 0,
+                "consecutive_nulls": 0,
+                "stagnation_breaker_due": False,
+                "best_sharpe": None,
+                "best_trial_id": None,
+            }
+
+        for tid, row in by_id.items():
+            fam = row.get("family")
+            if fam not in fam_stats:
+                continue
+            st = fam_stats[fam]
+            st["total"] += 1
+            if row["status"] == "OPEN":
+                st["open"] += 1
+            elif row["verdict"] == "SURVIVED_DEV":
+                st["survived"] += 1
+                sh = row["dev_metrics"].get("sharpe_ann")
+                if isinstance(sh, (int, float)) and (st["best_sharpe"] is None or sh > st["best_sharpe"]):
+                    st["best_sharpe"] = float(sh)
+                    st["best_trial_id"] = tid
+            else:
+                st["killed"] += 1
+
+        # Compute consecutive non-survivor streaks in exact chronological completion order.
+        for tid, verdict in completion_order:
+            fam = by_id[tid].get("family")
+            if fam not in fam_stats:
+                continue
+            if verdict == "SURVIVED_DEV":
+                fam_stats[fam]["consecutive_nulls"] = 0
+            else:
+                fam_stats[fam]["consecutive_nulls"] += 1
+
+        for st in fam_stats.values():
+            st["stagnation_breaker_due"] = st["consecutive_nulls"] >= 10
+
+        # Prioritize active-tier families with zero survivors first, then least-explored non-stagnant families.
+        tier_rank = {"tier0": 0, "tier1": 1, "tier2": 2}
+        frontier = sorted(
+            fam_stats.values(),
+            key=lambda s: (
+                tier_rank.get(s["tier"], 9),
+                1 if s["stagnation_breaker_due"] else 0,
+                s["survived"],
+                s["total"],
+            ),
+        )
+        ok_chain, chain_msg = self.ledger.verify_chain()
+        recent_completed = [by_id[tid] for tid, _ in completion_order[-12:]]
+        return {
+            "chain_ok": ok_chain,
+            "chain_msg": chain_msg,
+            "total_trials": len(by_id),
+            "open_trials": self.ledger.open_trial_ids(),
+            "survivors": [r for r in by_id.values() if r.get("verdict") == "SURVIVED_DEV"],
+            "recent_lessons": [
+                {
+                    "trial_id": r["trial_id"],
+                    "family": r["family"],
+                    "verdict": r["verdict"],
+                    "lesson": r["lessons_learned"] or r["kill_reason"],
+                }
+                for r in recent_completed
+                if r.get("lessons_learned") or r.get("kill_reason")
+            ],
+            "frontier": frontier,
+        }
+
+    def render_frontier_brief(self) -> str:
+        """Generate a dev-train-safe Markdown brief for the next autonomous research agent."""
+        s = self.summarize()
+        lines = [
+            "# Research Frontier Brief (Dev-Train Safe — Zero Exam/Holdout Data)",
+            "",
+            f"- Ledger integrity: `{s['chain_msg']}` | Total trials: `{s['total_trials']}` | Open: `{len(s['open_trials'])}` | Dev survivors: `{len(s['survivors'])}`",
+            "",
+            "## Priority Frontier Queue (Attack Top Uncrowded Families First)",
+            "",
+            "| Priority | Tier | Family | Survived / Total | Consec. Nulls | Status | Description |",
+            "|---:|---|---|---:|---:|---|---|",
+        ]
+        for idx, f in enumerate(s["frontier"], start=1):
+            status = "STAGNATION AUTOPSY DUE" if f["stagnation_breaker_due"] else ("UNEXPLORED" if f["total"] == 0 else "ACTIVE")
+            lines.append(
+                f"| {idx} | `{f['tier']}` | `{f['family']}` | {f['survived']} / {f['total']} | {f['consecutive_nulls']} | {status} | {f['description']} |"
+            )
+        lines.extend(["", "## Closed Dead-Ends (Never Re-Grind)", ""])
+        for k, reason in self.closed_dead_ends().items():
+            lines.append(f"- `{k}`: {reason}")
+        if s["recent_lessons"]:
+            lines.extend(["", "## Recent Lessons Learned (Avoid Repeating)", ""])
+            for item in s["recent_lessons"]:
+                lines.append(f"- `{item['trial_id']}` (`{item['family']}` -> `{item['verdict']}`): {item['lesson']}")
+        return "\n".join(lines) + "\n"

@@ -1,0 +1,4 @@
+# Local campaign ledger runtime files (set PM_RESEARCH_LEDGER to share across worktrees)
+*.jsonl
+*.lock
+FRONTIER_BRIEF.md

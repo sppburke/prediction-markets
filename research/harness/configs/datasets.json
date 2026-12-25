@@ -1,0 +1,104 @@
+{
+  "schema": "pm-research-datasets/v1",
+  "local_hub_root": "/mnt/data/market-data/local",
+  "min_free_disk_gib": 255,
+  "datasets": {
+    "kalshi_eye": {
+      "path": "/mnt/data/market-data/local/prediction-markets/kalshi-eye",
+      "venue": "kalshi",
+      "granularity": "l2_incremental_plus_trades_bbo1m_oracles",
+      "dev_train": ["2026-10-12", "2026-11-30"],
+      "clean_dev_core": ["2026-11-11", "2026-11-30"],
+      "private_exam": ["2026-12-01", "2026-12-17"],
+      "sealed_holdout_from": "2026-12-18",
+      "includes_reference": ["markets", "settlements", "series", "incidents", "cf_index", "chainlink", "spot", "coinbase_bbo", "coinbase_trades", "kraken_bbo", "kraken_trades"]
+    },
+    "pmdata_polymarket_us": {
+      "path": "/mnt/data/market-data/local/prediction-markets/pmdata-polymarket-us",
+      "venue": "polymarket_us",
+      "granularity": "l2_snapshots_plus_trades",
+      "dev_train": ["2026-11-11", "2026-11-30"],
+      "private_exam": ["2026-12-01", "2026-12-17"],
+      "sealed_holdout_from": "2026-12-18",
+      "notes": "Pre-2026-11-11 Up/Down recording had gaps; default clean window starts 2026-11-11."
+    },
+    "pmdata_chainlink": {
+      "path": "/mnt/data/market-data/local/crypto/pmdata-chainlink",
+      "venue": "chainlink_direct",
+      "granularity": "streams_twap30s_twap60s",
+      "dev_train": ["2026-06-07", "2026-11-30"],
+      "private_exam": ["2026-12-01", "2026-12-17"],
+      "sealed_holdout_from": "2026-12-18"
+    },
+    "tickfoundry_kalshi": {
+      "path": "/mnt/data/market-data/local/prediction-markets/tickfoundry-kalshi",
+      "venue": "kalshi",
+      "granularity": "l1_trades_ticker_cross_vendor",
+      "dev_train": null,
+      "private_exam": null,
+      "sealed_holdout_from": "2026-12-18",
+      "notes": "Cross-vendor validation slice (2026-12-18..2026-12-24); strictly sealed_holdout."
+    },
+    "the_odds_api": {
+      "path": "/mnt/data/market-data/local/sports/the-odds-api",
+      "venue": "multi_sportsbook_and_us_ex",
+      "granularity": "5m_10m_1h_2h_4h_10book_snapshots",
+      "dev_train": ["2025-08-15", "2026-11-30"],
+      "private_exam": ["2026-12-01", "2026-12-17"],
+      "sealed_holdout_from": "2026-12-18",
+      "bookmakers": ["pinnacle", "betfair_ex_eu", "circasports", "lowvig", "draftkings", "fanduel", "kalshi", "polymarket_us", "novig", "prophetx"]
+    },
+    "cme_1s": {
+      "path": "/mnt/data/market-data/local/futures/cme-1s",
+      "venue": "cme",
+      "granularity": "1s_signed_trades_bbo",
+      "dev_train": ["2025-05-01", "2025-12-31"],
+      "private_exam": ["2026-01-01", "2026-07-31"],
+      "sealed_holdout_from": "2026-08-01"
+    },
+    "dukascopy_s3": {
+      "path": "/mnt/data/market-data/local/fx/dukascopy-s3",
+      "venue": "dukascopy",
+      "granularity": "tick_multi_asset",
+      "dev_train": ["2012-01-01", "2025-12-31"],
+      "private_exam": ["2026-01-01", "2026-07-31"],
+      "sealed_holdout_from": "2026-08-01"
+    },
+    "thetadata_options": {
+      "path": "/mnt/data/market-data/local/options/0dte-captured",
+      "venue": "cboe_thetadata",
+      "granularity": "1m_spx_vix_0dte_chains",
+      "dev_train": ["2012-01-01", "2025-12-31"],
+      "private_exam": ["2026-01-01", "2026-07-31"],
+      "sealed_holdout_from": "2026-08-01"
+    },
+    "binance_1m": {
+      "path": "/mnt/data/market-data/local/crypto/binance-1m",
+      "venue": "binance",
+      "granularity": "1m_spot_futures",
+      "dev_train": ["2018-01-01", "2025-12-31"],
+      "private_exam": ["2026-01-01", "2026-07-31"],
+      "sealed_holdout_from": "2026-08-01"
+    },
+    "macro_calendar": {
+      "path": "/mnt/data/market-data/local/macro",
+      "venue": "official_us_agencies",
+      "granularity": "point_in_time_events",
+      "dev_train": ["2019-01-01", "2026-11-30"],
+      "private_exam": ["2026-12-01", "2026-12-17"],
+      "sealed_holdout_from": "2026-12-18"
+    }
+  },
+  "forbidden_in_dev_train_substrings": [
+    "tickfoundry-kalshi",
+    "private_exam",
+    "sealed_holdout",
+    "holdout",
+    "oos_2026_dev",
+    ".env",
+    "live_fills",
+    "paper_state.db",
+    "drift_latest",
+    "drift_cumulative"
+  ]
+}

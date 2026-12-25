@@ -1,0 +1,130 @@
+---
+name: strategy-research
+description: >-
+  Use when discovering, designing, prototyping, or screening an offline trading strategy for Kalshi
+  (Events or Perpetuals), Polymarket US, or Crypto.com US strictly on dev_train data through
+  cryptographic registration lock (REGISTRATION.md + REGISTRATION.sha256) for the lead's private exam.
+  Grants zero private-exam, sealed-holdout, live-order, or deployment authority.
+---
+
+# Strategy research (Stage-1 alpha discovery)
+
+Discover genuinely durable, capacity-aware trading alpha for **Kalshi (Events + Perpetuals)**,
+**Polymarket US (`QCX LLC`)**, and **Crypto.com Exchange US** strictly on physically isolated `dev_train`
+data, then freeze passing candidates for the lead's private unseen exam. Read
+`.agents/skills/research-harness/SKILL.md` and `research/harness/PLAYBOOK.md` first. `AGENTS.md` applies
+without restatement.
+
+Use `.agents/skills/strategy-portfolio/SKILL.md` for private exams, zero-shared-code reproduction,
+portfolio admission, sealed holdout vetoes, Rust production parity and live rollout. Use
+`.agents/skills/feature-dev/SKILL.md` and `.agents/skills/dev-cycle/SKILL.md` for shared codebase changes.
+
+## 1. Non-negotiable data firewall and mission scope
+
+1. **Stage-1 `dev_train` ONLY:** Run inside `research/harness/scripts/sandbox.sh --mode=agent --stage=dev_train --pack <pack>`.
+   Never list, stat or read `private_exam` (`2026-12-01..2026-12-17`), `sealed_holdout` (`>= 2026-12-18`,
+   including TickFoundry cross-check slices and virgin native live L2), live credentials, live PnL, live
+   fills, or exam ledgers. Validate every input path with `pm_harness.firewall.validate_path_for_stage(..., "dev_train")`.
+2. **Return-blind execution physics ONLY:** Consume live execution reality strictly through sanitized
+   `execution_physics.v1` and `research/harness/configs/venue_physics.json` (fees, latencies, depth,
+   settlement clocks, venue rules — never live win/loss outcomes or PnL).
+3. **Closed dead-ends (never re-grind unless a new structural mechanism is proved):**
+   - Blind two-sided market making without a superior fair-value model (empirical ordinary makers lose
+     after adverse selection);
+   - Routine 50¢ binary taker trading (Kalshi `1.75¢`/side + spread requires `>52.25%` hurdle; PM US
+     post-Dec-31 standard taker fees eliminate thin taker edges);
+   - Naive taker-taker cross-venue binary arbitrage (post-Dec-31 combined taker fees `~3.49¢` at 50¢ +
+     spreads erase gaps and hide semantic non-fungibility);
+   - Continuous expiry-minute linear perpetual delta hedging of ATM binaries (`~$835` notional per `$1`
+     ATM binary destroys edge in hedge fees);
+   - Naive day-before deterministic GFS weather bots (decayed ~76% in Q3 2026);
+   - Public-nowcast Kalshi headline CPI / FOMC directional betting (Kalshi matches or beats Bloomberg and
+     Fed Funds);
+   - Crypto.com Exchange US high-turnover spot churning at VIP 0 (`25/50 bp`) or OG/CDNA flat-`2¢`
+     binaries;
+   - Fixed-basis-point (non-volatility/ATR-scaled) stops on perpetual futures.
+
+## 2. Concurrency-adaptive discovery discipline
+
+Never relax a statistical, fee, markout or firewall gate at any worker count; adapt only pre-screening and
+hypothesis concentration:
+
+- **Precision tier (`1–3` concurrent workers):** Run a fast deterministic dev-only scout first (testing
+  signal frequency, raw gross edge `>= 2×` post-Dec-31 fees, and per-book correlation `<= 0.35` against
+  active incumbents) before committing a full pack. Lock tight, high-power plans (`<= 2` free parameters,
+  `<= 6` pre-registered rules) aimed at the highest-EV uncrowded frontiers for the active AUM tier.
+- **Balanced tier (`4–12` concurrent workers):** Interleave `40% Deeper / 40% Adjacent / 20% Different`
+  mechanisms plus literature-grounded wildcards while enforcing mechanism deduplication in `ledger.py`.
+- **Surge tier (`13+` concurrent workers):** Fan out deduplicated pathway matrices across distinct causal
+  mechanisms under strict memory (`MemAvailable >= 8 GiB`) and disk (`>= 255 GiB` free) admission guards.
+
+## 3. Mandatory literature mining (`~/git/academic-papers`)
+
+Before writing `HYPOTHESIS.md` or strategy code, query the local read-only `~/git/academic-papers` RAG
+database (`0.1s`, zero WAL writes inside sandboxes):
+
+```bash
+python3 -B research/harness/scripts/query_papers_ro.py query --query "<mechanism, pricing, execution, or sizing question>" --top-k 8
+python3 -B research/harness/scripts/query_papers_ro.py research-brief --query "<hypothesis topic>" --top-k 12
+```
+
+Every `research/packs/<pack>/HYPOTHESIS.md` must record: (a) the causal economic/physical mechanism and
+**who takes the losing side**; (b) retrieved citations (`title`, `category`, `path`, `page_start-page_end`)
+or the exact query run when none matched; (c) the target venue, contract family and AUM tier
+(`research/harness/configs/aum_tiers.json`); and (d) explicit pre-registered falsifier / kill conditions
+written **before** scoring `dev_train`.
+
+## 4. Honest Stage-1 development screening
+
+Start `research/packs/<pack>/RESULT.md` immediately and record every tested variant, failure and null so
+future rounds never repeat closed cells.
+
+1. **Causal strategy contract (`research/packs/<pack>/strategy.py`):** Self-contained, deterministic,
+   zero-network module exporting `PACK_META` (`venue`, `asset_class`, `mode`, `aum_tier`, `mechanism_key`),
+   `PARAM_GRID` (`<= 2` monotonic free parameters / `<= 6` arms), and pure causal `generate_signals(stream, params)`
+   using only information available at `ts_recv <= decision_ts`.
+2. **Venue-exact L2 book-walk & fee physics (`pm_harness.venue_physics`):**
+   - Price every fill against real L2 order-book depth (never mid-price or last-trade-price fills!) using
+     exact `Decimal` **post-Dec-31 standard fee schedules** (zero temporary promo rebates!).
+   - Respect exact settlement clocks & rules: Kalshi `[T-60, T]` CF Benchmarks RTI vs. Polymarket US
+     half-open `[T-60, T-1]` BRTI averaging; NWS station LST climate-day boundaries for weather; exact
+     London `10:30` / Tokyo `09:55` / WM/R `16:00` clocks for fixings; Shin/Power-devigged sharp books
+     (Pinnacle/Circa/Betfair) at frozen pre-game horizons (`6h`, `2h`, `30m`) for sports.
+   - For probability forecasters, compare **Proper Betting** (keyed to strictly proper scoring rules) vs.
+     fractional Kelly — never assume raw Brier-score accuracy converts into positive trading PnL.
+3. **Mandatory Stage-1 survival checks (ALL required before locking):**
+   - **Causality suite (`pm_harness.registration.verify_causality_suite`):** future-truncation invariance
+     + future-perturbation invariance across `>= 5` probes + deliberately peeking negative test.
+   - **Execution & markout realism:**
+     - Maker strategies: verify adverse-selection markouts clear Week-1 ceilings (`100ms <= 0.25¢`,
+       `1s <= 0.35¢`, `5s <= 0.45¢`), include queue-position sensitivity, and test cancel-on-move behavior.
+     - Latency delay check: shift decisions `+1` tick / `+500ms` (or `+1` bar for slow/weather/sports
+       models) and require net positive post-fee EV after delay.
+     - Fee/slippage stress: positive net EV under `1.5×` spread/slippage and `+1` tick adverse fill shift.
+   - **Calibration & stability:**
+     - Binary models: report Brier score, log-loss, ECE, break-even win rate, and positive net EV across
+       both chronological halves of `dev_train` (`H1` and `H2`) plus worst week / leave-one-week-out.
+     - Parameter plateau: verify `±15%` neighboring parameter stability (reject single-point spikes).
+     - Honest trial count: record EVERY hypothesis and parameter arm tried in `TrialLedger` (no silent
+       pruning); evaluate family-wise error control (`pm_harness.stats`) with `B >= max(1000, ceil(10·s·(s+1)))`.
+   - **Capacity & orthogonality check:**
+     - Compute standalone square-root impact capacity (`pm_harness.venue_physics.sqrt_impact_capacity`:
+       marginal-Sharpe cliff at `1/9` break-even, peak dollar profit at `4/9`).
+     - Verify per-book daily and trade correlation `<= 0.35` against each active incumbent separately
+       (using development-safe summaries only).
+
+## 5. Cryptographic lock and handoff (`REGISTRATION.md` + `REGISTRATION.sha256`)
+
+Only when a candidate clears **every** Stage-1 check above:
+
+1. Write `research/packs/<pack>/REGISTRATION.md` freezing exact signal/quoting rules, venue & fee
+   schedule, `PARAM_GRID` (`<= 6` arms), mechanism rationale, literature citations, exact `dev_train`
+   trial count, capacity estimate, and `dev_train` metrics.
+2. Lock with `PYTHONPATH=research/harness/src python3 -B -m pm_harness lock-pack research/packs/<pack>`
+   (writes `REGISTRATION.sha256` covering `REGISTRATION.md`, `HYPOTHESIS.md`, and `strategy.py` and sets
+   read-only `0444` on locked artifacts).
+3. **Stop immediately at lock.** Never edit registered files after hashing, never inspect `private_exam`
+   or `sealed_holdout` data, and hand off to `.agents/skills/strategy-portfolio/SKILL.md`.
+
+If no candidate clears Stage 1, leave no `REGISTRATION.sha256`, record all tested mechanisms and kill
+diagnostics truthfully in `RESULT.md`, close the reservation in `ledger.py`, and clean all scratch files.

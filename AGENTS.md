@@ -153,9 +153,14 @@ If the owner names one of these, or the request fits one, read its `SKILL.md` co
 
 | Skill | Use it to |
 |---|---|
-| [`feature-dev`](.agents/skills/feature-dev/SKILL.md) | turn a request into a reviewed plan in a GitHub issue |
-| [`plan-review`](.agents/skills/plan-review/SKILL.md) | judge and improve a plan before anything is built |
-| [`dev-cycle`](.agents/skills/dev-cycle/SKILL.md) | take a change through code, review, merge and deployment |
+| [`feature-dev`](.agents/skills/feature-dev/SKILL.md) | turn a request into a reviewed, evidence-backed plan in a GitHub issue |
+| [`plan-review`](.agents/skills/plan-review/SKILL.md) | judge and improve an unbuilt plan with anti-churn convergence rules |
+| [`dev-cycle`](.agents/skills/dev-cycle/SKILL.md) | take an approved change through code, adversarial review, CI, merge and deployment |
+| [`deep-review`](.agents/skills/deep-review/SKILL.md) | run a multi-lens, multi-round adversarial panel review on major architecture or money changes |
+| [`research-harness`](.agents/skills/research-harness/SKILL.md) | operate `research/harness/` and `research/engine/` safely under the 3-way split firewall |
+| [`strategy-research`](.agents/skills/strategy-research/SKILL.md) | discover Stage-1 `dev_train` alpha and cryptographically lock passing strategy packs |
+| [`strategy-portfolio`](.agents/skills/strategy-portfolio/SKILL.md) | lead-only private unseen exam, zero-shared-code audit, portfolio admission, holdout veto and Rust graduation |
+| [`continuous-research`](.agents/skills/continuous-research/SKILL.md) | run the 10+1 autonomous research and execution-forensics loop under AUM-tier locks |
 | [`operate`](.agents/skills/operate/SKILL.md) | check, deploy, restart or repair anything in production |
 
 They live in `.agents/skills`. `.claude/skills` holds links to them, made by

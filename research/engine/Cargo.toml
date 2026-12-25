@@ -1,0 +1,13 @@
+[package]
+name = "pm-replay"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency compiled Rust L2 order-book, fee, and markout replay engine for offline research."
+
+# Standalone workspace root so production workspace `cargo metadata` never depends on `research/`.
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,84 @@
+{
+  "schema": "pm-aum-tiers/v1",
+  "active_tier": "tier0",
+  "max_per_book_corr": 0.35,
+  "tiers": [
+    {
+      "id": "tier0",
+      "name": "Zero-Burn Velocity Seed",
+      "nav_min_usd": 3000,
+      "nav_max_usd": 15000,
+      "target_configs": 6,
+      "target_n_eff": 2.3,
+      "max_recurring_data_usd_mo": 0,
+      "allocations_pct": {"kalshi_events": 33, "kalshi_perps": 0, "polymarket_us": 33, "crypto_com_us": 33, "external": 0},
+      "authorized_families": ["weather_emos", "crypto_15m_maker", "metals_fix_15m", "intra_venue_structural_arb"]
+    },
+    {
+      "id": "tier1",
+      "name": "Uncorrelated Verticals & Sharp-Book Sports",
+      "nav_min_usd": 15000,
+      "nav_max_usd": 100000,
+      "target_configs": 18,
+      "target_n_eff": 3.8,
+      "max_recurring_data_usd_mo": 119,
+      "allocations_pct": {"kalshi_events": 55, "kalshi_perps": 0, "polymarket_us": 25, "crypto_com_us": 20, "external": 0},
+      "authorized_families": ["weather_emos", "crypto_15m_maker", "metals_fix_15m", "fx_fix_15m", "intra_venue_structural_arb", "sports_sharp_pregame", "cross_venue_passive_basis", "semantic_proper_betting"]
+    },
+    {
+      "id": "tier2",
+      "name": "Kalshi Perps, Logit-Space MM & Options Ladders",
+      "nav_min_usd": 100000,
+      "nav_max_usd": 1000000,
+      "target_configs": 60,
+      "target_n_eff": 5.7,
+      "max_recurring_data_usd_mo": 999,
+      "allocations_pct": {"kalshi_events": 45, "kalshi_perps": 15, "polymarket_us": 25, "crypto_com_us": 15, "external": 0},
+      "authorized_families": ["weather_emos", "crypto_15m_maker", "metals_fix_15m", "fx_fix_15m", "intra_venue_structural_arb", "sports_sharp_pregame", "cross_venue_passive_basis", "semantic_proper_betting", "kalshi_perps_cta_carry", "options_implied_ladders", "sports_combos_copula", "maker_flb_non_sports"]
+    },
+    {
+      "id": "tier3",
+      "name": "Fee-Tier Unlocks, Institutional RFQ & 300-Pair Stat-Arb",
+      "nav_min_usd": 1000000,
+      "nav_max_usd": 10000000,
+      "target_configs": 300,
+      "target_n_eff": 7.3,
+      "max_recurring_data_usd_mo": 5000,
+      "allocations_pct": {"kalshi_events": 35, "kalshi_perps": 35, "polymarket_us": 20, "crypto_com_us": 10, "external": 0},
+      "authorized_families": ["weather_emos", "crypto_15m_maker", "metals_fix_15m", "fx_fix_15m", "intra_venue_structural_arb", "sports_sharp_pregame", "cross_venue_passive_basis", "semantic_proper_betting", "kalshi_perps_cta_carry", "options_implied_ladders", "sports_combos_copula", "maker_flb_non_sports", "crypto_cross_sectional_stat_arb", "macro_rates_basis"]
+    },
+    {
+      "id": "tier4",
+      "name": "ECP Privileges & External Institutional Rotation",
+      "nav_min_usd": 10000000,
+      "nav_max_usd": 100000000,
+      "target_configs": 960,
+      "target_n_eff": 8.4,
+      "max_recurring_data_usd_mo": 25000,
+      "domestic_caps_usd": {"kalshi_events": 6000000, "kalshi_perps": 6000000, "polymarket_us": 2000000, "crypto_com_us": 1000000},
+      "authorized_families": ["all_domestic_capped", "external_cme_futures", "external_cboe_options", "external_prime_fx"]
+    },
+    {
+      "id": "tier5",
+      "name": "Multi-Asset Institutional Hub",
+      "nav_min_usd": 100000000,
+      "nav_max_usd": 300000000,
+      "target_configs": 2500,
+      "target_n_eff": 12.0,
+      "max_recurring_data_usd_mo": 100000,
+      "domestic_caps_usd": {"kalshi_events": 6000000, "kalshi_perps": 6000000, "polymarket_us": 2000000, "crypto_com_us": 1000000},
+      "authorized_families": ["all_domestic_capped", "external_cme_futures", "external_cboe_options", "external_prime_fx", "external_institutional_crypto"]
+    }
+  ],
+  "closed_dead_ends": [
+    {"key": "blind_two_sided_mm", "reason": "Ordinary makers without superior fair-value lose after adverse selection (SSRN 6556613)."},
+    {"key": "routine_50c_taker", "reason": "Kalshi 1.75c/side taker fee + spread requires >52.25% accuracy; PM US promo ends Dec 31, 2026."},
+    {"key": "naive_taker_taker_cross_arb", "reason": "Post-Dec-31 combined taker fees (~3.49c at 50c) + spreads erase gaps and expose semantic mismatch."},
+    {"key": "expiry_minute_perp_delta_hedge", "reason": "ATM binary gamma requires ~$835 perp notional per $1 contract (~$1 hedge fee)."},
+    {"key": "naive_day_before_gfs_weather", "reason": "Uncalibrated deterministic GFS weather bots decayed ~76% in Q3 2026."},
+    {"key": "public_nowcast_kalshi_macro", "reason": "Kalshi CPI/FOMC already matches or beats Bloomberg consensus and Fed Funds futures."},
+    {"key": "cryptocom_vip0_spot_churn", "reason": "25/50 bp entry fees destroy high-turnover spot trading until VIP 2 ($5M 30d vol, 0 bp maker)."},
+    {"key": "og_cdna_binary_contracts", "reason": "Flat 2c/side fee is strictly dominated by Kalshi and Polymarket US at every price."},
+    {"key": "fixed_bp_non_atr_perp_stops", "reason": "Non-volatility-scaled fixed-bp stops degrade sharply across volatility regimes."}
+  ]
+}
