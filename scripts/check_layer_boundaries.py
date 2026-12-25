@@ -50,9 +50,7 @@ def check_graph(packages: list[dict], root: Path) -> list[str]:
         src_layer, src_scope, src_rel = by_name[name]
         for dep in pkg.get("dependencies", []):
             dep_name = dep["name"]
-            if dep_name in by_name:
-                dst_layer, dst_scope, dst_rel = by_name[dep_name]
-            elif dep.get("path"):
+            if dep.get("path"):
                 dep_path = Path(dep["path"]).resolve()
                 if not dep_path.is_relative_to(root):
                     continue
@@ -63,6 +61,8 @@ def check_graph(packages: list[dict], root: Path) -> list[str]:
                 if dst_layer == "invalid":
                     errors.append(f"{name} ({src_rel}) must not depend on non-layer local path {dep_name} ({dst_rel})")
                     continue
+            elif dep_name in by_name:
+                dst_layer, dst_scope, dst_rel = by_name[dep_name]
             else:
                 continue
 
@@ -98,12 +98,14 @@ def self_test() -> None:
         {"name": "pe-strategy-a", "manifest_path": "/repo/strategies/a/crates/a/Cargo.toml",
          "dependencies": [{"name": "pe-strategy-b"}]},
         {"name": "pe-strategy-b", "manifest_path": "/repo/strategies/b/crates/b/Cargo.toml",
-         "dependencies": []},
+         "dependencies": [
+             {"name": "pe-core-types", "path": "/repo/research/core-types"},
+         ]},
         {"name": "pe-exp", "manifest_path": "/repo/research/exp/Cargo.toml", "dependencies": []},
     ]
     found = check_graph(bad, fake_root)
-    if len(found) != 6:
-        raise RuntimeError(f"self-test expected 6 violations, got {len(found)}: {found!r}")
+    if len(found) != 7:
+        raise RuntimeError(f"self-test expected 7 violations, got {len(found)}: {found!r}")
 
 
 def main() -> int:
