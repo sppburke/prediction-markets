@@ -103,7 +103,10 @@ mask_file() {
 mask_dir "$HOME/.ssh"
 mask_dir "$HOME/.config/rclone"
 mask_dir "$HOME/.config/gh"
+mask_dir "$HOME/.config/aws"
 mask_dir "$HOME/.aws"
+mask_dir "$HOME/.config/prediction-markets"
+mask_dir "$HOME/.config/kalshi"
 mask_file "$HOME/.netrc"
 mask_file "$REPO_ROOT/.env"
 mask_file "/mnt/data/market-data/.env"
@@ -112,6 +115,7 @@ mask_file "/mnt/data/market-data/.env.vendors"
 # Enforce stage-specific kernel masks on sealed datasets.
 if [[ "$STAGE" == "dev_train" || "$STAGE" == "private_exam" ]]; then
   mask_dir "$DATA_HUB/prediction-markets/tickfoundry-kalshi"
+  mask_dir "$DATA_HUB/prediction-markets/native-live"
 fi
 if [[ "$STAGE" == "dev_train" ]]; then
   mask_dir "$DATA_HUB/crypto/binance-1m/oos_2026_dev"
