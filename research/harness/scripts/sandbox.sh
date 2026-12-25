@@ -120,7 +120,12 @@ shopt -s nullglob
 if [[ "$STAGE" == "dev_train" || "$STAGE" == "private_exam" ]]; then
   mask_dir "$DATA_HUB/prediction-markets/tickfoundry-kalshi"
   mask_dir "$DATA_HUB/prediction-markets/native-live"
-  for d in "$DATA_HUB"/clean/prediction-markets/tickfoundry-kalshi* "$DATA_HUB"/clean/prediction-markets/native-live*; do
+  for d in \
+    "$DATA_HUB"/clean/prediction-markets/tickfoundry-* \
+    "$DATA_HUB"/clean/prediction-markets/native-* \
+    "$DATA_HUB"/clean/*/*/date=2026-12-1[89] \
+    "$DATA_HUB"/clean/*/*/date=2026-12-[23]* \
+    "$DATA_HUB"/clean/*/*/date=2027-*; do
     [[ -d "$d" ]] && mask_dir "$d"
   done
   for d in "$DATA_HUB"/batches/*/*holdout*; do
@@ -131,7 +136,10 @@ fi
 if [[ "$STAGE" == "dev_train" ]]; then
   mask_dir "$DATA_HUB/crypto/binance-1m/oos_2026_dev"
   mask_dir "$DATA_HUB/crypto/binance-1m/futures_oos_2026_dev"
-  for d in "$DATA_HUB"/clean/crypto/binance-1m/oos_2026_dev* "$DATA_HUB"/clean/crypto/binance-1m/futures_oos_2026_dev*; do
+  for d in \
+    "$DATA_HUB"/clean/crypto/binance-1m/oos_2026_dev* \
+    "$DATA_HUB"/clean/crypto/binance-1m/futures_oos_2026_dev* \
+    "$DATA_HUB"/clean/*/*/date=2026-12-*; do
     [[ -d "$d" ]] && mask_dir "$d"
   done
   for d in "$DATA_HUB"/batches/*/*private_exam*; do

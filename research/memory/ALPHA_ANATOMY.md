@@ -108,7 +108,8 @@ binomial `p = 1.3e-5`), bleeding passive makers `-2.813c`/contract on `$5.09M` o
 4. **Maker-first structural baskets beat pure taker Dutch-book:** Across `278,388` `KXHIGH*` 6-bracket
    event-minutes (`mean sum_ask = 1.0835`, `mean sum_bid = 0.9434`), large-clip (`C >= 100`) continuous-fee
    taker Dutch-books (`sum_ask < 0.94`) appeared just `8` times (`0.003%`), while at `C=1` Tier-0 size
-   (`ceil` whole-cent fee rounding costs `10c–12c` across 6 legs) a `93c` basket still loses `-3c`. By
+   (`ceil` whole-cent fee rounding imposes at least `1c` per leg = `6c–12c` across 6 brackets), `94c–99c`
+   baskets earn `<= 0c` net and even a `93c` basket yields at most `+1c` (vs `+5.4c` at `C >= 100`). By
    contrast, passive quote-sum disequilibria (`sum_ask < 0.99`: `5,329`; `sum_bid > 1.01`: `18,244`)
    appeared `23,573` times (`8.5%`) — candidate passive-quoting states (fills must still be verified via L2
    replay).

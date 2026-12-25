@@ -26,7 +26,10 @@ _OOS_LEAK_PATTERNS = (
     ),
     (re.compile(r"\b(?:tickfoundry-kalshi|native-live)\b", re.I), "sealed holdout dataset path"),
 )
-_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z0-9_])<(?!https?://)[a-z][^<>]{2,400}>|\b(?:TODO|TBD)\b")
+_PLACEHOLDER_RE = re.compile(
+    r"<fill in:[^>]{1,400}>|(?<![A-Za-z0-9_])<(?!https?://)[a-z][^<>]{2,400}>|\b(?:TODO|TBD)\b",
+    re.I,
+)
 
 
 def find_oos_leaks(text: str) -> list[str]:
@@ -74,6 +77,12 @@ def _extract_section_body(section_text: str, heading: str) -> str | None:
     return "\n".join(body).strip()
 
 
+def _root_name(node: ast.AST) -> str | None:
+    while isinstance(node, (ast.Subscript, ast.Attribute)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
 def _inspect_param_grid(strategy_path: Path, *, max_free_params: int, max_arms: int) -> list[str]:
     errors: list[str] = []
     try:
@@ -95,18 +104,22 @@ def _inspect_param_grid(strategy_path: Path, *, max_free_params: int, max_arms: 
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and tgt.id == "PARAM_GRID":
                     all_grid_assigns += 1
-                elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name) and tgt.value.id == "PARAM_GRID":
-                    errors.append("strategy.py must not mutate PARAM_GRID via subscript assignment")
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PARAM_GRID":
-            all_grid_assigns += 1
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "PARAM_GRID":
+                elif _root_name(tgt) == "PARAM_GRID":
+                    errors.append("strategy.py must not mutate PARAM_GRID via subscript/attribute assignment")
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "PARAM_GRID":
+                all_grid_assigns += 1
+            elif _root_name(node.target) == "PARAM_GRID":
+                errors.append("strategy.py must not mutate PARAM_GRID via annotated assignment")
+        elif isinstance(node, ast.AugAssign) and _root_name(node.target) == "PARAM_GRID":
             errors.append("strategy.py must not mutate PARAM_GRID via augmented assignment")
+        elif isinstance(node, ast.Delete) and any(_root_name(t) == "PARAM_GRID" for t in node.targets):
+            errors.append("strategy.py must not mutate PARAM_GRID via del")
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "PARAM_GRID"
-            and node.func.attr in {"append", "extend", "insert", "pop", "clear", "remove", "sort", "reverse"}
+            and _root_name(node.func.value) == "PARAM_GRID"
+            and node.func.attr in {"append", "extend", "insert", "pop", "clear", "remove", "sort", "reverse", "update", "setdefault"}
         ):
             errors.append(f"strategy.py must not mutate PARAM_GRID via .{node.func.attr}()")
     if len(top_grid_nodes) != 1 or all_grid_assigns != 1:

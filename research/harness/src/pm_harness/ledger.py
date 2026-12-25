@@ -157,6 +157,21 @@ def append_design_lesson(
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+def _flatten_strings(obj: Any) -> str:
+    """Recursively extract raw unescaped strings from nested JSON-like metrics for OOS leak checks."""
+    parts: list[str] = []
+    if isinstance(obj, str):
+        parts.append(obj)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            parts.append(str(k))
+            parts.append(_flatten_strings(v))
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            parts.append(_flatten_strings(item))
+    return "\n".join(p for p in parts if p)
+
+
 def mechanism_fingerprint(mechanism_key: str, venue: str, asset_class: str, params: dict[str, Any]) -> str:
     payload = {
         "mechanism_key": mechanism_key.strip().lower(),
@@ -258,7 +273,7 @@ class CampaignLedger:
         for field_name, field_val in (
             ("kill_reason", kill_reason),
             ("lessons_learned", lessons_learned),
-            ("dev_metrics", json.dumps(dev_metrics, sort_keys=True)),
+            ("dev_metrics", _flatten_strings(dev_metrics)),
         ):
             leaks = registration.find_oos_leaks(field_val)
             if leaks:
@@ -432,9 +447,10 @@ class CampaignLedger:
         if s["recent_lessons"]:
             lines.extend(["", "## Recent Lessons Learned (Avoid Repeating)", ""])
             for item in s["recent_lessons"]:
+                lesson_leaks = registration.find_oos_leaks(str(item["lesson"]))
+                if lesson_leaks:
+                    raise PermissionError(
+                        f"OOS/holdout leak detected in lesson for {item['trial_id']!r}: {', '.join(lesson_leaks)}"
+                    )
                 lines.append(f"- `{item['trial_id']}` (`{item['family']}` -> `{item['verdict']}`): {item['lesson']}")
-        rendered = "\n".join(lines) + "\n"
-        leaks = registration.find_oos_leaks(rendered)
-        if leaks:
-            raise PermissionError(f"OOS/holdout leak detected in rendered frontier brief: {', '.join(leaks)}")
-        return rendered
+        return "\n".join(lines) + "\n"

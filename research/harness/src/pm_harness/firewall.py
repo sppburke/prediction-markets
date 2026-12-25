@@ -48,14 +48,16 @@ def _extract_dates(path_str: str) -> list[dt.date]:
     return found
 
 
-def _match_registered_dataset(norm: str, cfg: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
-    """Resolve Layer-1 raw, Layer-2 local/clean/, or Layer-3 local/batches/ path to its dataset."""
+def _match_registered_dataset(norm: str, cfg: dict[str, Any]) -> tuple[str, dict[str, Any], str, str] | None:
+    """Resolve Layer-1 raw, Layer-2 local/clean/, or Layer-3 local/batches/ path to (ds_name, meta, rel_subpath, layer)."""
     datasets = cfg.get("datasets", {})
     # 1. Layer-1 raw dataset root match
     for ds_name, meta in datasets.items():
         root = str(Path(meta["path"]).resolve(strict=False))
-        if norm == root or norm.startswith(root + "/"):
-            return ds_name, meta
+        if norm == root:
+            return ds_name, meta, "", "raw"
+        if norm.startswith(root + "/"):
+            return ds_name, meta, norm[len(root) + 1 :], "raw"
 
     hub_raw = cfg.get("local_hub_root")
     if not hub_raw:
@@ -65,18 +67,32 @@ def _match_registered_dataset(norm: str, cfg: dict[str, Any]) -> tuple[str, dict
     # 2. Layer-2 local/clean/<domain>/<provider>[-<table>]/... match
     clean_prefix = hub + "/clean/"
     if norm.startswith(clean_prefix):
-        unclean = hub + "/" + norm[len(clean_prefix):]
+        rel_clean = norm[len(clean_prefix) :]
+        unclean = hub + "/" + rel_clean
+        # Compacted native live tables use clean/prediction-markets/native-<venue>-<table>/ (per LOCAL_HUB.md).
+        if (rel_clean == "prediction-markets/native" or rel_clean.startswith("prediction-markets/native-")) and "native_live" in datasets:
+            parts = rel_clean.split("/", 2)
+            return "native_live", datasets["native_live"], parts[2] if len(parts) > 2 else "", "clean"
+        if rel_clean.startswith("prediction-markets/tickfoundry-") and "tickfoundry_kalshi" in datasets:
+            parts = rel_clean.split("/", 2)
+            return "tickfoundry_kalshi", datasets["tickfoundry_kalshi"], parts[2] if len(parts) > 2 else "", "clean"
         for ds_name, meta in datasets.items():
             root = str(Path(meta["path"]).resolve(strict=False))
-            if unclean == root or unclean.startswith(root + "/") or unclean.startswith(root + "-"):
-                return ds_name, meta
+            if unclean == root:
+                return ds_name, meta, "", "clean"
+            if unclean.startswith(root + "/"):
+                return ds_name, meta, unclean[len(root) + 1 :], "clean"
+            if unclean.startswith(root + "-"):
+                rest = unclean[len(root) :]
+                sub = rest.split("/", 1)[1] if "/" in rest else ""
+                return ds_name, meta, sub, "clean"
 
     # 3. Layer-3 local/batches/<batch_id>/<stage>/<ds_name>/... match
     batch_prefix = hub + "/batches/"
     if norm.startswith(batch_prefix):
-        parts = norm[len(batch_prefix):].split("/")
+        parts = norm[len(batch_prefix) :].split("/", 3)
         if len(parts) >= 3 and parts[2] in datasets:
-            return parts[2], datasets[parts[2]]
+            return parts[2], datasets[parts[2]], parts[3] if len(parts) > 3 else "", "batch"
     return None
 
 
@@ -130,8 +146,16 @@ def validate_path_for_stage(path: str | Path, stage: str, *, config: dict[str, A
     matched = _match_registered_dataset(norm, cfg)
     if matched is None:
         return
-    ds_name, meta = matched
-    dates = _extract_dates(norm)
+    ds_name, meta, rel_subpath, layer = matched
+    if stage in ("dev_train", "private_exam") and any(ch in rel_subpath for ch in "*?["):
+        raise PermissionError(
+            f"Wildcard glob path blocked in stage={stage} for {ds_name!r} (use concrete dated paths or staged batch views): {norm}"
+        )
+    dates = _extract_dates(rel_subpath)
+    if layer == "clean" and stage in ("dev_train", "private_exam") and not dates:
+        raise PermissionError(
+            f"Undated Layer-2 clean/ path blocked in stage={stage} for {ds_name!r} (must specify date=YYYY-MM-DD partition): {norm}"
+        )
     holdout_from = meta.get("sealed_holdout_from")
     dev_bounds = meta.get("dev_train")
     exam_bounds = meta.get("private_exam")

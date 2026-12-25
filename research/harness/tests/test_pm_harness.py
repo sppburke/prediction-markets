@@ -131,13 +131,25 @@ class FirewallTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             firewall.validate_path_for_stage(f"{clean_ke}/date=2026-12-18/book.parquet", "private_exam")
         clean_tf = "/mnt/data/market-data/local/clean/prediction-markets/tickfoundry-kalshi/2026-12-20.parquet"
-        with self.assertRaises(PermissionError):
-            firewall.validate_path_for_stage(clean_tf, "dev_train")
-        with self.assertRaises(PermissionError):
-            firewall.validate_path_for_stage(clean_tf, "private_exam")
+        clean_nat = "/mnt/data/market-data/local/clean/prediction-markets/native-kalshi-book-l2/date=2026-12-25/book.parquet"
+        for sealed_clean in (clean_tf, clean_nat):
+            with self.assertRaises(PermissionError):
+                firewall.validate_path_for_stage(sealed_clean, "dev_train")
+            with self.assertRaises(PermissionError):
+                firewall.validate_path_for_stage(sealed_clean, "private_exam")
+        # Wildcard globs and undated Layer-2 clean/ directories fail closed in dev_train and private_exam.
+        for bad_glob in (
+            f"{clean_ke}/date=*/*.parquet",
+            clean_ke,
+        ):
+            with self.assertRaises(PermissionError):
+                firewall.validate_path_for_stage(bad_glob, "dev_train")
+            with self.assertRaises(PermissionError):
+                firewall.validate_path_for_stage(bad_glob, "private_exam")
 
-        # Layer-3 local/batches/ enforces both stage-artifact and dataset date boundaries.
-        batch = "/mnt/data/market-data/local/batches/pm-wave01"
+        # Layer-3 local/batches/ enforces both stage-artifact and dataset date boundaries
+        # (dates in batch_id itself, e.g. pm-2026-12-25, do not falsely reject valid dev_train slices).
+        batch = "/mnt/data/market-data/local/batches/pm-2026-12-25"
         firewall.validate_path_for_stage(f"{batch}/dev_train/kalshi_eye/2026-11-20.parquet", "dev_train")
         firewall.validate_path_for_stage(f"{batch}/dev_train.duckdb", "dev_train")
         firewall.validate_path_for_stage(f"{batch}/pmticks_dev_train/KXBTC15M.pmticks", "dev_train")
@@ -337,10 +349,11 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
         self.assertTrue(len(errs_p) >= 1)
 
     def test_explain_mechanism_first_gate_and_param_caps(self) -> None:
-        # Unmodified template must fail mechanism gate until placeholders are replaced.
+        # Unmodified template must fail mechanism gate on ALL 4 placeholders (including <= in subsection 3).
         template_dir = Path(__file__).resolve().parents[2] / "packs" / "_template"
         tpl_errs = registration.validate_mechanism_first(template_dir)
-        self.assertTrue(any("placeholder" in e for e in tpl_errs), tpl_errs)
+        placeholder_errs = [e for e in tpl_errs if "placeholder" in e]
+        self.assertEqual(len(placeholder_errs), 4, tpl_errs)
 
         with tempfile.TemporaryDirectory() as td:
             pack = Path(td) / "pack_mech"
@@ -364,6 +377,16 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             self.assertTrue(any("PARAM_GRID" in e for e in registration.validate_mechanism_first(pack)))
             (pack / "strategy.py").write_text(
                 "PARAM_GRID = [{'a': 1}]\nPARAM_GRID.extend([{'a': i} for i in range(7)])\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(any("mutate PARAM_GRID" in e for e in registration.validate_mechanism_first(pack)))
+            (pack / "strategy.py").write_text(
+                "PARAM_GRID = [{'a': 1, 'b': 2}]\nPARAM_GRID[0]['max_spread'] = 3\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(any("mutate PARAM_GRID" in e for e in registration.validate_mechanism_first(pack)))
+            (pack / "strategy.py").write_text(
+                "PARAM_GRID = [{'a': 1, 'b': 2}]\nPARAM_GRID[0].update({'c': 3})\n",
                 encoding="utf-8",
             )
             self.assertTrue(any("mutate PARAM_GRID" in e for e in registration.validate_mechanism_first(pack)))
@@ -483,9 +506,9 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                     pack_dir=pack,
                 )
 
-            # Valid pack_dir passes reserve; leaking lesson fails BEFORE closing the trial.
+            # Valid pack_dir passes reserve; leaking lesson or multiline metric fails BEFORE closing the trial.
             cl.reserve(
-                trial_id="t_priors",
+                trial_id="weather-2026-12-25",
                 pack_id="p1",
                 mechanism_key="m_priors",
                 family="weather_emos",
@@ -500,32 +523,38 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 cli.main([
                     "complete", "--ledger", str(lp), "--priors", str(priors), "--distill-priors",
-                    "--trial-id", "t_priors", "--verdict", "KILLED_MARKOUT",
+                    "--trial-id", "weather-2026-12-25", "--verdict", "KILLED_MARKOUT",
                     "--lesson", "Saw EXAM_PASS on 2026-12-05T12:00:00Z.",
                 ])
-            self.assertEqual(cl.ledger.open_trial_ids(), ["t_priors"])
+            with self.assertRaises(PermissionError):
+                cl.complete(
+                    trial_id="weather-2026-12-25",
+                    verdict="NULL",
+                    dev_metrics={"note": "Results:\nEXAM_FAILED"},
+                )
+            self.assertEqual(cl.ledger.open_trial_ids(), ["weather-2026-12-25"])
             self.assertNotIn("EXAM_PASS", cl.render_frontier_brief(priors_path=priors))
 
             # --distill-priors without --lesson or --kill-reason fails BEFORE closing the trial.
             with self.assertRaises(ValueError):
                 cli.main([
                     "complete", "--ledger", str(lp), "--priors", str(priors), "--distill-priors",
-                    "--trial-id", "t_priors", "--verdict", "NULL",
+                    "--trial-id", "weather-2026-12-25", "--verdict", "NULL",
                 ])
-            self.assertEqual(cl.ledger.open_trial_ids(), ["t_priors"])
+            self.assertEqual(cl.ledger.open_trial_ids(), ["weather-2026-12-25"])
 
             with redirect_stdout(io.StringIO()):
                 rc = cli.main([
                     "complete", "--ledger", str(lp), "--priors", str(priors), "--distill-priors",
-                    "--trial-id", "t_priors", "--verdict", "KILLED_MARKOUT",
+                    "--trial-id", "weather-2026-12-25", "--verdict", "KILLED_MARKOUT",
                     "--lesson", "Afternoon quotes within 30m of NWS CLI release suffer 0.41c 1s markout.",
                 ])
             self.assertEqual(rc, 0)
             priors_txt = priors.read_text(encoding="utf-8")
-            self.assertIn("`t_priors` (`weather_emos` -> `KILLED_MARKOUT`)", priors_txt)
+            self.assertIn("`weather-2026-12-25` (`weather_emos` -> `KILLED_MARKOUT`)", priors_txt)
             # Lesson inserted inside Distilled Lessons section, strictly BEFORE ## Appendix.
             self.assertLess(
-                priors_txt.index("`t_priors` (`weather_emos` -> `KILLED_MARKOUT`)"),
+                priors_txt.index("`weather-2026-12-25` (`weather_emos` -> `KILLED_MARKOUT`)"),
                 priors_txt.index("## Appendix"),
             )
             # Symlinked priors destination rejected.
@@ -538,7 +567,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             # Duplicate distill is idempotent.
             self.assertFalse(
                 ledger.append_design_lesson(
-                    priors, trial_id="t_priors", family="weather_emos", verdict="KILLED_MARKOUT", lesson="dup"
+                    priors, trial_id="weather-2026-12-25", family="weather_emos", verdict="KILLED_MARKOUT", lesson="dup"
                 )
             )
             # OOS/holdout leak refused in distill-lesson.
