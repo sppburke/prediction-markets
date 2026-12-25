@@ -147,7 +147,7 @@ def validate_path_for_stage(path: str | Path, stage: str, *, config: dict[str, A
     if matched is None:
         return
     ds_name, meta, rel_subpath, layer = matched
-    if stage in ("dev_train", "private_exam") and any(ch in rel_subpath for ch in "*?["):
+    if stage in ("dev_train", "private_exam") and any(ch in norm for ch in "*?["):
         raise PermissionError(
             f"Wildcard glob path blocked in stage={stage} for {ds_name!r} (use concrete dated paths or staged batch views): {norm}"
         )

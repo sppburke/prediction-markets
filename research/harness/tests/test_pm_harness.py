@@ -137,9 +137,11 @@ class FirewallTests(unittest.TestCase):
                 firewall.validate_path_for_stage(sealed_clean, "dev_train")
             with self.assertRaises(PermissionError):
                 firewall.validate_path_for_stage(sealed_clean, "private_exam")
-        # Wildcard globs and undated Layer-2 clean/ directories fail closed in dev_train and private_exam.
+        # Wildcard globs (dated or undated, including batch/provider globs) and undated Layer-2 clean/ dirs fail closed.
         for bad_glob in (
             f"{clean_ke}/date=*/*.parquet",
+            f"{clean_ke}/date=2026-11-*/book.parquet",
+            "/mnt/data/market-data/local/batches/pm-*/dev_train/kalshi_eye/2026-11-20.parquet",
             clean_ke,
         ):
             with self.assertRaises(PermissionError):
