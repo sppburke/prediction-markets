@@ -301,8 +301,21 @@ Live writes ignore duplicate fills. `supabase_sink_reconcile_interval_secs` sets
 and, when `supabase_authoritative` is false, paper fills and settlements. Failed `fill_market_snapshots`
 uploads stay local. `snapshot_worker.rs` does not retry them.
 
+## Offline research recorders (`research/recorders/`)
+
+Read-only data capture for offline backtesting and shadow calibration into `/mnt/data/market-data/local/`
+(zero order submission, `255 GiB` disk floor). Credentials load strictly from mode-`0600`
+`~/.config/prediction-markets/recorders.env` outside the repository.
+
+| Source | Script | Endpoint & Auth | Notes |
+|---|---|---|---|
+| Kalshi production WS v2 & REST | `research/recorders/kalshi_ws.py` | `wss://api.elections.kalshi.com/trade-api/ws/v2` (`Ed25519` or `RSA-PSS`); public `/trade-api/v2/markets` & `/series` | Parses fixed-point `*_dollars_fp` L2 snapshots/deltas, trades, and ticker; paces public REST at `>= 350ms` with `429` backoff; never uses `demo.kalshi.co` for market data |
+| Crypto.com Exchange US public WS | `research/recorders/cryptocom_spot_ws.py` | `wss://stream.crypto.com/exchange/v1/market` (public, zero auth) | Records top USD spot pairs (`book.{pair}.10`, `trade.{pair}`) with heartbeat responses |
+| Polymarket US WS | `research/recorders/polymarket_us_ws.py` | `wss://api.polymarket.us/v1/ws/markets` (`Ed25519` headers) | Disabled by default; refuses to run without `--confirm-s19-approved` pending written Participant Agreement §19 archival confirmation |
+| Free US Weather Archive | `research/recorders/weather_archive.py` | NOAA NBM S3 (`blend_nbptx`), IEM NWS CLI (`json/cli.py`), IEM 1m ASOS (`asos1min.py`), NWS API (`api.weather.gov/stations/{icao}/observations`) | Zero-cost public feeds covering all 25 active US Kalshi `(CLIxxx)` daily-high airport stations (`TXNMN`, `TXNSD`, `TXNP1..P9` percentiles + CLI settlement + intraday ASOS) |
+
 ## Not used
 
-- Kalshi has a price type but no venue client.
+- Kalshi has a price type and offline read-only recorder, but no production trading venue client yet.
 - Dune has cache fields but no API caller.
 - Leaderboard endpoints have no caller. Discovery requires `PE_BOOTSTRAP_LEADERBOARD_TOP_N` to be `0`.

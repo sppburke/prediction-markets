@@ -50,6 +50,8 @@ CONTRACTS = {
     "documents": "python3 scripts/check_documents.py",
     "research harness": "PYTHONPATH=research/harness/src python3 -B -m unittest discover"
                         " -s research/harness/tests",
+    "research recorders": "PYTHONPATH=research/recorders:research/harness/src python3 -B -m unittest discover"
+                          " -s research/recorders/tests",
     # `bash -n a.sh b.sh` checks only the first file, so each script gets its own call.
     "shell syntax": "for script in scripts/*.sh strategies/copy-trade/ranking/*.sh"
                     " strategies/copy-trade/deploy/*.sh strategies/copy-trade/db/*.sh"

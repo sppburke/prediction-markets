@@ -98,13 +98,24 @@ class FirewallTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             firewall.validate_path_for_stage(f"{base}/date=2026-12-18/book.parquet", "private_exam")
 
-        # TickFoundry is strictly sealed from dev_train and private_exam.
+        # TickFoundry and Day-0 native_live are strictly sealed from dev_train and private_exam.
         tf = "/mnt/data/market-data/local/prediction-markets/tickfoundry-kalshi/data/2026-12-20.parquet"
+        nl = "/mnt/data/market-data/local/prediction-markets/native-live/kalshi/book_l2/2026-12-25/f.parquet"
+        for sealed_p in (tf, nl):
+            with self.assertRaises(PermissionError):
+                firewall.validate_path_for_stage(sealed_p, "dev_train")
+            with self.assertRaises(PermissionError):
+                firewall.validate_path_for_stage(sealed_p, "private_exam")
+            firewall.validate_path_for_stage(sealed_p, "holdout")
+
+        # Free weather archive enforces 3-way split cutoffs.
+        wf = "/mnt/data/market-data/local/weather/nbm_station"
+        firewall.validate_path_for_stage(f"{wf}/2026-11-30/nbm.parquet", "dev_train")
         with self.assertRaises(PermissionError):
-            firewall.validate_path_for_stage(tf, "dev_train")
+            firewall.validate_path_for_stage(f"{wf}/2026-12-05/nbm.parquet", "dev_train")
+        firewall.validate_path_for_stage(f"{wf}/2026-12-05/nbm.parquet", "private_exam")
         with self.assertRaises(PermissionError):
-            firewall.validate_path_for_stage(tf, "private_exam")
-        firewall.validate_path_for_stage(tf, "holdout")
+            firewall.validate_path_for_stage(f"{wf}/2026-12-18/nbm.parquet", "private_exam")
 
         # Secrets blocked in all stages.
         for st in ("dev_train", "private_exam", "holdout"):

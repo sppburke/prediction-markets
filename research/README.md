@@ -8,6 +8,9 @@ Perpetuals)**, **Polymarket US**, and **Crypto.com Exchange US**.
   [research/harness/PLAYBOOK.md](harness/PLAYBOOK.md) (pure-Python governance, 3-way split firewall,
   exact `Decimal` venue physics, tamper-evident campaign ledger, and kernel-isolated `sandbox.sh`), paired
   with the standalone zero-dependency compiled Rust L2 replay core in [research/engine/](engine/).
+- **Day-0 recorders & weather archive:** [research/recorders/parquet_sink.py](recorders/parquet_sink.py),
+  `kalshi_ws.py`, `cryptocom_spot_ws.py`, §19-gated `polymarket_us_ws.py`, and `weather_archive.py`
+  (read-only ZSTD Parquet capture into `/mnt/data/market-data/local/` under a `255 GiB` disk floor).
 - **Strategy packs:** Copy [research/packs/_template/](packs/_template/) to `research/packs/<pack>/`
   and follow `.agents/skills/strategy-research/SKILL.md`.
 - Large raw datasets live under `/mnt/data/market-data/local/` and git-ignored `data/`, never in git.
