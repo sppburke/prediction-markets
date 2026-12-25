@@ -21,13 +21,14 @@
 ### 1A. Retired Legacy Baseline (Why It Cannot Port to US Venues)
 
 The retired offshore baseline (`strategies/copy-trade/ranking/latency_shift_rerank.py`, `entry_gate.rs`,
-`orchestrator.rs`, `strategy-winner-follow/src/config.rs`) copied first taker buys of wallets surviving a
-180-day `30d`-half-life latency-shifted (`+2s..+120s`, `+0.5c` slippage) rerank (`MIN_TRL=20`,
-`MIN_ACTIVE_DAYS=10`, `MAKER_SHARE_CAP < 50%`, `FLOOR_TSTAT >= 3`) on `[0.15, 0.65)` 15m contracts, holding
-to settlement under a `30%` `KILL_ONLY_DRAWDOWN_BPS` halt (`platform/risk-engine/src/lib.rs`). It fails by
-construction on US CFTC venues: (1) Kalshi and Polymarket US public tapes expose no wallet identities, and
-(2) delayed taker copying pays full post-Dec-31 parabolic taker fees (`0.78c–1.75c`) plus `>= 0.5c` adverse
-selection, which is structurally negative across every US 15m asset class below.
+`orchestrator.rs`, `strategy-winner-follow/src/config.rs`) copied first buys (regardless of maker/taker
+status) of wallets surviving a 180-day `30d`-half-life latency-shifted (`+2s..+120s`, `+0.5c` slippage over
+taker prints) rerank (`MIN_TRL=20`, `MIN_ACTIVE_DAYS=10`, `MAKER_SHARE_CAP < 50%`, `FLOOR_TSTAT >= 3`) on
+`[0.15, 0.65)` 15m contracts, holding to settlement under a `30%` `KILL_ONLY_DRAWDOWN_BPS` halt
+(`platform/risk-engine/src/lib.rs`). Copy trading is switched off per owner directive (`AGENTS.md`), and the
+signal is structurally non-portable to US CFTC venues: (1) Kalshi and Polymarket US public tapes expose no
+wallet identities, and (2) delayed taker execution pays full post-Dec-31 parabolic taker fees (`0.59c–1.28c`
+realized avg; up to `1.75c` at `50c`) plus adverse selection, which is negative across every US 15m class.
 
 ### 1B. US Venue Core Trade Anatomy (`dev_train <= 2026-11-30`, Exact Post-Dec-31 Fee Physics)
 
@@ -87,10 +88,11 @@ binomial `p = 1.3e-5`), bleeding passive makers `-2.813c`/contract on `$5.09M` o
 
 ## 2. Why Skilled Rules Beat Naive Alternatives
 
-1. **Parabolic fee asymmetry (`0c` maker vs `0.59c–1.39c` taker):** Crossing the book blindly loses `-0.66c`
-   to `-1.20c` across every series (`KXBTC15M` `-0.983c`, `KXGOLD15M` `-1.022c`, `KXHIGH*` `-0.660c`,
-   `KXNBAGAME` `-1.200c`). On `KXHIGH*`, even an uncalibrated `>= 5c`-edge signal loses `-2.29c` to `-3.86c`
-   as a taker while earning `+0.52c` (15Z) to `+4.21c` (23Z) at `0c` maker.
+1. **Parabolic fee asymmetry (`0c` maker vs `0.590c–1.277c` realized avg taker fee):** Crossing the book
+   blindly loses `-0.594c` to `-1.200c` across every series (`KXBTC15M` `-0.983c`, `KXGOLD15M` `-1.022c`,
+   `KXHIGH*` `-0.660c`, `KXNHLGAME` `-0.594c`, `KXNBAGAME` `-1.200c`). On `KXHIGH*`, even an uncalibrated
+   `>= 5c`-edge signal loses `-2.29c` to `-3.86c` as a taker while earning `+0.52c` (15Z) to `+4.21c` (23Z)
+   at `0c` maker.
 2. **Weather forecast alignment & live nowcasting (`-12h` NBM trap):** NOAA NBM `is_high=true` `valid_utc`
    is stamped `00:00Z` of the NEXT UTC day. Naive date joins (`+0h`) suffer `4.34F` MAE (`5.73F` RMSE);
    shifting `-12h` restores `1.74F` MAE (`2.34F` RMSE, `80.6%` `p10–p90` coverage). Yet even `-12h`-aligned
@@ -104,9 +106,12 @@ binomial `p = 1.3e-5`), bleeding passive makers `-2.813c`/contract on `$5.09M` o
    mean / `9.39 bps` p95 across `10.03M` BTC rows, `143.5ms` mean recv lag) captures `+0.45c` to `+1.60c`
    maker pockets without absorbing directional snipes.
 4. **Maker-first structural baskets beat pure taker Dutch-book:** Across `278,388` `KXHIGH*` 6-bracket
-   event-minutes (`mean sum_ask = 1.0835`, `mean sum_bid = 0.9434`), net-positive taker Dutch-books
-   (`sum_ask < 0.94`) appeared just `8` times (`0.003%`), whereas passive coherent `0c` maker opportunities
-   (`sum_ask < 0.99`: `5,329`; `sum_bid > 1.01`: `18,244`) appeared `23,573` times (`8.5%`).
+   event-minutes (`mean sum_ask = 1.0835`, `mean sum_bid = 0.9434`), large-clip (`C >= 100`) continuous-fee
+   taker Dutch-books (`sum_ask < 0.94`) appeared just `8` times (`0.003%`), while at `C=1` Tier-0 size
+   (`ceil` whole-cent fee rounding costs `10c–12c` across 6 legs) a `93c` basket still loses `-3c`. By
+   contrast, passive quote-sum disequilibria (`sum_ask < 0.99`: `5,329`; `sum_bid > 1.01`: `18,244`)
+   appeared `23,573` times (`8.5%`) — candidate passive-quoting states (fills must still be verified via L2
+   replay).
 
 ---
 
@@ -131,10 +136,11 @@ binomial `p = 1.3e-5`), bleeding passive makers `-2.813c`/contract on `$5.09M` o
 ## 4. Contract, Portfolio, Collateral-Simplex & Ruin Anatomy
 
 1. **Collateral-hour velocity & displacement (`$1,000`/venue Tier 0 cap):** Binary contracts require `100%`
-   upfront collateral (`sum w_i <= 1`). A 15m sleeve cycling `96x/day` (`0.25h` avg hold) at `+0.30c` on a
-   `50c` stake generates `2.40%` return per collateral-hour; a 24h morning weather lockup (`12–18h` hold)
-   must earn `>= 10x–15x` per dollar or restrict itself to a dedicated non-competing slice (`<= 35%` Kalshi
-   NAV) and shorter afternoon/post-peak holds (`3–8h`).
+   upfront collateral (`sum w_i <= 1`). Under continuous utilization, a 15m sleeve (`0.25h` avg hold) turns
+   over `48x–72x` faster than a `12–18h` morning weather lockup (`12x–32x` faster than a `3–8h` afternoon
+   hold). A slow sleeve therefore cannot win dollar-for-dollar competition against active 15m slots unless
+   its edge per locked dollar exceeds `48x–72x` (`12x–32x` afternoon); instead, it MUST sit in a capped
+   non-competing collateral slice (`<= 35%` Kalshi NAV) selected for uncorrelated portfolio Sharpe.
 2. **Correlated ruin clusters observed on `dev_train`:**
    - **Metals Sunday futures reopen:** The 3 worst blind-maker days for BOTH `KXGOLD15M` (`-1.74c`, `-1.39c`,
      `-1.19c`) and `KXSILVER15M` (`-3.39c`, `-2.25c`, `-2.15c`) were the exact same 3 Sundays (`2026-11-01`,
@@ -168,12 +174,13 @@ binomial `p = 1.3e-5`), bleeding passive makers `-2.813c`/contract on `$5.09M` o
 
 ## 6. Actionable Synthesis & Living Portfolio Refresh Protocol
 
-- The `< 80`-line **"How Our Live Alpha Works"** synthesis and the **Top 3 Untested `<= 2`-Parameter
-  Hypotheses** (backed by literature from `~/git/academic-papers`: *The Microstructure of Wealth Transfer in
-  Prediction Markets* `c9175e` p.3–4, *Adverse Selection in Prediction Markets: Evidence from Kalshi* `d37364`
-  p.6–9, *Agreeing to Disagree* `060810` p.41, and *Multivariate Post-Processing EMOS-ECC* `dcfddb` p.3) are
-  pinned directly at the top of [research/memory/RESEARCH_PRIORS.md](RESEARCH_PRIORS.md) and embedded
-  automatically by `pm_harness frontier --markdown`.
+- The `< 80`-line **"How Our Live Alpha Works"** synthesis is pinned at the top of
+  [research/memory/RESEARCH_PRIORS.md](RESEARCH_PRIORS.md) and embedded automatically by
+  `PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --markdown`; the **Top 3 Untested
+  `<= 2`-Parameter Hypotheses** live directly below it in `RESEARCH_PRIORS.md` (backed by literature from
+  `~/git/academic-papers`: *The Microstructure of Wealth Transfer in Prediction Markets* `c9175e` p.3–4,
+  *Adverse Selection in Prediction Markets: Evidence from Kalshi* `d37364` p.6–9, *Agreeing to Disagree*
+  `060810` p.41, and *Multivariate Post-Processing EMOS-ECC* `dcfddb` p.3).
 - **Living Refresh Protocol (Lead-Owned via `.agents/skills/strategy-portfolio/SKILL.md`):** Whenever Strategy
   `#1, #2, ..., #N` graduates into shadow/live baseline (or is shelved via Page-CUSUM), the lead re-runs
   this strictly `dev_train`-only forensic study on the active portfolio's actual legs, refreshes displacement

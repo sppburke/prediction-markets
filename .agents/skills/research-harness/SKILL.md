@@ -9,9 +9,12 @@ description: >-
 
 # Research harness operations
 
-Authoritative method references: [research/harness/PLAYBOOK.md](../../../research/harness/PLAYBOOK.md)
-and [research/harness/README.md](../../../research/harness/README.md). Read both before running any
-market-data study. `AGENTS.md` applies without restatement.
+Authoritative method references: [research/harness/PLAYBOOK.md](../../../research/harness/PLAYBOOK.md),
+[research/harness/README.md](../../../research/harness/README.md), and
+[.agents/skills/market-data-hub/SKILL.md](../market-data-hub/SKILL.md) (for staging, compacting, and
+querying `/mnt/data/market-data/local/` across Layer-1 raw, Layer-2 `local/clean/`, and Layer-3
+`local/batches/` workspaces). Read before running any market-data study. `AGENTS.md` applies without
+restatement.
 
 ## 1. Authority, isolation and resource caps
 

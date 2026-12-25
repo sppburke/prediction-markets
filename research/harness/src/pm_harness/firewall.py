@@ -48,6 +48,64 @@ def _extract_dates(path_str: str) -> list[dt.date]:
     return found
 
 
+def _match_registered_dataset(norm: str, cfg: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Resolve Layer-1 raw, Layer-2 local/clean/, or Layer-3 local/batches/ path to its dataset."""
+    datasets = cfg.get("datasets", {})
+    # 1. Layer-1 raw dataset root match
+    for ds_name, meta in datasets.items():
+        root = str(Path(meta["path"]).resolve(strict=False))
+        if norm == root or norm.startswith(root + "/"):
+            return ds_name, meta
+
+    hub_raw = cfg.get("local_hub_root")
+    if not hub_raw:
+        return None
+    hub = str(Path(hub_raw).resolve(strict=False))
+
+    # 2. Layer-2 local/clean/<domain>/<provider>[-<table>]/... match
+    clean_prefix = hub + "/clean/"
+    if norm.startswith(clean_prefix):
+        unclean = hub + "/" + norm[len(clean_prefix):]
+        for ds_name, meta in datasets.items():
+            root = str(Path(meta["path"]).resolve(strict=False))
+            if unclean == root or unclean.startswith(root + "/") or unclean.startswith(root + "-"):
+                return ds_name, meta
+
+    # 3. Layer-3 local/batches/<batch_id>/<stage>/<ds_name>/... match
+    batch_prefix = hub + "/batches/"
+    if norm.startswith(batch_prefix):
+        parts = norm[len(batch_prefix):].split("/")
+        if len(parts) >= 3 and parts[2] in datasets:
+            return parts[2], datasets[parts[2]]
+    return None
+
+
+def _validate_batch_stage(norm: str, stage: str, cfg: dict[str, Any]) -> None:
+    """Fail-closed stage guard on Layer-3 /mnt/data/market-data/local/batches/<batch_id>/ paths."""
+    hub_raw = cfg.get("local_hub_root")
+    if not hub_raw:
+        return
+    hub = str(Path(hub_raw).resolve(strict=False))
+    batch_prefix = hub + "/batches/"
+    if not norm.startswith(batch_prefix):
+        return
+    parts = norm[len(batch_prefix):].split("/")
+    if len(parts) < 2:
+        return
+    entry = parts[1].lower()
+    if stage == "dev_train":
+        allowed = {"dev_train", "dev_train.duckdb", "pmticks_dev_train", "manifest.json"}
+        if entry not in allowed:
+            raise PermissionError(f"Batch artifact {entry!r} blocked in dev_train: {norm}")
+    elif stage == "private_exam":
+        if "holdout" in entry:
+            raise PermissionError(f"Holdout batch artifact {entry!r} blocked in private_exam: {norm}")
+    if entry in {"dev_train", "private_exam", "sealed_holdout"} and len(parts) >= 3:
+        datasets = cfg.get("datasets", {})
+        if parts[2] not in datasets:
+            raise PermissionError(f"Unregistered batch dataset {parts[2]!r} blocked in stage={stage}: {norm}")
+
+
 def validate_path_for_stage(path: str | Path, stage: str, *, config: dict[str, Any] | None = None) -> None:
     """Fail-closed path validation against dev_train / private_exam / holdout boundaries."""
     if stage not in VALID_STAGES:
@@ -66,37 +124,38 @@ def validate_path_for_stage(path: str | Path, stage: str, *, config: dict[str, A
             if bad.lower() in low:
                 raise PermissionError(f"Path blocked in dev_train (matched {bad!r}): {norm}")
 
-    # Match against registered dataset roots and enforce date cutoffs.
-    dates = _extract_dates(norm)
-    for ds_name, meta in cfg.get("datasets", {}).items():
-        root = str(Path(meta["path"]).resolve(strict=False))
-        if not (norm == root or norm.startswith(root + "/")):
-            continue
-        holdout_from = meta.get("sealed_holdout_from")
-        dev_bounds = meta.get("dev_train")
-        exam_bounds = meta.get("private_exam")
+    _validate_batch_stage(norm, stage, cfg)
 
-        if stage == "dev_train":
-            if dev_bounds is None:
-                raise PermissionError(f"Dataset {ds_name!r} is sealed from dev_train: {norm}")
-            max_dev = dt.date.fromisoformat(dev_bounds[1])
-            for d in dates:
-                if d > max_dev:
-                    raise PermissionError(
-                        f"Date {d.isoformat()} in {ds_name!r} exceeds dev_train cutoff {max_dev.isoformat()}: {norm}"
-                    )
-        elif stage == "private_exam":
-            if exam_bounds is None:
-                raise PermissionError(f"Dataset {ds_name!r} is sealed from private_exam: {norm}")
-            if holdout_from:
-                h_date = dt.date.fromisoformat(holdout_from)
-                for d in dates:
-                    if d >= h_date:
-                        raise PermissionError(
-                            f"Date {d.isoformat()} in {ds_name!r} crosses sealed_holdout {h_date.isoformat()}: {norm}"
-                        )
-        # stage == "holdout" is permitted only when explicitly authorized by host unlock receipt.
+    # Match against registered Layer-1, Layer-2 clean/, or Layer-3 batches/ dataset roots.
+    matched = _match_registered_dataset(norm, cfg)
+    if matched is None:
         return
+    ds_name, meta = matched
+    dates = _extract_dates(norm)
+    holdout_from = meta.get("sealed_holdout_from")
+    dev_bounds = meta.get("dev_train")
+    exam_bounds = meta.get("private_exam")
+
+    if stage == "dev_train":
+        if dev_bounds is None:
+            raise PermissionError(f"Dataset {ds_name!r} is sealed from dev_train: {norm}")
+        max_dev = dt.date.fromisoformat(dev_bounds[1])
+        for d in dates:
+            if d > max_dev:
+                raise PermissionError(
+                    f"Date {d.isoformat()} in {ds_name!r} exceeds dev_train cutoff {max_dev.isoformat()}: {norm}"
+                )
+    elif stage == "private_exam":
+        if exam_bounds is None:
+            raise PermissionError(f"Dataset {ds_name!r} is sealed from private_exam: {norm}")
+        if holdout_from:
+            h_date = dt.date.fromisoformat(holdout_from)
+            for d in dates:
+                if d >= h_date:
+                    raise PermissionError(
+                        f"Date {d.isoformat()} in {ds_name!r} crosses sealed_holdout {h_date.isoformat()}: {norm}"
+                    )
+    # stage == "holdout" is permitted only when explicitly authorized by host unlock receipt.
 
 
 def validate_execution_physics(doc: dict[str, Any]) -> None:

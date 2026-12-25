@@ -63,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--params-json", default="{}")
     p_res.add_argument("--hypothesis", required=True)
     p_res.add_argument("--lit-ref", action="append", default=[])
-    p_res.add_argument("--pack-dir", type=Path, default=None, help="Enforce Explain-the-Mechanism-First on pack before reserving")
+    p_res.add_argument("--pack-dir", type=Path, required=True, help="Pack dir validated via Explain-the-Mechanism-First before reserving")
 
     p_cmp = sub.add_parser("complete", help="Atomically close an open dev_train trial in the campaign ledger")
     p_cmp.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
@@ -173,6 +173,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "complete":
+        if args.distill_priors and not (args.lesson.strip() or args.kill_reason.strip()):
+            raise ValueError("--distill-priors requires a non-empty --lesson or --kill-reason")
+        if args.distill_priors and args.priors.is_symlink():
+            raise ValueError(f"Refusing to write symlinked priors file: {args.priors}")
         cl = camp_ledger.CampaignLedger(args.ledger)
         rec = cl.complete(
             trial_id=args.trial_id,
@@ -182,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
             lessons_learned=args.lesson,
             registration_sha256=args.registration_sha256,
         )
-        if args.distill_priors and (args.lesson or args.kill_reason):
+        if args.distill_priors:
             # Look up family from ledger reservation so the distilled bullet stays canonical.
             fam = next(
                 (r["payload"]["family"] for r in cl.ledger.read_all()

@@ -16,7 +16,10 @@ Perpetuals)**, **Polymarket US**, and **Crypto.com Exchange US**.
   (read-only ZSTD Parquet capture into `/mnt/data/market-data/local/` under a `255 GiB` disk floor).
 - **Strategy packs:** Copy [research/packs/_template/](packs/_template/) to `research/packs/<pack>/`
   and follow `.agents/skills/strategy-research/SKILL.md`.
-- Large raw datasets live under `/mnt/data/market-data/local/` and git-ignored `data/`, never in git.
+- **Shared local market-data hub:** Follow `.agents/skills/market-data-hub/SKILL.md` to stage zero-copy
+  `dev_train` / `private_exam` / `sealed_holdout` batch views (`local/batches/`), query daily compacted
+  Parquets (`local/clean/`), and compile `.pmticks` from `/mnt/data/market-data/local/` under the `255 GiB`
+  disk floor. Large raw datasets stay outside git in `/mnt/data/market-data/local/` and git-ignored `data/`.
 - Nothing in production (`platform/`, `venues/`, `strategies/`) may depend on `research/`
   (`scripts/check_layer_boundaries.py`).
 - Once a strategy clears Stage-1 `dev_train`, lead-only `private_exam`, independent zero-shared-code

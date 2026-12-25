@@ -18,12 +18,15 @@ REQUIRED_MECHANISM_SUBSECTIONS = (
     "### 4. Non-Overlap with Closed Dead Ends",
 )
 _OOS_LEAK_PATTERNS = (
-    (re.compile(r"\b2026-12-(?:0[1-9]|[12][0-9]|30)\b"), "unseen Dec-2026 private_exam/holdout date"),
-    (re.compile(r"\b2027-\d{2}-\d{2}\b"), "future post-dev_train date"),
-    (re.compile(r"\b(?:EXAM_PASS|EXAM_FAIL|EXAM_COMPLETE|HOLDOUT_PASS|HOLDOUT_VETO)\b", re.I), "exam/holdout verdict marker"),
+    (re.compile(r"(?<!\d)2026-12-(?:0[1-9]|[12][0-9]|30)(?!\d)"), "unseen Dec-2026 private_exam/holdout date"),
+    (re.compile(r"(?<!\d)2027-\d{2}-\d{2}(?!\d)"), "future post-dev_train date"),
+    (
+        re.compile(r"\b(?:EXAM_START|EXAM_PASS|EXAM_FAIL|EXAM_FAILED|EXAM_COMPLETE|HOLDOUT_PASS|HOLDOUT_VETO)\b", re.I),
+        "exam/holdout verdict marker",
+    ),
     (re.compile(r"\b(?:tickfoundry-kalshi|native-live)\b", re.I), "sealed holdout dataset path"),
 )
-_PLACEHOLDER_RE = re.compile(r"<[a-z][^>\n]{1,300}>|\b(?:TODO|TBD)\b")
+_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z0-9_])<(?!https?://)[a-z][^<>]{2,400}>|\b(?:TODO|TBD)\b")
 
 
 def find_oos_leaks(text: str) -> list[str]:
@@ -36,8 +39,25 @@ def find_oos_leaks(text: str) -> list[str]:
     return hits
 
 
-def _extract_section_body(text: str, heading: str) -> str | None:
+def _extract_h2_section(text: str, heading: str) -> str | None:
     lines = text.splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip() == heading:
+            start = idx + 1
+            break
+    if start is None:
+        return None
+    body: list[str] = []
+    for line in lines[start:]:
+        if line.strip().startswith("## "):
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def _extract_section_body(section_text: str, heading: str) -> str | None:
+    lines = section_text.splitlines()
     start = None
     for idx, line in enumerate(lines):
         if line.strip().startswith(heading):
@@ -60,16 +80,38 @@ def _inspect_param_grid(strategy_path: Path, *, max_free_params: int, max_arms: 
         tree = ast.parse(strategy_path.read_text(encoding="utf-8"), filename=str(strategy_path))
     except SyntaxError as exc:
         return [f"strategy.py syntax error: {exc}"]
-    grid_node = None
+    top_grid_nodes: list[ast.AST] = []
+    all_grid_assigns = 0
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and tgt.id == "PARAM_GRID":
-                    grid_node = node.value
+                    top_grid_nodes.append(node.value)
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PARAM_GRID":
-            grid_node = node.value
-    if grid_node is None:
-        return []
+            if node.value is not None:
+                top_grid_nodes.append(node.value)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "PARAM_GRID":
+                    all_grid_assigns += 1
+                elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name) and tgt.value.id == "PARAM_GRID":
+                    errors.append("strategy.py must not mutate PARAM_GRID via subscript assignment")
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PARAM_GRID":
+            all_grid_assigns += 1
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "PARAM_GRID":
+            errors.append("strategy.py must not mutate PARAM_GRID via augmented assignment")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "PARAM_GRID"
+            and node.func.attr in {"append", "extend", "insert", "pop", "clear", "remove", "sort", "reverse"}
+        ):
+            errors.append(f"strategy.py must not mutate PARAM_GRID via .{node.func.attr}()")
+    if len(top_grid_nodes) != 1 or all_grid_assigns != 1:
+        return errors + ["strategy.py must define exactly one static top-level PARAM_GRID assignment"]
+    grid_node = top_grid_nodes[0]
     try:
         grid = ast.literal_eval(grid_node)
     except (ValueError, SyntaxError):
@@ -78,13 +120,20 @@ def _inspect_param_grid(strategy_path: Path, *, max_free_params: int, max_arms: 
         return ["strategy.py PARAM_GRID must be a non-empty list/tuple"]
     if len(grid) > max_arms:
         errors.append(f"strategy.py PARAM_GRID has {len(grid)} arms (max {max_arms})")
+    all_keys: set[str] = set()
     for i, arm in enumerate(grid):
         if not isinstance(arm, dict):
             errors.append(f"strategy.py PARAM_GRID[{i}] must be a dict")
-        elif len(arm) > max_free_params:
-            errors.append(
-                f"strategy.py PARAM_GRID[{i}] has {len(arm)} free parameters (max {max_free_params})"
-            )
+        else:
+            all_keys.update(str(k) for k in arm.keys())
+            if len(arm) > max_free_params:
+                errors.append(
+                    f"strategy.py PARAM_GRID[{i}] has {len(arm)} free parameters (max {max_free_params})"
+                )
+    if len(all_keys) > max_free_params:
+        errors.append(
+            f"strategy.py PARAM_GRID spans {len(all_keys)} distinct free parameters across arms (max {max_free_params}: {sorted(all_keys)})"
+        )
     return errors
 
 
@@ -108,28 +157,42 @@ def validate_mechanism_first(
 
     text = hyp.read_text(encoding="utf-8")
     errors: list[str] = []
-    if MECHANISM_GATE_HEADER not in text:
+    mech_section = _extract_h2_section(text, MECHANISM_GATE_HEADER)
+    if mech_section is None:
         errors.append(f"HYPOTHESIS.md missing required header {MECHANISM_GATE_HEADER!r}")
-    for sub in REQUIRED_MECHANISM_SUBSECTIONS:
-        body = _extract_section_body(text, sub)
-        if body is None:
-            errors.append(f"HYPOTHESIS.md missing required subsection {sub!r}")
-            continue
-        cleaned = re.sub(r"[^A-Za-z0-9]+", "", body)
-        if len(cleaned) < min_section_chars:
-            errors.append(
-                f"HYPOTHESIS.md subsection {sub!r} is too brief ({len(cleaned)} < {min_section_chars} alphanumeric chars)"
-            )
-        ph = _PLACEHOLDER_RE.search(body)
-        if ph:
-            errors.append(f"HYPOTHESIS.md subsection {sub!r} still contains template placeholder {ph.group(0)!r}")
+    else:
+        for sub in REQUIRED_MECHANISM_SUBSECTIONS:
+            body = _extract_section_body(mech_section, sub)
+            if body is None:
+                errors.append(f"HYPOTHESIS.md missing required subsection {sub!r} inside {MECHANISM_GATE_HEADER!r}")
+                continue
+            cleaned = re.sub(r"[^A-Za-z0-9]+", "", body)
+            if len(cleaned) < min_section_chars:
+                errors.append(
+                    f"HYPOTHESIS.md subsection {sub!r} is too brief ({len(cleaned)} < {min_section_chars} alphanumeric chars)"
+                )
+            ph = _PLACEHOLDER_RE.search(body)
+            if ph:
+                errors.append(f"HYPOTHESIS.md subsection {sub!r} still contains template placeholder {ph.group(0)!r}")
 
     for leak in find_oos_leaks(text):
         errors.append(f"HYPOTHESIS.md contains forbidden OOS/holdout leak: {leak}")
 
-    strat = root / "strategy.py"
-    if strat.exists() and not strat.is_symlink() and strat.is_file():
-        errors.extend(_inspect_param_grid(strat, max_free_params=max_free_params, max_arms=max_arms))
+    for extra_name in ("REGISTRATION.md", "strategy.py"):
+        extra_path = root / extra_name
+        if not extra_path.exists() and not extra_path.is_symlink():
+            continue
+        if extra_path.is_symlink() or not extra_path.is_file():
+            errors.append(f"{extra_name} must be a regular file inside pack root")
+            continue
+        if not extra_path.resolve(strict=True).is_relative_to(root_real):
+            errors.append(f"{extra_name} escapes pack root")
+            continue
+        extra_text = extra_path.read_text(encoding="utf-8")
+        for leak in find_oos_leaks(extra_text):
+            errors.append(f"{extra_name} contains forbidden OOS/holdout leak: {leak}")
+        if extra_name == "strategy.py":
+            errors.extend(_inspect_param_grid(extra_path, max_free_params=max_free_params, max_arms=max_arms))
     return errors
 
 

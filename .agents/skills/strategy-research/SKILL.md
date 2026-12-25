@@ -93,8 +93,13 @@ python3 -B research/harness/scripts/query_papers_ro.py research-brief --query "<
 PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>
 ```
 
-   Both `pm_harness reserve --pack-dir ...` and `pm_harness lock-pack` enforce this gate fail-closed
-   (including `<= 2` free parameters and zero `private_exam` / `sealed_holdout` date or verdict leaks).
+   Both host-side `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir ...` and
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness lock-pack` enforce this gate fail-closed
+   (including `<= 2` free parameters across all arms and zero `private_exam` / `sealed_holdout` date or
+   verdict leaks). Because `sandbox.sh --mode=agent --pack <pack>` mounts the shared campaign ledger and
+   `research/memory/RESEARCH_PRIORS.md` read-only, the **host coordinator** runs `reserve` and
+   `complete --distill-priors` outside the sandbox while the worker writes strictly inside
+   `research/packs/<pack>` and `/tmp`.
 
 ## 4. Honest Stage-1 development screening
 
@@ -146,11 +151,11 @@ Only when a candidate clears **every** Stage-1 check above:
    (writes `REGISTRATION.sha256` covering `REGISTRATION.md`, `HYPOTHESIS.md`, and `strategy.py` and sets
    read-only `0444` on locked artifacts).
 3. **Stop immediately at lock.** Never edit registered files after hashing, never inspect `private_exam`
-   or `sealed_holdout` data, distill your verified design-slice lesson into
-   `research/memory/RESEARCH_PRIORS.md` via `pm_harness complete --distill-priors` (zero exam/holdout
+   or `sealed_holdout` data, record the concise design-slice lesson in `RESULT.md` for the host
+   coordinator to close and distill into `research/memory/RESEARCH_PRIORS.md` via
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --distill-priors` (zero exam/holdout
    content), and hand off to `.agents/skills/strategy-portfolio/SKILL.md`.
 
-If no candidate clears Stage 1, leave no `REGISTRATION.sha256`, record all tested mechanisms and kill
-diagnostics truthfully in `RESULT.md`, close the reservation in `ledger.py` with `--distill-priors` so
-the verified design-slice lesson compounds in `research/memory/RESEARCH_PRIORS.md`, and clean all scratch
-files.
+If no candidate clears Stage 1, leave no `REGISTRATION.sha256`, record all tested mechanisms, kill
+diagnostics, and the proposed design-slice lesson truthfully in `RESULT.md` so the host coordinator closes
+the reservation in `ledger.py` with `--distill-priors`, and clean all scratch files.

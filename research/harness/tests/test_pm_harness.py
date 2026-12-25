@@ -122,6 +122,37 @@ class FirewallTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 firewall.validate_path_for_stage("/mnt/data/market-data/.env.vendors", st)
 
+        # Layer-2 local/clean/ compacted daily Parquets inherit exact dataset date & sealed cutoffs.
+        clean_ke = "/mnt/data/market-data/local/clean/prediction-markets/kalshi-eye-book_l2"
+        firewall.validate_path_for_stage(f"{clean_ke}/date=2026-11-20/book.parquet", "dev_train")
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(f"{clean_ke}/date=2026-12-05/book.parquet", "dev_train")
+        firewall.validate_path_for_stage(f"{clean_ke}/date=2026-12-05/book.parquet", "private_exam")
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(f"{clean_ke}/date=2026-12-18/book.parquet", "private_exam")
+        clean_tf = "/mnt/data/market-data/local/clean/prediction-markets/tickfoundry-kalshi/2026-12-20.parquet"
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(clean_tf, "dev_train")
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(clean_tf, "private_exam")
+
+        # Layer-3 local/batches/ enforces both stage-artifact and dataset date boundaries.
+        batch = "/mnt/data/market-data/local/batches/pm-wave01"
+        firewall.validate_path_for_stage(f"{batch}/dev_train/kalshi_eye/2026-11-20.parquet", "dev_train")
+        firewall.validate_path_for_stage(f"{batch}/dev_train.duckdb", "dev_train")
+        firewall.validate_path_for_stage(f"{batch}/pmticks_dev_train/KXBTC15M.pmticks", "dev_train")
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(f"{batch}/dev_train/kalshi_eye/2026-12-05.parquet", "dev_train")
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(f"{batch}/private_exam/kalshi_eye/2026-12-05.parquet", "dev_train")
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(f"{batch}/private_exam.duckdb", "dev_train")
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(f"{batch}/sealed_holdout/kalshi_eye/2026-12-20.parquet", "private_exam")
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(f"{batch}/dev_train/unknown_ds/2026-11-20.parquet", "dev_train")
+        firewall.validate_path_for_stage(f"{batch}/private_exam/kalshi_eye/2026-12-05.parquet", "private_exam")
+
     def test_execution_physics_outcome_blind_contract(self) -> None:
         valid = {
             "schema": "execution_physics.v1",
@@ -328,18 +359,64 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 registration.write_registration_manifest(pack, chmod_readonly=False)
 
-            # Unseen Dec-2026 exam date or verdict marker fails gate; 2026-12-31 fee note stays allowed.
+            # Missing PARAM_GRID, post-assignment mutation, and >2 union params across arms all fail.
+            (pack / "strategy.py").write_text("def generate_signals(s, p): return []\n", encoding="utf-8")
+            self.assertTrue(any("PARAM_GRID" in e for e in registration.validate_mechanism_first(pack)))
+            (pack / "strategy.py").write_text(
+                "PARAM_GRID = [{'a': 1}]\nPARAM_GRID.extend([{'a': i} for i in range(7)])\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(any("mutate PARAM_GRID" in e for e in registration.validate_mechanism_first(pack)))
+            (pack / "strategy.py").write_text("PARAM_GRID = [{'a': 1, 'b': 2}, {'c': 3}]\n", encoding="utf-8")
+            self.assertTrue(any("distinct free parameters" in e for e in registration.validate_mechanism_first(pack)))
+
+            # Multiline wrapped placeholder fails; subsections outside parent H2 fail;
+            # legitimate inequalities and autolinks do not false-positive.
             (pack / "strategy.py").write_text("PARAM_GRID = [{'a': 1, 'b': 2}]\n", encoding="utf-8")
+            wrapped_tpl = VALID_HYPOTHESIS_MD.replace(
+                "The active baseline focuses on pre-dawn NBM calibration",
+                "<fill in:\nmultiline wrapped placeholder text>",
+            )
+            (pack / "HYPOTHESIS.md").write_text(wrapped_tpl, encoding="utf-8")
+            self.assertTrue(any("placeholder" in e for e in registration.validate_mechanism_first(pack)))
+
+            math_and_link = VALID_HYPOTHESIS_MD.replace(
+                "without clock-phase fragility.",
+                "when risk<cap and edge>fees per <https://example.com/spec> without clock-phase fragility.",
+            )
+            (pack / "HYPOTHESIS.md").write_text(math_and_link, encoding="utf-8")
+            self.assertEqual(registration.validate_mechanism_first(pack), [])
+
+            misplaced = (
+                "# Hypothesis\n\n## Explain the Mechanism First\n\n## Other Section\n\n"
+                + VALID_HYPOTHESIS_MD.split("## Explain the Mechanism First", 1)[1]
+            )
+            (pack / "HYPOTHESIS.md").write_text(misplaced, encoding="utf-8")
+            self.assertGreaterEqual(len(registration.validate_mechanism_first(pack)), 4)
+
+            # Unseen ISO timestamp, EXAM_FAILED, and leaks inside REGISTRATION.md or strategy.py fail gate.
             (pack / "HYPOTHESIS.md").write_text(
-                VALID_HYPOTHESIS_MD + "\nNote: checked 2026-12-05 exam.\n",
+                VALID_HYPOTHESIS_MD + "\nNote: checked 2026-12-05T12:30:00Z EXAM_FAILED.\n",
                 encoding="utf-8",
             )
             errs_leak = registration.validate_mechanism_first(pack)
-            self.assertTrue(any("OOS/holdout leak" in e for e in errs_leak), errs_leak)
+            self.assertTrue(any("2026-12-05" in e for e in errs_leak), errs_leak)
+            self.assertTrue(any("EXAM_FAILED" in e for e in errs_leak), errs_leak)
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(["check-mechanism", str(pack)]), 1)
 
+            (pack / "HYPOTHESIS.md").write_text(VALID_HYPOTHESIS_MD, encoding="utf-8")
+            (pack / "REGISTRATION.md").write_text("# Reg\nResult: EXAM_PASS\n", encoding="utf-8")
+            self.assertTrue(any("REGISTRATION.md" in e for e in registration.validate_mechanism_first(pack)))
+            (pack / "REGISTRATION.md").write_text("# Reg\n", encoding="utf-8")
+            (pack / "strategy.py").write_text(
+                "# Tuned for EXAM_PASS\nPARAM_GRID = [{'a': 1, 'b': 2}]\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(any("strategy.py" in e for e in registration.validate_mechanism_first(pack)))
+
             # Missing subsection fails gate.
+            (pack / "strategy.py").write_text("PARAM_GRID = [{'a': 1, 'b': 2}]\n", encoding="utf-8")
             (pack / "HYPOTHESIS.md").write_text("# Hypothesis\n\n## Explain the Mechanism First\n", encoding="utf-8")
             errs_sub = registration.validate_mechanism_first(pack)
             self.assertGreaterEqual(len(errs_sub), 4)
@@ -352,7 +429,8 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             priors.write_text(
                 "# Research Priors\n\n## How Our Live Alpha Works\n\n"
                 "- Strictly dev_train <= 2026-11-30 verified anatomy.\n\n"
-                "## Distilled Design-Slice Round Lessons\n",
+                "## Distilled Design-Slice Round Lessons\n\n"
+                "## Appendix\n\nKeep me below lessons.\n",
                 encoding="utf-8",
             )
             pack = root / "p1"
@@ -361,7 +439,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             (pack / "strategy.py").write_text("PARAM_GRID = [{'edge': 2.0}]\n", encoding="utf-8")
 
             cl = ledger.CampaignLedger(lp)
-            # >2 free parameters rejected at reservation.
+            # >2 free parameters, non-dict params, or mismatched pack_id rejected at reservation.
             with self.assertRaises(ValueError):
                 cl.reserve(
                     trial_id="too_many",
@@ -374,9 +452,38 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                     params={"a": 1, "b": 2, "c": 3},
                     hypothesis_summary="three params",
                     literature_refs=[],
+                    pack_dir=pack,
+                )
+            with self.assertRaises(ValueError):
+                cl.reserve(
+                    trial_id="bad_params_type",
+                    pack_id="p1",
+                    mechanism_key="m_bad_type",
+                    family="weather_emos",
+                    venue="kalshi",
+                    asset_class="weather",
+                    aum_tier="tier0",
+                    params=[{"a": 1, "b": 2, "c": 3}],  # type: ignore[arg-type]
+                    hypothesis_summary="list params bypass attempt",
+                    literature_refs=[],
+                    pack_dir=pack,
+                )
+            with self.assertRaises(ValueError):
+                cl.reserve(
+                    trial_id="wrong_pack",
+                    pack_id="p_other",
+                    mechanism_key="m_wrong_pack",
+                    family="weather_emos",
+                    venue="kalshi",
+                    asset_class="weather",
+                    aum_tier="tier0",
+                    params={"edge": 2.0},
+                    hypothesis_summary="unrelated valid pack attempt",
+                    literature_refs=[],
+                    pack_dir=pack,
                 )
 
-            # Valid pack_dir passes reserve; completing with --distill-priors updates RESEARCH_PRIORS.md.
+            # Valid pack_dir passes reserve; leaking lesson fails BEFORE closing the trial.
             cl.reserve(
                 trial_id="t_priors",
                 pack_id="p1",
@@ -390,6 +497,23 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                 literature_refs=[],
                 pack_dir=pack,
             )
+            with self.assertRaises(PermissionError):
+                cli.main([
+                    "complete", "--ledger", str(lp), "--priors", str(priors), "--distill-priors",
+                    "--trial-id", "t_priors", "--verdict", "KILLED_MARKOUT",
+                    "--lesson", "Saw EXAM_PASS on 2026-12-05T12:00:00Z.",
+                ])
+            self.assertEqual(cl.ledger.open_trial_ids(), ["t_priors"])
+            self.assertNotIn("EXAM_PASS", cl.render_frontier_brief(priors_path=priors))
+
+            # --distill-priors without --lesson or --kill-reason fails BEFORE closing the trial.
+            with self.assertRaises(ValueError):
+                cli.main([
+                    "complete", "--ledger", str(lp), "--priors", str(priors), "--distill-priors",
+                    "--trial-id", "t_priors", "--verdict", "NULL",
+                ])
+            self.assertEqual(cl.ledger.open_trial_ids(), ["t_priors"])
+
             with redirect_stdout(io.StringIO()):
                 rc = cli.main([
                     "complete", "--ledger", str(lp), "--priors", str(priors), "--distill-priors",
@@ -399,6 +523,18 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             priors_txt = priors.read_text(encoding="utf-8")
             self.assertIn("`t_priors` (`weather_emos` -> `KILLED_MARKOUT`)", priors_txt)
+            # Lesson inserted inside Distilled Lessons section, strictly BEFORE ## Appendix.
+            self.assertLess(
+                priors_txt.index("`t_priors` (`weather_emos` -> `KILLED_MARKOUT`)"),
+                priors_txt.index("## Appendix"),
+            )
+            # Symlinked priors destination rejected.
+            sym_priors = root / "sym_priors.md"
+            sym_priors.symlink_to(priors)
+            with self.assertRaises(ValueError):
+                ledger.append_design_lesson(
+                    sym_priors, trial_id="t_sym", family="weather_emos", verdict="NULL", lesson="clean"
+                )
             # Duplicate distill is idempotent.
             self.assertFalse(
                 ledger.append_design_lesson(
@@ -423,9 +559,9 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             self.assertLess(idx_alpha, idx_queue)
             self.assertLess(idx_queue, idx_dead)
 
-            # >80-line live alpha section rejected.
+            # >=80-line live alpha section rejected (must stay strictly < 80 lines).
             bloated = root / "bloated.md"
-            bloated.write_text("## How Our Live Alpha Works\n" + "\n".join(f"- line {i}" for i in range(85)), encoding="utf-8")
+            bloated.write_text("## How Our Live Alpha Works\n" + "\n".join(f"- line {i}" for i in range(79)), encoding="utf-8")
             with self.assertRaises(ValueError):
                 ledger.extract_live_alpha_section(bloated)
 
@@ -442,8 +578,17 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
 
     def test_campaign_ledger_dedup_dead_end_stagnation_and_frontier_brief(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            lp = Path(td) / "dev_trials.jsonl"
+            root = Path(td)
+            lp = root / "dev_trials.jsonl"
             cl = ledger.CampaignLedger(lp)
+
+            def _mk_pack(name: str) -> Path:
+                p = root / name
+                p.mkdir(exist_ok=True)
+                (p / "HYPOTHESIS.md").write_text(VALID_HYPOTHESIS_MD, encoding="utf-8")
+                (p / "strategy.py").write_text("PARAM_GRID = [{'min_edge_cents': 2.0}]\n", encoding="utf-8")
+                return p
+
             # Closed dead-end blocked immediately.
             with self.assertRaises(ValueError):
                 cl.reserve(
@@ -457,6 +602,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                     params={"a": 1},
                     hypothesis_summary="test",
                     literature_refs=[],
+                    pack_dir=_mk_pack("p0"),
                 )
             # Reserve and complete a surviving trial.
             cl.reserve(
@@ -470,6 +616,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                 params={"min_edge_cents": 2.0},
                 hypothesis_summary="Station calibrated EMOS with intraday ASOS running max",
                 literature_refs=["EMOS 2015"],
+                pack_dir=_mk_pack("p1"),
             )
             # Duplicate mechanism/params blocked.
             with self.assertRaises(ValueError):
@@ -484,6 +631,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                     params={"min_edge_cents": 2.0},
                     hypothesis_summary="dup",
                     literature_refs=[],
+                    pack_dir=_mk_pack("p1b"),
                 )
             cl.complete(
                 trial_id="t1",
@@ -500,6 +648,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
 
                 # Verify CLI reserve, complete, stagnation breaker (10 consecutive nulls), and frontier --write.
                 for idx in range(10):
+                    p_null = _mk_pack(f"p_null_{idx}")
                     rc = cli.main([
                         "reserve", "--ledger", str(lp),
                         "--trial-id", f"null_{idx}",
@@ -510,6 +659,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                         "--asset-class", "crypto",
                         "--params-json", json.dumps({"idx": idx}),
                         "--hypothesis", "Null streak test",
+                        "--pack-dir", str(p_null),
                     ])
                     self.assertEqual(rc, 0)
                     rc2 = cli.main([
@@ -519,7 +669,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                         "--kill-reason", "1s markout > 0.35c",
                     ])
                     self.assertEqual(rc2, 0)
-                brief_path = Path(td) / "FRONTIER_BRIEF.md"
+                brief_path = root / "FRONTIER_BRIEF.md"
                 self.assertEqual(cli.main(["frontier", "--ledger", str(lp), "--write", str(brief_path)]), 0)
                 brief_text = brief_path.read_text(encoding="utf-8")
                 self.assertIn("STAGNATION AUTOPSY DUE", brief_text)

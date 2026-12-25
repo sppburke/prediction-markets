@@ -8,15 +8,15 @@ facts** and zero unseen exam, sealed holdout, or live-PnL outcomes. Full forensi
 ## How Our Live Alpha Works
 
 - **Active US portfolio state:** `0` US sleeves live yet; legacy offshore 15m wallet copy-trading
-  (`strategies/copy-trade/docs/strategy.md`) is retired (per `AGENTS.md` owner directive) because Kalshi and
-  Polymarket US tapes have no wallet identity and delayed taker copying (`+2s..+120s`, `+0.5c` slippage)
-  cannot clear post-Dec-31 parabolic taker fees. Tier 0 (`$3,000` total; `$1,000`/venue) targets Kalshi
-  Events, Polymarket US, and Crypto.com US (reference/low-turnover only until VIP 2).
-- **Universal execution law (`dev_train`, `360M+` Kalshi trades, `$12B+` notional):** Routine takers lose
-  `-0.66c` to `-1.20c`/contract after Kalshi parabolic fees (`ceil(0.07*C*p*(1-p))`, avg `0.59c–0.82c`);
-  Polymarket US BTC 5m/15m has `1.16c` mean (`1.00c` median) spreads, `600+` L1 depth, and `1.385c`
-  post-Dec-31 taker fees vs `0c` straight maker. Durable baseline edge MUST be **skilled `0c` maker** or
-  **high-conviction structural auction/mispricing** exceeding `>= 2x` taker fees.
+  (`strategies/copy-trade/docs/strategy.md`) is switched off per `AGENTS.md` owner directive and cannot port
+  to Kalshi or Polymarket US because neither public tape exposes wallet identities and delayed taker
+  repricing cannot clear post-Dec-31 fees. Tier 0 (`$3,000` total; `$1,000`/venue) targets Kalshi Events,
+  Polymarket US, and Crypto.com US (reference/low-turnover only until VIP 2).
+- **Universal execution law (`dev_train`, `297.6M` distinct Kalshi trades, `$11.54B` notional):** Routine
+  takers lose `-0.594c` to `-1.200c`/contract after Kalshi parabolic fees (`ceil(0.07*C*p*(1-p))`, avg
+  `0.590c–1.277c`); Polymarket US BTC 5m/15m has `1.16c` mean (`1.00c` median) spreads, `600+` L1 depth, and
+  `1.385c` post-Dec-31 taker fees vs `0c` straight maker. Durable baseline edge MUST be **skilled `0c`
+  maker** or **high-conviction structural auction/mispricing** clearing `>= 2x` taker fees.
 - **15m Crypto (`KXBTC15M` / `KXETH15M` / `KXSOL15M`, `0.94c–1.57c` spread):**
   - *Where edge lives:* Early window (`5m–15m` TTE: BTC `+0.447c`/`+0.192c`, ETH `+0.440c`, SOL `+0.494c`
     blind maker) and `14–21Z` US sessions (`+0.15c` to `+0.56c`), harvested from retail takers overpaying
@@ -36,20 +36,21 @@ facts** and zero unseen exam, sealed holdout, or live-PnL outcomes. Full forensi
     (`2026-11-01`, `2026-11-22`, `2026-11-29`, `-1.19c` to `-3.39c`) at weekly futures reopen.
 - **25-City Weather (`KXHIGH*`, `2.34c` spread, `$20.1M` notional):**
   - *Alignment law:* NOAA NBM `is_high=true` `valid_utc` is `00:00Z` NEXT day; `-12h` shift drops `12–24h`
-    MAE from `4.34F` to `1.74F` (`RMSE 2.34F`, `p10–p90` cov `80.6%`). Yet static raw NBM loses Brier to
+    MAE from `4.34F` to `1.74F` (`RMSE 2.34F`, `p10–p90` cov `80.6%`). Static raw NBM still loses Brier to
     the live market (`0.181` vs `0.122` at 15Z; `0.253` vs `0.089` at 21Z) — live ASOS/HRRR is mandatory.
   - *Where makers win vs bleed:* Afternoon/post-peak (`0h–10h` TTE: `+0.574c` / `+1.030c`) and `20–39c` /
     `80–99c` (`+0.992c` / `+1.599c`) earn strong `0c` maker EV. Morning (`10h–16h`: `-0.463c`) and `60–79c`
     (`-3.033c` maker bleed; takers win `+1.566c` net!) are heavily sniped by sharp weather bots.
-  - *Structural baskets & ruin:* Pure 6-bracket taker Dutch-book (`sum ask < 0.94`) occurred `8/278,388`
-    event-mins (`0.003%`), whereas passive coherent `0c` maker baskets (`sum ask < 0.99` or `sum bid > 1.01`)
-    occurred `23,573` event-mins (`8.5%`). Synoptic cold fronts bust up to `8/25` cities `>= 4F` together
+  - *Structural baskets & ruin:* Large-clip (`C >= 100`) 6-bracket taker Dutch-book (`sum_ask < 0.94`)
+    occurred `8/278,388` event-mins (`0.003%`; at `C=1` Tier-0 rounding, `10c–12c` fees wipe out `93c`
+    baskets). Quote-sum disequilibria (`sum_ask < 0.99` or `sum_bid > 1.01`) occurred `23,573` event-mins
+    (`8.5%`, candidate passive states only). Synoptic fronts bust up to `8/25` cities `>= 4F` together
     (`2026-11-26`), making uncapped 25-city sizing a correlated ruin hazard (`2026-11-19`: `-6.44c`).
 - **Major Sports & Collateral Displacement:** Blind makers lose on `KXNFLGAME` (`-0.262c`) and `KXNHLGAME`
   (`-0.683c`) to informed takers; `KXNBAGAME` (`+0.105c` maker) diverges `>= 3c` from Pinnacle `5.4%` of
-  snapshots (`4.5x` NFL's `1.2%`). At `$1,000`/venue, 15m binaries cycle `96x/day` (`0.25h` hold) vs
-  `12–18h` weather lockups: slow sleeves must either earn `>= 10x` edge per locked dollar or stay within a
-  capped non-displacing collateral slice (`<= 35%` Kalshi NAV) with centralized netting & SMP.
+  snapshots (`4.5x` NFL's `1.2%`). At `$1,000`/venue, continuous 15m cycling (`0.25h` hold) beats a `12–18h`
+  morning weather lockup by `48x–72x` in turnover (`12x–32x` vs `3–8h` afternoon holds): slow sleeves MUST
+  run in a capped non-competing collateral slice (`<= 35%` Kalshi NAV) with centralized netting & SMP.
 
 ## Top 3 Untested Low-Parameter Hypotheses (`<= 2` Free Parameters)
 
@@ -61,7 +62,8 @@ facts** and zero unseen exam, sealed holdout, or live-PnL outcomes. Full forensi
    - *Parameters (`2`):* `entry_tte_min` (e.g. `10`–`14`m) and `max_no_price_cents` (e.g. `62`–`68c`).
    - *Return ceiling vs hurdle:* `dev_train` `T-10m` NO EV was `+26.82c` taker / `+29.11c` maker on gold and
      `+18.93c` taker / `+21.21c` maker on silver (far above `~1.7c` taker fee + `1c` spread hurdle; ~250
-     events/yr per metal). Runs in 2 isolated 15m windows/day — zero displacement of continuous sleeves.
+     events/yr per metal). Active only in two isolated 15m windows/day (minimal expected displacement; verify
+     explicit collateral scheduling on `dev_train`).
    - *Falsifier:* Kill if 14-year Dukascopy `XAUUSD`/`XAGUSD` (`<= 2025-12-31`) fails to confirm structural
      LBMA auction drift outside Oct–Nov 2026, or if L2 book-walk depth at `T-10m` + `+500ms` delay fails to
      clear `1.5x` friction across `H1`/`H2` of `dev_train`.
@@ -85,7 +87,8 @@ facts** and zero unseen exam, sealed holdout, or live-PnL outcomes. Full forensi
    - *Parameters (`2`):* `min_edge_cents` (calibrated vs L1) and `synoptic_city_cap` (max simultaneous
      same-sign regional exposure across 25 cities).
    - *Return ceiling vs hurdle:* `+1.0c` to `+3.0c`/contract net at `0c` maker fee across 25 cities (~150
-     brackets/day), strictly orthogonal (`|rho| < 0.15`) to crypto and metals.
+     brackets/day), targeting low correlation (`max(|rho_daily|, |rho_trade|) <= 0.35`, to be verified on
+     `dev_train`) against crypto and metals.
    - *Falsifier:* Kill if `-12h`-aligned EMOS + causal 1m ASOS fails to beat live market Brier score at entry
      time across all 25 cities on `dev_train`, or if synoptic bust days (`2026-11-19`, `2026-11-26`) breach
      Tier 0 daily loss caps under quarter-Kelly sizing.
@@ -98,8 +101,5 @@ facts** and zero unseen exam, sealed holdout, or live-PnL outcomes. Full forensi
 
 ## Distilled Design-Slice Round Lessons
 
-- `anatomy_day0_nbm_shift` (`weather_emos` -> `SURVIVED_DEV`): NOAA NBM `is_high=true` `valid_utc` is `00:00Z` next UTC day; shifting `-12h` drops `12–24h` MAE from `4.34F` to `1.74F` (`RMSE 2.34F`, `p10–p90` cov `80.6%`), whereas unshifted joins silently forecast yesterday's high.
-- `anatomy_day0_weather_snipe` (`weather_emos` -> `KILLED_MARKOUT`): Static raw NBM loses Brier to live Kalshi weather (`0.181` vs `0.122` at 15Z), and passive makers in `60–79c` weather brackets lose `-3.033c`/contract (`-0.463c` in `10h–16h` morning window) to informed ASOS/HRRR snipers.
-- `anatomy_day0_metals_sundays` (`metals_fix_15m` -> `KILLED_MARKOUT`): Worst passive-maker days on BOTH `KXGOLD15M` (`-1.19c` to `-1.74c`) and `KXSILVER15M` (`-2.15c` to `-3.39c`) occurred on the exact same 3 Sundays (`2026-11-01`, `2026-11-22`, `2026-11-29`) at weekly futures reopen; flat-out Sunday reopen and LBMA fix windows for passive quoting.
 - `anatomy_day0_asos_partition` (`weather_emos` -> `NULL`): Historical Oct–Nov `iem_asos_1m` backfill placed 24 stations under an ingestion-date directory instead of observation month `2026-10`/`2026-11`, causing `firewall.py` to admit only `KTTN`; re-partition ASOS files by observation month before launching `weather_emos` Stage-1 packs.
 - `anatomy_day0_duckdb_epoch` (`crypto_15m_maker` -> `NULL`): Calling `extract('hour' ...)` or `CAST(ts_recv AS DATE)` on `TIMESTAMPTZ` across `100M+` trade rows triggers per-row ICU timezone conversion (`>2m`); pure integer `CAST(epoch(ts_recv) AS BIGINT)` arithmetic runs `50x` faster (`<10s`).

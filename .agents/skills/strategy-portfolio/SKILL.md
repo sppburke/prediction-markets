@@ -112,7 +112,7 @@ growth under `research/harness/configs/aum_tiers.json`:
   or live markout exceeds break-even bounds, preserving capital without manual intervention.
 - **Living Alpha Anatomy refresh (design-slice only):** Whenever any strategy graduates into shadow/live
   baseline or is shelved via Page-CUSUM, the lead runs a fresh `dev_train`-only forensic anatomy update of
-  the active baseline portfolio in `research/memory/ALPHA_ANATOMY.md` and refreshes the pinned (`<= 80`
-  lines) `## How Our Live Alpha Works` section of `research/memory/RESEARCH_PRIORS.md` BEFORE launching the
-  next Stage-1 wave. Strictly zero `private_exam`, `sealed_holdout` or live-PnL numbers may enter either
-  file.
+  the active baseline portfolio in `research/memory/ALPHA_ANATOMY.md` and refreshes the pinned (`< 80`
+  lines, enforced `<= 79`) `## How Our Live Alpha Works` section of `research/memory/RESEARCH_PRIORS.md`
+  BEFORE launching the next Stage-1 wave. Strictly zero `private_exam`, `sealed_holdout` or live-PnL
+  numbers may enter either file.
