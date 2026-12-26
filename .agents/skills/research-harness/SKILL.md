@@ -47,7 +47,7 @@ research/harness/scripts/sandbox.sh --mode=<quick|build|sweep|agent> \
 |---|---:|---|---|
 | `quick` | `30s` | Requires `systemd-run --user --scope` + `bwrap`: `CPUQuota=400%`, `MemoryHigh=6G`, `MemoryMax=8G`, `MemorySwapMax=0`, `nice 19`, `ionice 3`, `--unshare-net`, `--unshare-pid` | Hash/ledger verification, firewall tests, fee/capacity checks |
 | `build` | `300s` | Same per-invocation caps | Harness unit suite, causality checks, pack validation |
-| `agent` | `2h` | Read-only host root with tmpfs masks concealing selected credential paths, `.env*`, and configured `private_exam` / `sealed_holdout` date patterns; read-only academic paper DB + `execution_physics.v1`; persistent writes restricted to `--pack` and `/tmp` | Stage-1 `strategy-research` alpha discovery on verified `dev_train` batches |
+| `agent` | `2h` | Read-only host root with tmpfs masks concealing selected credential paths (such as `~/.ssh`, `~/.aws`, `~/.config/prediction-markets`, repo `.env` / `.env.local` / `.env.vendors`) and configured `private_exam` / `sealed_holdout` date patterns; read-only academic paper DB + `execution_physics.v1`; persistent writes restricted to `--pack` and `/tmp` | Stage-1 `strategy-research` alpha discovery on verified `dev_train` batches |
 | `sweep` | `12h` | Single-slot `flock` admission queue + disk floor (`PM_HARNESS_MIN_DISK_GIB`, exit `42`) + memory floor (`PM_HARNESS_MIN_MEM_GIB`, exit `46`) + `--unshare-net` | Heavy replay sweeps, bootstrap runs, lead-only private exams |
 
 - **Exit codes & cleanup:** `2` = invalid arguments/config; `42` = `/mnt/data` free disk below

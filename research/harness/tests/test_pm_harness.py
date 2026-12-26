@@ -839,23 +839,55 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
         ok_dec, errs_dec = registration.verify_causality_suite(_strict_causal, dec_stream, {})
         self.assertTrue(ok_dec, errs_dec)
 
-        # Constant-input strategy comparing NEXT event's price vs fair_prob defeats truncation; separate perturbation MUST catch it.
-        const_stream = [
-            {"ts_recv_ns": i * 1_000_000, "price": "0.45", "fair_prob": "0.48"}
+        # Valid causal strategy with integer cent quotes (45, 47) and integer-string size must preserve ints and spread > 0.
+        int_stream = [
+            {"ts_recv_ns": i * 1_000_000, "best_bid": 45, "best_ask": 47, "size": "10"}
             for i in range(21)
         ]
 
-        def _cross_field_peeker(events, params):
+        def _int_causal(events, params):
             out = []
-            for i, ev in enumerate(events):
-                nxt = events[i + 1] if i + 1 < len(events) else ev
-                if Decimal(nxt["fair_prob"]) > Decimal(nxt["price"]):
-                    out.append({"decision_ts_ns": ev["ts_recv_ns"], "side": "buy"})
+            for ev in events:
+                spread = ev["best_ask"] - ev["best_bid"]
+                assert isinstance(ev["best_bid"], int) and isinstance(ev["best_ask"], int) and spread > 0
+                qty = int(ev["size"])
+                out.append({"decision_ts_ns": ev["ts_recv_ns"], "inv_spread": qty / spread})
             return out
 
-        ok_peek, errs_peek = registration.verify_causality_suite(_cross_field_peeker, const_stream, {})
-        self.assertFalse(ok_peek)
-        self.assertTrue(any("perturbation" in e for e in errs_peek), errs_peek)
+        ok_int, errs_int = registration.verify_causality_suite(_int_causal, int_stream, {})
+        self.assertTrue(ok_int, errs_int)
+
+        # Constant-input strategy comparing NEXT event's price vs fair_prob with >= defeats simultaneous flip & truncation.
+        for price_s, fp_s in (("0.45", "0.48"), ("0.55", "0.58")):
+            const_stream = [
+                {"ts_recv_ns": i * 1_000_000, "price": price_s, "fair_prob": fp_s}
+                for i in range(21)
+            ]
+
+            def _cross_field_peeker(events, params):
+                out = []
+                for i, ev in enumerate(events):
+                    nxt = events[i + 1] if i + 1 < len(events) else ev
+                    if Decimal(nxt["fair_prob"]) >= Decimal(nxt["price"]):
+                        out.append({"decision_ts_ns": ev["ts_recv_ns"], "side": "buy"})
+                return out
+
+            ok_peek, errs_peek = registration.verify_causality_suite(_cross_field_peeker, const_stream, {})
+            self.assertFalse(ok_peek, f"Missed cross-field peek for {price_s}/{fp_s}")
+            self.assertTrue(any("perturbation" in e for e in errs_peek), errs_peek)
+
+        # Integer fair_prob=0 lookahead must also be caught.
+        zero_fp_stream = [{"ts_recv_ns": i * 1_000_000, "fair_prob": 0, "price": "0.45"} for i in range(21)]
+
+        def _zero_fp_peeker(events, params):
+            return [
+                {"decision_ts_ns": ev["ts_recv_ns"], "side": "yes" if events[min(i + 1, len(events) - 1)]["fair_prob"] > 0.5 else "no"}
+                for i, ev in enumerate(events)
+            ]
+
+        ok_z, errs_z = registration.verify_causality_suite(_zero_fp_peeker, zero_fp_stream, {})
+        self.assertFalse(ok_z)
+        self.assertTrue(any("perturbation" in e for e in errs_z), errs_z)
 
 
 if __name__ == "__main__":

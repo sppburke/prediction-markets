@@ -20,8 +20,8 @@ Perpetuals)**, **Polymarket US**, and **Crypto.com Exchange US**.
   and follow `.agents/skills/strategy-research/SKILL.md`.
 - **Shared local market-data hub:** Follow `.agents/skills/market-data-hub/SKILL.md` to stage zero-copy
   `dev_train` / `private_exam` / `sealed_holdout` batch views (`local/batches/`), query daily compacted
-  Parquets (`local/clean/`), and compile `.pmticks` from `/mnt/data/market-data/local/` under
-  `PM_HARNESS_MIN_DISK_GIB` / `PM_HARNESS_MIN_MEM_GIB` (`research/harness/scripts/sandbox.sh`). Large raw
+  Parquets (`local/clean/`), and compile `.pmticks` from `/mnt/data/market-data/local/` under the hub's
+  disk guard (and `PM_HARNESS_MIN_DISK_GIB` / `PM_HARNESS_MIN_MEM_GIB` inside `sandbox.sh`). Large raw
   datasets stay outside git in `/mnt/data/market-data/local/` and git-ignored `data/`.
 - Nothing in production (`platform/`, `venues/`, `strategies/`) may depend on `research/`
   (`scripts/check_layer_boundaries.py`).

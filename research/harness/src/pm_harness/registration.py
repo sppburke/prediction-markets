@@ -333,15 +333,25 @@ def verify_causality_suite(
             failures.append(f"Truncation lookahead leak at probe idx={idx} (ts={probe_ts})")
 
         # 2. Future-perturbation probes (perturb market quotes/price/size and fair_prob separately,
-        # preserving numeric representations and valid uncrossed bid < ask quote pairs).
-        def _cast_like(orig: Any, val_str: str) -> Any:
+        # preserving numeric representations, integer/cent scales, and valid uncrossed bid < ask pairs).
+        def _is_int_like(val: Any) -> bool:
+            return (isinstance(val, int) and not isinstance(val, bool)) or (
+                isinstance(val, str) and val.strip().lstrip("+-").isdigit()
+            )
+
+        def _cast_frac(orig: Any, val_str: str) -> Any:
             if isinstance(orig, str):
                 return val_str
             if isinstance(orig, Decimal):
                 return Decimal(val_str)
-            if isinstance(orig, int) and not isinstance(orig, bool):
-                return int(Decimal(val_str))
             return float(val_str)
+
+        def _flip_scalar(orig: Any, lo_frac: str = "0.01", hi_frac: str = "0.99") -> Any:
+            if _is_int_like(orig):
+                iv = int(orig)
+                nv = (1 if iv == 0 else 0) if 0 <= iv <= 1 else (iv + 25 if iv < 50 else max(1, iv - 25))
+                return str(nv) if isinstance(orig, str) else nv
+            return _cast_frac(orig, hi_frac if float(orig) < 0.5 else lo_frac)
 
         def _scale_size(orig: Any) -> Any:
             if isinstance(orig, Decimal):
@@ -359,18 +369,26 @@ def verify_causality_suite(
         for j in range(idx + 1, n):
             ev = pert_mkt[j]
             if ev.get("price") is not None:
-                ev["price"] = _cast_like(ev["price"], "0.99" if float(ev["price"]) < 0.5 else "0.01")
+                ev["price"] = _flip_scalar(ev["price"])
             bid = ev.get("best_bid")
             ask = ev.get("best_ask")
             if bid is not None and ask is not None:
-                mid = (float(bid) + float(ask)) / 2.0
-                new_bid, new_ask = ("0.95", "0.98") if mid < 0.5 else ("0.02", "0.05")
-                ev["best_bid"] = _cast_like(bid, new_bid)
-                ev["best_ask"] = _cast_like(ask, new_ask)
+                if _is_int_like(bid) and _is_int_like(ask):
+                    ib, ia = int(bid), int(ask)
+                    spread = max(1, ia - ib)
+                    nb = ib + 25 if ib < 50 else max(1, ib - 25)
+                    na = nb + spread
+                    ev["best_bid"] = str(nb) if isinstance(bid, str) else nb
+                    ev["best_ask"] = str(na) if isinstance(ask, str) else na
+                else:
+                    mid = (float(bid) + float(ask)) / 2.0
+                    new_bid, new_ask = ("0.95", "0.98") if mid < 0.5 else ("0.02", "0.05")
+                    ev["best_bid"] = _cast_frac(bid, new_bid)
+                    ev["best_ask"] = _cast_frac(ask, new_ask)
             elif bid is not None:
-                ev["best_bid"] = _cast_like(bid, "0.95" if float(bid) < 0.5 else "0.02")
+                ev["best_bid"] = _flip_scalar(bid, "0.02", "0.95")
             elif ask is not None:
-                ev["best_ask"] = _cast_like(ask, "0.98" if float(ask) < 0.5 else "0.05")
+                ev["best_ask"] = _flip_scalar(ask, "0.05", "0.98")
             if ev.get("size") is not None:
                 ev["size"] = _scale_size(ev["size"])
         pert_mkt_sigs = [s for s in strategy_fn(pert_mkt, params) if int(s["decision_ts_ns"]) <= probe_ts]
@@ -383,7 +401,7 @@ def verify_causality_suite(
             for j in range(idx + 1, n):
                 fp = pert_fp[j].get("fair_prob")
                 if fp is not None:
-                    pert_fp[j]["fair_prob"] = _cast_like(fp, "0.99" if float(fp) < 0.5 else "0.01")
+                    pert_fp[j]["fair_prob"] = _flip_scalar(fp)
             pert_fp_sigs = [s for s in strategy_fn(pert_fp, params) if int(s["decision_ts_ns"]) <= probe_ts]
             if pert_fp_sigs != base_prefix:
                 failures.append(f"Future-perturbation (fair_prob) lookahead leak at probe idx={idx} (ts={probe_ts})")

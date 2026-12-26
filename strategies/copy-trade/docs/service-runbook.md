@@ -268,23 +268,22 @@ failed to join. Authoritative mode refuses `--rebuild-state`. Local logs cannot 
 **Exit 78 blocks automatic restart.** Checkpoint invalidation or fencing failed. Record the exit. Fix storage.
 
 For recovery or capture use the three required helper scripts (`deploy_pe_service.sh`,
-`pe_service_census.sh`, `generation_common.sh`) from the newest complete upload, verifying all three entries
-in `SHA256SUMS` strictly without `--ignore-missing` (excluding only the intentionally removed staged
-`pe-service` binary). Abort before sourcing helpers or taking the lock if any helper or checksum fails.
+`pe_service_census.sh`, `generation_common.sh`) from the newest complete upload, verifying all three exact
+entries in `SHA256SUMS` strictly without `--ignore-missing` (excluding only the intentionally removed staged
+`pe-service` binary). Abort before taking the lock or defining helpers if any check fails.
 ```bash
 helpers=$(dirname "$(ls ~/pe-deploy/2*/SHA256SUMS | tail -n 1)") &&
-  ( set -e; cd "$helpers"
+  ( cd "$helpers" || exit 1
     for f in deploy_pe_service.sh pe_service_census.sh generation_common.sh; do
-      test -f "$f"
-      grep -qE "^[0-9a-f]{64}  $f\$" SHA256SUMS
+      test -f "$f" && grep -qE "^[0-9a-f]{64}  $f\$" SHA256SUMS || exit 1
     done
-    grep -vE '  pe-service$' SHA256SUMS | sha256sum -c - ) &&
-  exec 9< ~/.pe-deploy.lock && flock -n 9
-pe_owner() ( source "$helpers/generation_common.sh" && verify_installed_unit_owner )
-pe_census() {
-  bash "$helpers/pe_service_census.sh" --config smoke-test/service.toml --cwd-root "$PWD" \
-    --binary-glob 'target/release/pe-service*' --binary-glob "$HOME/pe-deploy/*/pe-service" "$@" >/dev/null
-}
+    grep -vE '^[0-9a-f]{64}  pe-service$' SHA256SUMS | sha256sum -c - || exit 1 ) &&
+  exec 9< ~/.pe-deploy.lock && flock -n 9 &&
+  pe_owner() ( source "$helpers/generation_common.sh" && verify_installed_unit_owner ) &&
+  pe_census() {
+    bash "$helpers/pe_service_census.sh" --config smoke-test/service.toml --cwd-root "$PWD" \
+      --binary-glob 'target/release/pe-service*' --binary-glob "$HOME/pe-deploy/*/pe-service" "$@" >/dev/null
+  }
 ```
 Before an authorized stop let the running build prepare its checkpoint, and require exit zero and
 `source checkpoint published`. Then stop. Only the unit process may match before.
