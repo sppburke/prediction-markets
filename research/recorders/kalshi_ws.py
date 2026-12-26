@@ -17,7 +17,7 @@ import re
 import signal
 import sys
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.request
 
@@ -227,12 +227,18 @@ def discover_us_weather_series() -> list[str]:
     return sorted(set(out))
 
 
-def discover_open_tickers(series_list: Sequence[str], *, require_cli_on_weather: bool = True) -> list[str]:
+def discover_open_tickers(
+    series_list: Sequence[str], *, require_cli_on_weather: bool = True, should_stop: Callable[[], bool] | None = None,
+) -> list[str]:
     """Fetch open market tickers for target series with 429-safe pacing."""
     tickers: list[str] = []
     for ser in series_list:
+        if should_stop and should_stop():
+            break
         data = _paced_get_json(f"{KALSHI_REST_BASE}/markets?series_ticker={ser}&status=open&limit=200")
         mkts = data.get("markets") or []
+        if ser in DEFAULT_PRIORITY_SERIES:
+            print(f"Kalshi {ser} open={len(mkts)}", flush=True)
         if not mkts:
             continue
         if require_cli_on_weather and (ser.startswith("KXHIGH") or ser.startswith("KXLOW")):
@@ -244,6 +250,42 @@ def discover_open_tickers(series_list: Sequence[str], *, require_cli_on_weather:
             if tk:
                 tickers.append(str(tk))
     return sorted(set(tickers))
+
+
+class _Subscriptions:
+    """Request IDs and subscription feedback belong to a single connection."""
+
+    def __init__(self, ws: Any):
+        self.ws = ws
+        self.request_ids: dict[str, int] = {}
+        self.priority_by_id: dict[int, str] = {}
+        self.awaiting_book = set(DEFAULT_PRIORITY_SERIES)
+
+    async def subscribe(self, tickers: Sequence[str]) -> None:
+        added = sorted(set(tickers).difference(self.request_ids))
+        for i in range(0, len(added), 100):
+            chunk = added[i : i + 100]
+            req_id = len(self.priority_by_id) + 1
+            await self.ws.send(json.dumps({
+                "id": req_id,
+                "cmd": "subscribe",
+                "params": {"channels": ["orderbook_delta", "trade", "ticker"], "market_tickers": chunk},
+            }))
+            self.request_ids.update(dict.fromkeys(chunk, req_id))
+            priority = ",".join(t for t in chunk if t.partition("-")[0] in DEFAULT_PRIORITY_SERIES)
+            self.priority_by_id[req_id] = priority
+            print(f"Kalshi WS subscribe id={req_id} priority={priority} markets={len(chunk)}", flush=True)
+
+    def log_response(self, obj: dict[str, Any]) -> None:
+        req_id = obj.get("id")
+        priority = self.priority_by_id.get(req_id, "")
+        print(f"Kalshi WS {obj['type']} id={req_id} priority={priority} msg={obj.get('msg')}", flush=True)
+
+    def recorded_book(self, ticker: str) -> None:
+        series = ticker.partition("-")[0]
+        if series in self.awaiting_book:
+            self.awaiting_book.remove(series)
+            print(f"Kalshi WS first book {ticker} id={self.request_ids.get(ticker)}", flush=True)
 
 
 async def record_ws(
@@ -275,86 +317,96 @@ async def record_ws(
 
     start_mono = time.monotonic()
     backoff = 2.0
-    target_series = list(series_list)
-    if include_weather:
-        target_series = sorted(set(target_series) | set(discover_us_weather_series()))
+    target_series = None if include_weather else list(series_list)
+    tickers: list[str] = []
+    # Cancelling to_thread cannot stop its worker, so keep one refresh across disconnects.
+    refresh: asyncio.Task[list[str]] | None = None
 
-    while not stop:
-        if duration_secs is not None and (time.monotonic() - start_mono) >= duration_secs:
-            break
+    def finished() -> bool:
+        return stop or (duration_secs is not None and time.monotonic() - start_mono >= duration_secs)
+
+    async def discover(*, initial: bool) -> list[str]:
         try:
-            env = load_env_0600(env_file)
-            pem_bytes = Path(env["KALSHI_PRIVATE_KEY_PATH"]).expanduser().read_bytes()
-            tickers = await asyncio.to_thread(discover_open_tickers, target_series)
-            if not tickers:
-                print(f"[{datetime.now(timezone.utc).isoformat()}] Kalshi: 0 open tickers found; retrying in 30s", flush=True)
-                await asyncio.sleep(30.0)
-                continue
-
-            hdrs = kalshi_auth_headers(env["KALSHI_API_KEY_ID"], pem_bytes, "GET", KALSHI_WS_PATH)
-            last_refresh = time.monotonic()
-            subscribed: set[str] = set()
-            req_id = 1
-            async with websockets.connect(KALSHI_WS_URL, extra_headers=hdrs, open_timeout=15, max_size=16 * 1024 * 1024) as ws:
-                for i in range(0, len(tickers), 100):
-                    chunk = tickers[i : i + 100]
-                    await ws.send(json.dumps({
-                        "id": req_id,
-                        "cmd": "subscribe",
-                        "params": {"channels": ["orderbook_delta", "trade", "ticker"], "market_tickers": chunk},
-                    }))
-                    req_id += 1
-                    subscribed.update(chunk)
-                backoff = 2.0
-                print(
-                    f"[{datetime.now(timezone.utc).isoformat()}] Kalshi WS connected: {len(subscribed)} markets across {len(target_series)} series",
-                    flush=True,
-                )
-                while not stop:
-                    if duration_secs is not None and (time.monotonic() - start_mono) >= duration_secs:
-                        stop = True
-                        break
-                    if (time.monotonic() - last_refresh) >= refresh_secs:
-                        if len(subscribed) > 1500:
-                            break  # Periodic clean reconnect to drop expired 15m subscriptions.
-                        last_refresh = time.monotonic()
-                        latest = await asyncio.to_thread(discover_open_tickers, target_series)
-                        added = sorted(set(latest) - subscribed)
-                        for i in range(0, len(added), 100):
-                            chunk = added[i : i + 100]
-                            await ws.send(json.dumps({
-                                "id": req_id,
-                                "cmd": "subscribe",
-                                "params": {"channels": ["orderbook_delta", "trade", "ticker"], "market_tickers": chunk},
-                            }))
-                            req_id += 1
-                            subscribed.update(chunk)
-                        if added:
-                            print(
-                                f"[{datetime.now(timezone.utc).isoformat()}] Kalshi WS subscribed +{len(added)} rolled markets (total={len(subscribed)})",
-                                flush=True,
-                            )
-                    for sk in sinks.values():
-                        sk.maybe_flush()
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        continue
-                    recv_ns = time.time_ns()
-                    obj = json.loads(raw)
-                    table, rows = parse_kalshi_ws_message(obj, recv_ns)
-                    if table and rows:
-                        sinks[table].extend(rows)
-        except (DiskGuardError, MemGuardError) as exc:
-            print(f"[{datetime.now(timezone.utc).isoformat()}] {exc}", file=sys.stderr, flush=True)
-            raise
+            return await asyncio.to_thread(discover_open_tickers, target_series, should_stop=finished)
         except Exception as exc:
-            print(f"[{datetime.now(timezone.utc).isoformat()}] Kalshi WS reconnecting after {type(exc).__name__}: {exc}", flush=True)
-            for sk in sinks.values():
-                sk.flush()
-            if not stop:
-                await asyncio.sleep(backoff)
-                backoff = min(60.0, backoff * 2.0)
+            if initial:
+                raise
+            print(f"Kalshi ticker refresh skipped after {type(exc).__name__}: {exc}", flush=True)
+            return []
+
+    try:
+        while not finished():
+            try:
+                env = load_env_0600(env_file)
+                pem_bytes = Path(env["KALSHI_PRIVATE_KEY_PATH"]).expanduser().read_bytes()
+                if target_series is None:
+                    weather = await asyncio.to_thread(discover_us_weather_series)
+                    target_series = sorted(set(series_list).union(weather))
+                if not tickers:
+                    tickers = await discover(initial=True)
+                    if finished():
+                        break
+                    if not tickers:
+                        print(f"[{datetime.now(timezone.utc).isoformat()}] Kalshi: 0 open tickers found; retrying in 30s", flush=True)
+                        await asyncio.sleep(30.0)
+                        continue
+                    next_refresh = time.monotonic() + refresh_secs
+                elif refresh is None:
+                    next_refresh = time.monotonic()
+
+                hdrs = kalshi_auth_headers(env["KALSHI_API_KEY_ID"], pem_bytes, "GET", KALSHI_WS_PATH)
+                async with websockets.connect(KALSHI_WS_URL, extra_headers=hdrs, open_timeout=15, max_size=16 * 1024 * 1024) as ws:
+                    subscriptions = _Subscriptions(ws)
+                    await subscriptions.subscribe(tickers)
+                    backoff = 2.0
+                    print(
+                        f"[{datetime.now(timezone.utc).isoformat()}] Kalshi WS connected: {len(tickers)} markets across {len(target_series)} series",
+                        flush=True,
+                    )
+                    while not finished():
+                        if refresh is not None and refresh.done():
+                            latest = refresh.result()
+                            refresh = None
+                            if latest:
+                                tickers = latest
+                                subscribed = subscriptions.request_ids.keys()
+                                if len(subscribed) > 1500 and subscribed - set(tickers):
+                                    break  # Drop expired subscriptions on a fresh socket.
+                                await subscriptions.subscribe(tickers)
+                        if refresh is None and time.monotonic() >= next_refresh:
+                            refresh = asyncio.create_task(discover(initial=False))
+                            next_refresh = time.monotonic() + refresh_secs
+                        for sk in sinks.values():
+                            sk.maybe_flush()
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        recv_ns = time.time_ns()
+                        obj = json.loads(raw)
+                        if obj.get("type") in ("subscribed", "ok", "error"):
+                            subscriptions.log_response(obj)
+                            continue
+                        table, rows = parse_kalshi_ws_message(obj, recv_ns)
+                        if table and rows:
+                            sinks[table].extend(rows)
+                            if table == "book_l2" and rows[0][6]:
+                                subscriptions.recorded_book(rows[0][4])
+            except (DiskGuardError, MemGuardError) as exc:
+                print(f"[{datetime.now(timezone.utc).isoformat()}] {exc}", file=sys.stderr, flush=True)
+                raise
+            except Exception as exc:
+                print(f"[{datetime.now(timezone.utc).isoformat()}] Kalshi WS reconnecting after {type(exc).__name__}: {exc}", flush=True)
+                for sk in sinks.values():
+                    sk.flush()
+                if not finished():
+                    await asyncio.sleep(backoff)
+                    backoff = min(60.0, backoff * 2.0)
+    finally:
+        stop = True
+        if refresh is not None:
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
 
     for sk in sinks.values():
         sk.flush()

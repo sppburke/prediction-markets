@@ -2,16 +2,23 @@
 """Deterministic offline tests for Package 1 Day-0 recorders & free US weather archive."""
 from __future__ import annotations
 
+import asyncio
 import base64
-from collections import namedtuple
-from contextlib import redirect_stderr
+from collections import defaultdict, namedtuple
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+import http.client
 import io
+import json
 import math
 import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 REC_DIR = Path(__file__).resolve().parents[1]
 if str(REC_DIR) not in sys.path:
@@ -423,6 +430,465 @@ class WeatherArchiveParserTests(unittest.TestCase):
             "station,station_name,valid(UTC),tmpf\nAUS,Austin,2026-10-15 18:00,89\nAUS,Austin,2026-10-15 18:01,M\n",
         )
         self.assertEqual(asos_rows, [("KAUS", "2026-10-15 18:00", 89.0)])
+
+
+class RecorderLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.clock = SimpleNamespace(monotonic=lambda: self.now, time_ns=lambda: self.now * 10**9, sleep=Mock())
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(redirect_stderr(self.output))
+        self.signal = self.enterContext(patch("signal.signal"))
+        self.urlopen = self.enterContext(patch("urllib.request.urlopen"))
+        self.rows = defaultdict(list)
+        self.flushes = defaultdict(list)
+
+        class MemorySink(parquet_sink.ParquetTableSink):
+            def flush(sink, *, date_tag=None):
+                self.flushes[sink.dataset].append(self.now)
+                self.rows[sink.dataset].extend(sink._rows)
+                sink.total_written_rows += len(sink._rows)
+                sink._rows.clear()
+                sink._last_flush = self.now
+
+        self.enterContext(patch.object(parquet_sink, "time", self.clock))
+        for module in (polymarket_us_ws, kalshi_ws, cryptocom_spot_ws, weather_archive):
+            self.enterContext(patch.object(module, "time", self.clock))
+            dates = self.enterContext(patch.object(module, "datetime", wraps=datetime))
+            dates.now.side_effect = lambda zone: datetime.fromtimestamp(self.now, zone)
+            self.enterContext(patch.object(module, "ParquetTableSink", MemorySink))
+
+    def stop(self):
+        self.signal.call_args.args[1](None, None)
+
+    def sockets(self, *sessions):
+        """Replay (receipt second, frame or exception) pairs, one iterable per connection."""
+        self.sent = []
+        self.sleeps = []
+        refresh = asyncio.Queue()
+        real_sleep = asyncio.sleep
+
+        async def sleep(seconds):
+            self.sleeps.append(seconds)
+            if seconds == 300:  # One Polymarket refresh deadline per scripted receive.
+                await refresh.get()
+            else:
+                self.now += seconds
+                await real_sleep(0)
+
+        async def inline(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        @asynccontextmanager
+        async def connect(*args, **kwargs):
+            sent = []
+            self.sent.append(sent)
+            if len(self.sent) > len(sessions):
+                self.stop()
+                raise AssertionError("Unexpected reconnect")
+            frames = iter(sessions[len(self.sent) - 1])
+
+            async def send(raw):
+                sent.append(json.loads(raw))
+
+            async def recv():
+                await real_sleep(0)
+                event = next(frames, None)
+                if event is None:
+                    self.stop()
+                    raise asyncio.TimeoutError
+                self.now, frame = event
+                refresh.put_nowait(None)
+                await real_sleep(0)
+                if isinstance(frame, Exception):
+                    raise frame
+                return json.dumps(frame)
+
+            yield SimpleNamespace(send=send, recv=recv)
+
+        self.enterContext(patch.dict(sys.modules, websockets=SimpleNamespace(connect=connect)))
+        self.enterContext(patch("asyncio.sleep", sleep))
+        self.offload = self.enterContext(patch("asyncio.to_thread", side_effect=inline))
+        self.enterContext(patch.object(polymarket_us_ws, "load_env_0600", return_value={
+            "POLYMARKET_US_API_KEY_ID": "test", "POLYMARKET_US_API_SECRET": "test",
+        }))
+        self.enterContext(patch.object(polymarket_us_ws, "polymarket_us_auth_headers", return_value={}))
+        self.enterContext(patch.object(kalshi_ws, "load_env_0600", return_value={
+            "KALSHI_API_KEY_ID": "test", "KALSHI_PRIVATE_KEY_PATH": "unused",
+        }))
+        self.enterContext(patch.object(Path, "read_bytes", return_value=b"test"))
+        self.enterContext(patch.object(kalshi_ws, "kalshi_auth_headers", return_value={}))
+
+    def assert_subscriptions(self, messages, slugs):
+        chunks = [slugs[i:i + 50] for i in range(0, len(slugs), 50)]
+        self.assertEqual(len(messages), 2 * len(chunks))
+        for channel in ("SUBSCRIPTION_TYPE_MARKET_DATA", "SUBSCRIPTION_TYPE_TRADE"):
+            self.assertEqual([m["subscribe"]["marketSlugs"] for m in messages
+                              if m["subscribe"]["subscriptionType"] == channel], chunks)
+
+    def test_polymarket_replaces_membership_without_retrying_rejected_batches(self):
+        initial = [f"m{i}" for i in range(200)]
+        selections = [initial]
+        for count in (1, 35, 66):
+            selections.append(selections[-1][count:] + [f"new{count}-{i}" for i in range(count)])
+        selections.append(selections[-1][:42])
+        rejected = {"requestId": "pm-rec-2", "error": {"message": "subscription capacity exceeded"}}
+        self.sockets([(1, rejected), (301, {}), (601, {}), (901, {}), (1201, {})],
+                     [(1501, {})], [(1801, {})], [(2101, {})], [])
+        oversized = [f"m{i}" for i in range(251)]
+        discoveries = [initial, initial, initial[::-1], URLError("DNS"), oversized, *selections[1:]]
+        with patch.object(polymarket_us_ws, "discover_active_slugs", side_effect=discoveries) as discover:
+            self.assertEqual(polymarket_us_ws.main(["--confirm-s19-approved"]), 0)
+        self.assertEqual(discover.call_count, len(discoveries))
+        self.assertEqual(discover.call_args.kwargs["max_slugs"], 200)
+        self.assertEqual(len(self.sent), len(selections))
+        for messages, selection in zip(self.sent, selections):
+            self.assert_subscriptions(messages, selection)
+        self.assertEqual(json.loads(self.rows["ws_frames"][0][-1]), rejected)
+        self.assertIn("URLError", self.output.getvalue())
+        self.assertIn("12 subscription requests", self.output.getvalue())
+        self.assertEqual(set(self.sleeps), {300})
+
+    def test_polymarket_approval_and_request_budget_before_connect(self):
+        self.sockets([])
+        slugs = [f"m{i}" for i in range(251)]
+        self.assertEqual(polymarket_us_ws.main([]), 2)
+        with self.assertRaises(SystemExit) as blocked:
+            polymarket_us_ws.main(["--confirm-s19"])
+        self.assertEqual(blocked.exception.code, 2)
+        approved = ["--confirm-s19-approved"]
+        self.assertNotEqual(polymarket_us_ws.main(approved + ["--slugs", ",".join(slugs)]), 0)
+        with patch.object(polymarket_us_ws, "discover_active_slugs", return_value=slugs):
+            self.assertNotEqual(polymarket_us_ws.main(approved + ["--max-slugs", "251"]), 0)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(polymarket_us_ws.main(approved + ["--slugs", ",".join(slugs[:250])]), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assert_subscriptions(self.sent[0], slugs[:250])
+
+    gold = "KXGOLD15M-26DEC251600-00"
+
+    def snapshot(self):
+        return {"type": "orderbook_snapshot", "seq": 7, "msg": {
+            "market_ticker": self.gold, "yes_dollars_fp": [["0.4400", "1"]], "no_dollars_fp": [["0.5300", "2"]],
+        }}
+
+    def test_kalshi_weather_startup_recovery_and_gold_telemetry(self):
+        from pm_harness.telemetry_physics import kalshi_book_rows_to_observations
+
+        self.sockets([(3, {"id": 2, "type": "subscribed", "msg": {"channel": "orderbook_delta"}}),
+                      (4, {"id": 2, "type": "ok"}), (5, self.snapshot()), (6, ConnectionResetError())], [])
+        btc = [f"KXBTC15M-{i:03}" for i in range(100)]
+        weather = {"series": [{"ticker": "KXHIGHMDW"}, {"ticker": "KXLOWTSEA"}]}
+        markets = [{"markets": [{"ticker": t} for t in btc]}, {"markets": [{"ticker": self.gold}]},
+                   {"markets": [{"ticker": "KXHIGHMDW-A", "rules_primary": "(CLIMDW)"}]},
+                   {"markets": [{"ticker": "KXLOWTSEA-B"}]}]
+        replies = [URLError("DNS"), weather, *markets, *markets]
+        with patch.object(kalshi_ws, "_paced_get_json", side_effect=replies) as get:
+            self.assertEqual(kalshi_ws.main(["--series", "KXBTC15M,KXGOLD15M", "--include-weather"]), 0)
+        self.assertEqual(self.sleeps, [2, 2])
+        self.assertEqual(sum("/series?" in c.args[0] for c in get.call_args_list), 2)
+        calls = self.offload.await_args_list
+        self.assertEqual([c.args[0] for c in calls].count(kalshi_ws.discover_us_weather_series), 2)
+        self.assertEqual([c.args[1] for c in calls if c.args[0] is kalshi_ws.discover_open_tickers],
+                         [["KXBTC15M", "KXGOLD15M", "KXHIGHMDW", "KXLOWTSEA"]] * 2)
+        self.assertEqual(len(self.sent), 2)
+        for batches in self.sent:
+            self.assertEqual([(m["id"], m["params"]["market_tickers"]) for m in batches],
+                             [(1, btc), (2, [self.gold, "KXHIGHMDW-A"])])
+        log = self.output.getvalue()
+        self.assertIn("KXGOLD15M open=1", log)
+        for status in ("subscribe", "subscribed", "ok"):
+            self.assertIn(f"{status} id=2 priority={self.gold}", log)
+        self.assertIn(f"first book {self.gold} id=2", log)
+        names = [name for name, _ in kalshi_ws.BOOK_SCHEMA]
+        rows = [dict(zip(names, row, strict=True)) for row in self.rows["book_l2"]]
+        self.assertEqual([(r["ticker"], r["side"]) for r in rows], [(self.gold, "yes"), (self.gold, "no")])
+        observations = kalshi_book_rows_to_observations(rows)
+        self.assertEqual([o["spread_ticks"] for o in observations], [3])
+
+    def test_kalshi_empty_gold_then_rejected_rolled_subscription(self):
+        self.sockets([(300, {}), (301, {}), (302, {"id": 2, "type": "error", "msg": {"code": 9}})])
+        btc = {"markets": [{"ticker": "KXBTC15M-A"}]}
+        with patch.object(kalshi_ws, "_paced_get_json", side_effect=[
+            btc, {"markets": []}, btc, {"markets": [{"ticker": self.gold}]},
+        ]):
+            self.assertEqual(kalshi_ws.main(["--series", "KXBTC15M,KXGOLD15M"]), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][1]["params"]["market_tickers"], [self.gold])
+        log = self.output.getvalue()
+        self.assertIn("KXGOLD15M open=0", log)
+        self.assertIn(f"error id=2 priority={self.gold}", log)
+        self.assertNotIn("first book", log)
+        self.assertFalse(self.rows["book_l2"])
+
+    def test_kalshi_single_background_refresh_does_not_interrupt_books_or_flushes(self):
+        rolled = "KXGOLD15M-26DEC251615-00"
+        release = asyncio.Event()
+        starts = []
+
+        async def discover(fn, series, **kwargs):
+            starts.append(self.now)
+            if len(starts) == 1:
+                return [self.gold]
+            if len(starts) == 2:
+                await release.wait()
+            if len(starts) == 3:
+                raise URLError("refresh failed")
+            return [self.gold, rolled]
+
+        def stream():
+            for second in (10, 25, 40, 59):
+                yield second, self.snapshot()
+            yield 60, asyncio.TimeoutError()
+            yield 75, self.snapshot()
+            release.set()
+            for second in (76, 90, 91, 105, 106):
+                yield second, self.snapshot()
+
+        self.sockets(stream())
+        self.offload.side_effect = discover
+        capture = kalshi_ws.record_ws(out_root=Path("."), series_list=["KXGOLD15M"], include_weather=False,
+                                      env_file=Path("unused"), duration_secs=120, min_free_gib=0, refresh_secs=10)
+        counts = asyncio.run(asyncio.wait_for(capture, timeout=2))
+        self.assertEqual(starts[:2], [0, 10])
+        self.assertGreaterEqual(len(starts), 4)
+        self.assertGreaterEqual(starts[2], 75)
+        self.assertIn("refresh failed", self.output.getvalue())
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0], [
+            {"id": i, "cmd": "subscribe", "params": {"channels": ["orderbook_delta", "trade", "ticker"],
+                                                     "market_tickers": [ticker]}}
+            for i, ticker in enumerate((self.gold, rolled), 1)
+        ])
+        self.assertEqual(self.flushes["book_l2"][0], 60)
+        self.assertEqual(counts["book_l2"], 20)
+        self.assertEqual([r[0] // 10**9 for r in self.rows["book_l2"][::2]], [10, 25, 40, 59, 75, 76, 90, 91, 105, 106])
+        self.assertEqual(self.output.getvalue().count("first book"), 1)
+
+    def test_kalshi_reconnect_reuses_inflight_discovery_on_new_socket(self):
+        release = asyncio.Event()
+        started = []
+        rolled = "KXGOLD15M-26DEC251615-00"
+
+        async def discover(fn, series, **kwargs):
+            started.append(self.now)
+            if len(started) == 1:
+                return [self.gold]
+            async with asyncio.timeout(2):
+                await release.wait()
+            return [rolled]
+
+        def reconnect():
+            yield 305, self.snapshot()
+            release.set()
+            yield 306, {}
+            yield 307, {"id": 2, "type": "ok"}
+
+        self.sockets([(300, {}), (301, ConnectionResetError())], reconnect())
+        self.offload.side_effect = discover
+        self.assertEqual(kalshi_ws.main(["--series", "KXGOLD15M", "--duration-secs", "310"]), 0)
+        self.assertEqual(started, [0, 300])
+        self.assertEqual([[m["params"]["market_tickers"] for m in s] for s in self.sent],
+                         [[[self.gold]], [[self.gold], [rolled]]])
+        self.assertIn(f"ok id=2 priority={rolled}", self.output.getvalue())
+
+    def test_kalshi_stop_during_refresh_skips_remaining_series(self):
+        self.sockets([(300, {}), (301, {})])
+
+        def market(url):
+            if self.now >= 300:
+                self.stop()
+            return {"markets": [{"ticker": self.gold}]}
+
+        with patch.object(kalshi_ws, "_paced_get_json", side_effect=market) as get:
+            self.assertEqual(kalshi_ws.main(["--series", "KXGOLD15M,KXBTC15M"]), 0)
+        self.assertEqual(get.call_count, 3)  # Both initial series, then only the first on refresh.
+
+    def test_cryptocom_recovery_waits_for_nonempty_books(self):
+        def book(pair, seq, bids=True):
+            data = {"u": seq, "bids": [["3", "2", "1"]] if bids else []}
+            return {"result": {"instrument_name": pair, "channel": "book", "data": [data]}}
+
+        before = []
+
+        def reconnect():
+            yield 10, {"id": 1, "code": 0}
+            yield 11, book("BTC_USD", 999, bids=False)
+            yield 12, {"result": {"channel": "trade", "data": [{"i": "BTC_USD", "p": "3", "q": "2"}]}}
+            before.append(self.output.getvalue())
+            yield 69, book("BTC_USD", 1)
+            yield 70, book("BTC_USD", 5)
+            yield 71, book("ETH_USD", 22)
+
+        self.sockets([(2, {"id": 81, "method": "public/heartbeat"}), (3, book("BTC_USD", 80)),
+                      (5, book("BTC_USD", 93)), (6, ConnectionResetError())], reconnect())
+        self.assertEqual(cryptocom_spot_ws.main(["--pairs", "BTC_USD,ETH_USD"]), 0)
+        subscribe = {"id": 1, "method": "subscribe", "params": {"channels": [
+            "book.BTC_USD.10", "trade.BTC_USD", "book.ETH_USD.10", "trade.ETH_USD",
+        ]}}
+        self.assertEqual(self.sent, [[subscribe, {"id": 81, "method": "public/respond-heartbeat"}], [subscribe]])
+        self.assertEqual(self.sleeps, [1, 2, 1])
+        for table in ("book_l2", "trades"):
+            self.assertEqual(self.flushes[table][0], 6)
+        self.assertEqual([row[2] for row in self.rows["book_l2"]], [80, 93, 1, 5, 22])
+        self.assertNotIn("recovered", before[0])
+        logs = [line for line in self.output.getvalue().splitlines() if "recovered" in line]
+        self.assertEqual(len(logs), 2)
+        self.assertIn("recovered BTC_USD gap_s=64.000", logs[0])
+        self.assertIn("recovered ETH_USD", logs[1])
+        self.assertNotIn("gap_s=", logs[1])
+
+    observation = b'{"features":[{"properties":{"timestamp":"2026-12-24T01:00:00Z"}}]}'
+
+    def test_nws_station_failures_preserve_successes_before_and_after(self):
+        broken = io.BytesIO()
+        broken.read = Mock(side_effect=http.client.IncompleteRead(b"incomplete"))
+        self.urlopen.side_effect = [
+            io.BytesIO(self.observation), URLError(TimeoutError("handshake timed out")), TimeoutError(),
+            ConnectionResetError(), broken, io.BytesIO(self.observation),
+        ]
+        self.assertEqual(weather_archive.main(["--nws-live", "--stations", "KAUS,KSEA,KLAX,KPHX,KBOS,KMDW"]), 0)
+        self.assertEqual([r[1] for r in self.rows["nws_obs_5m"]], ["KAUS", "KMDW"])
+        self.assertEqual(len(self.flushes["nws_obs_5m"]), 1)
+
+    def bulletin(self, body=SAMPLE_NBM_KAUS.encode(), length=None):
+        response = io.BytesIO(body)
+        response.headers = {"Content-Length": str(len(body) if length is None else length)}
+        return response
+
+    def poll_weather(self, times, bulletins, *args, iem_error=None):
+        polls = iter(times)
+        stamp = None
+        requests = []
+        iem_polls = []
+        responses = iter(bulletins)
+
+        def open_response(req, timeout):
+            nonlocal stamp
+            url = req.full_url
+            if url.startswith(weather_archive.NBM_S3_BASE):
+                requests.append((stamp, url.split("/blend.")[1].split("/text/")[0]))
+                response = next(responses)
+                if isinstance(response, Exception):
+                    raise response
+                return response
+            if url.startswith(weather_archive.IEM_CLI_URL):
+                iem_polls.append(stamp)
+                if iem_error:
+                    raise iem_error
+                return io.BytesIO(b'{"results":[]}')
+            self.assertIn("/stations/KAUS/observations", url)
+            stamp = next(polls)
+            self.now = int(datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc).timestamp())
+            if stamp == times[-1]:
+                self.stop()
+            return io.BytesIO(self.observation)
+
+        self.urlopen.side_effect = open_response
+        self.assertEqual(weather_archive.main(["--live-poll-secs", "1", "--stations", "KAUS", *args]), 0)
+        self.assertEqual(len(self.rows["nws_obs_5m"]), len(times))
+        return requests, iem_polls
+
+    def test_weather_live_retries_due_cycle_independently_of_iem(self):
+        times = ["2026-12-24T01:05", "2026-12-24T01:10", "2026-12-24T01:15", "2026-12-24T07:00"]
+        requests, iem = self.poll_weather(
+            times, [HTTPError("nbm", 404, "pending", {}, None), self.bulletin(), self.bulletin()],
+            iem_error=ConnectionResetError(),
+        )
+        self.assertEqual(requests, [(times[0], "20261224/01"), (times[1], "20261224/01"), (times[3], "20261224/07")])
+        self.assertEqual(iem, [times[0], times[3]])
+        self.assertEqual(len(self.rows["nbm_station"]), 18)
+
+    def test_weather_live_retries_incomplete_or_empty_bulletins(self):
+        times = [f"2026-12-24T13:{minute:02}" for minute in range(0, 35, 5)]
+
+        class Interrupted(io.BytesIO):
+            headers = {}
+
+            def __iter__(self):
+                yield from SAMPLE_NBM_KAUS.encode().splitlines(True)
+                raise http.client.IncompleteRead(b"")
+
+        requests, iem = self.poll_weather(times, [
+            HTTPError("nbm", 503, "unavailable", {}, None), URLError("DNS"), Interrupted(),
+            self.bulletin(SAMPLE_NBM_KAUS.encode()[:491], 602), self.bulletin(b""), self.bulletin(),
+        ], iem_error=URLError("DNS"))
+        self.assertEqual(requests, [(t, "20261224/13") for t in times[:-1]])
+        self.assertEqual(iem, [times[0]])
+        self.assertEqual(len(self.rows["nbm_station"]), 9)
+        self.assertIn("491/602", self.output.getvalue())
+
+    def test_weather_live_custom_cycles_and_midnight_rollover(self):
+        times = ["2026-12-24T23:55", "2026-12-25T00:05", "2026-12-25T03:00", "2026-12-26T03:00"]
+        requests, iem = self.poll_weather(
+            times, [HTTPError("nbm", 404, "pending", {}, None), self.bulletin(b""), self.bulletin(), self.bulletin()],
+            "--nbm-cycles", "21,3",
+        )
+        self.assertEqual(requests, list(zip(times, ["20261224/21", "20261224/21", "20261225/03", "20261226/03"])))
+        self.assertEqual(iem, [times[0], times[2], times[3]])
+
+    def test_weather_historical_full_cycles(self):
+        no_length = self.bulletin()
+        no_length.headers.clear()
+        self.urlopen.side_effect = [no_length, self.bulletin(length="unknown"), self.bulletin(), self.bulletin()]
+        self.assertEqual(weather_archive.main(["--nbm-date", "2026-12-24", "--stations", "KAUS"]), 0)
+        self.assertEqual([c.args[0].full_url for c in self.urlopen.call_args_list], [
+            f"{weather_archive.NBM_S3_BASE}/blend.20261224/{hour}/text/blend_nbptx.t{hour}z"
+            for hour in ("01", "07", "13", "19")
+        ])
+        self.assertEqual(len(self.rows["nbm_station"]), 36)
+
+    def test_weather_nbm_auto_flush_keeps_requested_partition_across_midnight(self):
+        def slow_download(req, timeout):
+            self.now += 65
+            return self.bulletin()
+
+        self.urlopen.side_effect = slow_download
+        if not parquet_sink.HAS_PYARROW:
+            self.enterContext(patch.multiple(parquet_sink, HAS_PYARROW=True, pa=Mock(), pq=Mock()))
+            parquet_sink.pa.schema.return_value = []
+            parquet_sink.pq.write_table.side_effect = lambda table, path, compression: path.touch()
+        self.enterContext(patch.object(parquet_sink, "check_host_headroom"))
+        self.enterContext(patch.object(weather_archive, "ParquetTableSink", parquet_sink.ParquetTableSink))
+        with tempfile.TemporaryDirectory() as root, patch.object(parquet_sink, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 25, 0, 0, 5, tzinfo=timezone.utc)
+            self.assertEqual(weather_archive.collect_nbm(Path(root), ["KAUS"], "2026-12-24", ["19"], 0), 9)
+            files = list((Path(root) / "nbm_station").glob("*/*.parquet"))
+            self.assertEqual([p.parent.name for p in files], ["2026-12-24"])
+
+    def test_weather_live_storage_and_parser_errors_propagate(self):
+        self.urlopen.side_effect = [self.bulletin(), io.BytesIO(self.observation), io.BytesIO(b"{}")]
+        with patch.object(weather_archive.ParquetTableSink, "extend", side_effect=OSError("storage")):
+            with self.assertRaisesRegex(OSError, "storage"):
+                weather_archive.collect_nbm(Path("."), ["KAUS"], "2026-12-24", ["19"], 0, live=True)
+            with self.assertRaisesRegex(OSError, "storage"):
+                weather_archive.collect_nws_live(Path("."), ["KAUS"], 1, 0)
+        with patch.object(weather_archive, "parse_iem_cli_json", side_effect=OSError("parser")):
+            with self.assertRaisesRegex(OSError, "parser"):
+                weather_archive.collect_iem_cli(Path("."), ["KAUS"], 2026, 0, live=True)
+
+    def test_disk_and_memory_guards_exit_at_all_four_entry_points(self):
+        book = {"result": {"channel": "book", "instrument_name": "BTC_USD",
+                           "data": [{"bids": [["3", "2", "1"]]}]}}
+        cases = [
+            (polymarket_us_ws, ["--confirm-s19-approved", "--slugs", "a"], "append"),
+            (kalshi_ws, [], "extend"),
+            (cryptocom_spot_ws, ["--pairs", "BTC_USD"], "extend"),
+            (weather_archive, ["--nws-live", "--stations", "KAUS"], "extend"),
+        ]
+        sessions = [[(1, {})], [(2, self.snapshot())], [(4, ConnectionResetError())], [(8, book)]]
+        self.sockets(*sessions, *sessions)
+        self.enterContext(patch.object(kalshi_ws, "discover_open_tickers", return_value=[self.gold]))
+        for guard, code in ((parquet_sink.DiskGuardError, 42), (parquet_sink.MemGuardError, 46)):
+            for module, args, method in cases:
+                with self.subTest(module=module.__name__, guard=guard.__name__):
+                    self.urlopen.return_value = io.BytesIO(self.observation)
+                    with patch.object(module.ParquetTableSink, method, side_effect=guard("guard")):
+                        self.assertEqual(module.main(args), code)
+        self.assertNotIn("first book", self.output.getvalue())
+        self.assertNotIn("recovered", self.output.getvalue())
 
 
 if __name__ == "__main__":

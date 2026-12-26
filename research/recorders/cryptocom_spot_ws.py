@@ -131,6 +131,8 @@ async def record_ws(
 
     start_mono = time.monotonic()
     backoff = 2.0
+    last_book_ns: dict[str, int] = {}
+    recovering: set[str] = set()
 
     while not stop:
         if duration_secs is not None and (time.monotonic() - start_mono) >= duration_secs:
@@ -166,11 +168,20 @@ async def record_ws(
                     table, rows = parse_cryptocom_ws_message(obj, recv_ns)
                     if table and rows:
                         sinks[table].extend(rows)
+                        if table == "book_l2":
+                            instrument = rows[0][3]
+                            if instrument in recovering:
+                                recovering.remove(instrument)
+                                previous = last_book_ns.get(instrument)
+                                gap = "" if previous is None else f" gap_s={(recv_ns - previous) / 1e9:.3f}"
+                                print(f"Crypto.com WS recovered {instrument}{gap}", flush=True)
+                            last_book_ns[instrument] = recv_ns
         except (DiskGuardError, MemGuardError) as exc:
             print(f"[{datetime.now(timezone.utc).isoformat()}] {exc}", file=sys.stderr, flush=True)
             raise
         except Exception as exc:
             print(f"[{datetime.now(timezone.utc).isoformat()}] Crypto.com WS reconnecting after {type(exc).__name__}: {exc}", flush=True)
+            recovering = set(pairs)
             for sk in sinks.values():
                 sk.flush()
             if not stop:
