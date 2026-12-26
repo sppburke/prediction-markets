@@ -265,6 +265,82 @@ class ExchangeParserAndGateTests(unittest.TestCase):
             rc = polymarket_us_ws.main(["--slugs", "cpc-btc-updown-15m"])
         self.assertEqual(rc, 2)
 
+    def test_polymarket_us_subscribe_envelope_parser_and_discovery(self) -> None:
+        msgs, next_id = polymarket_us_ws.build_subscribe_messages(
+            ["slug-a", "slug-b", "slug-c"],
+            chunk_size=2,
+            start_req_id=10,
+        )
+        # 2 subscription types (MARKET_DATA + TRADE) x 2 chunks each = 4 frames
+        self.assertEqual(len(msgs), 4)
+        self.assertEqual(next_id, 14)
+        self.assertEqual(msgs[0], {
+            "subscribe": {
+                "requestId": "pm-rec-10",
+                "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
+                "marketSlugs": ["slug-a", "slug-b"],
+            }
+        })
+        self.assertEqual(msgs[2]["subscribe"]["subscriptionType"], "SUBSCRIPTION_TYPE_TRADE")
+        self.assertEqual(msgs[3]["subscribe"]["marketSlugs"], ["slug-c"])
+
+        md_row = polymarket_us_ws.parse_polymarket_us_ws_message(
+            {
+                "requestId": "pm-rec-10",
+                "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
+                "marketData": {"marketSlug": "cpc-btc-range-hr", "bids": []},
+            },
+            1234,
+        )
+        self.assertIsNotNone(md_row)
+        assert md_row is not None
+        self.assertEqual(md_row[:3], (1234, "SUBSCRIPTION_TYPE_MARKET_DATA", "cpc-btc-range-hr"))
+
+        tr_row = polymarket_us_ws.parse_polymarket_us_ws_message(
+            {
+                "requestId": "pm-rec-12",
+                "subscriptionType": "SUBSCRIPTION_TYPE_TRADE",
+                "trade": {"marketSlug": "cpc-btc-range-hr", "qty": "5.0"},
+            },
+            1235,
+        )
+        self.assertIsNotNone(tr_row)
+        assert tr_row is not None
+        self.assertEqual(tr_row[:3], (1235, "SUBSCRIPTION_TYPE_TRADE", "cpc-btc-range-hr"))
+
+        err_row = polymarket_us_ws.parse_polymarket_us_ws_message({"error": "invalid_message"}, 1236)
+        self.assertIsNotNone(err_row)
+        assert err_row is not None
+        self.assertEqual(err_row[1], "error")
+
+        calls: list[str] = []
+
+        def fake_fetch(pq: str) -> dict:
+            calls.append(pq)
+            if "categories=crypto" in pq:
+                return {"markets": [
+                    {"slug": "cpc-btc-1", "active": True, "closed": False},
+                    {"slug": "cpc-btc-2", "active": True, "closed": False},
+                    {"slug": "cpc-closed", "active": True, "closed": True},
+                    {"slug": "cpc-inactive", "active": False, "closed": False},
+                ]}
+            if "categories=climate" in pq:
+                return {"markets": [
+                    {"slug": "windcli-1", "active": True, "closed": False},
+                    {"slug": "cpc-btc-1", "active": True, "closed": False},
+                ]}
+            return {"markets": [
+                {"slug": "tec-nfl-1", "active": True, "closed": False},
+                {"slug": "tec-nfl-2", "active": True, "closed": False},
+            ]}
+
+        # max_slugs=3 with 2 categories reserves 1 slot per category + 1 top-volume slot.
+        discovered = polymarket_us_ws.discover_active_slugs(
+            "k", "s", categories=("crypto", "climate"), max_slugs=3, fetch_json_fn=fake_fetch
+        )
+        self.assertEqual(discovered, ["cpc-btc-1", "windcli-1", "tec-nfl-1"])
+        self.assertEqual(len(calls), 3)
+
 
 class WeatherArchiveParserTests(unittest.TestCase):
     def test_cli_station_extraction(self) -> None:
