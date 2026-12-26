@@ -636,6 +636,20 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
                     wall_seconds=10.0,
                 )
 
+            # One operational block BEFORE ok_metered and one AFTER so window=1 vs window=6 have distinct operational counts!
+            cl.record_preflight_block(
+                trial_id="roll_pf_blk",
+                pack_id="p_rpf",
+                mechanism_key="m_rpf",
+                family="metals_fix_15m",
+                venue="kalshi",
+                asset_class="metals",
+                aum_tier="tier0",
+                params={"b": 1},
+                block_reason="Intervening preflight block before final survivor",
+                verdict="BLOCKED_DATA",
+            )
+
             # One metered survivor + one explicit-empty-tags kill.
             pk_ok = _make_hypothesis_pack(root / "packs" / "ok_metered", tag="okm", lock=True)
             cl.reserve(
@@ -677,20 +691,7 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             )
             self.assertEqual(recursive.build_yield_scorecard(lp)["forced_mutations_due"], [])
 
-            # Rolling breakdown test across window=1 vs window=4 including BOTH operational block types
-            # (intervening PREFLIGHT_BLOCKED + reserved BLOCKED_INFRA) and historical extra family.
-            cl.record_preflight_block(
-                trial_id="roll_pf_blk",
-                pack_id="p_rpf",
-                mechanism_key="m_rpf",
-                family="metals_fix_15m",
-                venue="kalshi",
-                asset_class="metals",
-                aum_tier="tier0",
-                params={"b": 1},
-                block_reason="Intervening preflight block in rolling window",
-                verdict="BLOCKED_DATA",
-            )
+            # Rolling breakdown test across window=1 vs window=6 (intervening preflight block + trailing reserved block).
             pk_rb = _make_hypothesis_pack(root / "packs" / "p_res_blk", tag="rb")
             cl.reserve(
                 trial_id="roll_res_blk",
@@ -701,7 +702,7 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
                 asset_class="metals",
                 aum_tier="tier0",
                 params={"b": 2},
-                hypothesis_summary="Intervening reserved block in rolling window",
+                hypothesis_summary="Trailing reserved block in rolling window",
                 literature_refs=[],
                 pack_dir=pk_rb,
             )
@@ -714,8 +715,10 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             self.assertEqual(w1_fams["weather_emos"], 1)
             self.assertEqual(w1_fams["metals_fix_15m"], 0)
             self.assertEqual(w6_fams["metals_fix_15m"], 4)
-            self.assertEqual(sc_w1["rolling"]["blocked_attempts"], 2)
-            self.assertEqual(sc_w1["rolling"]["operational_block_counts"], {"blocked_data": 1, "blocked_infra": 1})
+            self.assertEqual(sc_w1["rolling"]["blocked_attempts"], 1)
+            self.assertEqual(sc_w1["rolling"]["operational_block_counts"], {"blocked_infra": 1})
+            self.assertEqual(sc_w6["rolling"]["blocked_attempts"], 2)
+            self.assertEqual(sc_w6["rolling"]["operational_block_counts"], {"blocked_data": 1, "blocked_infra": 1})
             self.assertEqual(sc_w1["rolling"]["scientific_failure_counts"], {})
             self.assertEqual(sc_w6["rolling"]["scientific_failure_counts"]["fee_death"], 4)
             self.assertEqual(sc_w6["rolling"]["scientific_since_last_mutation"], {})

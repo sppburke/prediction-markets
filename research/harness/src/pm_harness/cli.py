@@ -27,8 +27,8 @@ def _atomic_write_report(dest: Path, content: str, *, input_ledger: Path) -> Non
             suffix=".tmp",
             delete=False,
         ) as tf:
-            tf.write(content)
             tmp_name = tf.name
+            tf.write(content)
         os.replace(tmp_name, dest)
         tmp_name = None
     finally:
