@@ -95,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     p_st = sub.add_parser("frontier", help="Show campaign ledger summary or render FRONTIER_BRIEF.md")
     p_st.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
     p_st.add_argument("--priors", type=Path, default=camp_ledger.DEFAULT_PRIORS_PATH)
-    p_st.add_argument("--workers", type=int, default=10, help="Concurrent research worker count for 20% exploration floor")
+    p_st.add_argument("--workers", type=int, default=10, help="Concurrent research worker count for 20-percent exploration floor")
     p_st.add_argument("--markdown", action="store_true")
     p_st.add_argument("--write", type=Path, default=None, help="Write rendered Markdown brief atomically to path")
 
