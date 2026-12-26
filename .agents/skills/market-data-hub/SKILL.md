@@ -18,97 +18,99 @@ restatement.
 ## 1. Bind `prediction-markets`'s 3-way split manifest
 
 This repository's authoritative split-boundary manifest is `research/harness/configs/datasets.json`. Every
-path read from Layer-1 raw archives (`local/<domain>/<provider>/`), Layer-2 compacted daily Parquets
-(`local/clean/<domain>/<provider>/`), or Layer-3 staged batch workspaces (`local/batches/<batch_id>/`) MUST
-pass `pm_harness.firewall.validate_path_for_stage(path, stage)` and run inside
-`research/harness/scripts/sandbox.sh`.
+path read from Layer-3 staged batch workspaces (`local/batches/<batch_id>/<stage>/`), Layer-2 compacted
+daily Parquets (`local/clean/<domain>/<provider>/`), or Layer-1 raw archives (`local/<domain>/<provider>/`)
+MUST pass `pm_harness.firewall.validate_path_for_stage(path, stage)` (enforcing BOTH lower and upper date
+bounds across all valid semantic dates, including Dukascopy 0-based BI5 months, rejecting invalid dates and
+unregistered hub roots) and run inside `research/harness/scripts/sandbox.sh`.
 
-## 2. Stage an isolated zero-copy batch workspace (`hub_stage.py`, host coordinator only)
+## 2. Stage ONE authorized zero-copy batch workspace (`hub_stage.py`, host coordinator only)
 
-Sandboxed workers have persistent write access only to their selected pack and `/tmp`; **the host
-coordinator** runs `hub_stage.py build`, `list`, and `cleanup` outside the sandbox, while workers receive
-and validate only their authorized stage paths.
-
-Before launching a Stage-1 `dev_train` backtest wave or a lead-only `private_exam` run, materialize a
-disposable zero-copy batch under `/mnt/data/market-data/local/batches/<batch_id>/` with `TZ=UTC`:
+Sandboxed workers have persistent write access ONLY to their selected pack and `/tmp`; **the host
+coordinator** runs `hub_stage.py build`, `list`, and `cleanup` outside the sandbox (`--stage` is required):
 
 ```bash
-HUB_PY=/mnt/data/market-data/.venv/bin/python
 HUB_ROOT=/mnt/data/market-data
+HUB_PY="$HUB_ROOT/.venv/bin/python"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+BATCH="pm-wave-01"
 
-# Build zero-copy hard-linked stage folders + UTC cutoff-filtered metadata + read-only DuckDB views
-TZ=UTC "$HUB_PY" "$HUB_ROOT/scripts/hub_stage.py" build \
-  --batch pm-<wave> \
-  --manifest "$(git rev-parse --show-toplevel)/research/harness/configs/datasets.json" \
+TZ=UTC "$HUB_PY" -B "$HUB_ROOT/scripts/hub_stage.py" build \
+  --batch "$BATCH" \
+  --manifest "$REPO_ROOT/research/harness/configs/datasets.json" \
   --stage dev_train \
-  [--datasets kalshi_eye,weather_free,pmdata_polymarket_us] \
-  [--compile-pmticks KXBTC15M,KXETH15M,KXGOLD15M,KXSILVER15M,KXHIGHAUS]
+  --datasets kalshi_eye,weather_free,the_odds_api
 ```
 
-What `hub_stage.py` creates inside `/mnt/data/market-data/local/batches/pm-<wave>/`:
-- `dev_train/` — `0`-byte hard links to daily Parquets selected by filename date (`<= dev_train[1]`), plus
-  UTC-filtered copies of unpartitioned metadata files (`markets.parquet`, `settlements.parquet`). Because
-  `hub_stage.py` links partitioned files by filename date without inspecting row timestamps (and filters
-  metadata by `close_time`/`settled_at`), the host coordinator MUST independently verify partition bounds
-  (especially rejecting multi-date spanning files whose end date crosses the stage cutoff) and verify
-  outcome-availability timestamps before handing a batch to workers.
-- `dev_train.duckdb` — `< 1 MB` read-only DuckDB catalog exposing one SQL view per dataset.
-- `pmticks_dev_train/*.pmticks` — optional packed 32-byte little-endian tick streams consumed by
-  `research/engine/` (`pm-replay`). Treat `.pmticks` as a **limited book-replay input**: `hub_stage.py`
-  rounds fractional sizes to whole contracts, merges files by series, and emits snapshot-level/delta frames
-  only, while `pm-replay` maintains one book per stream, counts trade frames without matching resting
-  orders, generates fills on signal frames (walking depth for takers and assuming full fill for passive
-  makers), and omits unresolved markouts from horizon means (returning `0` only when none resolve). Require
-  per-market separation, snapshot resets, preserved fractional quantities, modeled maker fills, and observed
-  markout coverage before treating replay outputs as execution evidence.
+What `hub_stage.py build` publishes atomically under `/mnt/data/market-data/local/batches/<batch>/`:
+- `<stage>/` — `0`-byte POSIX hard links to Parquet and Dukascopy BI5 files whose semantic path dates all
+  lie strictly inside `[stage_start, stage_end]`, plus UTC `[stage_start, stage_end]`-filtered copies of
+  metadata Parquets (`markets`, `settlements`). Cross-device symlinks are refused.
+- `<stage>/preflight_manifest.json` (`market-data-preflight/v1`) — stage-isolated coverage manifest built
+  from Parquet footers (zero cross-stage information!) listing exact tables, file/row counts, observed date
+  spans, series, sports, schema columns, `has_markets`, `has_fee_metadata`, `has_settlements`, exact
+  day-level `book_trade_overlap_days`, `book_trade_series`, and `book_without_trade_series`.
+- `<stage>.duckdb` — read-only DuckDB catalog exposing clean per-table views (`<dataset>__<table>`, e.g.,
+  `kalshi_eye__book_l2`, `kalshi_eye__trades`, `kalshi_eye__markets`, `kalshi_eye__settlements`).
+- *Note on `.pmticks`:* `--compile-pmticks` / `pm-replay` remain prototype helpers (whole-contract rounded
+  sizes and merged series streams) and are not eligible for execution certification; use
+  `pm_harness.replay.L2Book` and `FifoMakerOrder` for exact `Decimal` replay.
 
-## 3. Query read-only inside `sandbox.sh`
+## 3. Preflight first, then query read-only inside positive-allowlist `sandbox.sh`
 
-- Pass `--batch pm-<wave>` to `research/harness/scripts/sandbox.sh --mode=agent --stage=dev_train` (or read
-  Layer-2 `local/clean/` paths validated through `pm_harness.firewall`).
-- Always open staged DuckDB catalogs read-only and set DuckDB's temp directory inside `/tmp` (because the
-  sandbox root is read-only while `/tmp` is writable):
-
-```python
-import duckdb
-con = duckdb.connect("/mnt/data/market-data/local/batches/pm-<wave>/dev_train.duckdb", read_only=True)
-con.execute("SET TimeZone = 'UTC'")
-con.execute("SET temp_directory = '/tmp/duckdb_tmp'")
-```
-
-- **Performance & vendor physics rules (verified on `dev_train`):**
-  - Filter on UTC `date` partitions first so single-day tests open one file instead of scanning a month.
-  - On large `TIMESTAMPTZ` tables (`100M+` trade rows), use exact integer nanosecond truncation
-    `epoch_ns(ts_recv) // 1000000000` (avoid `CAST(epoch(ts_recv) AS BIGINT)`, which rounds sub-second
-    `23:59:59.900Z` timestamps UP across the UTC midnight cutoff!) instead of `extract('hour' ...)` to
-    avoid per-row ICU timezone conversions.
-  - **Kalshi (`kalshi_eye`):** Fractional contract sizes (`size` float); price exact fees via
-    `pm_harness.venue_physics.kalshi_event_fee` (rounds upward to `$0.01` per order, so per-contract fee
-    depends on order quantity); CF Benchmarks BRTI settles on closed `[T-60, T]`.
-  - **Polymarket US (`pmdata_polymarket_us`):** `offer_prices` are YES asks; half-open `[T-60, T-1]` BRTI
-    averaging; pre-`2026-11-11` Up/Down files had recording gaps; preserve exact
-    `(market_slug, timestamp, local_timestamp)` replay order when reading or compacting L2.
-  - **Weather (`weather_free`):** NOAA NBM `is_high = true` `valid_utc` is `00:00Z` of the NEXT UTC day —
-    shift `-12h` to map to the local climate day (`MAE 1.74F` vs `4.34F` unshifted).
-  - **Strictly sealed holdout datasets:** `tickfoundry-kalshi` (`2026-12-18..2026-12-24`) and Day-0
-    `native-live` (`>= 2026-12-25`) are masked from `dev_train` and `private_exam` by `sandbox.sh` and
-    excluded from staged batches.
-
-## 4. Clean up disposable batches immediately after a wave (host coordinator only)
-
-Remove batch workspaces on the host as soon as the wave finishes (Layer-1 raw archives and Layer-2
-`local/clean/` stay untouched):
+1. Pass `--batch <batch>` to `research/harness/scripts/sandbox.sh --mode=agent --stage=dev_train` —
+   `sandbox.sh` mounts ONLY the authorized `<batch>/<stage>/`, `<stage>.duckdb`, and optional stage-specific
+   `pmticks_<stage>` directory (when present) read-only via positive allowlist (zero access to Layer-1 raw,
+   Layer-2 clean, host `MANIFEST.json`, or sibling stages; zero forbidden-path probing; never build custom
+   per-pack sandbox launchers!).
+2. Run zero-scan coverage preflight (`<100 ms`) BEFORE coding `strategy.py` or reserving trials:
 
 ```bash
-"$HUB_PY" "$HUB_ROOT/scripts/hub_stage.py" list
-"$HUB_PY" "$HUB_ROOT/scripts/hub_stage.py" cleanup pm-<wave>
+PYTHONPATH=research/harness/src python3 -B -m pm_harness preflight \
+  --batch-dir "$PM_MARKET_DATA_BATCH" \
+  --stage dev_train \
+  --dataset kalshi_eye \
+  --tables book_l2,trades,markets,settlements \
+  --series KXBTC15M \
+  --require-maker-replay --require-markets --require-official-settlement
+```
+
+3. Use `pm_harness.preflight.BatchContext().connect_duckdb()` (or open `<stage>.duckdb` read-only with
+   `SET TimeZone = 'UTC'`, `SET temp_directory = '/tmp/duckdb_pm'`, `SET memory_limit = '2GB'`,
+   `SET threads = 1`). Because `pytz` is not installed in `.venv`, always export timestamps as integer
+   nanoseconds (`epoch_ns(ts_recv)` or `epoch_ns(ts_recv) // 1000000000`; never `CAST(epoch(ts_recv) AS BIGINT)`,
+   which rounds `23:59:59.900Z` UP across UTC midnight!).
+4. **Verified vendor physics rules:**
+   - **Kalshi (`kalshi_eye`):** `book_l2` and `trades` are independent tables (`book_l2` has 236 series vs
+     fewer trade series); `markets` and `settlements` are date-partitioned (`markets/date=.../`); resolve
+     fees strictly from contract metadata via `pm_harness.venue_physics.resolve_kalshi_event_fee`
+     (`quadratic` vs `quadratic_with_maker_fees`, exact `fee_multiplier`, whole-cent ceiling per order,
+     fractional `DOUBLE` sizes); CF Benchmarks BRTI settles on the 60 samples `[T-60, T-1]` (verified
+     `3,666/3,666` in `r11`).
+   - **Polymarket US (`pmdata_polymarket_us`):** `offer_prices` are YES asks; `[T-60, T-1]` BRTI averaging;
+     pre-`2026-11-11` Up/Down files had recording gaps; preserve `(market_slug, timestamp, local_timestamp)`
+     order; `markets.parquet` lacks official strikes/settlement winners (never promote terminal quotes!).
+   - **The Odds API (`the_odds_api`):** Clean tree preserves `<sport>__<tier>__<date>.parquet` (zero
+     multi-sport collisions).
+   - **Dukascopy BI5 (`dukascopy_s3`):** Zero-based months (`00`..`11`); FX pairs (`EURUSD`, `GBPUSD`,
+     `USDJPY`, `USDCAD`) start `2025-05-20`, while metals/energy/indices span `2012–2025`.
+   - **Weather (`weather_free`):** NOAA NBM `is_high = true` `valid_utc` (`fhr=24`, `00:00Z`) maps to the
+     previous local climate day (`-12h` shift); historical NBM/ASOS lack observed vendor receipt timestamps.
+   - **Strictly sealed holdout datasets:** `tickfoundry-kalshi` (`2026-12-18..2026-12-24`) and Day-0
+     `native-live` (`>= 2026-12-25`) are excluded from `dev_train` and `private_exam` batches.
+
+## 4. Clean up disposable batches after a wave (host coordinator only)
+
+```bash
+"$HUB_PY" -B "$HUB_ROOT/scripts/hub_stage.py" list
+"$HUB_PY" -B "$HUB_ROOT/scripts/hub_stage.py" cleanup "$BATCH"
 ```
 
 ## 5. Compacting or registering new datasets (host operator only)
 
 1. Land raw vendor downloads or live recorder flushes under `/mnt/data/market-data/local/<domain>/<provider>/`
-   in UTC while enforcing `/mnt/data >= 255 GiB` free.
-2. Promote into daily sorted ZSTD Parquets under `local/clean/` via `/mnt/data/market-data/scripts/hub_compact.py`
-   (`hardlink` for already-daily files; `compact --sort-by ...` for small-file dumps or nightly live flushes).
-3. Update `/mnt/data/market-data/local/CATALOG.md`, `/mnt/data/market-data/local/inventory.json`, and
-   `research/harness/configs/datasets.json`.
+   in UTC while enforcing `/mnt/data >= 255 GiB` free (exit `42` below floor).
+2. Promote into `local/clean/` via `/mnt/data/market-data/scripts/hub_compact.py` (`hardlink` preserves full
+   non-date parent path identity with collision refusal; `compact --sort-by ...` compacts one table schema
+   per destination directory).
+3. Update `/mnt/data/market-data/local/CATALOG.md`, `inventory.json`, and `research/harness/configs/datasets.json`.

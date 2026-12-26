@@ -5,7 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import evidence, firewall, ledger as camp_ledger, registration, venue_physics
+from . import evidence, firewall, ledger as camp_ledger, preflight, registration, telemetry_physics, venue_physics
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,10 +30,12 @@ def main(argv: list[str] | None = None) -> int:
     p_fee = sub.add_parser("fee-calc", help="Compute exact Decimal venue fee")
     p_fee.add_argument("--venue", required=True, choices=["kalshi", "polymarket_us", "kalshi_perp", "cryptocom_spot"])
     p_fee.add_argument("--role", default="taker", choices=["taker", "maker"])
-    p_fee.add_argument("--contracts", type=int, default=1)
+    p_fee.add_argument("--contracts", default="1", help="Exact Decimal contract quantity (supports fractional sizes)")
     p_fee.add_argument("--price", default="0.50")
     p_fee.add_argument("--notional", default="1000")
     p_fee.add_argument("--series-type", default="standard")
+    p_fee.add_argument("--fee-type", default=None, help="Contract-level Kalshi fee_type metadata (e.g. quadratic, quadratic_with_maker_fees)")
+    p_fee.add_argument("--fee-multiplier", default="1", help="Contract-level Kalshi fee_multiplier metadata")
     p_fee.add_argument("--vip-tier", type=int, default=0)
 
     p_cap = sub.add_parser("capacity", help="Compute square-root impact capacity ceiling")
@@ -64,6 +66,20 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--hypothesis", required=True)
     p_res.add_argument("--lit-ref", action="append", default=[])
     p_res.add_argument("--pack-dir", type=Path, required=True, help="Pack dir validated via Explain-the-Mechanism-First before reserving")
+    p_res.add_argument("--execution-profile-sha256", default="", help="Optional frozen execution_physics.v1 SHA-256 bound to this reservation")
+
+    p_rb = sub.add_parser("record-block", help="Record a pre-reservation BLOCKED_DATA/INFRA/POWER event without locking the fingerprint")
+    p_rb.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
+    p_rb.add_argument("--trial-id", required=True)
+    p_rb.add_argument("--pack-id", required=True)
+    p_rb.add_argument("--mechanism-key", required=True)
+    p_rb.add_argument("--family", required=True, choices=[f[0] for f in camp_ledger.FRONTIER_FAMILIES])
+    p_rb.add_argument("--venue", required=True)
+    p_rb.add_argument("--asset-class", required=True)
+    p_rb.add_argument("--aum-tier", default="tier0")
+    p_rb.add_argument("--params-json", default="{}")
+    p_rb.add_argument("--reason", required=True)
+    p_rb.add_argument("--verdict", default="BLOCKED_DATA", choices=sorted(camp_ledger.NON_SCIENTIFIC_VERDICTS))
 
     p_cmp = sub.add_parser("complete", help="Atomically close an open dev_train trial in the campaign ledger")
     p_cmp.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
@@ -79,8 +95,38 @@ def main(argv: list[str] | None = None) -> int:
     p_st = sub.add_parser("frontier", help="Show campaign ledger summary or render FRONTIER_BRIEF.md")
     p_st.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
     p_st.add_argument("--priors", type=Path, default=camp_ledger.DEFAULT_PRIORS_PATH)
+    p_st.add_argument("--workers", type=int, default=10, help="Concurrent research worker count for 20-percent exploration floor")
     p_st.add_argument("--markdown", action="store_true")
     p_st.add_argument("--write", type=Path, default=None, help="Write rendered Markdown brief atomically to path")
+
+    p_pf = sub.add_parser("preflight", help="Fast zero-scan coverage preflight on staged batch preflight_manifest.json")
+    p_pf.add_argument("--batch-dir", type=Path, required=True)
+    p_pf.add_argument("--stage", default="dev_train", choices=sorted(firewall.VALID_STAGES))
+    p_pf.add_argument("--dataset", required=True)
+    p_pf.add_argument("--tables", default="")
+    p_pf.add_argument("--series", default="")
+    p_pf.add_argument("--sports", default="")
+    p_pf.add_argument("--min-days", type=int, default=1)
+    p_pf.add_argument("--require-maker-replay", action="store_true")
+    p_pf.add_argument("--require-official-settlement", action="store_true")
+    p_pf.add_argument("--require-markets", action="store_true")
+
+    p_pt = sub.add_parser("publish-telemetry", help="Sanitize & publish outcome-blind execution_physics.v1 JSON")
+    p_pt.add_argument("--input-jsonl", type=Path, required=True)
+    p_pt.add_argument("--venue", required=True, choices=sorted(firewall.APPROVED_EXECUTION_VENUES))
+    p_pt.add_argument("--execution-mode", required=True, choices=sorted(telemetry_physics.VALID_EXECUTION_MODES))
+    p_pt.add_argument("--cutoff-ns", type=int, required=True)
+    p_pt.add_argument("--public-out", type=Path, required=True)
+    p_pt.add_argument("--private-receipt-out", type=Path, default=None)
+
+    p_vt = sub.add_parser("verify-telemetry", help="Verify worker-visible execution_physics.v1 JSON & SHA-256")
+    p_vt.add_argument("profile_path", type=Path)
+    p_vt.add_argument("--expected-sha256", default=None)
+    p_vt.add_argument("--schema-only", action="store_true", help="Validate schema/canonical bytes only (reports verified=false)")
+
+    p_ct = sub.add_parser("compare-traces", help="Compare golden_inputs/intents/execution JSONL traces for exact parity")
+    p_ct.add_argument("expected_jsonl", type=Path)
+    p_ct.add_argument("actual_jsonl", type=Path)
 
     args = ap.parse_args(argv)
 
@@ -114,7 +160,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "fee-calc":
         if args.venue == "kalshi":
-            fee = venue_physics.kalshi_event_fee(args.contracts, args.price, role=args.role, series_type=args.series_type)
+            if args.fee_type is not None:
+                fee = venue_physics.resolve_kalshi_event_fee(
+                    args.contracts,
+                    args.price,
+                    role=args.role,
+                    fee_type=args.fee_type,
+                    fee_multiplier=args.fee_multiplier,
+                )
+            else:
+                fee = venue_physics.kalshi_event_fee(
+                    args.contracts,
+                    args.price,
+                    role=args.role,
+                    series_type=args.series_type,
+                    fee_multiplier=args.fee_multiplier,
+                )
         elif args.venue == "polymarket_us":
             fee = venue_physics.polymarket_us_fee(args.contracts, args.price, role=args.role, is_combo=(args.series_type == "combo"))
         elif args.venue == "kalshi_perp":
@@ -168,6 +229,24 @@ def main(argv: list[str] | None = None) -> int:
             hypothesis_summary=args.hypothesis,
             literature_refs=args.lit_ref,
             pack_dir=args.pack_dir,
+            execution_profile_sha256=args.execution_profile_sha256,
+        )
+        print(json.dumps(rec, indent=2))
+        return 0
+
+    if args.cmd == "record-block":
+        cl = camp_ledger.CampaignLedger(args.ledger)
+        rec = cl.record_preflight_block(
+            trial_id=args.trial_id,
+            pack_id=args.pack_id,
+            mechanism_key=args.mechanism_key,
+            family=args.family,
+            venue=args.venue,
+            asset_class=args.asset_class,
+            aum_tier=args.aum_tier,
+            params=json.loads(args.params_json),
+            block_reason=args.reason,
+            verdict=args.verdict,
         )
         print(json.dumps(rec, indent=2))
         return 0
@@ -206,17 +285,85 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "frontier":
         cl = camp_ledger.CampaignLedger(args.ledger)
         if args.write is not None:
-            brief = cl.render_frontier_brief(priors_path=args.priors)
+            brief = cl.render_frontier_brief(priors_path=args.priors, worker_count=args.workers)
             args.write.parent.mkdir(parents=True, exist_ok=True)
             tmp = args.write.with_suffix(args.write.suffix + ".tmp")
             tmp.write_text(brief, encoding="utf-8")
             tmp.replace(args.write)
             print(json.dumps({"wrote": str(args.write), "bytes": len(brief.encode("utf-8"))}))
         elif args.markdown:
-            print(cl.render_frontier_brief(priors_path=args.priors), end="")
+            print(cl.render_frontier_brief(priors_path=args.priors, worker_count=args.workers), end="")
         else:
-            print(json.dumps(cl.summarize(), indent=2))
+            print(json.dumps(cl.summarize(worker_count=args.workers), indent=2))
         return 0
+
+    if args.cmd == "preflight":
+        res = preflight.check_preflight(
+            args.batch_dir,
+            stage=args.stage,
+            dataset=args.dataset,
+            tables=[t.strip() for t in args.tables.split(",") if t.strip()],
+            series=[s.strip() for s in args.series.split(",") if s.strip()],
+            sports=[s.strip() for s in args.sports.split(",") if s.strip()],
+            min_days=args.min_days,
+            require_maker_replay=args.require_maker_replay,
+            require_official_settlement=args.require_official_settlement,
+            require_markets=args.require_markets,
+        )
+        print(json.dumps(res.to_dict(), indent=2))
+        return 0 if res.passed else 1
+
+    if args.cmd == "publish-telemetry":
+        obs = [json.loads(ln) for ln in args.input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        prior_ids = None
+        if args.private_receipt_out is not None and args.private_receipt_out.is_file():
+            prior_doc = json.loads(args.private_receipt_out.read_text(encoding="utf-8"))
+            if isinstance(prior_doc, dict) and isinstance(prior_doc.get("published_obs_ids"), list):
+                prior_ids = prior_doc["published_obs_ids"]
+        pub = telemetry_physics.build_execution_physics(
+            obs,
+            venue=args.venue,
+            execution_mode=args.execution_mode,
+            cutoff_ns=args.cutoff_ns,
+            prior_published_ids=prior_ids,
+        )
+        out_meta = telemetry_physics.publish_execution_physics(
+            pub,
+            public_out=args.public_out,
+            private_receipt_out=args.private_receipt_out,
+        )
+        print(json.dumps({**out_meta, "qualified_count": pub.qualified_count, "published_cadence_n": pub.published_cadence_n}, indent=2))
+        return 0
+
+    if args.cmd == "verify-telemetry":
+        if args.schema_only and args.expected_sha256:
+            print(json.dumps({"verified": False, "error": "Pass either --expected-sha256 or --schema-only, not both."}))
+            return 2
+        if not args.expected_sha256 and not args.schema_only:
+            print(
+                json.dumps({
+                    "verified": False,
+                    "error": "Provide --expected-sha256 from the reservation ledger, or pass --schema-only for schema validation.",
+                }),
+            )
+            return 2
+        doc, sha = telemetry_physics.verify_execution_physics(
+            args.profile_path,
+            expected_sha256=args.expected_sha256,
+            require_expected_sha256=not args.schema_only,
+        )
+        print(json.dumps({
+            "verified": bool(args.expected_sha256) and not args.schema_only,
+            "schema_valid": True,
+            "artifact_sha256": sha,
+            "profile": doc,
+        }, indent=2))
+        return 0
+
+    if args.cmd == "compare-traces":
+        ok, diffs = registration.compare_golden_traces(args.expected_jsonl, args.actual_jsonl)
+        print(json.dumps({"matched": ok, "diffs": diffs}, indent=2))
+        return 0 if ok else 1
 
     return 2
 
