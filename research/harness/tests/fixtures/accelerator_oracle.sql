@@ -144,6 +144,7 @@ WITH intervals AS (
     CROSS JOIN (VALUES ('100ms', 100000000), ('1s', 1000000000), ('5s', 5000000000)) h(label, horizon)
 ), observations AS (
     SELECT g.*, CASE WHEN g.fill_mid IS NOT NULL AND b.ts_recv >= g.target-g.age_ns AND b.generation=g.generation
+        AND (b.ts_venue IS NULL OR b.ts_venue <= g.target)
         AND EXISTS (SELECT 1 FROM books t WHERE t.ticker=g.ticker AND t.ts_recv >= g.target)
         AND NOT EXISTS (SELECT 1 FROM intervals t WHERE t.ticker=g.ticker
                         AND t.ts_recv > g.ts_recv AND t.ts_recv <= g.target
@@ -160,26 +161,26 @@ FROM observations GROUP BY ALL;
 -- then round up once in cents. Quantities in this order are whole contracts.
 CREATE TEMP TABLE costs AS
 WITH depth AS (
-    SELECT o.ticker, o.payout_cents, ((1-price)*100)::BIGINT AS p,
+    SELECT o.ticker, o.payout_cents, (1-price)::DECIMAL(18,4) AS p,
            least(depth, greatest(0, qty + depth - sum(depth) OVER (ORDER BY price DESC)))::BIGINT AS q
     FROM raw_walk o JOIN levels USING (ticker, ts_recv) WHERE side='no'
 ), charges AS (
-    SELECT *, 7*q*p*(100-p) AS numerator FROM depth
+    SELECT *, 7*q*p*(1-p) AS fee_cents FROM depth
 )
-SELECT (sum(numerator)+9999)//10000 AS order_fee_cents,
-       sum((numerator+9999)//10000) AS per_level_cents,
-       sum(q*(payout_cents-p)) - order_fee_cents AS net_cents
+SELECT ceil(sum(fee_cents)) AS order_fee_cents,
+       sum(ceil(fee_cents)) AS per_level_cents,
+       sum(q*(payout_cents-100*p)) - order_fee_cents AS net_cents
 FROM charges;
 
 CREATE TEMP TABLE calendar AS
-SELECT decision_ns, date_diff('day', DATE '1970-01-01', climate_date::DATE)*86400000000000
+SELECT decision_ns, station, date_diff('day', DATE '1970-01-01', climate_date::DATE)*86400000000000
        - offset_minutes::BIGINT*60000000000 AS start_ns, start_ns+86400000000000 AS end_ns
 FROM raw_cuts;
 
 CREATE TEMP TABLE observations AS
 WITH minutes AS (
     SELECT DISTINCT c.decision_ns, a.station, a.valid_ns, a.revision, a.received_ns, a.temp_f
-    FROM raw_cuts c JOIN calendar b USING (decision_ns) JOIN raw_asos a USING (station)
+    FROM raw_cuts c JOIN calendar b USING (decision_ns, station) JOIN raw_asos a USING (station)
     WHERE a.valid_ns >= b.start_ns AND a.valid_ns < b.end_ns AND a.verified
       AND length(trim(a.revision)) > 0 AND a.valid_ns%60000000000=0
       AND a.received_ns BETWEEN a.valid_ns AND c.decision_ns
@@ -192,7 +193,7 @@ QUALIFY count(*) OVER cut = 5 AND count(DISTINCT valid_ns) OVER cut = 5
     AND countif(isfinite(temp_f)) OVER cut = 5;
 
 CREATE TEMP TABLE averages AS
-SELECT decision_ns, sum(temp_f)*0.2 AS mean_f FROM observations GROUP BY decision_ns;
+SELECT decision_ns, station, sum(temp_f)*0.2 AS mean_f FROM observations GROUP BY decision_ns, station;
 
 CREATE TEMP TABLE vintages AS
 WITH eligible AS (
@@ -223,38 +224,43 @@ QUALIFY dense_rank() OVER (PARTITION BY decision_ns,source,station,model,variabl
     ORDER BY runtime_ns DESC, IF(bulletin IS NULL, NULL, published_ns) DESC)=1;
 
 CREATE TEMP TABLE weather_refusals AS
-SELECT decision_ns, 'iem_asos_1m' AS source FROM raw_cuts ANTI JOIN averages USING (decision_ns)
+SELECT decision_ns, station, 'iem_asos_1m' AS source FROM raw_cuts ANTI JOIN averages USING (decision_ns, station)
 UNION ALL
-SELECT decision_ns, source FROM raw_cuts
+SELECT decision_ns, station, source FROM raw_cuts
 CROSS JOIN (SELECT DISTINCT source, model, variable FROM raw_targets)
 ANTI JOIN vintages USING (decision_ns, station, source, model, variable);
 
 -- An NBM assignment needs one bulletin covering the whole station × lead grid at each issue.
 CREATE TEMP TABLE nbm_checks AS
 WITH bulletins AS (
-    SELECT c.decision_ns, c.runtime_utc, f.etag, count(DISTINCT f.published_utc) AS publications,
-           count(DISTINCT (f.station, f.fhr)) FILTER (f.fhr IN c.leads) AS covered
+    SELECT c.decision_ns, c.runtime_utc, f.etag,
+           count(DISTINCT f.published_utc) > 1 OR bool_or(
+               f.is_multipart IS NOT FALSE OR f.published_utc IS NULL OR f.published_utc < c.runtime_utc
+               OR f.etag IS NULL OR NOT regexp_full_match(f.etag, '[a-fA-F0-9]{32}')
+           ) AS invalid_publication,
+           count(DISTINCT (f.station, f.fhr)) FILTER (
+               f.fhr IN c.leads AND f.receipt_verified AND f.valid_utc < c.expiry_ns
+               AND f.published_utc <= f.received_ns
+           ) AS covered
     FROM raw_nbm_requests c JOIN raw_nbm_rows f USING (runtime_utc)
-    WHERE f.station IN c.stations AND f.receipt_verified AND NOT f.is_multipart
-      AND regexp_full_match(f.etag, '[a-fA-F0-9]{32}') AND f.valid_utc < c.expiry_ns
-      AND f.published_utc BETWEEN c.runtime_utc AND f.received_ns AND f.received_ns <= c.decision_ns
+    WHERE f.station IN c.stations AND (f.received_ns IS NULL OR f.received_ns <= c.decision_ns)
     GROUP BY c.decision_ns, c.runtime_utc, f.etag
 )
 SELECT decision_ns, runtime_utc, CASE
-    WHEN max(publications) > 1 THEN 'UNVERIFIED_PUBLICATION'
+    WHEN bool_or(invalid_publication) THEN 'UNVERIFIED_PUBLICATION'
     WHEN coalesce(max(covered), 0) < len(stations)*len(leads) THEN 'UNVERIFIED_AVAILABILITY'
 END AS refusal
 FROM raw_nbm_requests LEFT JOIN bulletins USING (decision_ns, runtime_utc)
 GROUP BY decision_ns, runtime_utc, stations, leads;
 
 CREATE TEMP TABLE reports AS
-SELECT c.decision_ns, r.product_id, r.published_ns, r.received_ns, r.high_f
+SELECT c.decision_ns, c.station, r.product_id, r.published_ns, r.received_ns, r.high_f
 FROM raw_cuts c JOIN raw_cli r USING (station)
 WHERE r.climate_date=c.report_date AND r.verified
   AND r.published_ns >= date_diff('day', DATE '1970-01-01', c.report_date::DATE)*86400000000000
                        - c.offset_minutes::BIGINT*60000000000
   AND r.published_ns <= r.received_ns AND r.received_ns <= c.decision_ns
-QUALIFY row_number() OVER (PARTITION BY c.decision_ns ORDER BY r.published_ns DESC)=1;
+QUALIFY row_number() OVER (PARTITION BY c.decision_ns, c.station ORDER BY r.published_ns DESC)=1;
 
 -- PMData replaces both ladders. A delayed venue snapshot cannot roll back the current one.
 CREATE TEMP TABLE pm_receipts AS
@@ -278,12 +284,18 @@ UNION ALL
 SELECT market_slug, local_timestamp, timestamp, ordinal, 'no',
        1-unnest(offer_prices), unnest(offer_sizes) FROM pm_receipts WHERE available;
 
+CREATE TEMP TABLE pm_trade_conflicts AS
+SELECT market_slug, trade_id, 'conflicting trade identity' AS refusal
+FROM raw_pm_trades GROUP BY market_slug, trade_id
+HAVING count(DISTINCT (timestamp, event_type, state, maker_side, taker_side, price, quantity)) > 1;
+
 CREATE TEMP TABLE pm_prints AS
 SELECT market_slug, local_timestamp, timestamp, ordinal, trade_id,
        IF(taker_side='ORDER_SIDE_SELL','yes','no') AS side,
        IF(taker_side='ORDER_SIDE_SELL',price,1-price) AS passive_price, quantity
-FROM raw_pm_trades
+FROM raw_pm_trades ANTI JOIN pm_trade_conflicts USING (market_slug)
 WHERE event_type='trade' AND state='TRADE_STATE_NEW'
+  AND (timestamp IS NULL OR timestamp <= local_timestamp)
   AND (maker_side,taker_side) IN (('ORDER_SIDE_BUY','ORDER_SIDE_SELL'),('ORDER_SIDE_SELL','ORDER_SIDE_BUY'))
 QUALIFY row_number() OVER (PARTITION BY market_slug,trade_id ORDER BY local_timestamp,ordinal)=1;
 

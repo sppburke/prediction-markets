@@ -357,7 +357,7 @@ class BatchContext:
         lo, hi = (dt.date.fromisoformat(d) for d in bounds)
         return (lo - _EPOCH).days * _DAY, ((hi - _EPOCH).days + 1) * _DAY
 
-    def _files(self, con, dataset: str, table: str) -> Iterator[Path]:
+    def _files(self, con, dataset: str, table: str, *, series: tuple[str, ...] = ()) -> Iterator[Path]:
         """Read the publisher's concrete list without executing arbitrary SQL stored in a view."""
         view = f"{dataset}__{table}"
         source = self.manifest["datasets"][dataset]
@@ -377,17 +377,27 @@ class BatchContext:
         paths = re.findall(r"'(?:[^']|'')*'", literals)
         _require(", ".join(paths) == literals and len(set(paths)) == len(paths) == meta["files"], "BATCH_MISMATCH")
         base = self.batch_dir / "dev_train" / dataset
+        missing = set(series)
         for literal in paths:
             path = Path(literal[1:-1].replace("''", "'"))
             if not path.is_relative_to(base) or path.suffix != ".parquet":
                 raise PermissionError
             rel = path.relative_to(base)
-            parts = rel.parts[1:] if rel.parts[0] == "data" else rel.parts
-            _require(parts and (parts[0] == table or rel.stem == table or
-                     rel.stem.startswith((table + "-", table + "_"))), "BATCH_MISMATCH")
+            parts = rel.parts
+            _require(parts[0] == table or parts[:2] == ("data", table) or rel.stem == table or
+                     rel.stem.startswith((table + "-", table + "_")), "BATCH_MISMATCH")
             if table == "noaa_hrrr_3km":
                 _require(not any(p.startswith("noaa_hrrr_3km_f00_f18") for p in parts), "BATCH_MISMATCH")
+            if series:
+                tokens = [p[7:] for p in (*parts[:-1], *rel.stem.split("__")) if p.startswith("series=")]
+                if not tokens:
+                    match = re.match(r"(?:book_l2|trades|ticker|bbo_1m)-([A-Za-z0-9_]+)-20\d\d-", path.name)
+                    tokens = [match[1]] if match else []
+                if not tokens or any(t not in series for t in tokens):
+                    continue
+                missing.difference_update(tokens)
             yield path
+        _require(not missing, "INSUFFICIENT_COVERAGE")
 
     def _validate_file(self, path: Path) -> None:
         _concrete(path)
@@ -401,15 +411,8 @@ class BatchContext:
         import pyarrow.parquet as pq
 
         _require(self.approved_batch_id and self.stage == "dev_train", "STAGE_REJECTED")
-        for path in self._files(con, dataset, table):
+        for path in self._files(con, dataset, table, series=series):
             rel = path.relative_to(self.batch_dir / "dev_train" / dataset)
-            if series:
-                tokens = [p[7:] for p in (*rel.parts[:-1], *rel.stem.split("__")) if p.startswith("series=")]
-                if not tokens:
-                    match = re.match(r"(?:book_l2|trades)-([A-Za-z0-9_]+)-20\d\d-", path.name)
-                    tokens = [match[1]] if match else []
-                if not tokens or any(t not in series for t in tokens):
-                    continue
             if days:
                 dates = firewall._extract_dates_strict(str(rel))
                 if dates:
@@ -1064,18 +1067,19 @@ def check_assignment(
         with ctx.connect_duckdb() as con:
             views = con.execute("SELECT view_name FROM duckdb_views() WHERE schema_name='main' AND NOT internal").fetchall()
             _require(sorted(v for v, in views) == ctx.manifest["views"], "BATCH_MISMATCH")
-            # Row projections validate their own views. Other requirements need only the catalog and paths.
+            # Primary projections prune by series and day, so cannot verify supplemental coverage.
             projected = {_book(req), "markets"}
             if req.mode == "maker":
                 projected.add("trades")
             if req.require_official_settlement:
                 projected.add("settlements")
-            requested = {(need.dataset, table) for need in (req, *req.coverage) for table in need.tables}
-            for dataset, table in sorted(requested):
-                if dataset == req.dataset and table in projected:
-                    continue
-                if ctx.manifest["datasets"][dataset]["tables"][table]["format"] == "parquet":
-                    for path in ctx._files(con, dataset, table):
+            for need in (req, *req.coverage):
+                for table in need.tables:
+                    meta = ctx.manifest["datasets"][need.dataset]["tables"][table]
+                    if need is req and (table in projected or meta["format"] != "parquet"):
+                        continue
+                    series = need.series if need is not req and meta["series"] else ()
+                    for path in ctx._files(con, need.dataset, table, series=series):
                         ctx._validate_file(path)
             book = _contract_days(ctx, con, req, _book(req), required)
             if req.mode == "maker":

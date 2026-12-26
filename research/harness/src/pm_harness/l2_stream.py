@@ -686,8 +686,11 @@ def maker_markouts(
             if ((prev.source, prev.contract) != (state.source, state.contract)
                     or state.ts_recv_ns <= prev.ts_recv_ns):
                 raise ValueError("markouts require one receipt-ordered contract")
+            # Kalshi's maximum venue time gates the horizon, independent of intermediate receipts.
             if (prev.yes_mid is None or (state.source == KALSHI and prev.generation != state.generation)
-                    or not _fresh(prev.source, prev.ts_recv_ns, prev.ts_venue_ns, state.ts_recv_ns, max_book_age_ns)):
+                    or state.ts_recv_ns - prev.ts_recv_ns > max_book_age_ns
+                    or (state.source == PMUS and not _fresh(
+                        PMUS, prev.ts_recv_ns, prev.ts_venue_ns, state.ts_recv_ns, max_book_age_ns))):
                 segment += 1
         times.append(state.ts_recv_ns)
         segments.append(segment)

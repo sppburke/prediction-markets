@@ -1,6 +1,7 @@
 """Mandatory host parity. Only synthetic inputs, including all positive receipt evidence."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from datetime import date, timedelta
@@ -97,6 +98,16 @@ def makers(events, orders, *, age=6*SECOND, cancel_on=lambda order, frame: False
     return list(l2.replay_makers(frames, orders, cancel_on=cancel_on, max_book_age_ns=age, stream_end_ns=end))
 
 
+def skew_book(receipt_ms, venue_ms):
+    ms = SECOND // 1000
+    return [
+        *snapshot(T), book(T+30*ms, "yes", ".40", -1, snapshot=False),
+        book(T+40*ms, "yes", ".42", 1, snapshot=False) | {"ts_venue": T+venue_ms*ms},
+        book(T+70*ms, "yes", ".39", 1, snapshot=False) | {"ts_recv": T+receipt_ms*ms},
+        book(T+30*ms+5*SECOND, "yes", ".39", 1, snapshot=False),
+    ]
+
+
 def market_inputs():
     rows = [
         *snapshot(T), book(T+1, None, None, None), book(T+2, "", 0, 0),
@@ -170,10 +181,10 @@ def market_inputs():
 
 def bulletin_inputs():
     requests, rows = [], []
-    for i, (second_etag, skew) in enumerate([("a", 0), ("a", 1), ("b", 0)]):
+    for i, (second_etag, skew) in enumerate([("a", 0), ("a", 1), ("b", 0), ("a", 0), ("a", 0)]):
         issue = T+i*HOUR
         cut = dict(runtime_utc=issue, stations=["KMDW", "KSEA"], leads=[12-i, 24-i],
-                   decision_ns=T+4*HOUR, expiry_ns=T+2*DAY)
+                   decision_ns=T+6*HOUR, expiry_ns=T+2*DAY)
         requests.append(cut)
         for station, etag, offset in [("KMDW", "a", 0), ("KSEA", second_etag, skew)]:
             publication = issue+HOUR+offset
@@ -182,8 +193,10 @@ def bulletin_inputs():
                                  fhr=lead, is_high=lead+i == 24, climate_date=DAY0.isoformat(), txn_mean_f=52,
                                  published_utc=publication, received_ns=publication+SECOND, receipt_verified=True,
                                  etag=etag*32, is_multipart=False))
-    # A newer partial revision must not hide an older complete bulletin.
-    rows.append(rows[0] | dict(etag="c"*32, published_utc=T+HOUR+SECOND))
+        # A partial revision can coexist with a complete bulletin only with publication proof.
+        if i in (0, 3, 4):
+            rows.append(rows[-1] | dict(etag="c"*32, published_utc=publication+SECOND,
+                                        is_multipart={0: False, 3: None, 4: True}[i]))
     return dict(nbm_requests=requests, nbm_rows=rows)
 
 
@@ -240,24 +253,24 @@ def features(raw):
     for cut in raw["cuts"]:
         t, station = cut["decision_ns"], cut["station"]
         start, end = wx.climate_day_bounds(cut["climate_date"], standard_utc_offset_minutes=cut["offset_minutes"])
-        calendar.append((t, start, end))
+        calendar.append((t, station, start, end))
         window = wx.asos_window_5m(obs, station=station, climate_start_ns=start,
                                    observation_end_ns=cut["observation_ns"], decision_ns=t)
         if window is None:
-            refusals.append((t, "iem_asos_1m"))
+            refusals.append((t, station, "iem_asos_1m"))
         else:
-            averages.append((t, window.mean_f))
+            averages.append((t, station, window.mean_f))
             observations.extend((t, r.station, r.valid_ns, r.revision, r.received_ns, r.temp_f)
                                 for r in window.observations)
         report_start, _ = wx.climate_day_bounds(cut["report_date"], standard_utc_offset_minutes=cut["offset_minutes"])
         report = wx.cli_asof(cli, station=station, climate_date=cut["report_date"], climate_start_ns=report_start,
                              variable="high_f", decision_ns=t)
-        reports.append((t, report.product_id, report.published_ns, report.received_ns, report.value))
+        reports.append((t, station, report.product_id, report.published_ns, report.received_ns, report.value))
         for (source, model, var), targets in required.items():
             vintage = wx.forecast_asof(rows, station=station, model=model, variable=var, decision_ns=t,
                                        targets_ns=targets, expiry_ns=cut["expiry_ns"])
             if vintage is None:
-                refusals.append((t, source))
+                refusals.append((t, station, source))
                 continue
             for r in vintage.rows:
                 vintages.append((t, r.source, r.station, r.model, r.variable, vintage.runtime_ns,
@@ -278,11 +291,16 @@ class OracleParity(unittest.TestCase):
         cls.weather["asos"].append(first | {"temp_f": first["temp_f"] + 50})
         low = next(r for r in cls.weather["forecasts"] if r["source"] == NBM and r["target_ns"] == T+12*HOUR)
         low.update(etag="b"*32, revision="b"*32)
-        cls.db = duckdb.connect(config={"threads": 1})
-        cls.addClassCleanup(cls.db.close)
-        for name, rows in (cls.market | cls.weather).items():
-            cls.db.register("raw_"+name, pa.Table.from_pylist(rows))
-        cls.db.execute((HERE.parent / "fixtures" / "accelerator_oracle.sql").read_text())
+        cls.db = cls.oracle()
+
+    @classmethod
+    def oracle(cls, **overrides):
+        db = duckdb.connect(config={"threads": 1})
+        cls.addClassCleanup(db.close)
+        for name, rows in (cls.market | cls.weather | overrides).items():
+            db.register("raw_"+name, pa.Table.from_pylist(rows))
+        db.execute((HERE.parent / "fixtures" / "accelerator_oracle.sql").read_text())
+        return db
 
     def compare(self, name, rows):
         self.assertTrue(rows, name)
@@ -350,16 +368,76 @@ class OracleParity(unittest.TestCase):
                 net = walk.filled_qty - walk.gross_cost_usd - walk.total_fee_usd
                 self.compare("costs", [(walk.total_fee_usd*100, wrong*100, net*100)])
 
+    def test_future_venue_clock_at_markout_target(self):
+        ms = SECOND // 1000
+        rows = skew_book(70, venue_ms=600)
+        fill = T+30*ms
+        order = request(decision_ns=T+10*ms, entry=T+20*ms, deadline=T+40*ms, qty=D(1))
+        raw = dict(order_id=order.order_id, ticker=order.contract, side=order.side, price=order.price,
+                   qty=order.qty, decision_ns=order.decision_ns, entry_ns=order.effective_entry_ns,
+                   deadline_ns=order.deadline_ns, delay_ns=order.cancel_delay_ns, age_ns=6*SECOND,
+                   inclusive=order.include_entry)
+        self.db = self.oracle(book=[dict(ordinal=i, **r) for i, r in enumerate(rows)],
+                              trades=[dict(ordinal=0, **trade(fill))], orders=[raw])
+        tape = project(rows) + project([trade(fill)], trades=True)
+        result, = makers(tape, [order])
+        states = [f.mid_state for f in l2.receipt_frames(tape) if f.rows]
+        marks = l2.maker_markouts(result.fills, states, side=order.side, max_book_age_ns=raw["age_ns"],
+                                  stream_end_ns=states[-1].ts_recv_ns)
+        self.assertEqual(marks.coverage_counts, {"100ms": (0, 1), "1s": (1, 1), "5s": (1, 1)})
+        self.compare("markouts", [(order.order_id, h, marks.numerators[h], marks.observed_qty[h],
+                                   *marks.coverage_counts[h]) for h in HORIZONS])
+
+    def test_four_decimal_walk(self):
+        rows = [book(T, "yes", ".40", 1, ticker="F"), book(T, "no", ".4999", 100, ticker="F")]
+        self.db = self.oracle(book=[dict(ordinal=i, **r) for i, r in enumerate(rows)],
+                              walk=[dict(ticker="F", ts_recv=T, qty=100, payout_cents=100)])
+        frame, = l2.receipt_frames(project(rows))
+        walk = frame.book.walk_taker("yes", 100, order_fee_fn=fees.kalshi_multi_fill_fee)
+        self.assertEqual(walk.fills, ((D(".5001"), D(100)),))
+        net = (walk.filled_qty - walk.gross_cost_usd - walk.total_fee_usd)*100
+        self.assertEqual(net, 4824)
+        self.compare("costs", [(walk.total_fee_usd*100, walk.total_fee_usd*100, net)])
+
+    def test_pm_conflicting_raw_identity(self):
+        rows = [pm_trade(T), pm_trade(T, state="TRADE_STATE_CANCELED")]
+        with self.assertRaisesRegex(ValueError, "conflicting trade identity") as conflict:
+            project(rows, source=PM, trades=True, chunk=1)
+        self.db = self.oracle(pm_trades=[dict(ordinal=i, **r) for i, r in enumerate(rows)])
+        self.compare("pm_trade_conflicts", [("P", rows[0]["trade_id"], str(conflict.exception))])
+        self.assertEqual(self.db.execute("SELECT * FROM pm_prints").fetchall(), [])
+
     def test_weather(self):
         actual = features(self.weather)
         first = self.weather["cuts"][0]["decision_ns"]
-        self.assertCountEqual(actual["weather_refusals"], [(first, "iem_asos_1m"), (first, NBM)])
+        self.assertCountEqual(actual["weather_refusals"], [(first, "ORD", "iem_asos_1m"), (first, "ORD", NBM)])
         for name, rows in actual.items():
             self.compare(name, rows)
         revisions = [r | {"revision": "new-" + r["revision"]} for r in self.weather["asos"]]
         revised = features(self.weather | {"asos": revisions})
         self.assertEqual(actual["averages"], revised["averages"])
         self.assertNotEqual(hashlib.sha256(canonical(actual)).digest(), hashlib.sha256(canonical(revised)).digest())
+
+    def test_simultaneous_station_windows(self):
+        raw = weather_inputs(decisions=3)
+        raw["cuts"] = raw["cuts"][1:]
+        for key in ("cuts", "asos", "cli", "forecasts"):
+            raw[key] = [r | dict(station=station) for r in raw[key] for station in staging.STATIONS]
+        for cut in raw["cuts"]:
+            if cut["station"] == "KSEA":
+                cut["offset_minutes"] = -480
+        for row in raw["asos"]:
+            row["temp_f"] = D("60.25") + (row["valid_ns"] // MINUTE) % 5
+        duplicate = next(r for r in raw["asos"] if r["station"] == "KSEA" and r["valid_ns"] == T+10*HOUR)
+        raw["asos"].append(duplicate | dict(temp_f=D(99)))
+        self.db = self.oracle(**raw)
+        actual = features(raw)
+        first, last = raw["cuts"][0]["decision_ns"], raw["cuts"][-1]["decision_ns"]
+        self.assertEqual(actual["averages"], [(first, "KMDW", D("62.25")), (first, "KSEA", D("62.25")),
+                                              (last, "KMDW", D("62.25"))])
+        self.assertEqual(actual["weather_refusals"], [(last, "KSEA", "iem_asos_1m")])
+        for name, rows in actual.items():
+            self.compare(name, rows)
 
     def test_nbm_shared_bulletin(self):
         checks = []
@@ -371,7 +449,8 @@ class OracleParity(unittest.TestCase):
             errors = wx.check_weather(self.weather["nbm_rows"], requirement=req, start_ns=T, end_ns=T+3*DAY)
             reason, = errors or (None,)
             checks.append((req.decision_ns, issue, reason))
-        self.assertEqual([row[2] for row in checks], [None, "UNVERIFIED_PUBLICATION", "UNVERIFIED_AVAILABILITY"])
+        self.assertEqual([row[2] for row in checks], [None, "UNVERIFIED_PUBLICATION", "UNVERIFIED_AVAILABILITY",
+                                                    "UNVERIFIED_PUBLICATION", "UNVERIFIED_PUBLICATION"])
         self.compare("nbm_checks", checks)
 
     def test_pm_snapshots_prints_fractional_walk_and_even_rounding(self):
@@ -407,7 +486,7 @@ class WeatherCausality(unittest.TestCase):
     def test_every_active_prefix_resists_future_information(self):
         raw = weather_inputs()
         baseline = features(raw)
-        self.assertGreaterEqual(len({t for t, mean in baseline["averages"] if mean is not None}), 5)
+        self.assertGreaterEqual(len({t for t, _, mean in baseline["averages"] if mean is not None}), 5)
         self.assertEqual(len(baseline["observations"]), 5*len(raw["cuts"]))
         self.assertEqual(len(baseline["vintages"]), 5*len(raw["targets"]))
         self.assertEqual(len(baseline["reports"]), 5)
@@ -842,6 +921,27 @@ class ExecutionBoundaries(unittest.TestCase):
                               [initial.mid_state, other.mid_state], side="yes",
                               stream_end_ns=other.ts_recv_ns, max_book_age_ns=6*SECOND)
 
+    def test_markouts_ignore_deeper_receipt_before_venue_clock_catches_up(self):
+        ms = SECOND // 1000
+        fill = T+30*ms
+        end = fill+5*SECOND
+        order = request(decision_ns=T+10*ms, entry=T+20*ms, deadline=T+40*ms, qty=D(1))
+        for receipt in (70, 100):
+            rows = skew_book(receipt, venue_ms=100)
+            for chunk in (1, 3, 64):
+                tape = project(rows, chunk=chunk) + project([trade(fill)], trades=True, chunk=chunk)
+                window = l2.window_events(tape, windows_ns=[(order.decision_ns, fill)], tail_ns=5*SECOND)
+                for events in (tape, window):
+                    with self.subTest(receipt=receipt, chunk=chunk, windowed=events is window):
+                        result, = makers(events, [order])
+                        self.assertEqual(result.fills, (replay.MakerFillEvent(fill, D(".41"), D(1), False),))
+                        states = [f.mid_state for f in l2.receipt_frames(events) if f.rows]
+                        marks = l2.maker_markouts(result.fills, states, side=order.side,
+                                                  stream_end_ns=end, max_book_age_ns=6*SECOND)
+                        self.assertEqual(marks.coverage_counts, {k: (1, 1) for k in HORIZONS})
+                        self.assertEqual(marks.markouts_cents, {k: D(-5) for k in HORIZONS})
+                        self.assertEqual(marks.check_ceilings(), (True, []))
+
     def test_markout_asof_continuity_symmetry_and_stream_end(self):
         fill = replay.MakerFillEvent(T, D(".40"), D("1.25"), False)
 
@@ -886,6 +986,7 @@ class ExecutionBoundaries(unittest.TestCase):
 
 
 CLIPS = (1, 2, 4, 8, 12, 16)
+PM_ROWS_PER_DAY = 60
 ASOS = "iem_asos_1m"
 
 
@@ -905,7 +1006,7 @@ def benchmark_fixture(hub, source):
                 offer_prices=[float(D(".4601") + D(".01") * k) for k in range(10)],
                 bid_sizes=[float(D("1.05") + k) for k in range(10)],
                 offer_sizes=[float(D("1.03") + k + D(".01") * i) for k in range(10)],
-            ) for i in range(40)]
+            ) for i in range(PM_ROWS_PER_DAY)]
             write(root / f"l2/date=2026-11-{day+11}/depth.parquet", rows)
         close = hi - 2 * HOUR
         market = dict(staging._market("P"), ts_recv=lo + SECOND, open_ts=lo, close_ts=close, is_combo=False)
@@ -1108,15 +1209,11 @@ def benchmark_process(shared):
         if req.weather:
             checks.append(preflight.check_preflight(batch, dataset="weather_free", tables=[ASOS, HRRR]))
         manifest = perf_counter_ns()-begin
+        for result in checks:
+            if not result.passed:
+                raise AssertionError(result.reasons)
         with unittest.mock.patch.object(preflight.BatchContext, "_batches", counted):
             rows = 0
-            begin = perf_counter_ns()
-            assignment = preflight.check_assignment(batch, **identity, requirements=req)
-            assignment_ns = perf_counter_ns()-begin
-            for result in [*checks, assignment]:
-                if not result.passed:
-                    raise AssertionError(result.reasons)
-            assignment_rows, rows = rows, 0
             output, screen_ns = [], 0
             begin = perf_counter_ns()
             ctx = preflight.BatchContext(batch, **identity)
@@ -1129,24 +1226,37 @@ def benchmark_process(shared):
                 begin = perf_counter_ns()
                 active = screen(req, frames, clip)
                 output.append((clip, active, aligned))
-                if len(active) != (10 if req.weather else 800):
+                if len(active) != (10 if req.weather else 20*PM_ROWS_PER_DAY):
                     raise AssertionError("Incomplete screen")
                 screen_ns += perf_counter_ns()-begin
-        checked_prep_ns = perf_counter_ns()-start-screen_ns
-        digest = hashlib.sha256(canonical(output)).hexdigest()
+            checked_prep_ns = perf_counter_ns()-start-screen_ns
+            digest = hashlib.sha256(canonical(output)).hexdigest()
+            worker_ns = perf_counter_ns()-start
+            # Measure assignment rows separately. The host already timed the real sandbox check.
+            replay_rows, rows = rows, 0
+            begin = perf_counter_ns()
+            assignment = preflight.check_assignment(batch, **identity, requirements=req)
+            assignment_ns = perf_counter_ns()-begin
+            if not assignment.passed:
+                raise AssertionError(assignment.reasons)
         print(json.dumps(dict(
             manifest_ns=manifest, assignment_ns=assignment_ns, prep_ns=prep_ns, screen_ns=screen_ns,
-            worker_ns=perf_counter_ns()-start, checked_prep_ns=checked_prep_ns, output_sha256=digest,
+            worker_ns=worker_ns, checked_prep_ns=checked_prep_ns, output_sha256=digest,
             assignment_sha256=req.assignment_sha256,
-            assignment_rows=assignment_rows, replay_rows=rows, **resources(before),
+            assignment_rows=rows, replay_rows=replay_rows, **resources(before),
         )), flush=True)
 
 
 class Performance(staging._SyntheticHarness):
     def test_cold_and_five_warm_repetitions(self):
+        # Load the copied harness so the host and its sandbox read the same synthetic config.
+        with unittest.mock.patch.object(sys, "path", [str(self.harness), *sys.path]):
+            from src.pm_harness import preflight as host
+
         script = shutil.copy2(HERE, self.sandbox.parent)
+        workloads = {}
         for source in (KALSHI, PM):
-            with self.subTest(source=source), ExitStack() as stack:
+            with self.subTest(source=source):
                 batch = self.hub / "batches" / f"benchmark-{source}"
                 start = perf_counter_ns()
                 inputs = benchmark_fixture(self.hub, source)
@@ -1159,6 +1269,14 @@ class Performance(staging._SyntheticHarness):
                 stage = publish_benchmark(self.config, batch, source)
                 req = dict(inputs, dataset=source, batch_id=batch.name, preflight_sha256=stage["preflight_sha256"],
                            trial_id="synthetic", pack_id="benchmark", screen_stage="full_pack")
+                assignment = self.root / f"{source}.json"
+                assignment.write_bytes(canonical(req))
+                workloads[source] = batch, fixture, fixture_ns, stage, req, assignment
+
+        def measure(source):
+            with ExitStack() as stack:
+                batch, fixture, fixture_ns, stage, req, assignment = workloads[source]
+                identity = {k: req[k] for k in ("trial_id", "pack_id", "venue", "screen_stage")}
                 workers, results, digests = {}, {}, set()
                 for mode in ("repeated", "shared"):
                     start = perf_counter_ns()
@@ -1173,18 +1291,24 @@ class Performance(staging._SyntheticHarness):
 
                 for i in range(6):
                     for mode in (reversed(workers) if i%2 else workers):
+                        start = perf_counter_ns()
+                        verified = host.verify_assignment(batch, assignment, **identity)
+                        verify_ns = perf_counter_ns()-start
+                        self.assertTrue(verified.passed, verified.reasons)
+                        self.assertEqual(verified.assignment_sha256, staging._digest(req))
                         worker = workers[mode]
                         print(json.dumps(req), file=worker.stdin, flush=True)
                         sample = json.loads(worker.stdout.readline())
-                        self.assertEqual(sample.pop("assignment_sha256"), staging._digest(req))
+                        self.assertEqual(sample.pop("assignment_sha256"), verified.assignment_sha256)
                         digests.add(sample.pop("output_sha256"))
-                        # One immutable publication for both processes. Charge its full cost to every run.
-                        base = stage["staging_ns"] + (0 if i else results[mode]["startup_ns"])
+                        # Charge the immutable publication and a fresh verification to each arm.
+                        sample["verify_assignment_ns"] = verify_ns
+                        base = stage["staging_ns"] + verify_ns + (0 if i else results[mode]["startup_ns"])
                         sample["staging_prep_ns"] = base + sample.pop("checked_prep_ns")
                         sample["total_ns"] = base + sample["worker_ns"]
                         if mode == "repeated":
                             for phase in ("staging_prep", "total"):
-                                sample[f"{phase}_ex_assignment_ns"] = sample[f"{phase}_ns"] - sample["assignment_ns"]
+                                sample[f"{phase}_ex_assignment_ns"] = sample[f"{phase}_ns"] - verify_ns
                         if i:
                             results[mode]["warm"].append(sample)
                         else:
@@ -1214,6 +1338,10 @@ class Performance(staging._SyntheticHarness):
                     candidate = statistics.median(s[f"{phase}_ns"] for s in results["shared"]["warm"])
                     baseline = statistics.median(s[key] for s in results["repeated"]["warm"])
                     self.assertLess(candidate, baseline, phase)
+
+        # Alternate the two arms within a venue. The two synthetic batches are independent.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(measure, workloads))
 
 
 if __name__ == "__main__":

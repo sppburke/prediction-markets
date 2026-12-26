@@ -340,7 +340,7 @@ class _SyntheticHarness(unittest.TestCase):
                        PM_MARKET_DATA_HUB=str(cls.hub), PM_MARKET_DATA_VENV=str(HUB / ".venv"))
         config = json.loads(cls.config.read_bytes())
         sources = {name: dict(config["datasets"][name], path=str(cls.hub / name))
-                   for name in ("kalshi_eye", "weather_free", PM)}
+                   for name in ("kalshi_eye", "weather_free", PM, "the_odds_api")}
         cls.config.write_text(json.dumps(dict(config, local_hub_root=str(cls.hub), datasets=sources)))
 
 
@@ -351,6 +351,7 @@ class StagingPreflightTests(_SyntheticHarness):
         _base_sources(cls.hub / "kalshi_eye")
         _pm_sources(cls.hub / PM)
         _weather(cls.hub / "weather_free")
+        _parquet(cls.hub / "the_odds_api/data/basketball_nba/p1_5m/2026-11-20.parquet", [{"price": 2}])
         cls.batch = cls._publish(BATCH)
         cls.clock_cases = _matrix_sources(cls.hub / "kalshi_eye")
         cls.matrix = cls._publish(BATCH + "-matrix")
@@ -361,7 +362,7 @@ class StagingPreflightTests(_SyntheticHarness):
         proc = subprocess.run(
             [PYTHON, "-B", PRODUCER, "build", "--stage", "dev_train", "--batch", name,
              "--manifest", cls.config, "--batches-root", cls.hub / "batches",
-             "--datasets", f"kalshi_eye,weather_free,{PM}"], env=cls.env, capture_output=True, text=True,
+             "--datasets", f"kalshi_eye,weather_free,{PM},the_odds_api"], env=cls.env, capture_output=True, text=True,
         )
         if proc.returncode or name not in proc.stdout:
             raise AssertionError((proc.returncode, proc.stdout, proc.stderr))
@@ -545,6 +546,23 @@ with ctx.connect_duckdb() as con:
         ):
             self._reserve(dict(req, coverage=[missing]), reason)
         self.assertEqual(self._reserve(dict(req, coverage=[coverage])), 1)
+
+    def test_supplemental_odds_data_uses_published_table(self):
+        odds = dict(dataset="the_odds_api", tables=["data"], sports=["basketball_nba"])
+        self.assertEqual(self._reserve(dict(_assignment(self.batch), coverage=[odds])), 1)
+
+    def test_supplemental_series_checked_independently_of_primary_projection(self):
+        check = "from pm_harness.preflight import _sandbox_check; _sandbox_check()"
+        for table, series in (("book_l2", "KXBOOKONLY"), ("trades", "KXTRADEONLY")):
+            need = dict(dataset="kalshi_eye", tables=[table], series=[series])
+            path = self.batch / f"dev_train/kalshi_eye/{table}/series={series}/date=2026-11-19/{series}-26NOV19.parquet"
+            for mode in ("maker", "taker"):
+                req = dict(_assignment(self.batch), mode=mode, coverage=[need])
+                with self.subTest(table=table, mode=mode):
+                    self.assertEqual(self._sandbox(self.batch, "-c", check, assignment=req)["reasons"], [])
+                    with _missing(path):
+                        result = self._sandbox(self.batch, "-c", check, assignment=req)
+                        self.assertEqual(result["reasons"], ["INSUFFICIENT_COVERAGE"])
 
     def test_maker_requires_series_on_auxiliary_tables(self):
         _parquet(self.hub / "kalshi_eye/bbo_1m/series=KXCASE/date=2026-11-18/quotes.parquet",
