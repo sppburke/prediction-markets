@@ -81,7 +81,7 @@ than the wallet did, as long as the price is in range. We never copy its sells.
 | `cash_fraction:<f>` | the fraction `f` of the cash we have, keeping cash above the `30%` total-loss floor (`KILL_ONLY_DRAWDOWN_BPS` in `platform/risk-engine/src/lib.rs`, leaving 70% of starting bankroll) |
 | `dollar` | a fixed amount, `sizing_dollar_usd` |
 | `contract` | at least a fixed number of shares, `sizing_contracts`; refused if not available in full |
-| `kelly` | a fraction of the Kelly bet, from the wallet's hit rate, our full cost and `slippage_rate`: `0.10` on paper/shadow (`DEFAULT_PAPER_KELLY_FRACTION`), `0.25` live/promoted (`DEFAULT_LIVE_KELLY_FRACTION`, `platform/kelly-sizer/src/lib.rs`). `kelly_fraction_override` changes it: values above the applicable mode ceiling (`0.10` paper/shadow, `0.25` live/promoted) require `kelly_fraction_above_default_human_approved` (`strategies/copy-trade/crates/service/src/runtime_config.rs`); values above `0.50` (`MAX_KELLY_FRACTION`) are refused |
+| `kelly` | a fraction of the Kelly bet, from the wallet's hit rate, our full cost and `slippage_rate`: `0.10` on paper/shadow (`KELLY_PAPER_BACKTEST`), `0.25` live/promoted (`KELLY_NORMAL`, `platform/kelly-sizer/src/lib.rs`). `kelly_fraction_override` changes it: values above `kelly_override_ceiling(mode)` (`0.10` for `paper`/`shadow`, `0.25` for `live_tiny`/`promoted`) require `kelly_fraction_above_default_human_approved` (`strategies/copy-trade/crates/service/src/runtime_config.rs`) — because shared `service_config.mode` only accepts `paper` or `shadow`, any shared override above `0.10` requires that approval even when a live account is armed; values above `0.50` (`KELLY_HARD_MAX`) are refused |
 
 The amount covers price and fee. When the book is thin, a paper copy in the first two modes gets smaller, while
 a live order is refused. `per_trade_cap` limits a single copy to a share of the available money and of the
@@ -122,10 +122,11 @@ shares are redeemed on chain.
 
 ## How we judge it
 
-The owner decides about going live from the daily paper reports. `pe-service --qualify --seal-hash <hash>
---output <path>` (`strategies/copy-trade/crates/service/src/qualification.rs`) locates and verifies an
-already sealed measurement period — recomputing growth, drawdown, delay and completeness from the complete
-logs and database — and writes a qualification report. Passing it changes no setting.
+The owner decides about going live from the daily paper reports. `pe-service --qualify --paper-log <path>
+--source-log <path> --live-journal <path> --paper-state <path> --seal-hash <hash> --output <path>`
+(`strategies/copy-trade/crates/service/src/qualification.rs`) locates and verifies an already sealed
+measurement period — recomputing growth, drawdown, delay and completeness from the complete logs and
+database — and writes a qualification report. Passing it changes no setting.
 
 Rankings of the past flatter the past: wallets that were removed cannot be put back into an old ranking.
 Judge a rule on days after it was chosen.

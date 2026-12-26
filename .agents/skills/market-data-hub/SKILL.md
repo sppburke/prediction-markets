@@ -56,10 +56,11 @@ What `hub_stage.py` creates inside `/mnt/data/market-data/local/batches/pm-<wave
 - `pmticks_dev_train/*.pmticks` — optional packed 32-byte little-endian tick streams consumed by
   `research/engine/` (`pm-replay`). Treat `.pmticks` as a **limited book-replay input**: `hub_stage.py`
   rounds fractional sizes to whole contracts, merges files by series, and emits snapshot-level/delta frames
-  only, while `pm-replay` maintains one book per stream, fills only on trade frames (and assumes passive
-  maker signals fill), and zeroes unresolved markouts. Require per-market separation, snapshot resets,
-  preserved fractional quantities, modeled maker fills, and observed markout coverage before treating
-  replay outputs as execution evidence.
+  only, while `pm-replay` maintains one book per stream, counts trade frames without matching resting
+  orders, generates fills on signal frames (walking depth for takers and assuming full fill for passive
+  makers), and omits unresolved markouts from horizon means (returning `0` only when none resolve). Require
+  per-market separation, snapshot resets, preserved fractional quantities, modeled maker fills, and observed
+  markout coverage before treating replay outputs as execution evidence.
 
 ## 3. Query read-only inside `sandbox.sh`
 

@@ -76,17 +76,16 @@ realized avg; up to `1.75c` at `50c`) plus adverse selection, which is negative 
 | Series & Window | UK DST Regime | Markets | YES Wins | NO Win Rate | `T-10m` NO Bid / Ask | `0c` Maker NO EV | Taker Net NO EV |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `KXGOLD15M` `09:30Z` (London `10:30` BST) | BST (`Oct 12–24`) | 10 | 2 | **80.0%** | — | — | — |
-| `KXGOLD15M` `10:30Z` (not fix yet) | BST (`Oct 12–24`) | 11 | 6 | 45.5% | — | — | — |
+| `KXGOLD15M` `10:30Z` (1h after `09:30Z` BST fix) | BST (`Oct 12–24`) | 11 | 6 | 45.5% | — | — | — |
 | `KXGOLD15M` `10:30Z` (London `10:30` GMT) | GMT (`Oct 25–Nov 30`) | 26 | 3 | **88.5%** | 58.2c / 59.1c | **+29.11c** | **+26.82c** |
 | `KXGOLD15M` `10:45Z` / `11:00Z` (post-fix) | GMT (`Oct 25–Nov 30`) | 26 / 26 | 18 / 19 | 30.8% / 26.9% | — | — | — |
-| `KXSILVER15M` `12:00Z` (fixed-UTC exploratory slice — NOT BST-aligned) | Mixed (`Oct 12–24` BST = `11:00Z` fix; `Oct 25–Nov 30` GMT = `12:00Z` fix) | 36 | 7 | 80.6% (unaligned) | 52.8c / 53.8c | +21.21c | +18.93c |
+| `KXSILVER15M` `12:00Z` (fixed-UTC slice — NOT BST-aligned) | Mixed (`Oct 12–24` BST = `11:00Z` fix; `Oct 25–Nov 30` GMT = `12:00Z` fix) | 36 | 7 | 80.6% (unaligned) | 52.8c / 53.8c | +21.21c | +18.93c |
 
 Across all 36 `dev_train` trading days, `KXGOLD15M` at `Europe/London 10:30` settled NO `31/36` (`86.1%`,
 binomial `p = 1.3e-5`), bleeding passive makers `-2.813c`/contract on `$5.09M` of `10:30Z` flow.
-*(Correction note: LBMA Silver Price is set at `12:00 Europe/London` — `11:00Z` before the Oct 25 UK clock
-change and `12:00Z` afterward. The fixed-`12:00Z` `29/36` row above mixed 10 post-fix BST sessions with 26
-GMT fix sessions and is withdrawn as an auction-specific count; Stage-1 packs must anchor silver strictly
-to `Europe/London 12:00`.)*
+*(Methodological caveat: LBMA Silver Price is set at `12:00 Europe/London` — `11:00Z` during BST and
+`12:00Z` during GMT. The fixed-`12:00Z` row above mixes 10 post-fix BST sessions with 26 GMT fix sessions;
+Stage-1 packs must anchor silver strictly to `Europe/London 12:00`.)*
 
 ---
 

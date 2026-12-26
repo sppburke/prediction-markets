@@ -9,8 +9,9 @@ Provenance: repository revision `ab120d9997f216a27dfdb0199739df695a65c9ac`; rank
 `8ea29a9` (`wallet_cache.db`, schema one, read via `mode=ro`). Raw query outputs copy cache rows and are
 retained privately (not committed) under git-ignored `data/research-2026-09-exclusion-review/` with their
 own SHA-256 manifest. To run `forge_ro6.py` on the intended host with the script file present, supply one
-address per line on stdin (`python3 forge_ro6.py < addresses.txt`). To regenerate the committed summaries
-from a private raw-capture directory:
+address per line on stdin and redirect raw output directly into private mode-0700 storage rather than the
+terminal (`python3 forge_ro6.py < addresses.txt > "$private_root/forge_ro6.out"`). To regenerate the
+committed summaries from a private raw-capture directory:
 
 ```bash
 python3 derive_summaries.py "$private_root"

@@ -4,8 +4,9 @@
 > resume these components without explicit owner authorization (`AGENTS.md`).
 
 These unit definitions define intended host roles (check current installed, enabled, and active state live
-with `systemctl show <unit> -p LoadState -p UnitFileState -p ActiveState`). The website's unit is in
-[`site/deploy/`](../../../../site/deploy/README.md).
+with `systemctl show <unit> -p LoadState -p UnitFileState -p ActiveState` for system units, and
+`systemctl --user show <unit> -p LoadState -p UnitFileState -p ActiveState` for Forge's user units). The
+website's unit is in [`site/deploy/`](../../../../site/deploy/README.md).
 
 | File | Machine | Intended Role (When Authorized) | What it runs | Procedures |
 |---|---|---|---|---|

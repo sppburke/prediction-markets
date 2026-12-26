@@ -39,13 +39,15 @@ prompts.
    - **Multiple-testing control:** Step-up Benjamini-Hochberg (`q <= 0.05`) across all registered arms in
      the pack and multi-pack batch, plus Romano-Wolf `maxT` (`alpha_s = 0.10 / (s·(s+1))`) on circular-block
      bootstraps across both block lengths (`L ∈ {5, 21}` days). Because `stats.py` requires
-     `1 <= block_len <= n`, the 17-day `2026-12-01..2026-12-17` slice cannot satisfy `L = 21` days on its
-     own: score `L = 5` on `Dec 1–17`, and classify `<= 17` daily observations as insufficient for
-     graduation until `>= 21` unseen exam days accumulate (or an explicitly pre-registered short-window
-     statistical design is owner-approved).
-   - **Tamper-evident recording:** Record `EXAM_START` before scoring and `EXAM_PASS`, `EXAM_COMPLETE`, or
-     `EXAM_FAILED` in the lead-only hash-chained ledger (`evidence.TrialLedger`, whose `open_trial_ids()`
-     flags any unmatched `EXAM_START` as open) and seal an immutable `EvidenceEnvelope`.
+     `1 <= block_len <= n` (and exact `n = 21` yields degenerate complete-sample rotations for `L = 21`),
+     the 17-day `2026-12-01..2026-12-17` slice cannot satisfy `L = 21` days on its own: score `L = 5` on
+     `Dec 1–17`, and classify `<= 21` daily observations as insufficient for `L = 21` graduation until
+     multiple unseen blocks (`n > 21` unseen exam days) accumulate (or an explicitly pre-registered
+     short-window statistical design is owner-approved).
+   - **Tamper-evident recording:** Record `EXAM_START` with a unique attempt `trial_id` before scoring and
+     `EXAM_PASS`, `EXAM_COMPLETE`, or `EXAM_FAILED` in the lead-only hash-chained ledger
+     (`evidence.TrialLedger`, whose `open_trial_ids()` tracks `PRE_REGISTERED` and `EXAM_START`
+     chronologically and keeps exam/dev terminals separate) and seal an immutable `EvidenceEnvelope`.
 4. **Independent zero-shared-code reproduction:** Before advancing any `EXAM_PASS` candidate, an independent
    auditor re-implements the frozen `REGISTRATION.md` rules from raw data without importing the author's
    `strategy.py` and verifies exact trade/fill/PnL parity (`0` unexplained diffs).
@@ -120,11 +122,13 @@ that must be built and verified via `dev-cycle` before any domestic strategy run
   L2 + settlement-oracle replay (exact `[T-60, T]` / `[T-60, T-1]` window, station CLI report, fees). Any
   outcome or clock mismatch halts that strategy immediately as a P0 execution bug.
 - **Outcome-blind live-to-research firewall (`execution_physics.v1`):** Publish ONLY the closed-schema,
-  outcome-stripped fields validated by `pm_harness.firewall.validate_execution_physics` (`schema_version`,
-  `published_at_utc`, `venue`, `sample_signals` in multiples of `30`, `p50_dispatch_ms`, `p95_dispatch_ms`,
-  `p99_dispatch_ms`, `median_slippage_ticks`, `maker_fill_rate`, optional `notes`), with source-side
-  verification that publication occurs at multiples of `30` verified fills and strips all outcomes. Never
-  pass live PnL, win rates, equity curves or shelving outcomes back into `strategy-research`.
+  outcome-stripped fields validated by `pm_harness.firewall.validate_execution_physics` (`schema`,
+  `generated_utc`, `venue`, `sample_signals` in multiples of `30`, `fee_schedule_verified`,
+  `dispatch_latency_ms_p50`, `dispatch_latency_ms_p95`, `fill_latency_ms_p50`, `fill_latency_ms_p95`,
+  `pooled_entry_slippage_cents`, `pooled_exit_slippage_cents`, `clock_skew_ms_max`, `venue_rule_notes`),
+  with source-side verification that publication occurs at multiples of `30` verified fills and strips all
+  outcomes. Never pass live PnL, win rates, equity curves or shelving outcomes back into
+  `strategy-research`.
 - **Resetting Page-CUSUM shelving (`pm_harness.venue_physics.page_cusum_shelve`):** The harness currently
   provides the pure drift detector only; production integration that monitors live realized edge vs.
   modeled edge and shelves a strategy to shadow on drift or markout breach is a graduation prerequisite

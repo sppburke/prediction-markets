@@ -16,8 +16,10 @@ rules; [the ranking runbook](../strategies/copy-trade/docs/ranking-runbook.md) a
 
 - **Local market-data hub (`/mnt/data/market-data/local/`):** Read-only Parquet archives organized into
   Layer-1 raw vendor/recorder dumps, Layer-2 compacted daily `local/clean/`, and disposable Layer-3
-  `local/batches/` workspaces. Partitioned strictly by `research/harness/configs/datasets.json` into
-  `dev_train`, lead-only `private_exam`, and single-use `sealed_holdout`.
+  `local/batches/` workspaces. Partitioned by `research/harness/configs/datasets.json` into `dev_train`,
+  lead-only `private_exam`, and single-use `sealed_holdout` (host-staged daily batches verified before
+  worker dispatch; `sandbox.sh` masks selected credential paths and configured date patterns rather than
+  enforcing a full allowlist filesystem).
 - **Day-0 recorders (`research/recorders/`):** Read-only Kalshi WS v2, Crypto.com Exchange US spot WS,
   approval-gated Polymarket US WS (`--confirm-s19-approved`), and free US weather collectors writing atomic
   ZSTD Parquets under disk and memory guards.

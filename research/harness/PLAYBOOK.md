@@ -40,14 +40,17 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
   - Multi-year external anchors (CME 1s, Dukascopy, 0DTE options, Binance 1m): `<= 2025-12-31`.
 - Never use Kalshi Demo for pricing or shadow calibration.
 - Always price fills via exact L2 depth walk using **post-Dec-31 standard zero-promo fees** at actual order
-  sizes (`venue_physics.py`). Treat `research/engine/` (`pm-replay`) as a binary-book replay and fee
-  calculator only; because it walks depth only for takers, assumes passive maker signals fill, omits queue
-  position/cancel latency, and zeroes unresolved markouts, supply separate maker-fill, latency,
-  cancellation, and markout-coverage evidence.
+  sizes (`venue_physics.py`, which accepts `"kalshi"` / `"kalshi_events"` and `"polymarket_us"`). Treat
+  `research/engine/` (`pm-replay`) as a binary-book replay and fee calculator only; trade frames only
+  increment a counter while signal frames generate fills (walking depth for takers, assuming full fill for
+  passive makers, omitting queue/cancel delay), and unresolved markouts are omitted from horizon means
+  (returning `0` only when none resolve), so supply separate maker-fill, latency, cancellation, and
+  markout-coverage evidence.
 - Pass ALL Stage-1 bars:
-  1. Causality suite (`pm_harness.registration.verify_causality_suite`: future truncation + future
-     perturbation across `>= 5` distinct `decision_ts_ns` probes mutating the strategy's actual signal
-     inputs, PLUS a separate deliberately peeking negative control confirmed to fail).
+  1. Causality suite (`pm_harness.registration.verify_causality_suite`: future truncation + separate
+     market and `fair_prob` future perturbations across `>= 5` distinct **active decision timestamps**
+     covering the strategy's actual inputs — callers must verify non-zero decision coverage — PLUS a
+     separate deliberately peeking negative control confirmed to fail).
   2. Latency delay (`+1` tick / `+500ms` or `+1` bar) AND `1.5x` spread/slippage + `+1` tick adverse-fill
      stress stay net positive.
   3. Maker realism: adverse-selection markouts at or below ceilings (`100ms <= 0.25c`, `1s <= 0.35c`,
@@ -80,14 +83,15 @@ Stop immediately at lock; any edit after lock invalidates the submission.
 
 Executed solely by the lead (`.agents/skills/strategy-portfolio/SKILL.md`) on `2026-12-01 .. 2026-12-17`
 (or `2026-01-01 .. 2026-07-31` for multi-year anchors) with zero retuning:
-- Verify `REGISTRATION.sha256` byte-for-byte first and record `EXAM_START` -> `EXAM_PASS` / `EXAM_FAILED`
-  in the lead-only ledger plus an immutable `EvidenceEnvelope`.
+- Verify `REGISTRATION.sha256` byte-for-byte first and record `EXAM_START` (with a unique attempt
+  `trial_id`) -> `EXAM_PASS` / `EXAM_FAILED` in the lead-only ledger plus an immutable `EvidenceEnvelope`.
 - Require positive net EV overall, on both halves, ex-top-2 trades / ex-best day, under delay and `1.5x`
   friction stress, markout ceilings (`<= 0.25c / 0.35c / 0.45c`), calibration superiority, step-up
   Benjamini-Hochberg (`q <= 0.05`), and Romano-Wolf `maxT` (`L in {5, 21}` days). Because `stats.py`
-  requires `1 <= block_len <= n`, a `<= 17`-day `Dec 1–17` sample cannot satisfy `L = 21` days on its own:
-  classify it as insufficient evidence for graduation until `>= 21` unseen exam days accumulate (or an
-  owner-approved short-window statistical design is pre-registered).
+  requires `1 <= block_len <= n` (and exact `n = 21` yields degenerate complete-sample rotations for
+  `L = 21`), a `<= 21`-day unseen sample (including `Dec 1–17`, `17` days) cannot satisfy `L = 21` days on
+  its own: classify it as insufficient evidence for graduation until `n > 21` unseen exam days accumulate
+  (or an owner-approved short-window statistical design is pre-registered).
 - Require independent zero-shared-code reproduction from `REGISTRATION.md` (`0` unexplained diffs) and
   portfolio admission under `.agents/skills/strategy-portfolio/SKILL.md` §2.
 - For any cross-venue basis strategy, require a signed Equivalence Certificate passing both structural

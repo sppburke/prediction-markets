@@ -28,12 +28,14 @@ restatement.
 - **Isolated sandbox (`research/harness/scripts/sandbox.sh`):** Run every market-data research job and
   sweep inside `sandbox.sh` with both `systemd-run --user` and `bwrap` installed (the `bwrap`-only fallback
   runs without cgroup or wall-time enforcement). Note the exact isolation boundary: `sandbox.sh` mounts the
-  host filesystem read-only, overlays tmpfs masks on `$HOME`, `.env*`, and configured `private_exam` /
-  `sealed_holdout` paths, isolates network and PID namespaces (`--unshare-net --unshare-pid`), passes
-  `--batch` via `PM_HUB_BATCH`, and grants writable access only to the selected pack (`--pack`) and `/tmp`.
-  Because the host root is read-only rather than a strict positive-allowlist filesystem, and because
-  `firewall.py` checks only paths under registered `datasets.json` roots (and leaves holdout authorization
-  to the host coordinator), always stage and independently verify stage-only batch directories
+  host filesystem read-only, overlays tmpfs masks on selected credential directories/files and configured
+  date patterns (leaving the rest of the host filesystem and unmasked raw dataset paths readable), isolates
+  network and PID namespaces (`--unshare-net --unshare-pid`), exports `--batch` via `PM_MARKET_DATA_BATCH`,
+  and grants writable access only to the selected pack (`--pack`) and `/tmp`. Because `sandbox.sh` is a
+  mask-based read-only wrapper rather than a positive-allowlist filesystem, and because `firewall.py` checks
+  registered `datasets.json` roots using full `YYYY-MM-DD` date tokens (so unregistered paths and monthly
+  `YYYY-MM` raw partitions such as `iem_asos_1m/2026-12/` evade `firewall.py` date checks, and holdout
+  authorization stays host-side), always stage and independently verify daily stage-only batch directories
   (`hub_stage.py` with `TZ=UTC`) before launching workers:
 
 ```bash
@@ -45,13 +47,14 @@ research/harness/scripts/sandbox.sh --mode=<quick|build|sweep|agent> \
 |---|---:|---|---|
 | `quick` | `30s` | Requires `systemd-run --user --scope` + `bwrap`: `CPUQuota=400%`, `MemoryHigh=6G`, `MemoryMax=8G`, `MemorySwapMax=0`, `nice 19`, `ionice 3`, `--unshare-net`, `--unshare-pid` | Hash/ledger verification, firewall tests, fee/capacity checks |
 | `build` | `300s` | Same per-invocation caps | Harness unit suite, causality checks, pack validation |
-| `agent` | `2h` | Read-only host root with tmpfs masks concealing `$HOME`, `.env*`, `private_exam` / `sealed_holdout` slices and live telemetry; read-only academic paper DB + `execution_physics.v1`; persistent writes restricted to `--pack` and `/tmp` | Stage-1 `strategy-research` alpha discovery on verified `dev_train` batches |
-| `sweep` | `12h` | Single-slot `flock` admission queue + `/mnt/data` free disk floor (`>= 255 GiB`, exit `42`) + `MemAvailable >= 8 GiB` (exit `46`) + `--unshare-net` | Heavy replay sweeps, bootstrap runs, lead-only private exams |
+| `agent` | `2h` | Read-only host root with tmpfs masks concealing selected credential paths, `.env*`, and configured `private_exam` / `sealed_holdout` date patterns; read-only academic paper DB + `execution_physics.v1`; persistent writes restricted to `--pack` and `/tmp` | Stage-1 `strategy-research` alpha discovery on verified `dev_train` batches |
+| `sweep` | `12h` | Single-slot `flock` admission queue + disk floor (`PM_HARNESS_MIN_DISK_GIB`, exit `42`) + memory floor (`PM_HARNESS_MIN_MEM_GIB`, exit `46`) + `--unshare-net` | Heavy replay sweeps, bootstrap runs, lead-only private exams |
 
-- **Exit codes & cleanup:** `2` = invalid arguments/config; `42` = `/mnt/data` free disk `< 255 GiB`;
-  `46` = host `MemAvailable < 8 GiB` (never bypass `42` or `46`). `systemd-run` wall-time termination
-  exits non-zero (exact signal code depends on the wrapped process). `sandbox.sh` removes its own temporary
-  directory on exit; the supervising host process remains responsible for verifying worker scratch cleanup.
+- **Exit codes & cleanup:** `2` = invalid arguments/config; `42` = `/mnt/data` free disk below
+  `PM_HARNESS_MIN_DISK_GIB`; `46` = host `MemAvailable` below `PM_HARNESS_MIN_MEM_GIB` (never bypass `42`
+  or `46`). `systemd-run` wall-time termination exits non-zero (exact signal code depends on the wrapped
+  process). `sandbox.sh` removes its own temporary directory on exit; the supervising host process remains
+  responsible for verifying worker scratch cleanup.
 
 ## 2. Three-way data firewall (`research/harness/configs/datasets.json`)
 

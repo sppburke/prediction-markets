@@ -51,9 +51,9 @@ cargo test --locked --manifest-path research/engine/Cargo.toml
 ```
 
 Offline research isolation and Day-0 recorders (`research/`) additionally need `bwrap` (bubblewrap) for
-`research/harness/scripts/sandbox.sh` and `pyarrow` + `cryptography` (available in
-`/mnt/data/market-data/.venv/bin/python`) for full Parquet/auth recorder execution and tests; see
-[research/harness/README.md](research/harness/README.md).
+`research/harness/scripts/sandbox.sh`, `pyarrow` and `duckdb` (available in
+`/mnt/data/market-data/.venv/bin/python`), plus `cryptography` and `websockets` (installed separately for
+live WebSocket recorders and auth tests); see [research/harness/README.md](research/harness/README.md).
 
 The tests need no accounts or keys. [.env.example](.env.example) lists root service variables,
 [site/.env.example](site/.env.example) lists website variables, and offline recorders read credentials

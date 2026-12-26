@@ -74,11 +74,11 @@ Preserve the `40 / 40 / 20 + Forensics` portfolio diversity split at EVERY worke
    `dev_train`-only lessons (never `private_exam` or `sealed_holdout` answers) back into
    `research/memory/RESEARCH_PRIORS.md` via:
    `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`
-   (`distill-lesson` appends a lesson alone and does NOT close a reservation). Run sandboxed workers with
-   both `systemd-run --user` and `bwrap` installed so cgroup/wall-time caps apply (`CPUQuota=400%`,
-   `MemoryMax=8G`, `MemorySwapMax=0`, `/mnt/data >= 255 GiB` free, `MemAvailable >= 8 GiB`); keep a
    supervising host process/cleanup trap responsible for removing temporary scratch directories and
-   checking that no orphan processes remain.
+   checking that no orphan processes remain. Run sandboxed workers with both `systemd-run --user` and
+   `bwrap` installed so cgroup/wall-time caps apply (`CPUQuota=400%`, `MemoryMax=8G`, `MemorySwapMax=0`,
+   disk floor `PM_HARNESS_MIN_DISK_GIB`, memory floor `PM_HARNESS_MIN_MEM_GIB` in
+   `research/harness/scripts/sandbox.sh`).
 4. **Immediate lead handoff:** As soon as a Stage-1 pack writes a valid `REGISTRATION.sha256`, the host
    coordinator reconciles the registered arms, frozen rules, Stage-1 evidence, trial records, and manifest
    digest (`verify-pack` checks file hashes, required headings, static `PARAM_GRID` when present, and
@@ -98,9 +98,11 @@ Preserve the `40 / 40 / 20 + Forensics` portfolio diversity split at EVERY worke
   structurally (different pricing model, feature class, execution order type or contract horizon).
 - **One-way outcome-blind firewall (zero tolerance):** Live fills, win/loss flags, PnL, equity curves,
   `private_exam` scores and `sealed_holdout` outcomes NEVER enter Stage-1 prompts, priorities or inputs.
-  Only validated `execution_physics.v1` JSON (closed schema: `schema_version`, `published_at_utc`,
-  `venue`, `sample_signals` in multiples of `30`, `p50_dispatch_ms`, `p95_dispatch_ms`, `p99_dispatch_ms`,
-  `median_slippage_ticks`, `maker_fill_rate`, optional `notes`; with source-side verification that
+  Only validated `execution_physics.v1` JSON (closed schema enforced by
+  `pm_harness.firewall.validate_execution_physics`: `schema`, `generated_utc`, `venue`, `sample_signals`
+  in multiples of `30`, `fee_schedule_verified`, `dispatch_latency_ms_p50`, `dispatch_latency_ms_p95`,
+  `fill_latency_ms_p50`, `fill_latency_ms_p95`, `pooled_entry_slippage_cents`,
+  `pooled_exit_slippage_cents`, `clock_skew_ms_max`, `venue_rule_notes`; with source-side verification that
   publication occurs at multiples of `30` verified fills and strips all outcomes) may update research
   cost/latency/depth assumptions. Any firewall breach immediately invalidates the round (`HOLD` /
   development-only), patches isolation and restarts under a fresh pack ID.

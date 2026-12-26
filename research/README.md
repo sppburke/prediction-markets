@@ -14,13 +14,15 @@ Perpetuals)**, **Polymarket US**, and **Crypto.com Exchange US**.
   replay and fee helper in [research/engine/](engine/).
 - **Day-0 recorders & weather archive:** [research/recorders/parquet_sink.py](recorders/parquet_sink.py),
   `kalshi_ws.py`, `cryptocom_spot_ws.py`, §19-gated `polymarket_us_ws.py`, and `weather_archive.py`
-  (ZSTD Parquet capture into `/mnt/data/market-data/local/` under a `255 GiB` disk floor).
+  (ZSTD Parquet capture into `/mnt/data/market-data/local/` under `DEFAULT_MIN_FREE_GIB` /
+  `DEFAULT_MIN_MEM_GIB` in `parquet_sink.py`).
 - **Strategy packs:** Copy [research/packs/_template/](packs/_template/) to `research/packs/<pack>/`
   and follow `.agents/skills/strategy-research/SKILL.md`.
 - **Shared local market-data hub:** Follow `.agents/skills/market-data-hub/SKILL.md` to stage zero-copy
   `dev_train` / `private_exam` / `sealed_holdout` batch views (`local/batches/`), query daily compacted
-  Parquets (`local/clean/`), and compile `.pmticks` from `/mnt/data/market-data/local/` under the `255 GiB`
-  disk floor. Large raw datasets stay outside git in `/mnt/data/market-data/local/` and git-ignored `data/`.
+  Parquets (`local/clean/`), and compile `.pmticks` from `/mnt/data/market-data/local/` under
+  `PM_HARNESS_MIN_DISK_GIB` / `PM_HARNESS_MIN_MEM_GIB` (`research/harness/scripts/sandbox.sh`). Large raw
+  datasets stay outside git in `/mnt/data/market-data/local/` and git-ignored `data/`.
 - Nothing in production (`platform/`, `venues/`, `strategies/`) may depend on `research/`
   (`scripts/check_layer_boundaries.py`).
 - Once a strategy clears the complete `.agents/skills/strategy-portfolio/SKILL.md` governance chain

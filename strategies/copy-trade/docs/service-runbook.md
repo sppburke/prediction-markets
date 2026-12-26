@@ -56,7 +56,7 @@ jq '{updated_at,uptime_secs,revision,status_error:.status_error.kind,disk_low,
      tasks:[.tasks[] | {name,class,state,failure:.failure.kind}],source_health,
      authoritative,open_positions,fills_total,settled_total,last_event_seq,watchlist_size,
      watchlist_target_size,effective_count:(.live_wallets | if . then length else null end)}' "$status"
-journalctl -u pe-service -n 50 --no-pager -o cat | jq -Rc 'fromjson? | {ts:.timestamp,level:.level,target:.target,msg:.fields.message}'
+journalctl -u pe-service -n 50 --no-pager -o cat | jq -Rc 'fromjson? | {ts:.timestamp,level:.level,target:.target,msg:.message}'
 ```
 `/health/live` only answers `ok`. Readiness returns HTTP 200 with `ready=true` or 503 with `ready=false`
 and an `issues` list. Both carry `live_control_contract=owner_requested_mode_v1`.
@@ -186,11 +186,11 @@ that: the next deployment takes over.
 inv=$(systemctl show pe-service -p InvocationID --value)
 journalctl "_SYSTEMD_INVOCATION_ID=$inv" -o cat --no-pager \
   --grep='source checkpoint|open decision continuations|service_config|pe-service listening' |
-  jq -Rc 'fromjson? | {ts:.timestamp,level:.level,msg:.fields.message,checkpoint_used:.fields.checkpoint_used,wallet_count:(.fields.live_wallets | if type == "array" then length else null end)}'
+  jq -Rc 'fromjson? | {ts:.timestamp,level:.level,msg:.message,checkpoint_used:.checkpoint_used,prefix_verification:.prefix_verification,live_wallets:.live_wallets}'
 jq -e '.retention_fence == true and .active == false' "$src.boot-checkpoint.invalidation"
 ```
-Never dump raw journal lines or truncated substrings (which can print live wallet lists or settings); select
-only safe event fields and counts.
+Never dump raw journal lines or truncated substrings (which can include `live_wallet_list` or settings); select
+only safe top-level flattened JSON event fields and counts (excluding `live_wallet_list`).
 Require `open decision continuations validated`, `source checkpoint verification completed`,
 `source checkpoint published` and a true fence check. For `deferred` expect `checkpoint_used=true` and
 `source checkpoint prefix verified` after listening. Explain `full_walk`. Hourly updates can replace the
@@ -258,7 +258,7 @@ Expect `OK`, `DEPLOY_DONE` and `EXIT=0`. Run the usual checks above.
 ## When it stops or does not start
 ```bash
 systemctl show pe-service -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts -p MainPID
-journalctl -u pe-service --no-pager -n 100 -o cat | jq -Rc 'fromjson? | {ts:.timestamp,level:.level,target:.target,msg:.fields.message}'
+journalctl -u pe-service --no-pager -n 100 -o cat | jq -Rc 'fromjson? | {ts:.timestamp,level:.level,target:.target,msg:.message}'
 df -h -- "$db" "$src"
 ```
 Find the first error. Check space against `DISK_FREE_FLOOR_BYTES` in `strategies/copy-trade/crates/service/src/disk_monitor.rs`.
@@ -270,20 +270,21 @@ failed to join. Authoritative mode refuses `--rebuild-state`. Local logs cannot 
 For recovery or capture use the three required helper scripts (`deploy_pe_service.sh`,
 `pe_service_census.sh`, `generation_common.sh`) from the newest complete upload, verifying all three entries
 in `SHA256SUMS` strictly without `--ignore-missing` (excluding only the intentionally removed staged
-`pe-service` binary). Stop if any helper is missing or the lock fails.
+`pe-service` binary). Abort before sourcing helpers or taking the lock if any helper or checksum fails.
 ```bash
 helpers=$(dirname "$(ls ~/pe-deploy/2*/SHA256SUMS | tail -n 1)") &&
-  (cd "$helpers" &&
-   for f in deploy_pe_service.sh pe_service_census.sh generation_common.sh; do
-     test -f "$f" && grep -qE "  $f\$" SHA256SUMS
-   done &&
-   grep -vE '  pe-service$' SHA256SUMS | sha256sum -c -)
+  ( set -e; cd "$helpers"
+    for f in deploy_pe_service.sh pe_service_census.sh generation_common.sh; do
+      test -f "$f"
+      grep -qE "^[0-9a-f]{64}  $f\$" SHA256SUMS
+    done
+    grep -vE '  pe-service$' SHA256SUMS | sha256sum -c - ) &&
+  exec 9< ~/.pe-deploy.lock && flock -n 9
 pe_owner() ( source "$helpers/generation_common.sh" && verify_installed_unit_owner )
 pe_census() {
   bash "$helpers/pe_service_census.sh" --config smoke-test/service.toml --cwd-root "$PWD" \
     --binary-glob 'target/release/pe-service*' --binary-glob "$HOME/pe-deploy/*/pe-service" "$@" >/dev/null
 }
-exec 9< ~/.pe-deploy.lock && flock -n 9
 ```
 Before an authorized stop let the running build prepare its checkpoint, and require exit zero and
 `source checkpoint published`. Then stop. Only the unit process may match before.
@@ -367,6 +368,7 @@ arrays, with exact `Content-Length`, so that the rehearsal uses none of our quot
 python3 -c 'import http.server as h, urllib.parse as u
 V2_EMPTY = b"{\"data\":[],\"pagination\":{\"limit\":1000,\"offset\":0,\"has_more\":false,\"next_cursor\":null}}"
 class S(h.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
     def do_GET(self):
         path = u.urlsplit(self.path).path
         body = V2_EMPTY if path in ("/v2/activity", "/v2/positions") else b"[]"

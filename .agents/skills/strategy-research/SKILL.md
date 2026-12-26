@@ -124,10 +124,11 @@ future rounds never repeat closed cells.
    - Price every fill against real L2 order-book depth (never mid-price or last-trade-price fills!) using
      exact `Decimal` **post-Dec-31 standard fee schedules** at actual order sizes (`ceil` to `$0.01`/order
      on Kalshi, `$0.0001`/order on PM US; zero temporary promo rebates!). Compiled `.pmticks` / `pm-replay`
-     are limited single-series book-replay and fee helpers (whole-contract rounded sizes, no passive queue
-     fill model, unresolved markouts zeroed) — treat them as a fast helper only, and require per-market
-     separation, preserved fractional sizes, modeled maker fills, and observed markout coverage before
-     accepting execution evidence.
+     are limited single-series book-replay and fee helpers (whole-contract rounded sizes; trade frames only
+     increment a counter while signal frames generate fills, assuming passive maker signals fill; unresolved
+     markouts are omitted from the mean and return `0` only when none resolve at that horizon) — treat them
+     as a fast helper only, and require per-market separation, preserved fractional sizes, modeled maker
+     fills, and observed markout coverage before accepting execution evidence.
    - Respect exact settlement clocks & availability timestamps: Kalshi `[T-60, T]` CF Benchmarks RTI vs.
      Polymarket US half-open `[T-60, T-1]` BRTI averaging; NWS station LST climate-day boundaries AND
      demonstrated observation availability/receipt timestamps for weather nowcasting (historical IEM 1m
@@ -138,9 +139,11 @@ future rounds never repeat closed cells.
      fractional Kelly — never assume raw Brier-score accuracy converts into positive trading PnL.
 3. **Mandatory Stage-1 survival checks (ALL required before locking):**
    - **Causality suite (`pm_harness.registration.verify_causality_suite`):** future-truncation invariance
-     + future-perturbation invariance across `>= 5` distinct `decision_ts_ns` probes mutating the
-     strategy's actual signal inputs (`price`, `size`, `best_bid`, `best_ask`, `fair_prob`, etc.) + a
-     separate deliberately peeking negative control confirmed to fail.
+     + separate future-perturbation invariance (market quotes/price/size and `fair_prob` perturbed
+     independently while preserving numeric types and uncrossed quotes) across `>= 5` distinct **active
+     decision timestamps** covering the strategy's actual inputs (callers must verify non-zero decision
+     coverage rather than relying on default indices alone) + a separate deliberately peeking negative
+     control confirmed to fail.
    - **Execution & markout realism:**
      - Maker strategies: verify adverse-selection markouts clear Week-1 ceilings (`100ms <= 0.25¢`,
        `1s <= 0.35¢`, `5s <= 0.45¢`), include queue-position sensitivity, and test cancel-on-move behavior.

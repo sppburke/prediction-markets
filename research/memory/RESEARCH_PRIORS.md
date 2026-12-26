@@ -31,8 +31,7 @@ facts** and zero unseen exam, sealed holdout, or live-PnL outcomes. Full forensi
     `10:30` local-time fixes (`09:30Z` pre-Oct-25 BST: `8/10`; `10:30Z` post-Oct-25 GMT: `23/26`, `T-10m`
     NO `58.2c/59.1c` -> `+29.11c` maker / `+26.82c` taker EV; passive makers lose `-2.81c`), followed by
     `10:45Z–11:00Z` gold bounce (`69%–73%` YES). Anchor `KXSILVER15M` strictly to `12:00 Europe/London`
-    (`11:00Z` BST / `12:00Z` GMT — the earlier fixed-`12:00Z` `29/36` exploratory count mixed BST post-fix
-    sessions and is withdrawn as an auction-specific rate).
+    (`11:00Z` BST / `12:00Z` GMT; fixed-`12:00Z` splits mix BST post-fix sessions with GMT fix sessions).
   - *Ruin cluster:* Worst blind-maker days on BOTH gold and silver were the exact same 3 Sundays
     (`2026-11-01`, `2026-11-22`, `2026-11-29`, `-1.19c` to `-3.39c`) at weekly futures reopen.
 - **25-City Weather (`KXHIGH*`, `2.34c` spread, `$20.1M` notional):**

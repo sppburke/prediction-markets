@@ -87,8 +87,9 @@ the top of `strategies/copy-trade/ranking/rank_and_push.sh`.
 ## Offline research (`research/`)
 
 - **`dev_train` / `private_exam` / `sealed_holdout`**: the three non-overlapping evaluation splits defined in
-  `research/harness/configs/datasets.json`. Stage-1 workers see only `dev_train`; the lead runs `private_exam`
-  on locked packs; `sealed_holdout` is a single-use veto.
+  `research/harness/configs/datasets.json`. Stage-1 workers consume host-staged, verified `dev_train`
+  batches (inside `sandbox.sh` with configured OOS/holdout date patterns masked); the lead runs
+  `private_exam` on locked packs; `sealed_holdout` is a single-use veto.
 - **Strategy pack**: a self-contained folder under `research/packs/<pack>/` holding `HYPOTHESIS.md`,
   `strategy.py`, `RESULT.md`, and—only on Stage-1 pass—`REGISTRATION.md` locked by `REGISTRATION.sha256`.
 - **`execution_physics.v1`**: closed-key, outcome-stripped execution telemetry schema validated by

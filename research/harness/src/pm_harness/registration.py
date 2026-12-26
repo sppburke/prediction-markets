@@ -332,26 +332,61 @@ def verify_causality_suite(
         if trunc_sigs != base_prefix:
             failures.append(f"Truncation lookahead leak at probe idx={idx} (ts={probe_ts})")
 
-        # 2. Future-perturbation probe (flip prices/quotes/probabilities/sizes strictly after probe_ts)
-        pert_stream = [dict(ev) for ev in stream]
+        # 2. Future-perturbation probes (perturb market quotes/price/size and fair_prob separately,
+        # preserving numeric representations and valid uncrossed bid < ask quote pairs).
+        def _cast_like(orig: Any, val_str: str) -> Any:
+            if isinstance(orig, str):
+                return val_str
+            if isinstance(orig, Decimal):
+                return Decimal(val_str)
+            if isinstance(orig, int) and not isinstance(orig, bool):
+                return int(Decimal(val_str))
+            return float(val_str)
+
+        def _scale_size(orig: Any) -> Any:
+            if isinstance(orig, Decimal):
+                return orig * Decimal("100") + Decimal("999")
+            if isinstance(orig, int) and not isinstance(orig, bool):
+                return orig * 100 + 999
+            if isinstance(orig, str):
+                d = Decimal(orig)
+                scaled = d * Decimal("100") + Decimal("999")
+                return str(int(scaled)) if "." not in orig else str(scaled)
+            return float(orig) * 100.0 + 999.0
+
+        # 2a. Market price / bid-ask / size perturbation (fair_prob left intact)
+        pert_mkt = [dict(ev) for ev in stream]
         for j in range(idx + 1, n):
-            for pfield in ("price", "best_bid", "best_ask", "fair_prob"):
-                val = pert_stream[j].get(pfield)
-                if val is not None:
-                    flipped = "0.99" if float(val) < 0.5 else "0.01"
-                    if isinstance(val, str):
-                        pert_stream[j][pfield] = flipped
-                    elif isinstance(val, Decimal):
-                        pert_stream[j][pfield] = Decimal(flipped)
-                    else:
-                        pert_stream[j][pfield] = float(flipped)
-            if "size" in pert_stream[j] and pert_stream[j]["size"] is not None:
-                val = pert_stream[j]["size"]
-                mutated = float(val) * 100.0 + 999.0
-                pert_stream[j]["size"] = str(mutated) if isinstance(val, str) else mutated
-        pert_sigs = [s for s in strategy_fn(pert_stream, params) if int(s["decision_ts_ns"]) <= probe_ts]
-        if pert_sigs != base_prefix:
-            failures.append(f"Future-perturbation lookahead leak at probe idx={idx} (ts={probe_ts})")
+            ev = pert_mkt[j]
+            if ev.get("price") is not None:
+                ev["price"] = _cast_like(ev["price"], "0.99" if float(ev["price"]) < 0.5 else "0.01")
+            bid = ev.get("best_bid")
+            ask = ev.get("best_ask")
+            if bid is not None and ask is not None:
+                mid = (float(bid) + float(ask)) / 2.0
+                new_bid, new_ask = ("0.95", "0.98") if mid < 0.5 else ("0.02", "0.05")
+                ev["best_bid"] = _cast_like(bid, new_bid)
+                ev["best_ask"] = _cast_like(ask, new_ask)
+            elif bid is not None:
+                ev["best_bid"] = _cast_like(bid, "0.95" if float(bid) < 0.5 else "0.02")
+            elif ask is not None:
+                ev["best_ask"] = _cast_like(ask, "0.98" if float(ask) < 0.5 else "0.05")
+            if ev.get("size") is not None:
+                ev["size"] = _scale_size(ev["size"])
+        pert_mkt_sigs = [s for s in strategy_fn(pert_mkt, params) if int(s["decision_ts_ns"]) <= probe_ts]
+        if pert_mkt_sigs != base_prefix:
+            failures.append(f"Future-perturbation (market) lookahead leak at probe idx={idx} (ts={probe_ts})")
+
+        # 2b. Fair-probability perturbation (market quotes left intact)
+        if any(stream[j].get("fair_prob") is not None for j in range(idx + 1, n)):
+            pert_fp = [dict(ev) for ev in stream]
+            for j in range(idx + 1, n):
+                fp = pert_fp[j].get("fair_prob")
+                if fp is not None:
+                    pert_fp[j]["fair_prob"] = _cast_like(fp, "0.99" if float(fp) < 0.5 else "0.01")
+            pert_fp_sigs = [s for s in strategy_fn(pert_fp, params) if int(s["decision_ts_ns"]) <= probe_ts]
+            if pert_fp_sigs != base_prefix:
+                failures.append(f"Future-perturbation (fair_prob) lookahead leak at probe idx={idx} (ts={probe_ts})")
 
     return len(failures) == 0, failures
 

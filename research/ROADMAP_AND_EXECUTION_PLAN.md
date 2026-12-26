@@ -42,14 +42,16 @@ Polymarket International copy-trading to a multi-venue, multi-strategy systemati
 | Arb Class | Target Tier | Mechanism & Venues | Modeled Capacity | Mandatory Guardrail |
 |---|---|---|---|---|
 | **1. Intra-Venue Structural** | Tier 0 (`$3k–$15k`) | Same-venue Kalshi or PM US mutually exclusive baskets (`sum ask + fees < $1`), strike-ladder monotonicity, Combo-vs-Single Frechet bounds | `$5k–$50k` | Zero oracle-mismatch or transfer lag; priced on post-Dec-31 standard fees at actual order sizes |
-| **2. Passive-Taker Cross-Venue Basis** | Tier 1–2 (`$15k–$1M`) | Quote `0c` maker on wider book (Kalshi or PM US); hedge fills immediately on tighter venue or Kalshi Perps (taker fees: `0.72 bp` metals/indices/energy, `1.68 bp` FX/crypto per `venue_physics.py`) and unwind early on spread compression | `$50k–$500k` (up to `$2M` w/ Combos) | Requires signed `Equivalence Certificate` passing both structural schema validation (`pm_harness.venue_physics.validate_equivalence_certificate`) and independent lead verification of signatures, expiry, oracle, 1s boundary, and tie/void/forfeit rules |
+| **2. Passive-Taker Cross-Venue Basis** | Tier 1–2 (`$15k–$1M`) | Quote `0c` maker on wider book (Kalshi or PM US); hedge fills immediately on tighter venue or Kalshi Perps (implemented `venue_physics.py` taker schedules: `0.72 bp` `metals_indices`, `1.68 bp` `fx`) and unwind early on spread compression | `$50k–$500k` (up to `$2M` w/ Combos) | Requires signed `Equivalence Certificate` passing both structural schema validation (`pm_harness.venue_physics.validate_equivalence_certificate`) and independent lead verification of signatures, expiry, oracle, 1s boundary, and tie/void/forfeit rules |
 | **3. Derivatives & Institutional Basis** | Tier 2–4 (`$100k–$100M`) | Kalshi S&P/Nasdaq/BTC/Gold strike ladders vs SPXW/Deribit & Kalshi Perps; FOMC/CPI vs CME Fed Funds/SOFR; Combo RFQ vs constituent singles | `$1M–$10M` domestic; `$50M+` external | Delta-hedged linear leg; no expiry-minute ATM binary gamma chasing |
 | **SKIP: Naive Taker-Taker Binary Arb** | Never (unless certified gap clears exact fees + spreads) | Crossing both asks across Kalshi + PM US | `~$0` | Post-Dec-31 combined standard taker fees at `50c` via `venue_physics.py` are `3.75c` at 1 contract (`3.50c`/contract at 100 contracts) plus spreads, making naive taker-taker negative EV |
 
 ## 4. AUM Ladder & Capital Allocation (`research/harness/configs/aum_tiers.json`)
 
-Configured target allocations and tier boundaries in `aum_tiers.json` (active tier: `tier0`; projected
-effective independent bets `N_eff` and scaling ranges beyond Tier 0 are planning targets, not live state):
+Configured target allocations and tier boundaries in `aum_tiers.json` (active tier: `tier0`; Tiers 0–3
+configure `allocations_pct`, while Tiers 4–5 configure hard `domestic_caps_usd` totaling `$15M` — `$6M`
+Kalshi Events, `$6M` Kalshi Perps, `$2M` PM US, `$1M` Crypto.com US — with all incremental NAV allocated
+externally):
 
 | AUM Tier (`aum_tiers.json`) | Kalshi Events | Kalshi Perps | Polymarket US | Crypto.com US | External (CME/Cboe/FX) | Configured Configs (`aum_tiers.json`) | Configured `N_eff` Target | Max Recurring Data |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -57,8 +59,8 @@ effective independent bets `N_eff` and scaling ranges beyond Tier 0 are planning
 | **Tier 1 (`$15k -> $100k`)** | `55%` | `0%` | `25%` | `20%` | `0%` | `18` | `3.8` | `$119/mo` |
 | **Tier 2 (`$100k -> $1M`)** | `45%` | `15%` | `25%` | `15%` | `0%` | `60` | `5.7` | `$999/mo` |
 | **Tier 3 (`$1M -> $10M`)** | `35%` | `35%` | `20%` | `10%` | `0%` | `300` | `7.3` | `$5k/mo` |
-| **Tier 4 (`$10M -> $100M`)** | `30%->12%` (`$6M` cap) | `35%->12%` (`$6M` cap) | `15%->4%` (`$2M` cap) | `10%->2%` (`$1M` cap) | `10%->70%` | `960` | `8.4` | `$25k/mo` |
-| **Tier 5 (`$100M -> $300M+`)** | `6%->2%` (`$6M` cap) | `6%->2%` (`$6M` cap) | `2%->0.67%` (`$2M` cap) | `1%->0.33%` (`$1M` cap) | `85%->95%` | `2,500` (modeled `2,000–3,000+`) | `12.0` (modeled `10–15+`) | `$100k/mo` |
+| **Tier 4 (`$10M -> $100M`)** | `$6M` cap (`6%` at `$100M`) | `$6M` cap (`6%` at `$100M`) | `$2M` cap (`2%` at `$100M`) | `$1M` cap (`1%` at `$100M`) | Remainder above `$15M` (`85%` at `$100M`) | `960` | `8.4` | `$25k/mo` |
+| **Tier 5 (`$100M -> $300M+`)** | `$6M` cap (`2%` at `$300M`) | `$6M` cap (`2%` at `$300M`) | `$2M` cap (`0.67%` at `$300M`) | `$1M` cap (`0.33%` at `$300M`) | Remainder above `$15M` (`95%` at `$300M`) | `2,500` (modeled `2,000–3,000+`) | `12.0` (modeled `10–15+`) | `$100k/mo` |
 
 ## 5. Current Repository Capability & Graduation Authorization Matrix
 
