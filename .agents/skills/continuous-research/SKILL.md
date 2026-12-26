@@ -29,16 +29,16 @@ MUST intersect the proposed `family` with the active tier's `authorized_families
 | **Tier 2 (`$100k → $1M`)** | **STAGED (owner pivot)** | Kalshi Perpetuals (Gold/FX/Indices/Crypto trend/carry/fixings), Multi-Market Logit-Space 0¢ MM, Breeden-Litzenberger SPXW Options Ladders, Sports Combo Copula Pilots | Above + ThetaData/SPXW 0DTE (`<= 2025-12-31`) |
 | **Tier 3–5 (`$1M → $300M+`)** | **LOCKED (owner pivot)** | Kalshi Institutional RFQ Combos, Crypto.com US VIP 2 300-pair stat-arb, External CME/Cboe/Prime FX scaling | Unlocked only by explicit owner pivot |
 
-## 2. The 10+1 slot architecture & concurrency-adaptive scaling
+## 2. Empirical-Bayes VOI 80/20 + Slot 11 Forensics allocation
 
-Preserve the `40 / 40 / 20 + Forensics` portfolio diversity split at EVERY worker count:
+Replace blind equal-share allocation with an **Empirical-Bayes Value-of-Information (`80/20`) + Execution
+Forensics** allocator enforced by `research/harness/src/pm_harness/ledger.py`:
 
 | Slot Group | Share | Mission Role |
 |---|---:|---|
-| **Deeper (Slots 1–4)** | **40%** | Structural improvements to leading active-track mechanisms (e.g., EMOS dispersion/running-max updating, BRTI micro-price + OFI skew, sharp-book devigging/line-movement timing) — never micro-grinding 1-parameter tweaks |
-| **Adjacent (Slots 5–8)** | **40%** | Transfer proven mechanisms across neighboring horizons, cities, coins, sports or venues (e.g., `KXGOLD15M` → `KXSILVER15M` / `KXWTI15M` / `KXEURUSD15M`; `KXBTC15M` → `KXSOL15M` / `KXXRP15M` / Polymarket US 5m/15m) |
-| **Different (Slots 9–10)** | **20%** | Genuinely orthogonal causal mechanisms from `~/git/academic-papers` targeting `max(|rho_daily|, |rho_trade|) <= 0.35` vs all incumbents (e.g., Proper Betting on non-sports calibration bias, Earnings Mentions, options-implied densities) |
-| **Slot 11 (Execution Forensics)** | **Special** | Continuous latency, queue-position, fee-tier, settlement-clock, live-vs-backtest parity, and outcome-blind `execution_physics.v1` auditor. Never leaks live outcomes back into Slots 1–10 |
+| **VOI-Ranked Yield & High-Signal Follow-Ups** | **80%** | Dynamically ranked by `ledger.py` VOI score (active AUM tier × data readiness × Empirical-Bayes posterior yield × expected capital velocity × orthogonality) — pursuing highest-EV untested paths and high-signal targeted fixes (e.g., fixing a verified calibration or margin defect) while immediately dropping dead tracks once falsified |
+| **Protected Orthogonal Exploration** | **20%** | Explicitly reserved (`>= 1` active slot) for genuinely untested causal mechanisms from `~/git/academic-papers` targeting `max(|rho_daily|, |rho_trade|) <= 0.35` vs all incumbents (prevents local-optima lock-in while capping blind churn) |
+| **Slot 11 (Execution Forensics)** | **Special** | Runs in two physically separated contexts: (a) `dev_train` tape forensics for historical execution modeling, and (b) lead-only private operational forensics for drift/integrity monitoring. Stage-1 workers receive ONLY an immutable, independently verified `execution_physics.v1` snapshot eligible for their evaluation window |
 
 **Adapt worker depth to available compute capacity without weakening any gate:**
 - **`1–3` concurrent workers (`Precision`):** Require fast deterministic dev-only scout pre-filtering before
@@ -88,24 +88,26 @@ Preserve the `40 / 40 / 20 + Forensics` portfolio diversity split at EVERY worke
 
 ## 4. Stagnation circuit-breaker & live-to-research firewall
 
-- **Stagnation circuit-breaker (`stagnation_breaker_due`):** Valid ledger verdicts are `SURVIVED_DEV`,
-  `NULL`, `FAILED`, and `KILLED_*` (`KILLED_FEES`, `KILLED_MARKOUT`, `KILLED_DELAY`, `KILLED_LEAKAGE`,
-  `KILLED_CORRELATION`, `KILLED_CAPACITY`, `KILLED_OVERFIT`). When `ledger.py` sets `stagnation_breaker_due: true` (after
-  `10` consecutive non-`SURVIVED_DEV` completed runs in a family), pause incremental variants on that
-  family and execute a mandatory first-principles failure-mode autopsy plus a fresh
-  `~/git/academic-papers` literature pass
+- **Stagnation circuit-breaker (`stagnation_breaker_due`) & non-scientific block separation:** Scientific
+  verdicts are `SURVIVED_DEV`, `NULL`, `FAILED`, and `KILLED_*` (`KILLED_FEES`, `KILLED_MARKOUT`,
+  `KILLED_DELAY`, `KILLED_LEAKAGE`, `KILLED_CORRELATION`, `KILLED_CAPACITY`, `KILLED_OVERFIT`). Infrastructure
+  or coverage blocks (`BLOCKED_DATA`, `BLOCKED_INFRA`, `BLOCKED_POWER` — caught before coding via
+  `pm_harness preflight`) are recorded separately and **never** increment `consecutive_nulls` or poison
+  stagnation autopsies. When `ledger.py` sets `stagnation_breaker_due: true` (after `10` consecutive
+  scientific non-`SURVIVED_DEV` runs in a family), pause incremental variants on that family and execute a
+  mandatory first-principles failure-mode autopsy plus a fresh `~/git/academic-papers` literature pass
   (`python3 -B research/harness/scripts/query_papers_ro.py research-brief --query "<topic>"`) to pivot
-  structurally (different pricing model, feature class, execution order type or contract horizon).
-- **One-way outcome-blind firewall (zero tolerance):** Live fills, win/loss flags, PnL, equity curves,
-  `private_exam` scores and `sealed_holdout` outcomes NEVER enter Stage-1 prompts, priorities or inputs.
-  Only validated `execution_physics.v1` JSON (closed schema enforced by
-  `pm_harness.firewall.validate_execution_physics`: `schema`, `generated_utc`, `venue`, `sample_signals`
-  in multiples of `30`, `fee_schedule_verified`, `dispatch_latency_ms_p50`, `dispatch_latency_ms_p95`,
-  `fill_latency_ms_p50`, `fill_latency_ms_p95`, `pooled_entry_slippage_cents`,
-  `pooled_exit_slippage_cents`, `clock_skew_ms_max`, `venue_rule_notes`; with source-side verification that
-  publication occurs at multiples of `30` verified fills and strips all outcomes) may update research
-  cost/latency/depth assumptions. Any firewall breach immediately invalidates the round (`HOLD` /
-  development-only), patches isolation and restarts under a fresh pack ID.
+  structurally.
+- **One-way outcome-blind firewall (zero tolerance):** Slot 11 operates in two physically separated
+  contexts. Development forensics uses approved `dev_train` evidence only. Operational forensics remains
+  lead-only and may inspect authorized private telemetry for execution integrity and drift monitoring.
+  Stage-1 workers receive only an immutable, independently verified `execution_physics.v1` snapshot (strict
+  7-key mechanical schema built by `pm_harness publish-telemetry` and verified by `pm_harness verify-telemetry`)
+  eligible for their evaluation window, published on a pre-registered `30`-observation cadence with separate
+  verified support per mode and metric. Live performance, anomaly timing, shelving, deployment changes, and
+  private verdicts must never influence discovery priorities, prompts, shared memory, or worker allocation.
+  Any firewall breach immediately invalidates the round (`HOLD` / development-only), patches isolation and
+  restarts under a fresh pack ID.
 - **No silent activation:** Passing offline research, private exam and holdout veto authorizes a Rust
   `dev-cycle` graduation PR; starting any live trading or real-money account always obeys `AGENTS.md`
   ("Production") and explicit owner authorization.

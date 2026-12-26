@@ -38,12 +38,14 @@ prompts.
      `1s <= 0.35¢`, `5s <= 0.45¢`); binary forecasters beat market Brier/log-loss and break-even win rate.
    - **Multiple-testing control:** Step-up Benjamini-Hochberg (`q <= 0.05`) across all registered arms in
      the pack and multi-pack batch, plus Romano-Wolf `maxT` (`alpha_s = 0.10 / (s·(s+1))`) on circular-block
-     bootstraps across both block lengths (`L ∈ {5, 21}` days). Because `stats.py` requires
-     `1 <= block_len <= n` (and exact `n = 21` yields degenerate complete-sample rotations for `L = 21`),
-     the 17-day `2026-12-01..2026-12-17` slice cannot satisfy `L = 21` days on its own: score `L = 5` on
-     `Dec 1–17`, and classify `<= 21` daily observations as insufficient for `L = 21` graduation until
-     multiple unseen blocks (`n > 21` unseen exam days) accumulate (or an explicitly pre-registered
-     short-window statistical design is owner-approved).
+     bootstraps using non-degenerate block lengths enforced by `pm_harness.stats.validate_block_length`
+     (`block_len <= n // 2`, preventing the 22-day / 21-block fair-coin false-positive degeneracy!). On the
+     17-day `2026-12-01..2026-12-17` window, `adaptive_block_lengths(17)` scores `L = 5` and classifies
+     `n < 42` unseen exam days as insufficient for `L = 21` block graduation until adequate independent
+     clusters (`event_effective_sample_size`) and statistical power accumulate.
+   - **Capital feasibility & incremental growth:** Verify `pm_harness.portfolio.replay_capital` passes at
+     actual tier pilot/target sizes (catching isolated-margin breaches and event-cap overruns) and verify
+     positive matched-day `incremental_log_growth` ($\Delta g > 0$) against the incumbent portfolio.
    - **Tamper-evident recording:** Record `EXAM_START` with a unique attempt `trial_id` before scoring and
      `EXAM_PASS`, `EXAM_COMPLETE`, or `EXAM_FAILED` in the lead-only hash-chained ledger
      (`evidence.TrialLedger`, whose `open_trial_ids()` tracks `PRE_REGISTERED` and `EXAM_START`
@@ -121,21 +123,19 @@ that must be built and verified via `dev-cycle` before any domestic strategy run
 - **Post-settlement live-vs-backtest parity:** Compare every settled live trade 1-for-1 against recorded
   L2 + settlement-oracle replay (exact `[T-60, T]` / `[T-60, T-1]` window, station CLI report, fees). Any
   outcome or clock mismatch halts that strategy immediately as a P0 execution bug.
-- **Outcome-blind live-to-research firewall (`execution_physics.v1`):** Publish ONLY the closed-schema,
-  outcome-stripped fields validated by `pm_harness.firewall.validate_execution_physics` (`schema`,
-  `generated_utc`, `venue`, `sample_signals` in multiples of `30`, `fee_schedule_verified`,
-  `dispatch_latency_ms_p50`, `dispatch_latency_ms_p95`, `fill_latency_ms_p50`, `fill_latency_ms_p95`,
-  `pooled_entry_slippage_cents`, `pooled_exit_slippage_cents`, `clock_skew_ms_max`, `venue_rule_notes`),
-  with source-side verification that publication occurs at multiples of `30` verified fills and strips all
-  outcomes. Never pass live PnL, win rates, equity curves or shelving outcomes back into
-  `strategy-research`.
+- **Outcome-blind live-to-research firewall (`execution_physics.v1`):** The lead owns private execution
+  mirrors, lifecycle reconciliation, fee drift, realized markouts, settlement parity, and Page-CUSUM
+  monitoring. Only `pm_harness publish-telemetry` may generate worker-visible `execution_physics.v1`
+  profiles (strict 7-key mechanical schema, single execution mode, source-level temporal eligibility
+  `<= cutoff_ns`, fixed `30`-observation cadence with per-metric support, private evidence receipt, and
+  independent SHA-256 verification before exam admission). Never pass live PnL, win rates, markouts,
+  equity curves, or shelving outcomes back into `strategy-research`.
 - **Resetting Page-CUSUM shelving (`pm_harness.venue_physics.page_cusum_shelve`):** The harness currently
   provides the pure drift detector only; production integration that monitors live realized edge vs.
   modeled edge and shelves a strategy to shadow on drift or markout breach is a graduation prerequisite
   and must obey `AGENTS.md` ("Production") owner authorization before activation or intervention.
-- **Living Alpha Anatomy refresh (design-slice only):** Whenever any strategy graduates into shadow/live
-  baseline or is shelved via Page-CUSUM, the lead runs a fresh `dev_train`-only forensic anatomy update of
-  the active baseline portfolio in `research/memory/ALPHA_ANATOMY.md` and refreshes the pinned (`< 80`
-  lines, enforced `<= 79`) `## How Our Live Alpha Works` section of `research/memory/RESEARCH_PRIORS.md`
-  BEFORE launching the next Stage-1 wave. Strictly zero `private_exam`, `sealed_holdout` or live-PnL
-  numbers may enter either file.
+- **Frozen Development Reference vs. Operational Roster:** Maintain independent operational and development
+  reference portfolios. Graduation and shelving update operational state ONLY and NEVER trigger a Stage-1
+  `RESEARCH_PRIORS.md` / `ALPHA_ANATOMY.md` refresh or alter discovery worker priorities. Refresh discovery
+  references strictly on a pre-registered `dev_train`-only schedule with zero `private_exam`,
+  `sealed_holdout`, or live-PnL numbers.

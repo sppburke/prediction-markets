@@ -154,7 +154,10 @@ class FirewallTests(unittest.TestCase):
         batch = "/mnt/data/market-data/local/batches/pm-2026-12-25"
         firewall.validate_path_for_stage(f"{batch}/dev_train/kalshi_eye/2026-11-20.parquet", "dev_train")
         firewall.validate_path_for_stage(f"{batch}/dev_train.duckdb", "dev_train")
+        firewall.validate_path_for_stage(f"{batch}/dev_train/preflight_manifest.json", "dev_train")
         firewall.validate_path_for_stage(f"{batch}/pmticks_dev_train/KXBTC15M.pmticks", "dev_train")
+        with self.assertRaises(PermissionError):
+            firewall.validate_path_for_stage(f"{batch}/MANIFEST.json", "dev_train")
         with self.assertRaises(PermissionError):
             firewall.validate_path_for_stage(f"{batch}/dev_train/kalshi_eye/2026-12-05.parquet", "dev_train")
         with self.assertRaises(PermissionError):
@@ -170,21 +173,25 @@ class FirewallTests(unittest.TestCase):
     def test_execution_physics_outcome_blind_contract(self) -> None:
         valid = {
             "schema": "execution_physics.v1",
-            "generated_utc": "2027-01-10T00:00:00Z",
             "venue": "kalshi",
-            "sample_signals": 30,
-            "pooled_entry_slippage_cents": "0.15",
+            "spread_ticks_p95": 3,
+            "entry_effective_ms_p50": 24,
+            "entry_effective_ms_p95": 83,
+            "cancel_effective_ms_p50": 36,
+            "cancel_effective_ms_p95": 121,
         }
         firewall.validate_execution_physics(valid)
-        # Non-multiple of 30 rejected.
+        # Inverted quantiles rejected.
         with self.assertRaises(ValueError):
-            firewall.validate_execution_physics({**valid, "sample_signals": 29})
-        # Unknown key rejected.
+            firewall.validate_execution_physics({**valid, "entry_effective_ms_p95": 10})
+        # Unknown / removed keys (timestamps, counts, slippage, notes) rejected.
+        with self.assertRaises(ValueError):
+            firewall.validate_execution_physics({**valid, "generated_utc": "2026-11-30T00:00:00Z"})
         with self.assertRaises(ValueError):
             firewall.validate_execution_physics({**valid, "extra": 1})
-        # Outcome leak inside value rejected.
+        # Boolean masquerading as integer rejected.
         with self.assertRaises(ValueError):
-            firewall.validate_execution_physics({**valid, "venue_rule_notes": "win_rate improved"})
+            firewall.validate_execution_physics({**valid, "spread_ticks_p95": True})
 
 
 class VenuePhysicsTests(unittest.TestCase):
@@ -214,9 +221,8 @@ class VenuePhysicsTests(unittest.TestCase):
 
     def test_settlement_averaging_boundaries(self) -> None:
         ticks = [(1000 - 60, Decimal("100")), (1000 - 1, Decimal("102")), (1000, Decimal("110"))]
-        # Kalshi includes T: (100 + 102 + 110) / 3 = 104
-        self.assertEqual(venue_physics.settlement_averaging_mean(ticks, 1000, venue="kalshi"), Decimal("104"))
-        # Polymarket US excludes T (half-open [T-60, T-1]): (100 + 102) / 2 = 101
+        # Verified r11 Kalshi (3,666/3,666) & PM US 60-sample window [T-60, T-1]: (100 + 102) / 2 = 101
+        self.assertEqual(venue_physics.settlement_averaging_mean(ticks, 1000, venue="kalshi"), Decimal("101"))
         self.assertEqual(venue_physics.settlement_averaging_mean(ticks, 1000, venue="polymarket_us"), Decimal("101"))
 
     def test_dutch_book_equivalence_capacity_markout_and_cusum(self) -> None:

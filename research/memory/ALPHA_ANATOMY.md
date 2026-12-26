@@ -188,8 +188,9 @@ Stage-1 packs must anchor silver strictly to `Europe/London 12:00`.)*
   `~/git/academic-papers`: *The Microstructure of Wealth Transfer in Prediction Markets* `c9175e` p.3–4,
   *Adverse Selection in Prediction Markets: Evidence from Kalshi* `d37364` p.6–9, *Agreeing to Disagree*
   `060810` p.41, and *Multivariate Post-Processing EMOS-ECC* `dcfddb` p.3).
-- **Living Refresh Protocol (Lead-Owned via `.agents/skills/strategy-portfolio/SKILL.md`):** Whenever Strategy
-  `#1, #2, ..., #N` graduates into shadow/live baseline (or is shelved via Page-CUSUM), the lead re-runs
-  this strictly `dev_train`-only forensic study on the active portfolio's actual legs, refreshes displacement
-  and correlation tables here, and updates the pinned `< 80`-line `## How Our Live Alpha Works` block in
-  [research/memory/RESEARCH_PRIORS.md](RESEARCH_PRIORS.md) before the next Stage-1 wave starts.
+- **Living Refresh Protocol (Frozen Development Reference vs. Operational Roster):** Maintain two
+  separate portfolios to prevent operational outcome leakage into Stage-1 discovery: (1) a **Frozen
+  Development Reference Portfolio** refreshed ONLY on a pre-registered `dev_train`-only schedule, and
+  (2) an **Operational Active Portfolio** (graduations, shadow/live risk, Page-CUSUM shelving) owned
+  strictly by the lead under `.agents/skills/strategy-portfolio/SKILL.md`. Operational shelving or
+  live performance NEVER triggers a Stage-1 discovery-memory refresh or alters worker frontier priority.

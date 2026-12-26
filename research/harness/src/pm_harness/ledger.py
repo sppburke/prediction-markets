@@ -41,6 +41,12 @@ FRONTIER_FAMILIES = (
     ("options_implied_ladders", "tier2", "Breeden-Litzenberger SPXW/Deribit Options-Implied Strike Ladders"),
 )
 
+NON_SCIENTIFIC_VERDICTS = frozenset({
+    "BLOCKED_DATA",
+    "BLOCKED_INFRA",
+    "BLOCKED_POWER",
+})
+
 VERDICTS = frozenset({
     "SURVIVED_DEV",
     "KILLED_FEES",
@@ -52,7 +58,7 @@ VERDICTS = frozenset({
     "KILLED_OVERFIT",
     "NULL",
     "FAILED",
-})
+}) | NON_SCIENTIFIC_VERDICTS
 
 
 def load_aum_config(path: Path = AUM_TIERS_PATH) -> dict[str, Any]:
@@ -363,11 +369,17 @@ class CampaignLedger:
                 "tier": tier,
                 "description": desc,
                 "total": 0,
+                "scientific_trials": 0,
+                "blocked_trials": 0,
+                "study_index_s": 0,
                 "survived": 0,
                 "killed": 0,
                 "open": 0,
                 "consecutive_nulls": 0,
                 "stagnation_breaker_due": False,
+                "eb_posterior_yield": 0.2,
+                "voi_score": 0.0,
+                "allocation_bucket": "VOI_80_RANKED",
                 "best_sharpe": None,
                 "best_trial_id": None,
             }
@@ -380,39 +392,64 @@ class CampaignLedger:
             st["total"] += 1
             if row["status"] == "OPEN":
                 st["open"] += 1
+            elif row["verdict"] in NON_SCIENTIFIC_VERDICTS:
+                # Data, infra, and power blocks must NEVER poison scientific trial counts or stagnation breakers.
+                st["blocked_trials"] += 1
             elif row["verdict"] == "SURVIVED_DEV":
+                st["scientific_trials"] += 1
+                st["study_index_s"] += 1
                 st["survived"] += 1
                 sh = row["dev_metrics"].get("sharpe_ann")
                 if isinstance(sh, (int, float)) and (st["best_sharpe"] is None or sh > st["best_sharpe"]):
                     st["best_sharpe"] = float(sh)
                     st["best_trial_id"] = tid
             else:
+                st["scientific_trials"] += 1
+                st["study_index_s"] += 1
                 st["killed"] += 1
 
-        # Compute consecutive non-survivor streaks in exact chronological completion order.
+        # Compute consecutive scientific non-survivor streaks in exact chronological completion order.
         for tid, verdict in completion_order:
             fam = by_id[tid].get("family")
-            if fam not in fam_stats:
+            if fam not in fam_stats or verdict in NON_SCIENTIFIC_VERDICTS:
                 continue
             if verdict == "SURVIVED_DEV":
                 fam_stats[fam]["consecutive_nulls"] = 0
             else:
                 fam_stats[fam]["consecutive_nulls"] += 1
 
+        active_tier = str(self.aum_config.get("active_tier") or "tier0")
+        tier_rank = {"tier0": 0, "tier1": 1, "tier2": 2}
+        active_rank = tier_rank.get(active_tier, 0)
+
         for st in fam_stats.values():
             st["stagnation_breaker_due"] = st["consecutive_nulls"] >= 10
+            # Empirical-Bayes Beta(1, 4) posterior yield (20% prior) with orthogonal novelty bonus & stagnation penalty.
+            eb_yield = (st["survived"] + 1.0) / (st["scientific_trials"] + 5.0)
+            novelty = 1.35 if st["scientific_trials"] == 0 else (1.0 / (1.0 + 0.08 * st["scientific_trials"]))
+            stagnation_mult = 0.15 if st["stagnation_breaker_due"] else 1.0
+            tier_mult = 1.25 if tier_rank.get(st["tier"], 9) <= active_rank else 0.70
+            st["eb_posterior_yield"] = round(eb_yield, 4)
+            st["voi_score"] = round(eb_yield * novelty * stagnation_mult * tier_mult, 4)
 
-        # Prioritize active-tier families with zero survivors first, then least-explored non-stagnant families.
-        tier_rank = {"tier0": 0, "tier1": 1, "tier2": 2}
+        # Rank 80% by VOI score (active tier + non-stagnant + highest EB expected yield),
+        # while tagging unexplored/least-tested orthogonal families for the protected 20% exploration budget.
         frontier = sorted(
             fam_stats.values(),
             key=lambda s: (
-                tier_rank.get(s["tier"], 9),
                 1 if s["stagnation_breaker_due"] else 0,
-                s["survived"],
-                s["total"],
+                -s["voi_score"],
+                tier_rank.get(s["tier"], 9),
+                s["scientific_trials"],
             ),
         )
+        # Designate the top 2 least-explored non-stagnant families as protected 20% orthogonal exploration targets.
+        ortho_candidates = sorted(
+            (s for s in frontier if not s["stagnation_breaker_due"]),
+            key=lambda s: (s["scientific_trials"], tier_rank.get(s["tier"], 9), s["family"]),
+        )
+        for s in ortho_candidates[:2]:
+            s["allocation_bucket"] = "PROTECTED_20_EXPLORATION"
         ok_chain, chain_msg = self.ledger.verify_chain()
         recent_completed = [by_id[tid] for tid, _ in completion_order[-12:]]
         return {
@@ -421,6 +458,9 @@ class CampaignLedger:
             "total_trials": len(by_id),
             "open_trials": self.ledger.open_trial_ids(),
             "survivors": [r for r in by_id.values() if r.get("verdict") == "SURVIVED_DEV"],
+            "blocked_data_trials": [
+                r["trial_id"] for r in by_id.values() if r.get("verdict") in NON_SCIENTIFIC_VERDICTS
+            ],
             "recent_lessons": [
                 {
                     "trial_id": r["trial_id"],
@@ -440,22 +480,23 @@ class CampaignLedger:
         lines = [
             "# Research Frontier Brief (Dev-Train Safe — Zero Exam/Holdout Data)",
             "",
-            f"- Ledger integrity: `{s['chain_msg']}` | Total trials: `{s['total_trials']}` | Open: `{len(s['open_trials'])}` | Dev survivors: `{len(s['survivors'])}`",
+            f"- Ledger integrity: `{s['chain_msg']}` | Total trials: `{s['total_trials']}` | Open: `{len(s['open_trials'])}` | Dev survivors: `{len(s['survivors'])}` | Blocked (data/infra/power): `{len(s['blocked_data_trials'])}`",
+            "- Allocator: **Empirical-Bayes VOI 80/20** (`80%` ranked by expected risk-adjusted yield + `20%` protected orthogonal exploration; `BLOCKED_DATA`/`BLOCKED_INFRA`/`BLOCKED_POWER` never poison stagnation streaks).",
             "",
         ]
         live_alpha = extract_live_alpha_section(priors_path)
         if live_alpha:
             lines.extend([live_alpha, ""])
         lines.extend([
-            "## Priority Frontier Queue (Attack Top Uncrowded Families First)",
+            "## Priority Frontier Queue (VOI 80/20 Ranked — Attack Highest Yield & Protected Orthogonal Slots)",
             "",
-            "| Priority | Tier | Family | Survived / Total | Consec. Nulls | Status | Description |",
-            "|---:|---|---|---:|---:|---|---|",
+            "| Priority | Tier | Family | Survived / Sci (Blocked) | Study s | VOI | Bucket | Consec. Nulls | Status | Description |",
+            "|---:|---|---|---:|---:|---:|---|---:|---|---|",
         ])
         for idx, f in enumerate(s["frontier"], start=1):
-            status = "STAGNATION AUTOPSY DUE" if f["stagnation_breaker_due"] else ("UNEXPLORED" if f["total"] == 0 else "ACTIVE")
+            status = "STAGNATION AUTOPSY DUE" if f["stagnation_breaker_due"] else ("UNEXPLORED" if f["scientific_trials"] == 0 else "ACTIVE")
             lines.append(
-                f"| {idx} | `{f['tier']}` | `{f['family']}` | {f['survived']} / {f['total']} | {f['consecutive_nulls']} | {status} | {f['description']} |"
+                f"| {idx} | `{f['tier']}` | `{f['family']}` | {f['survived']} / {f['scientific_trials']} ({f['blocked_trials']}) | {f['study_index_s']} | {f['voi_score']:.4f} | `{f['allocation_bucket']}` | {f['consecutive_nulls']} | {status} | {f['description']} |"
             )
         lines.extend(["", "## Closed Dead-Ends (Never Re-Grind)", ""])
         for k, reason in self.closed_dead_ends().items():

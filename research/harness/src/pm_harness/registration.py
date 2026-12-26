@@ -426,3 +426,43 @@ def check_parameter_plateau(
     min_nb = min(neighbor_evs)
     ratio = min_nb / center_ev
     return (min_nb > 0.0 and ratio >= min_neighbor_fraction), ratio
+
+
+def compare_golden_traces(
+    expected_jsonl: str | Path,
+    actual_jsonl: str | Path,
+) -> tuple[bool, list[str]]:
+    """Compare golden_inputs/golden_intents/golden_execution JSONL traces record-by-record.
+
+    Verifies exact decision, refusal, fill, fee, and cash parity across Python research,
+    zero-shared-code lead audits, and Rust production replay with zero silent omissions.
+    """
+    import json
+
+    exp_p = Path(expected_jsonl)
+    act_p = Path(actual_jsonl)
+    if not exp_p.is_file():
+        return False, [f"Missing expected golden trace: {exp_p}"]
+    if not act_p.is_file():
+        return False, [f"Missing actual trace: {act_p}"]
+
+    exp_lines = [ln for ln in exp_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    act_lines = [ln for ln in act_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    diffs: list[str] = []
+    if len(exp_lines) != len(act_lines):
+        diffs.append(f"Trace record count mismatch: expected {len(exp_lines)}, actual {len(act_lines)}")
+
+    for idx, (el, al) in enumerate(zip(exp_lines, act_lines)):
+        try:
+            e_obj = json.loads(el)
+            a_obj = json.loads(al)
+        except json.JSONDecodeError as exc:
+            diffs.append(f"Malformed JSON at line {idx + 1}: {exc}")
+            continue
+        if e_obj != a_obj:
+            keys = sorted(set(e_obj.keys()) | set(a_obj.keys())) if isinstance(e_obj, dict) and isinstance(a_obj, dict) else []
+            changed = [k for k in keys if e_obj.get(k) != a_obj.get(k)] if keys else ["<value>"]
+            diffs.append(f"Line {idx + 1} mismatch on fields {changed}: expected={e_obj!r} actual={a_obj!r}")
+            if len(diffs) >= 20:
+                break
+    return len(diffs) == 0, diffs

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 import math
 from typing import Any, Sequence
@@ -31,46 +32,85 @@ def _ceil_to_step(amount: Decimal, step: Decimal) -> Decimal:
 
 
 def kalshi_event_fee(
-    contracts: int,
+    contracts: Decimal | int | str,
     price: Decimal | str,
     *,
     role: str = "taker",
     series_type: str = "standard",
+    fee_multiplier: Decimal | str | int = Decimal("1"),
 ) -> Decimal:
-    """Kalshi event contract fee in USD, rounded up to the next cent per order."""
-    if contracts <= 0:
+    """Kalshi event contract fee in USD, rounded up to the next cent per order (supports fractional sizes)."""
+    c = _d(contracts)
+    if c <= 0:
         raise ValueError("contracts must be positive")
     p = _d(price)
     if not (Decimal("0") < p < Decimal("1")):
         raise ValueError(f"binary price must lie strictly in (0, 1), got {p}")
-    c = Decimal(contracts)
+    mult = _d(fee_multiplier)
+    if mult <= 0:
+        raise ValueError(f"fee_multiplier must be positive, got {mult}")
+
     if role == "taker":
         coeff = Decimal("0.035") if series_type == "index" else Decimal("0.07")
-        return _ceil_to_step(coeff * c * p * (Decimal("1") - p), CENT)
+        return _ceil_to_step(coeff * mult * c * p * (Decimal("1") - p), CENT)
     if role == "maker":
         if series_type == "standard":
             return Decimal("0")
         if series_type == "maker_fee":
-            return _ceil_to_step(Decimal("0.0175") * c * p * (Decimal("1") - p), CENT)
+            return _ceil_to_step(Decimal("0.0175") * mult * c * p * (Decimal("1") - p), CENT)
         if series_type == "combo":
-            return _ceil_to_step(Decimal("0.00875") * c, CENT)
+            return _ceil_to_step(Decimal("0.00875") * mult * c, CENT)
     raise ValueError(f"Unsupported role={role!r} / series_type={series_type!r}")
 
 
+def resolve_kalshi_event_fee(
+    contracts: Decimal | int | str,
+    price: Decimal | str,
+    *,
+    role: str,
+    fee_type: str | None,
+    fee_multiplier: Decimal | str | int | None,
+) -> Decimal:
+    """Resolve Kalshi fee strictly from contract-level markets metadata (`fee_type`, `fee_multiplier`).
+
+    Fails closed when metadata is missing or unsupported instead of assuming zero maker fees.
+    """
+    if not fee_type or not isinstance(fee_type, str):
+        raise ValueError("Missing Kalshi fee_type metadata; refusing to guess fee schedule")
+    if fee_multiplier is None:
+        raise ValueError("Missing Kalshi fee_multiplier metadata; refusing to guess multiplier")
+    norm = fee_type.strip().lower()
+    mapping = {
+        "quadratic": "standard",
+        "quadratic_with_maker_fees": "maker_fee",
+        "index": "index",
+        "combo": "combo",
+    }
+    if norm not in mapping:
+        raise ValueError(f"Unsupported Kalshi fee_type metadata: {fee_type!r}")
+    return kalshi_event_fee(
+        contracts,
+        price,
+        role=role,
+        series_type=mapping[norm],
+        fee_multiplier=fee_multiplier,
+    )
+
+
 def polymarket_us_fee(
-    contracts: int,
+    contracts: Decimal | int | str,
     price: Decimal | str,
     *,
     role: str = "taker",
     is_combo: bool = False,
 ) -> Decimal:
     """Polymarket US post-Dec-31, 2026 standard zero-promo fee in USD."""
-    if contracts <= 0:
+    c = _d(contracts)
+    if c <= 0:
         raise ValueError("contracts must be positive")
     p = _d(price)
     if not (Decimal("0") < p < Decimal("1")):
         raise ValueError(f"binary price must lie strictly in (0, 1), got {p}")
-    c = Decimal(contracts)
     if role == "maker":
         if is_combo:
             return _ceil_to_step(Decimal("0.0075") * c, TENTH_MIL)
@@ -133,17 +173,29 @@ def settlement_averaging_mean(
     expiry_unix_s: int,
     *,
     venue: str,
+    require_complete: bool = False,
 ) -> Decimal:
-    """Exact 60-second settlement averaging index for Kalshi [T-60, T] vs PM US [T-60, T-1]."""
-    if venue == "kalshi":
-        lo, hi_inc = expiry_unix_s - 60, expiry_unix_s
-    elif venue == "polymarket_us":
-        lo, hi_inc = expiry_unix_s - 60, expiry_unix_s - 1
-    else:
+    """Exact 60-second settlement averaging index for Kalshi and Polymarket US.
+
+    Empirical Kalshi settlement parity audit (r11: 3,666/3,666 exact matches vs 508/3,666 on
+    [T-59, T] and 844/3,666 on 61 inclusive prints) established that CF Benchmarks BRTI 1-second
+    samples use the 60 half-open second labels `[T-60, T-1]`. Pass `require_complete=True` to
+    reject incomplete windows with missing or duplicate second ticks.
+    """
+    if venue not in ("kalshi", "polymarket_us"):
         raise ValueError(f"Unsupported averaging venue: {venue!r}")
-    vals = [price for ts, price in ticks if lo <= ts <= hi_inc]
-    if not vals:
+    lo, hi_inc = expiry_unix_s - 60, expiry_unix_s - 1
+    in_window = [(ts, price) for ts, price in ticks if lo <= ts <= hi_inc]
+    if not in_window:
         raise ValueError(f"No ticks in averaging window [{lo}, {hi_inc}] for venue={venue}")
+    if require_complete:
+        seen_ts = {ts for ts, _ in in_window}
+        if len(in_window) != 60 or len(seen_ts) != 60:
+            raise ValueError(
+                f"Incomplete 60s averaging window [{lo}, {hi_inc}] for venue={venue}: "
+                f"{len(seen_ts)} unique seconds ({len(in_window)} rows)"
+            )
+    vals = [price for _, price in in_window]
     return sum(vals, Decimal("0")) / Decimal(len(vals))
 
 
@@ -169,8 +221,12 @@ def dutch_book_net_edge(
     return Decimal(contracts) - gross_cost - total_fees
 
 
-def validate_equivalence_certificate(cert: dict[str, Any]) -> None:
-    """Require signed semantic equivalence proof before any cross-venue basis arbitrage."""
+def evaluate_equivalence_certificate(
+    cert: dict[str, Any],
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[str, list[str]]:
+    """Evaluate a cross-venue Equivalence Certificate -> ('MATCH' | 'MISMATCH' | 'UNKNOWN', reasons)."""
     required = {
         "certificate_id",
         "venue_a",
@@ -183,13 +239,41 @@ def validate_equivalence_certificate(cert: dict[str, Any]) -> None:
         "verified_by",
         "expires_utc",
     }
-    missing = required - set(cert.keys())
+    missing = sorted(required - set(cert.keys()))
     if missing:
-        raise ValueError(f"Incomplete Equivalence Certificate; missing: {sorted(missing)}")
+        return "UNKNOWN", [f"missing fields: {', '.join(missing)}"]
     if cert["venue_a"] == cert["venue_b"]:
-        raise ValueError("Equivalence Certificate requires two distinct venues")
-    if cert["averaging_window_match"] is not True or cert["tie_void_forfeit_match"] is not True:
-        raise ValueError("Cross-venue basis blocked: oracle averaging or tie/void rules do not match")
+        return "MISMATCH", ["venue_a and venue_b must be distinct venues"]
+
+    reasons: list[str] = []
+    if cert["averaging_window_match"] is False:
+        reasons.append("averaging_window_match is False")
+    elif cert["averaging_window_match"] is not True:
+        return "UNKNOWN", ["averaging_window_match is not verified boolean"]
+    if cert["tie_void_forfeit_match"] is False:
+        reasons.append("tie_void_forfeit_match is False")
+    elif cert["tie_void_forfeit_match"] is not True:
+        return "UNKNOWN", ["tie_void_forfeit_match is not verified boolean"]
+    if reasons:
+        return "MISMATCH", reasons
+
+    try:
+        exp_str = str(cert["expires_utc"]).replace("Z", "+00:00")
+        exp_dt = datetime.fromisoformat(exp_str)
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return "UNKNOWN", [f"invalid expires_utc: {cert['expires_utc']!r}"]
+    if now_utc is not None and exp_dt <= now_utc:
+        return "MISMATCH", [f"certificate expired at {cert['expires_utc']}"]
+    return "MATCH", []
+
+
+def validate_equivalence_certificate(cert: dict[str, Any], *, now_utc: datetime | None = None) -> None:
+    """Require signed MATCH Equivalence Certificate before any cross-venue basis arbitrage."""
+    status, reasons = evaluate_equivalence_certificate(cert, now_utc=now_utc)
+    if status != "MATCH":
+        raise ValueError(f"Equivalence Certificate blocked ({status}): {'; '.join(reasons)}")
 
 
 @dataclass(frozen=True)
@@ -216,13 +300,17 @@ def sqrt_impact_capacity(
     q_be = daily_volume_usd * (edge_frac / (y_const * daily_vol_frac)) ** 2
     q_cliff = q_be / 9.0
     q_peak = (4.0 / 9.0) * q_be
-    # At Q = (4/9) * Q_be, impact = (2/3) * edge, so net margin = (1/3) * edge.
     peak_profit = q_peak * (edge_frac / 3.0)
     return CapacityEstimate(q_be, q_cliff, q_peak, peak_profit)
 
 
-def check_markout_ceilings(markouts_usd: dict[str, Decimal | str]) -> tuple[bool, list[str]]:
-    """Verify adverse-selection markouts (positive = adverse move against our fill) stay under Week-1 ceilings."""
+def check_markout_ceilings(
+    markouts_usd: dict[str, Decimal | str],
+    *,
+    coverage_counts: dict[str, tuple[int, int]] | None = None,
+    min_coverage_frac: float = 0.80,
+) -> tuple[bool, list[str]]:
+    """Verify adverse-selection markouts stay under Week-1 ceilings with optional observation coverage."""
     breaches: list[str] = []
     for horizon, ceiling in MARKOUT_CEILINGS_USD.items():
         if horizon not in markouts_usd:
@@ -231,6 +319,10 @@ def check_markout_ceilings(markouts_usd: dict[str, Decimal | str]) -> tuple[bool
         obs = _d(markouts_usd[horizon])
         if obs > ceiling:
             breaches.append(f"{horizon} markout ${obs} > ceiling ${ceiling}")
+        if coverage_counts is not None:
+            pair = coverage_counts.get(horizon)
+            if pair is None or pair[1] <= 0 or (pair[0] / pair[1]) < min_coverage_frac:
+                breaches.append(f"{horizon} markout coverage insufficient: {pair}")
     return len(breaches) == 0, breaches
 
 
@@ -241,11 +333,7 @@ def page_cusum_shelve(
     slack: float,
     threshold: float,
 ) -> tuple[bool, int | None, float]:
-    """Resetting downward Page-CUSUM drift detector for live auto-shelving.
-
-    Accumulates S_t = max(0, S_{t-1} + (expected_edge - realized_t - slack)).
-    Returns (triggered, first_trigger_index, max_cusum).
-    """
+    """Resetting downward Page-CUSUM drift detector for live auto-shelving."""
     if slack < 0 or threshold <= 0:
         raise ValueError("slack must be >= 0 and threshold must be > 0")
     s = 0.0

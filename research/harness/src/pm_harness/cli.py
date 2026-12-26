@@ -5,7 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import evidence, firewall, ledger as camp_ledger, registration, venue_physics
+from . import evidence, firewall, ledger as camp_ledger, preflight, registration, telemetry_physics, venue_physics
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -81,6 +81,34 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--priors", type=Path, default=camp_ledger.DEFAULT_PRIORS_PATH)
     p_st.add_argument("--markdown", action="store_true")
     p_st.add_argument("--write", type=Path, default=None, help="Write rendered Markdown brief atomically to path")
+
+    p_pf = sub.add_parser("preflight", help="Fast zero-scan coverage preflight on staged batch preflight_manifest.json")
+    p_pf.add_argument("--batch-dir", type=Path, required=True)
+    p_pf.add_argument("--stage", default="dev_train", choices=sorted(firewall.VALID_STAGES))
+    p_pf.add_argument("--dataset", required=True)
+    p_pf.add_argument("--tables", default="")
+    p_pf.add_argument("--series", default="")
+    p_pf.add_argument("--sports", default="")
+    p_pf.add_argument("--min-days", type=int, default=1)
+    p_pf.add_argument("--require-maker-replay", action="store_true")
+    p_pf.add_argument("--require-official-settlement", action="store_true")
+    p_pf.add_argument("--require-markets", action="store_true")
+
+    p_pt = sub.add_parser("publish-telemetry", help="Sanitize & publish outcome-blind execution_physics.v1 JSON")
+    p_pt.add_argument("--input-jsonl", type=Path, required=True)
+    p_pt.add_argument("--venue", required=True, choices=sorted(firewall.APPROVED_EXECUTION_VENUES))
+    p_pt.add_argument("--execution-mode", required=True, choices=sorted(telemetry_physics.VALID_EXECUTION_MODES))
+    p_pt.add_argument("--cutoff-ns", type=int, required=True)
+    p_pt.add_argument("--public-out", type=Path, required=True)
+    p_pt.add_argument("--private-receipt-out", type=Path, default=None)
+
+    p_vt = sub.add_parser("verify-telemetry", help="Verify worker-visible execution_physics.v1 JSON & SHA-256")
+    p_vt.add_argument("profile_path", type=Path)
+    p_vt.add_argument("--expected-sha256", default=None)
+
+    p_ct = sub.add_parser("compare-traces", help="Compare golden_inputs/intents/execution JSONL traces for exact parity")
+    p_ct.add_argument("expected_jsonl", type=Path)
+    p_ct.add_argument("actual_jsonl", type=Path)
 
     args = ap.parse_args(argv)
 
@@ -217,6 +245,48 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(json.dumps(cl.summarize(), indent=2))
         return 0
+
+    if args.cmd == "preflight":
+        res = preflight.check_preflight(
+            args.batch_dir,
+            stage=args.stage,
+            dataset=args.dataset,
+            tables=[t.strip() for t in args.tables.split(",") if t.strip()],
+            series=[s.strip() for s in args.series.split(",") if s.strip()],
+            sports=[s.strip() for s in args.sports.split(",") if s.strip()],
+            min_days=args.min_days,
+            require_maker_replay=args.require_maker_replay,
+            require_official_settlement=args.require_official_settlement,
+            require_markets=args.require_markets,
+        )
+        print(json.dumps(res.to_dict(), indent=2))
+        return 0 if res.passed else 1
+
+    if args.cmd == "publish-telemetry":
+        obs = [json.loads(ln) for ln in args.input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        pub = telemetry_physics.build_execution_physics(
+            obs,
+            venue=args.venue,
+            execution_mode=args.execution_mode,
+            cutoff_ns=args.cutoff_ns,
+        )
+        out_meta = telemetry_physics.publish_execution_physics(
+            pub,
+            public_out=args.public_out,
+            private_receipt_out=args.private_receipt_out,
+        )
+        print(json.dumps({**out_meta, "qualified_count": pub.qualified_count, "published_cadence_n": pub.published_cadence_n}, indent=2))
+        return 0
+
+    if args.cmd == "verify-telemetry":
+        doc, sha = telemetry_physics.verify_execution_physics(args.profile_path, expected_sha256=args.expected_sha256)
+        print(json.dumps({"verified": True, "artifact_sha256": sha, "profile": doc}, indent=2))
+        return 0
+
+    if args.cmd == "compare-traces":
+        ok, diffs = registration.compare_golden_traces(args.expected_jsonl, args.actual_jsonl)
+        print(json.dumps({"matched": ok, "diffs": diffs}, indent=2))
+        return 0 if ok else 1
 
     return 2
 

@@ -21,17 +21,21 @@ portfolio admission, sealed holdout vetoes, Rust production parity and live roll
 
 ## 1. Non-negotiable data firewall and mission scope
 
-1. **Stage-1 `dev_train` ONLY:** Run inside `research/harness/scripts/sandbox.sh --mode=agent --stage=dev_train --pack <pack> [--batch <batch_id>]`
-   against a host-staged, independently verified `dev_train` batch (`sandbox.sh` masks configured OOS/holdout
-   paths over a read-only host root rather than enforcing a strict positive-allowlist filesystem). Never
-   list, stat or read `private_exam` (`2026-12-01..2026-12-17`; external anchors `2026-01-01..2026-07-31`),
-   `sealed_holdout` (`>= 2026-12-18`, including TickFoundry cross-check slices and virgin native live L2;
-   external anchors `>= 2026-08-01`), live credentials, live PnL, live fills, or exam ledgers. Validate every
-   registered input path with `pm_harness.firewall.validate_path_for_stage(..., "dev_train")`.
-2. **Return-blind execution physics ONLY:** Consume live execution reality strictly through validated
-   `execution_physics.v1` (closed schema with `sample_signals` in multiples of `30`; source-side verified
-   for 30-fill aggregation and outcome removal) and `research/harness/configs/venue_physics.json` (fees,
-   latencies, depth, settlement clocks, venue rules — never live win/loss outcomes or PnL).
+1. **Stage-1 `dev_train` ONLY & mandatory zero-scan preflight:** Run inside
+   `research/harness/scripts/sandbox.sh --mode=agent --stage=dev_train --pack <pack> --batch <batch_id>`
+   against a host-staged, atomically published `dev_train` batch (positive-allowlist mounts expose ONLY
+   `<batch>/dev_train/`, `dev_train.duckdb`, and optional frozen `execution_physics.v1` — zero raw/clean/other-stage
+   visibility). Before writing a single line of `strategy.py`, run `pm_harness preflight` on
+   `dev_train/preflight_manifest.json` (`<100 ms`); if required datasets, tables, trades, sports, or
+   settlements are absent, exit immediately with `BLOCKED_DATA` instead of burning compute. Never list, stat
+   or read `private_exam`, `sealed_holdout`, live credentials, live PnL, live fills, or exam ledgers.
+   Validate every input path with `pm_harness.firewall.validate_path_for_stage(..., "dev_train")`.
+2. **Return-blind execution physics ONLY:** Before replay, verify any host-pinned `execution_physics.v1`
+   profile and its SHA-256 via `pm_harness verify-telemetry` against the original research reservation. Use
+   only calibration observations available before the evaluated decisions, freeze the profile across all
+   registered arms and stress scenarios, apply measured entry/cancel delays to `pm_harness.replay.L2Book` /
+   `FifoMakerOrder`, and keep missing execution evidence explicitly uncalibrated. Never access raw
+   operational telemetry, profile history, or live drift reports.
 3. **Closed dead-ends (never re-grind unless a new structural mechanism is proved):**
    - Blind two-sided market making without a superior fair-value model (empirical ordinary makers lose
      after adverse selection);
@@ -121,20 +125,22 @@ future rounds never repeat closed cells.
    `PARAM_GRID` (`<= 2` monotonic free parameters / `<= 6` arms), and pure causal `generate_signals(stream, params)`
    using only information available at `ts_recv_ns <= decision_ts_ns`.
 2. **Venue-exact L2 book-walk & fee physics (`pm_harness.venue_physics`):**
-   - Price every fill against real L2 order-book depth (never mid-price or last-trade-price fills!) using
-     exact `Decimal` **post-Dec-31 standard fee schedules** at actual order sizes (`ceil` to `$0.01`/order
-     on Kalshi, `$0.0001`/order on PM US; zero temporary promo rebates!). Compiled `.pmticks` / `pm-replay`
-     are limited single-series book-replay and fee helpers (whole-contract rounded sizes; trade frames only
-     increment a counter while signal frames generate fills, assuming passive maker signals fill; unresolved
-     markouts are omitted from the mean and return `0` only when none resolve at that horizon) — treat them
-     as a fast helper only, and require per-market separation, preserved fractional sizes, modeled maker
-     fills, and observed markout coverage before accepting execution evidence.
-   - Respect exact settlement clocks & availability timestamps: Kalshi `[T-60, T]` CF Benchmarks RTI vs.
-     Polymarket US half-open `[T-60, T-1]` BRTI averaging; NWS station LST climate-day boundaries AND
-     demonstrated observation availability/receipt timestamps for weather nowcasting (historical IEM 1m
-     ASOS carries no receipt timestamp); exact `Europe/London` `10:30` (Gold) and `12:00` (Silver) / Tokyo
-     `09:55` / WM/R `16:00` clocks for fixings; Shin/Power-devigged sharp books (Pinnacle/Circa/Betfair) at
-     frozen pre-game horizons (`6h`, `2h`, `30m`) for sports.
+   - Price every fill against real L2 order-book depth using `pm_harness.replay.L2Book` / `FifoMakerOrder`
+     and `pm_harness.venue_physics.resolve_kalshi_event_fee` (reading contract-level `fee_type` and
+     `fee_multiplier` strictly from `markets` metadata; zero float money math, zero expired 2026 promo
+     rebates). Enforce account-level cash, tier event-debit caps, and isolated-perp maintenance-margin
+     survival via `pm_harness.portfolio.replay_capital` (failing immediately on any margin breach or
+     oversized pilot debit!).
+   - Respect exact settlement clocks & availability timestamps: verified 60-sample `[T-60, T-1]` CF
+     Benchmarks BRTI averaging for Kalshi (`3,666/3,666` parity) and Polymarket US (`require_complete=True`);
+     NWS station LST climate-day boundaries AND demonstrated observation availability/receipt timestamps for
+     weather nowcasting; exact `Europe/London` `10:30`/`12:00` / Tokyo `09:55` / WM/R `16:00` clocks;
+     Shin/Power-devigged sharp books at frozen pre-game horizons.
+   - Verify statistical power (`event_effective_sample_size`, `required_effective_sample_size`), non-degenerate
+     block lengths (`validate_block_length` / `adaptive_block_lengths`), Empirical-Bayes shrinkage
+     (`shrink_edge_empirical_bayes`), and emit `golden_inputs.jsonl` / `golden_intents.jsonl` /
+     `golden_execution.jsonl` traces (including skips/refusals) verified via `pm_harness compare-traces`
+     for zero-friction zero-shared-code audit and Rust parity.
    - For probability forecasters, compare **Proper Betting** (keyed to strictly proper scoring rules) vs.
      fractional Kelly — never assume raw Brier-score accuracy converts into positive trading PnL.
 3. **Mandatory Stage-1 survival checks (ALL required before locking):**

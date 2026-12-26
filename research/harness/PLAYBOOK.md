@@ -7,32 +7,38 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
 
 1. Read `research/memory/RESEARCH_PRIORS.md` (pinned `## How Our Live Alpha Works` at the top, strictly
    `dev_train <= 2026-11-30`), `research/memory/ALPHA_ANATOMY.md`, and the dev-train-safe frontier brief
-   (`PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --markdown`) to pick an uncrowded
-   family strictly inside the active tier's `authorized_families` in
-   `research/harness/configs/aum_tiers.json` (currently Tier 0: `weather_emos`, `crypto_15m_maker`,
-   `metals_fix_15m`, `intra_venue_structural_arb`) and verify the mechanism is NOT in
-   `closed_dead_ends`.
-2. Mine `~/git/academic-papers` via `research/harness/scripts/query_papers_ro.py` and complete ALL FOUR
+   (`PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --markdown`, which allocates
+   capacity adaptively via UCB1/Thompson scoring plus mandatory exploration floor across active-tier
+   families rather than blind fixed quotas) to pick an uncrowded family strictly inside the active
+   tier's `authorized_families` in `research/harness/configs/aum_tiers.json` and verify the mechanism
+   is NOT in `closed_dead_ends`.
+2. **Preflight first (`< 100 ms`):** Run `pm_harness preflight` (reading the staged
+   `<stage>/preflight_manifest.json`) BEFORE writing `strategy.py` to verify that required datasets,
+   tables, series/sports, date overlap, trade tapes, and official settlement metadata actually exist.
+3. Mine `~/git/academic-papers` via `research/harness/scripts/query_papers_ro.py` and complete ALL FOUR
    required subsections under `## Explain the Mechanism First` in `research/packs/<pack>/HYPOTHESIS.md`
    (interaction with live alpha & capital displacement, economic mechanism & counterparty, regime-shift
    survival with `<= 2` free parameters, and non-overlap with closed dead ends) plus citations, explicit
    `mechanism_key` / `asset_class` / `venue`, and explicit falsifiers BEFORE writing `strategy.py`.
-3. Validate the gate (`PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>`).
+4. Validate the gate (`PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>`).
    Then the **host coordinator** reserves `(mechanism_key, venue, asset_class, params)` in `CampaignLedger`
    (`PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> ...`)
    outside the read-only sandbox BEFORE running any backtest so ungrounded ideas, out-of-tier families,
    and exact-cell duplicates fail at zero compute cost.
-4. On round completion, the worker records the design-slice lesson and exact verdict in `RESULT.md`, and
+5. On round completion, the worker records the design-slice lesson and exact verdict in `RESULT.md`, and
    the **host coordinator** closes the reservation and distills verified design-slice lessons (never
    exam/holdout answers) back into `research/memory/RESEARCH_PRIORS.md` via
    `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`.
 
 ## Phase 1 — Stage-1 `dev_train` Discovery (`sandbox.sh --mode=agent --stage=dev_train --pack "$PACK"`)
 
-- Stage and independently verify stage-only batch workspaces on the host (`TZ=UTC hub_stage.py build`;
-  do not rely on `sandbox.sh` alone for split enforcement, because `sandbox.sh` masks configured paths over
-  a read-only host root and `firewall.py` validates registered `datasets.json` roots). Enforce exact
-  dataset-specific date boundaries from `research/harness/configs/datasets.json`:
+- Stage and independently verify stage-only batch workspaces on the host (`TZ=UTC hub_stage.py build --stage dev_train`).
+  `sandbox.sh` enforces a **positive allowlist** over `/mnt/data/market-data/local/` (bind-mounting ONLY the
+  approved `<batch>/<stage>/` and `<stage>.duckdb` while keeping raw archives, `local/clean/`, `.env*`,
+  host `MANIFEST.json`, and sibling stages absent from the sandbox namespace), backed in-process by
+  `firewall.py` (which enforces exact dataset split bounds, Dukascopy 0-based BI5 paths, and fails closed
+  on globs or undated clean paths). Enforce exact dataset-specific date boundaries from
+  `research/harness/configs/datasets.json`:
   - Kalshi Eye: `2026-10-12 .. 2026-11-30` (clean core `>= 2026-11-11`).
   - PMData Polymarket US: `2026-11-11 .. 2026-11-30`.
   - Direct Chainlink, The Odds API, Macro, and Free Weather: `<= 2026-11-30` (for weather nowcasting,
@@ -40,12 +46,11 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
   - Multi-year external anchors (CME 1s, Dukascopy, 0DTE options, Binance 1m): `<= 2025-12-31`.
 - Never use Kalshi Demo for pricing or shadow calibration.
 - Always price fills via exact L2 depth walk using **post-Dec-31 standard zero-promo fees** at actual order
-  sizes (`venue_physics.py`, which accepts `"kalshi"` / `"kalshi_events"` and `"polymarket_us"`). Treat
-  `research/engine/` (`pm-replay`) as a binary-book replay and fee calculator only; trade frames only
-  increment a counter while signal frames generate fills (walking depth for takers, assuming full fill for
-  passive makers, omitting queue/cancel delay), and unresolved markouts are omitted from horizon means
-  (returning `0` only when none resolve), so supply separate maker-fill, latency, cancellation, and
-  markout-coverage evidence.
+  sizes and contract-level `fee_type` (`quadratic` vs `quadratic_with_maker_fees`) + `fee_multiplier`
+  (`venue_physics.py`, which also encodes exact Kalshi & PM US `T-60..T-1` BRTI averaging parity). Use
+  `pm_harness.replay` (`OrderBookL2`, `MakerQueueSimulator`, `MakerShadowLedger`) for deterministic FIFO
+  maker queue, cancellation-race, and markout simulation; treat `research/engine/` (`pm-replay`) as a
+  prototype compiled helper until per-market streams and fractional sizes land.
 - Pass ALL Stage-1 bars:
   1. Causality suite (`pm_harness.registration.verify_causality_suite`: future truncation + separate
      market and `fair_prob` future perturbations across `>= 5` distinct **active decision timestamps**
@@ -116,5 +121,8 @@ audit inside the authorized holdout veto (never before unlock, because TickFound
    and `--confirm-s19-approved`), then minimum-size `$1/event` live pilot (only on explicit owner go-ahead
    per `AGENTS.md`).
 3. Enforce post-settlement live-vs-backtest parity, outcome-blind `execution_physics.v1` exports
-   (`sample_signals` in multiples of `30`, source-verified at 30-fill cadence with outcomes removed), and
-   owner-authorized resetting Page-CUSUM shelving built on `venue_physics.page_cusum_shelve`.
+   (closed 7-key mechanical telemetry built solely by `pm_harness.telemetry_physics.compile_execution_physics`
+   and validated by `firewall.validate_execution_physics`: `schema`, `venue`, `spread_ticks_p95`,
+   `entry_effective_ms_p50`, `entry_effective_ms_p95`, `cancel_effective_ms_p50`, `cancel_effective_ms_p95`
+   — strictly zero timestamps, fill counts, slippage, markouts, or PnL!), and owner-authorized resetting
+   Page-CUSUM shelving built on `venue_physics.page_cusum_shelve`.

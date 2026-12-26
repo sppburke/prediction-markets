@@ -143,6 +143,9 @@ def parse_kalshi_ws_message(obj: dict[str, Any], recv_ns: int) -> tuple[str | No
                     recv_ns, sending_ts_ms, seq, clock, ticker, True, side,
                     to_micros(p_str), to_micros(s_str), to_float(p_str), to_float(s_str),
                 ))
+        if not rows and ticker:
+            # Preserve completely empty snapshots as an explicit clear marker so downstream books reset cleanly.
+            rows.append((recv_ns, sending_ts_ms, seq, clock, ticker, True, "", 0, 0, 0.0, 0.0))
         return "book_l2", rows
 
     if mtype == "orderbook_delta":
@@ -369,7 +372,6 @@ def backfill_historical_markets(
         ("payload_json", "string"),
     )
     sink = ParquetTableSink(out_root, "historical_markets", schema, min_free_gib=min_free_gib)
-    recv_ns = time.time_ns()
     for ser in series_list:
         cursor = ""
         for _ in range(max_pages_per_series):
@@ -377,6 +379,7 @@ def backfill_historical_markets(
             if cursor:
                 url += f"&cursor={cursor}"
             data = _paced_get_json(url)
+            recv_ns = time.time_ns()
             mkts = data.get("markets") or []
             for m in mkts:
                 sink.append((
