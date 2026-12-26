@@ -17,10 +17,11 @@ activity and position reads. In `strategies/copy-trade/crates/service/src/`, `or
 
 Use a clean repository root. Stop setup on error or mismatch. Record the BLAKE3 hash before staging.
 ```bash
+export CARGO_TARGET_DIR=/mnt/data/cargo-target/<worktree>
 git rev-parse HEAD  # Require the reviewed commit.
 bash scripts/check_polymarket_sdk_vendor.sh  # Expect OK.
 cargo build --locked --release -p pe-service --bin pe-service-live-canary  # Expect a release build.
-b3sum "${CARGO_TARGET_DIR:-target}/release/pe-service-live-canary"
+b3sum "$CARGO_TARGET_DIR/release/pe-service-live-canary"
 ```
 Stage the binary with `strategies/copy-trade/deploy/systemd/pe-service-live-canary.service` in a root-only directory on the server, which
 needs `b3sum` too.
@@ -48,8 +49,10 @@ Verify user, group and unit states. `Restart=no` prevents automatic restarts. Re
 
 Before hashing cards, choose fee-free binary Geopolitics markets on standard V2 with `negRisk=false`.
 Require `seconds_delay=0` in `/markets/<condition-id>`. Ignore compact `itode`. Reject any `fd` curve.
-Choose at least the market minimum. From the best ask, the book must offer all approved shares at
-`0.15 ≤ price < 0.85` and at most `worst_price`. Check the limits in `platform/risk-engine/src/lib.rs`.
+Choose at least the market minimum. From the best ask, the book must offer all approved shares within the
+inclusive `minimum_fill_price()` and exclusive `maximum_fill_price()` bounds in
+`strategies/copy-trade/crates/service/src/bin/pe-service-live-canary.rs` and at most `worst_price`. Check
+the allowance and bankroll limits in `platform/risk-engine/src/lib.rs`.
 Keep allowance within `CANARY_MAX_ALLOWANCE`. Shares times the limit price must fit the remaining allowance
 and commitment, `CANARY_MAX_ORDER_DEBIT` and the bankroll limit `CANARY_PER_TRADE_CAP_BPS`.
 

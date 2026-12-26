@@ -291,15 +291,19 @@ class TrialLedger:
         return True, f"OK ({len(recs)} records)"
 
     def open_trial_ids(self) -> list[str]:
-        opened: set[str] = set()
-        closed: set[str] = set()
+        dev_open: set[str] = set()
+        exam_open: set[str] = set()
         for rec in self._read_records_unlocked():
             ev = rec.get("event")
             tid = rec.get("payload", {}).get("trial_id")
             if not tid:
                 continue
             if ev == "PRE_REGISTERED":
-                opened.add(tid)
+                dev_open.add(tid)
             elif ev in ("COMPLETED", "KILLED", "FAILED"):
-                closed.add(tid)
-        return sorted(opened - closed)
+                dev_open.discard(tid)
+            elif ev == "EXAM_START":
+                exam_open.add(tid)
+            elif ev in ("EXAM_PASS", "EXAM_FAILED", "EXAM_COMPLETE"):
+                exam_open.discard(tid)
+        return sorted(dev_open | exam_open)

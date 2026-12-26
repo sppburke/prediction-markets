@@ -70,14 +70,17 @@ Audit only domains the plan touches:
   fee schedules (post-Dec-31 standard rates, zero promo dependence), settlement clock & averaging windows
   (e.g., Kalshi `[T-60, T]` vs PM US `[T-60, T-1]` BRTI), maker vs taker queue/markout realism, tick/size
   rounding, self-match prevention (`taker_at_cross` / FIX / `stp_id`), centralized risk/netting writer,
-  and signed Equivalence Certificates before any cross-venue basis arb.
+  written Participant Agreement §19 archival approval before any plan enables Polymarket US production
+  recording (`research/recorders/polymarket_us_ws.py --confirm-s19-approved`), and signed Equivalence
+  Certificates before any cross-venue basis arb.
 - **Replay, logging & state:** append-only hash-chained `platform/event-log`, exact recorded inputs
   (source, venue time, receive time, format/code version, payload hash), crash recovery without duplicate
   order sends, zero live-production activation without explicit owner words.
 - **Research harness & statistical integrity (`research/harness/`):** 3-way physical data firewall
   (`dev_train` / `private_exam` / `sealed_holdout`), `sandbox.sh` isolation & `255 GiB` disk floor,
   `REGISTRATION.sha256` lock, causal truncation/perturbation tests, honest trial counts, multiple-testing
-  control (BH / Romano-Wolf), per-book correlation `<= 0.35`, and outcome-blind `execution_physics.v1`.
+  control (BH / Romano-Wolf), per-book correlation `max(|rho_daily|, |rho_trade|) <= 0.35` against each
+  retained incumbent separately, and outcome-blind `execution_physics.v1`.
 - **Docs & skill contracts:** `scripts/check_documents.py` (every named path exists), host-neutral skills
   synced via `scripts/check_skill_parity.sh --sync`, and `docs/` describing current reality only.
 

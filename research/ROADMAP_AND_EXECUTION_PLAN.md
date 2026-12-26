@@ -32,69 +32,46 @@ Polymarket International copy-trading to a multi-venue, multi-strategy systemati
 | **PMData Polymarket US + Direct Chainlink** | `/mnt/data/market-data/local/prediction-markets/pmdata-polymarket-us` & `/mnt/data/market-data/local/crypto/pmdata-chainlink` | Polymarket US `l2` + `trades` (`2026-11-11..2026-12-24` clean window) + Direct Chainlink `streams`, `twap30s`, `twap60s` (`2026-06-07..2026-12-24`, 7 coins) | Track 2 PM US 5m/15m skilled maker, Track 3 Intra-Venue Arb, Track 4 Sharp-Book Sports, Track 5 Cross-Venue Passive Basis | Dev `<= 2026-11-30`; Exam `12-01..12-17`; Holdout `>= 12-18` |
 | **TickFoundry Kalshi Starter** | `/mnt/data/market-data/local/prediction-markets/tickfoundry-kalshi` | Independent two-leg WS `kalshi_l1`, `kalshi_trades`, `kalshi_ticker` (`2026-12-18..2026-12-24`, 59 priority series, 946M rows) | Cross-vendor clock, trade & BBO parity verification against Kalshi Eye | Strictly `sealed_holdout` (`>= 2026-12-18`) |
 | **The Odds API (5M credits)** | `/mnt/data/market-data/local/sports/the-odds-api` | 10-book synchronized odds (`pinnacle`, `betfair_ex_eu`, `circasports`, `lowvig`, `draftkings`, `fanduel`, `kalshi`, `polymarket_us`, `novig`, `prophetx`) — 5m/10m overlap + 1h/2h/4h multi-season (`2025-08..2026-12-25`) | Track 4 Pre-Game Sharp-Book Sports (`S1`), Track 5 Cross-Venue Sports Basis, Tier 2 Sports Combo Copulas | Dev `<= 2026-11-30`; Exam `12-01..12-17`; Holdout `>= 12-18` |
-| **Existing Multi-Year Anchors** | `/mnt/data/market-data/local/{futures,fx,options,crypto,macro}` | 16-yr CME `ES/NQ/MNQ/MES`, 1s CME `GC/SI/6E/6J`, 15-yr Dukascopy FX/Gold/Oil ticks, 15-yr ThetaData/SPXW 0DTE options, Binance 1m spot/futures, official US macro calendar | London 10:30 Gold Fix (`KXGOLD15M` / Perps), FX fixings, Breeden-Litzenberger SPXW ladders, Kalshi Perpetuals CTA/Carry | Dev `<= 2025-12-31`; Exam `2026-01..07`; Holdout `>= 2026-08-01` |
-| **`$0` Free Weather & Native Feeds (Next Build)** | AWS S3 (`noaa-nbm`, `noaa-hrrr`), ECMWF Open Data, IEM NWS CLI/1m ASOS, Kalshi/PM US/Crypto.com production WS | Real-time & historical station forecasts, 1m ASOS running max, native Day-0 L2 capture (`~3–5 GB/day`) | Track 1 Weather EMOS/ASOS calibration + rolling virgin forward holdout | Strictly causal timestamps |
+| **Existing Multi-Year Anchors** | `/mnt/data/market-data/local/{futures,fx,options,crypto}` | 16-yr CME `ES/NQ/MNQ/MES`, 1s CME `GC/SI/6E/6J`, 15-yr Dukascopy FX/Gold/Oil ticks, 15-yr ThetaData/SPXW 0DTE options, Binance 1m spot/futures | London 10:30 Gold / 12:00 Silver Fix (`KXGOLD15M` / `KXSILVER15M` / Perps), FX fixings, Breeden-Litzenberger SPXW ladders, Kalshi Perpetuals CTA/Carry | Dev `<= 2025-12-31`; Exam `2026-01..07`; Holdout `>= 2026-08-01` |
+| **Macro Archives** | `/mnt/data/market-data/local/macro` | Official US macro calendars and releases | Macro event benchmarking | Dev `<= 2026-11-30`; Exam `12-01..12-17`; Holdout `>= 12-18` |
+| **Implemented Free Weather Collectors** | `/mnt/data/market-data/local/weather` (`research/recorders/weather_archive.py`: NOAA NBM, IEM NWS CLI, historical IEM 1m ASOS, live NWS station observations) | Forecast percentiles (`TXNP1/2/5/7/9`), NWS CLI verification, historical 1m ASOS (no receipt timestamp — retrospective calibration unless availability is proven), live NWS observations (`recv_ns` post-fetch) | Track 1 Weather EMOS/nowcasting calibration (separate retrospective calibration from point-in-time causal replay; external HRRR/GEFS/ECMWF require separate acquisition) | Dev `<= 2026-11-30`; Exam `12-01..12-17`; Holdout `>= 12-18` |
+| **Native Day-0 Live Recorders** | `/mnt/data/market-data/local/prediction-markets/native-live` (`kalshi_ws.py`, `cryptocom_spot_ws.py`, §19-gated `polymarket_us_ws.py`) | Production WebSocket L2/trade/ticker capture (`kalshi_ws.py` with optional weather discovery; `cryptocom_spot_ws.py` public spot; `polymarket_us_ws.py` disabled until written §19 approval) | Rolling virgin forward holdout & future shadow verification | Strictly `sealed_holdout` (`>= 2026-12-25`) |
 
 ## 3. Arbitrage Strategy Policy
 
-| Arb Class | Start Window | Mechanism & Venues | Capacity | Mandatory Guardrail |
+| Arb Class | Target Tier | Mechanism & Venues | Modeled Capacity | Mandatory Guardrail |
 |---|---|---|---|---|
-| **1. Intra-Venue Structural** | Month 1 (shadow) -> Month 2 (live `$3k`) | Same-venue Kalshi or PM US mutually exclusive baskets (`sum ask + fees < $1`), strike-ladder monotonicity, Combo-vs-Single Frechet bounds | `$5k–$50k` | Zero oracle-mismatch or transfer lag; priced on post-Dec-31 standard fees |
-| **2. Passive-Taker Cross-Venue Basis** | Months 4–6 (`$15k–$100k`, Tier 1–2) | Quote `0c` maker on wider book (Kalshi or PM US); hedge fills immediately on tighter venue or Kalshi Perps (`0.12–0.28 bp`) and unwind early on spread compression | `$50k–$500k` (up to `$2M` w/ Combos) | Requires signed `Equivalence Certificate` (`pm_harness.venue_physics`) proving identical oracle, 1s boundary, tie/void/forfeit rules |
-| **3. Derivatives & Institutional Basis** | Months 9–18 (`$100k–$10M+`, Tier 2–4) | Kalshi S&P/Nasdaq/BTC/Gold strike ladders vs SPXW/Deribit & Kalshi Perps; FOMC/CPI vs CME Fed Funds/SOFR; Combo RFQ vs constituent singles | `$1M–$10M` domestic; `$50M+` external | Delta-hedged linear leg; no expiry-minute ATM binary gamma chasing |
-| **SKIP: Naive Taker-Taker Binary Arb** | Never (unless certified gap `> 4.5c`) | Crossing both asks across Kalshi + PM US | `~$0` | Post-Dec-31 combined taker fees (`3.49c` at 50c) + spreads make naive taker-taker negative EV |
+| **1. Intra-Venue Structural** | Tier 0 (`$3k–$15k`) | Same-venue Kalshi or PM US mutually exclusive baskets (`sum ask + fees < $1`), strike-ladder monotonicity, Combo-vs-Single Frechet bounds | `$5k–$50k` | Zero oracle-mismatch or transfer lag; priced on post-Dec-31 standard fees at actual order sizes |
+| **2. Passive-Taker Cross-Venue Basis** | Tier 1–2 (`$15k–$1M`) | Quote `0c` maker on wider book (Kalshi or PM US); hedge fills immediately on tighter venue or Kalshi Perps (implemented `venue_physics.py` taker schedules: `0.72 bp` `metals_indices`, `1.68 bp` `fx`) and unwind early on spread compression | `$50k–$500k` (up to `$2M` w/ Combos) | Requires signed `Equivalence Certificate` passing both structural schema validation (`pm_harness.venue_physics.validate_equivalence_certificate`) and independent lead verification of signatures, expiry, oracle, 1s boundary, and tie/void/forfeit rules |
+| **3. Derivatives & Institutional Basis** | Tier 2–4 (`$100k–$100M`) | Kalshi S&P/Nasdaq/BTC/Gold strike ladders vs SPXW/Deribit & Kalshi Perps; FOMC/CPI vs CME Fed Funds/SOFR; Combo RFQ vs constituent singles | `$1M–$10M` domestic; `$50M+` external | Delta-hedged linear leg; no expiry-minute ATM binary gamma chasing |
+| **SKIP: Naive Taker-Taker Binary Arb** | Never (unless certified gap clears exact fees + spreads) | Crossing both asks across Kalshi + PM US | `~$0` | Post-Dec-31 combined standard taker fees at `50c` via `venue_physics.py` are `3.75c` at 1 contract (`3.50c`/contract at 100 contracts) plus spreads, making naive taker-taker negative EV |
 
 ## 4. AUM Ladder & Capital Allocation (`research/harness/configs/aum_tiers.json`)
 
-| AUM Tier | Kalshi Events | Kalshi Perps | Polymarket US | Crypto.com US | External (CME/Cboe/FX) | Active Configs | Target `N_eff` | Max Recurring Data |
+Configured target allocations and tier boundaries in `aum_tiers.json` (active tier: `tier0`; Tiers 0–3
+configure `allocations_pct`, while Tiers 4–5 configure hard `domestic_caps_usd` totaling `$15M` — `$6M`
+Kalshi Events, `$6M` Kalshi Perps, `$2M` PM US, `$1M` Crypto.com US — with all incremental NAV allocated
+externally):
+
+| AUM Tier (`aum_tiers.json`) | Kalshi Events | Kalshi Perps | Polymarket US | Crypto.com US | External (CME/Cboe/FX) | Configured Configs (`aum_tiers.json`) | Configured `N_eff` Target | Max Recurring Data |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Tier 0 (`$3k -> $15k`)** | `33%` | `0%` | `33%` | `33%` | `0%` | `6` | `~2.3` | `$0/mo` |
-| **Tier 1 (`$15k -> $100k`)** | `55%` | `0%` | `25%` | `20%` | `0%` | `18` | `~3.8` | `$19–$119/mo` |
-| **Tier 2 (`$100k -> $1M`)** | `45%` | `15%` | `25%` | `15%` | `0%` | `60` | `~5.7` | `$188–$999/mo` |
-| **Tier 3 (`$1M -> $10M`)** | `35%` | `35%` | `20%` | `10%` | `0%` | `300` | `~7.3` | `$2.2k–$5k/mo` |
-| **Tier 4 (`$10M -> $50M`)** | `30%->12%` (`$6M` cap) | `35%->12%` (`$6M` cap) | `15%->4%` (`$2M` cap) | `10%->2%` (`$1M` cap) | `10%->70%` | `960` | `~8.4` | `$12.5k–$25k/mo` |
-| **Tier 5 (`$100M -> $300M+`)** | `6%->2%` (`$6M` cap) | `6%->2%` (`$6M` cap) | `2%->0.67%` (`$2M` cap) | `1%->0.33%` (`$1M` cap) | `85%->95%` | `2,000–3,000+` | `~10–15+` | `$62.5k–$100k/mo` |
+| **Tier 0 (`$3k -> $15k`, ACTIVE)** | `33%` | `0%` | `33%` | `33%` | `0%` | `6` | `2.3` | `$0/mo` |
+| **Tier 1 (`$15k -> $100k`)** | `55%` | `0%` | `25%` | `20%` | `0%` | `18` | `3.8` | `$119/mo` |
+| **Tier 2 (`$100k -> $1M`)** | `45%` | `15%` | `25%` | `15%` | `0%` | `60` | `5.7` | `$999/mo` |
+| **Tier 3 (`$1M -> $10M`)** | `35%` | `35%` | `20%` | `10%` | `0%` | `300` | `7.3` | `$5k/mo` |
+| **Tier 4 (`$10M -> $100M`)** | `$6M` cap (`6%` at `$100M`) | `$6M` cap (`6%` at `$100M`) | `$2M` cap (`2%` at `$100M`) | `$1M` cap (`1%` at `$100M`) | Remainder above `$15M` (`85%` at `$100M`) | `960` | `8.4` | `$25k/mo` |
+| **Tier 5 (`$100M -> $300M+`)** | `$6M` cap (`2%` at `$300M`) | `$6M` cap (`2%` at `$300M`) | `$2M` cap (`0.67%` at `$300M`) | `$1M` cap (`0.33%` at `$300M`) | Remainder above `$15M` (`95%` at `$300M`) | `2,500` (modeled `2,000–3,000+`) | `12.0` (modeled `10–15+`) | `$100k/mo` |
 
-## 5. Phased Implementation Backlog (Next `feature-dev` -> `dev-cycle` Packages)
+## 5. Current Repository Capability & Graduation Authorization Matrix
 
-Every implementation package follows `.agents/skills/feature-dev/SKILL.md` -> `.agents/skills/plan-review/SKILL.md` -> `.agents/skills/dev-cycle/SKILL.md`, preserving `scripts/check_layer_boundaries.py`:
+All future production builds are scoped in reviewed GitHub issues (`.agents/skills/feature-dev/SKILL.md` ->
+`.agents/skills/plan-review/SKILL.md` -> `.agents/skills/dev-cycle/SKILL.md`) while preserving
+`scripts/check_layer_boundaries.py`. Current repository state:
 
-1. **Package 0 (THIS PR — Foundation):** Bespoke 9-skill agent catalog (`.agents/skills/`), fast hybrid
-   Rust + DuckDB + Python research harness (`research/engine/`, `research/harness/`), 3-way split
-   firewall, campaign research ledger + frontier brief generator, and this master plan.
-2. **Package 1 (Days 0–7 — Permissions, Free Weather Archive & Day-0 Native Recorders):**
-   - Confirm written production API/archival clarification for Polymarket US (Participant Agreement §19)
-     and Crypto.com US FCM (Annex IX).
-   - Repair stalled Tastytrade dxLink recorder (`/mnt/data/tastytrade-dxlink-historical/`).
-   - Build `$0/mo` scoped production WS L2 + trade recorders (`~3–5 GB/day` into `/mnt/data/market-data/local/`):
-     Kalshi (`KXBTC15M`, `KXETH15M`, `KXGOLD15M`, `KXSILVER15M`, 24+ `KXHIGH*` weather cities, Kalshi
-     Perpetuals), Polymarket US (`l2` + `/v1/asset-prices/history`), Crypto.com Exchange US top spot pairs,
-     plus free NOAA NBM/HRRR/GEFS + ECMWF + IEM NWS CLI/1m ASOS weather archive (`~3 MB/day`).
-3. **Package 2 (Days 8–21 — Shared Multi-Venue Rust Platform Core & Venue Adapters):**
-   - Extend `platform/risk-engine`, `platform/venue-core`, and `platform/kelly-sizer` with single
-     serialized risk writer, internal target-position netting, exchange SMP configuration (`taker_at_cross`
-     / FIX / `stp_id`), gross-win/loss ledger, and resetting Page-CUSUM shelving hooks.
-   - Add pure Rust venue crates under `venues/` (separate folder per venue: Kalshi, Polymarket US,
-     Crypto.com US; `source-*` never depends on `venue-*`), verified on Kalshi Demo for wire/auth ONLY
-     and on recorded production L2 for fill/fee parity.
-4. **Package 3 (Days 15–30 — Tier 0 Offline Research Packs & Native Shadow Engines):**
-   - **Track 1 (`weather_emos`):** Station-calibrated EMOS + 1m ASOS intraday running-max nowcasting across
-     24+ Kalshi daily-high cities (`6`-bracket coherent `0c` maker quoting).
-   - **Track 2 (`crypto_15m_maker` & `metals_fix_15m`):** Exact 60s BRTI averaging variance model on
-     `KXBTC15M`/`KXETH15M`/PM US 5m/15m + London 10:30 Gold Fix replay on `KXGOLD15M` real L2 asks,
-     priced on post-Dec-31 standard fees with Week-1 markout ceilings (`100ms <= 0.25c`, `1s <= 0.35c`,
-     `5s <= 0.45c`).
-   - **Track 3 (`intra_venue_structural_arb`):** Mutually exclusive basket & strike-ladder monotonicity
-     scanner on Kalshi and Polymarket US.
-   - Graduate passing packs (after `EXAM_PASS` + independent zero-shared-code reproduction + single-use
-     sealed holdout veto) into `strategies/` Rust shadow engines.
-5. **Package 4 (Days 31–90 — Minimum-Size Live Pilots & Tier 1 Expansion):**
-   - Only on explicit owner go-ahead after `>= 14–30` days clean native shadow parity: 1 venue & 1
-     strategy at a time (`$1/event`, `$10` open cap, `$10` Week-1 loss cap, automated markout kills).
-   - In parallel offline research: validate **Track 4 (`sports_sharp_pregame` S1)** on downloaded The Odds
-     API + Kalshi/PM US L2, **Track 5 (`cross_venue_passive_basis`)** with signed Equivalence Certificates,
-     and **FX 15m fixings / altcoin 15m lead-lag**.
-6. **Package 5 (Months 7–12+ — Tier 2–5 Scaling):**
-   - Activate Kalshi Perpetuals CTA/carry/fixing pods, multi-market logit-space 0c MM, Breeden-Litzenberger
-     SPXW options ladders, Sports Combo copula pilots, VIP/0-bp fee-tier unlocks, institutional RFQ/DMM/ECP
-     access, and external CME/Cboe/Prime FX expansion beyond `$15M` domestic capacity.
+| Capability Area | Implemented in Repository Now | Graduation / Authorization Prerequisites Before Live Use |
+|---|---|---|
+| **Agent Skills & Governance** | 10 repository skills in `.agents/skills/` (`.claude/skills/` symlinks verified by `scripts/check_skill_parity.sh`) covering engineering, research, hub consumption, portfolio governance, and operations | Keep `.agents/skills/` and `AGENTS.md` aligned in the same PR as code changes |
+| **Offline Research Harness & Replay** | `research/harness/` (3-way manifest & firewall checks, exact `Decimal` venue fees/payoffs, tamper-evident campaign ledger, Alpha Anatomy memory, `sandbox.sh`, read-only literature RAG) + standalone Rust `research/engine/` (`pm-replay` binary-book/fee helper) | Stage-1 packs follow `.agents/skills/strategy-research/SKILL.md`; lead exams, zero-shared-code reproduction, portfolio admission, and owner-authorized single-use holdout vetoes follow `.agents/skills/strategy-portfolio/SKILL.md` |
+| **Day-0 Native & Weather Recorders** | `research/recorders/kalshi_ws.py` (with optional weather discovery), `cryptocom_spot_ws.py`, §19-gated `polymarket_us_ws.py`, `weather_archive.py` (NBM, IEM CLI, historical ASOS, live NWS), and `parquet_sink.py` | Written Polymarket US Participant Agreement §19 approval (`--confirm-s19-approved`) required before Polymarket US WebSocket archival; Crypto.com US FCM automation requires Annex IX confirmation; HRRR/GEFS/ECMWF and PM US history endpoints are not implemented in `research/recorders/` |
+| **Production Rust Workspace (`Cargo.toml`)** | Shared `platform/` crates plus switched-off Polymarket International adapter (`venues/polymarket-intl/`) and copy-trade strategy (`strategies/copy-trade/`) | Domestic venue adapters under `venues/` (Kalshi, Polymarket US, Crypto.com US), single serialized multi-strategy risk/netting writer, exchange SMP, production `execution_physics.v1` exporter, and Page-CUSUM shelving integration are not yet implemented and must ship via `dev-cycle` before shadow/live trading |
+| **Live Trading Activation** | `0` domestic strategies live; legacy offshore copy trading switched off (`AGENTS.md`) | Requires full `.agents/skills/strategy-portfolio/SKILL.md` graduation (including `>= 21` unseen exam days or owner-approved short-window design, independent reproduction, portfolio admission, owner-authorized holdout veto, `0`-diff Rust parity, `>= 14–30` days native shadow) AND explicit owner authorization per `AGENTS.md` ("Production") |

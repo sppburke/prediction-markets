@@ -1,21 +1,22 @@
 """Template causal strategy pack for prediction-markets offline research."""
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any, Sequence
 
 PACK_META = {
     "pack_id": "_template",
     "mechanism_key": "template_placeholder",
     "family": "weather_emos",
-    "venue": "kalshi",
+    "venue": "kalshi_events",
     "asset_class": "weather",
-    "mode": "maker",
+    "mode": "taker",
     "aum_tier": "tier0",
 }
 
 # At most 2 monotonic free parameters / <= 6 pre-registered arms.
 PARAM_GRID: list[dict[str, Any]] = [
-    {"min_edge_cents": 2.0, "quote_size": 10},
+    {"min_edge_cents": "2.0", "quote_size": 10},
 ]
 
 
@@ -26,22 +27,24 @@ def generate_signals(
     """Pure causal signal emitter using strictly ts_recv_ns <= decision_ts_ns.
 
     Each input event carries at minimum `ts_recv_ns`, `market_id`, `best_bid`, `best_ask`, and
-    optional `fair_prob`. Never inspect future elements of `stream`.
+    optional `fair_prob` as exact Decimal-parseable strings. Never inspect future elements of `stream`.
     """
-    min_edge = float(params["min_edge_cents"]) / 100.0
+    min_edge = Decimal(str(params["min_edge_cents"])) / Decimal("100")
     size = int(params["quote_size"])
     signals: list[dict[str, Any]] = []
     for ev in stream:
-        fair = ev.get("fair_prob")
-        ask = ev.get("best_ask")
-        if fair is None or ask is None:
+        fair_raw = ev.get("fair_prob")
+        ask_raw = ev.get("best_ask")
+        if fair_raw is None or ask_raw is None:
             continue
-        if float(fair) - float(ask) >= min_edge:
+        fair = Decimal(str(fair_raw))
+        ask = Decimal(str(ask_raw))
+        if fair - ask >= min_edge:
             signals.append({
                 "decision_ts_ns": int(ev["ts_recv_ns"]),
                 "market_id": ev["market_id"],
                 "side": "buy_yes",
-                "limit_price": float(ask),
+                "limit_price": str(ask),
                 "size": size,
             })
     return signals

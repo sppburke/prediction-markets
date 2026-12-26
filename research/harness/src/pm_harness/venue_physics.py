@@ -159,7 +159,12 @@ def dutch_book_net_edge(
         raise ValueError("Dutch-book basket requires at least 2 mutually exclusive legs")
     prices = [_d(p) for p in ask_prices]
     gross_cost = sum(prices, Decimal("0")) * Decimal(contracts)
-    fee_fn = kalshi_event_fee if venue == "kalshi" else polymarket_us_fee
+    if venue in ("kalshi", "kalshi_events"):
+        fee_fn = kalshi_event_fee
+    elif venue == "polymarket_us":
+        fee_fn = polymarket_us_fee
+    else:
+        raise ValueError(f"Unsupported Dutch-book venue: {venue!r}")
     total_fees = sum((fee_fn(contracts, p, role=role) for p in prices), Decimal("0"))
     return Decimal(contracts) - gross_cost - total_fees
 

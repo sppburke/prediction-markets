@@ -177,7 +177,7 @@ if [[ -n "$BATCH" ]]; then
 fi
 
 if command -v bwrap >/dev/null 2>&1 && command -v systemd-run >/dev/null 2>&1; then
-  exec systemd-run --user --scope --quiet \
+  systemd-run --user --scope --quiet \
     -p "CPUQuota=400%" \
     -p "CPUWeight=10" \
     -p "MemoryHigh=6G" \
@@ -187,7 +187,7 @@ if command -v bwrap >/dev/null 2>&1 && command -v systemd-run >/dev/null 2>&1; t
     nice -n 19 ionice -c 3 \
     bwrap "${BWRAP_ARGS[@]}" -- "${ENV_ARGS[@]}" "$@"
 elif command -v bwrap >/dev/null 2>&1; then
-  exec nice -n 19 bwrap "${BWRAP_ARGS[@]}" -- "${ENV_ARGS[@]}" "$@"
+  nice -n 19 bwrap "${BWRAP_ARGS[@]}" -- "${ENV_ARGS[@]}" "$@"
 else
   echo "ERROR: bubblewrap (bwrap) is required for kernel-isolated research execution" >&2
   exit 2

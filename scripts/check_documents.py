@@ -26,14 +26,22 @@ def missing_files(document):
             yield f"{document.relative_to(ROOT)} names {path}, which does not exist"
 
 
+TOOL_NAMES = re.compile(r"\b(?:claude|codex|multicodex|cursor|windsurf|antigravity|copilot)\b", re.I)
+
+
 def skill_problems(folder):
     """The part of the format that agents need to find a skill: https://agentskills.io/specification"""
     skill = folder / "SKILL.md"
-    header = re.match(r"---\n(.*?)\n---\n", skill.read_text(encoding="utf-8") if skill.is_file() else "", re.S)
+    raw = skill.read_text(encoding="utf-8") if skill.is_file() else ""
+    header = re.match(r"---\n(.*?)\n---\n", raw, re.S)
     fields = dict(re.findall(r"^(\w+):((?:.*)(?:\n[ \t]+.*)*)", header[1], re.M)) if header else {}
     description = " ".join(fields.get("description", "").split())
     if fields.get("name", "").strip() != folder.name or not 20 <= len(description) <= 1000:
         yield f"{skill.relative_to(ROOT)} needs a header with its folder's name and a description of 20 to 1,000 characters"
+    for md in sorted(folder.glob("**/*.md")):
+        m = TOOL_NAMES.search(md.read_text(encoding="utf-8"))
+        if m:
+            yield f"{md.relative_to(ROOT)} names tool {m.group(0)!r}; keep skills tool-neutral"
 
 
 problems = [problem for document in DOCUMENTS for problem in missing_files(document)]

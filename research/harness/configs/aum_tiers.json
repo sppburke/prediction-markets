@@ -73,7 +73,7 @@
   "closed_dead_ends": [
     {"key": "blind_two_sided_mm", "reason": "Ordinary makers without superior fair-value lose after adverse selection (SSRN 6556613)."},
     {"key": "routine_50c_taker", "reason": "Kalshi 1.75c/side taker fee + spread requires >52.25% accuracy; PM US promo ends Dec 31, 2026."},
-    {"key": "naive_taker_taker_cross_arb", "reason": "Post-Dec-31 combined taker fees (~3.49c at 50c) + spreads erase gaps and expose semantic mismatch."},
+    {"key": "naive_taker_taker_cross_arb", "reason": "Post-Dec-31 combined taker fees (3.50c/contract at 100 contracts, 3.75c at 1 contract at 50c) + spreads erase gaps and expose semantic mismatch."},
     {"key": "expiry_minute_perp_delta_hedge", "reason": "ATM binary gamma requires ~$835 perp notional per $1 contract (~$1 hedge fee)."},
     {"key": "naive_day_before_gfs_weather", "reason": "Uncalibrated deterministic GFS weather bots decayed ~76% in Q3 2026."},
     {"key": "public_nowcast_kalshi_macro", "reason": "Kalshi CPI/FOMC already matches or beats Bloomberg consensus and Fed Funds futures."},

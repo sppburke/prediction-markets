@@ -255,11 +255,11 @@ Supabase serves rankings, accounts and paper trades through its HTTP API (PostgR
 | Request | Caller | Purpose |
 |---|---|---|
 | GET `latest_ranking`, `ranking_batches`, `ranking_entries` | `supabase_reader.rs` | Select ranked wallets |
-| GET `ranking_batches` | `cache_migration.rs`, `pe_watchdog.py` | Verify publication and freshness |
+| GET `ranking_batches` | `cache_migration.rs`, `pe_watchdog.py`, `push_ranking_to_supabase.py` | Verify publication and freshness |
 | GET `ranking_scope_drops`, `ranking_neg_risk_group_spans` | `scope_drops.rs` | Check excluded markets |
 | POST `rpc/publish_ranking_batch_v2` | `push_ranking_to_supabase.py` | Publish a complete batch |
 | DELETE `ranking_batches` | `push_ranking_to_supabase.py` | Prune excess batches after publication |
-| GET, PATCH `service_config` | `config_poller.rs`, `api/config/route.ts` | Read or edit existing settings |
+| GET, PATCH `service_config` | `config_poller.rs`, `api/config/route.ts`, `admin/page.tsx` | Read or edit existing settings |
 | GET `service_runtime` | `supabase_refresh.rs`, `site/lib/data.ts` | Read watchlist size and update token |
 | POST `rpc/service_watchlist_replace_v1` | `supabase_refresh.rs` | Replace the list if the token matches |
 | POST `wallet_lifecycle_events` | `supabase_reader.rs` | Try to record watchlist removals only |
@@ -280,6 +280,7 @@ Supabase serves rankings, accounts and paper trades through its HTTP API (PostgR
 | POST `rpc/account_create` | `api/accounts/route.ts` | Create an account |
 | POST `rpc/account_set_login_email`, `rpc/account_update_live_settings` | `[account]/route.ts` | Edit user |
 | POST `rpc/account_request_mode` | `[account]/route.ts` | Request a trading mode |
+| GET `account_credentials` | `admin/accounts/page.tsx`, `[account]/credentials/route.ts` | Read credential bundle version |
 | POST `rpc/account_rotate_credentials` | `[account]/credentials/route.ts` | Rotate the sealed bundle |
 
 `[account]` sits under `api/accounts/`. The service sets the effective mode. `config_poller.rs` keeps valid
@@ -304,18 +305,21 @@ uploads stay local. `snapshot_worker.rs` does not retry them.
 ## Offline research recorders (`research/recorders/`)
 
 Read-only data capture for offline backtesting and shadow calibration into `/mnt/data/market-data/local/`
-(zero order submission, `255 GiB` disk floor). Credentials load strictly from mode-`0600`
-`~/.config/prediction-markets/recorders.env` outside the repository.
+(zero order submission; bounded by `DEFAULT_MIN_FREE_GIB` and `DEFAULT_MIN_MEM_GIB` in
+`research/recorders/parquet_sink.py`). Operator policy keeps credentials at mode `0600` outside git;
+`DEFAULT_ENV_PATH` (`~/.config/prediction-markets/recorders.env`, overridable via `--env-file`) is checked
+for no group/other permissions, and Kalshi separately reads its private key from `KALSHI_PRIVATE_KEY_PATH`.
 
 | Source | Script | Endpoint & Auth | Notes |
 |---|---|---|---|
-| Kalshi production WS v2 & REST | `research/recorders/kalshi_ws.py` | `wss://api.elections.kalshi.com/trade-api/ws/v2` (`Ed25519` or `RSA-PSS`); public `/trade-api/v2/markets` & `/series` | Parses fixed-point `*_dollars_fp` L2 snapshots/deltas, trades, and ticker; paces public REST at `>= 350ms` with `429` backoff; never uses `demo.kalshi.co` for market data |
-| Crypto.com Exchange US public WS | `research/recorders/cryptocom_spot_ws.py` | `wss://stream.crypto.com/exchange/v1/market` (public, zero auth) | Records top USD spot pairs (`book.{pair}.10`, `trade.{pair}`) with heartbeat responses |
+| Kalshi production WS v2 & REST | `research/recorders/kalshi_ws.py` | `wss://api.elections.kalshi.com/trade-api/ws/v2` (`Ed25519` or `RSA-PSS`); public `/trade-api/v2/markets`, `/series`, and `/historical/markets` | Parses snapshot `*_dollars_fp` levels plus delta `price_dollars`/`delta_fp`, trades, and ticker; paces public REST via `min_interval_s` with `429` and `5xx` retry backoff; never uses `demo.kalshi.co` for market data |
+| Crypto.com Exchange US public WS | `research/recorders/cryptocom_spot_ws.py` | `wss://stream.crypto.com/exchange/v1/market` (public, zero auth) | Records top USD spot pairs (`book.{pair}.{--depth}`, `trade.{pair}`) with heartbeat responses |
 | Polymarket US WS | `research/recorders/polymarket_us_ws.py` | `wss://api.polymarket.us/v1/ws/markets` (`Ed25519` headers) | Disabled by default; refuses to run without `--confirm-s19-approved` pending written Participant Agreement §19 archival confirmation |
-| Free US Weather Archive | `research/recorders/weather_archive.py` | NOAA NBM S3 (`blend_nbptx`), IEM NWS CLI (`json/cli.py`), IEM 1m ASOS (`asos1min.py`), NWS API (`api.weather.gov/stations/{icao}/observations`) | Zero-cost public feeds covering all 25 active US Kalshi `(CLIxxx)` daily-high airport stations (`TXNMN`, `TXNSD`, `TXNP1..P9` percentiles + CLI settlement + intraday ASOS) |
+| Free US Weather Archive | `research/recorders/weather_archive.py` | NOAA NBM S3 (`blend_nbptx`), IEM NWS CLI (`json/cli.py`), IEM 1m ASOS (`asos1min.py`), NWS API (`api.weather.gov/stations/{icao}/observations`) | Zero-cost public feeds covering `DEFAULT_US_STATIONS` (`TXNMN`, `TXNSD`, `TXNP1`, `TXNP2`, `TXNP5`, `TXNP7`, `TXNP9` percentiles + CLI settlement + historical 1m ASOS + live NWS obs) |
 
-## Not used
+## Not used in production trading
 
-- Kalshi has a price type and offline read-only recorder, but no production trading venue client yet.
+- Kalshi, Polymarket US, and Crypto.com Exchange US currently have offline read-only research recorders and
+  backtest support in `research/`, but no production trading venue adapters under `venues/` yet.
 - Dune has cache fields but no API caller.
 - Leaderboard endpoints have no caller. Discovery requires `PE_BOOTSTRAP_LEADERBOARD_TOP_N` to be `0`.

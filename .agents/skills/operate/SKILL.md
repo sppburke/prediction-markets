@@ -8,6 +8,12 @@ description: >-
 
 # Operate the running system
 
+> **Intentional shutdown (`AGENTS.md`, owner 2026-12-24):** Polymarket International copy trading
+> (`pe-service`, `pe-site`, Forge `pe-rank-loop-15m5m`, and merlin monitoring) is **switched off on purpose**.
+> Inactivity is expected, not a fault. Do **not** deploy, start, restore, or resume any of these services
+> without the owner's explicit words. The active-state checklist and deployment procedures below apply only
+> after explicit owner reactivation.
+
 Look first, change little, and say what you saw. `AGENTS.md`, "Production", lists what needs the owner's
 words. If you are a helper, you only look, and you never use `sudo` on a production host: a refused `sudo`
 alerts the owner.
@@ -24,7 +30,7 @@ alerts the owner.
 | Question | Command (all read-only) | Good answer |
 |---|---|---|
 | Is the trading service ready? | `curl -s http://82.22.32.225:8080/health/ready` | `"ready":true`. Otherwise it names reasons; `strategies/copy-trade/docs/service-runbook.md` explains them. Ready does not mean that a wallet has traded: see the last copy |
-| Which version runs, since when? | `ssh -i ~/.ssh/id_personal sean@82.22.32.225 'systemctl show pe-service -p ActiveState -p NRestarts -p ExecMainStartTimestamp; "/proc/$(systemctl show pe-service -p MainPID --value)/exe" --version'` | `active`, the revision you expect |
+| Which version runs, since when? | `ssh -i ~/.ssh/id_personal sean@82.22.32.225 'systemctl show pe-service -p ActiveState -p NRestarts -p ExecMainStartTimestamp; pid=$(systemctl show pe-service -p MainPID --value); if [[ $pid =~ ^[1-9][0-9]*$ ]]; then "/proc/$pid/exe" --version \|\| echo "version check failed (MainPID=$pid)"; else echo "stopped (MainPID=$pid)"; fi'` | `active` (when reactivated), the revision you expect; `inactive` / `stopped` while switched off |
 | Is the ranking loop running? | `ssh forge 'systemctl --user is-active pe-rank-loop-15m5m; journalctl --user -u pe-rank-loop-15m5m -n 5 -o short-iso --no-pager'` | `active`, a line from the last hours |
 | When was the last ranking published? | database: `select batch_id, created_at, universe_size from ranking_batches order by batch_id desc limit 3` | the usual gap, no sudden drop in `universe_size` |
 | When was the last paper copy recorded? (Live ones: table `live_fills`) | database: `select max(inserted_at), count(*) filter (where inserted_at > now() - interval '1 day') as last_day from paper_fills where side = 'buy'` | depends on the wallets; compare with the days before |
@@ -39,7 +45,8 @@ stays out of the process list:
 psql_service_db -X -c "SET default_transaction_read_only = on" -c "SET statement_timeout = '15s'" -c "<query>" )
 ```
 
-What the service did with the trades of the followed wallets since midnight Central, counted by reason:
+Bounded recent sample of what the service did with followed wallets' trades since midnight Central, counted
+by reason (newest 20,000 `no_copy_dispositions` and 5,000 `decision_pending` rows by `rowid`):
 
 ```bash
 ssh -i ~/.ssh/id_personal sean@82.22.32.225 'bash -s' <<'E'
@@ -51,10 +58,11 @@ sqlite3 -readonly "$db" "SELECT count(*), reason FROM (SELECT * FROM no_copy_dis
 E
 ```
 
-`paper_fill_committed` are our copies. `not_an_entry` and `not_first_entry` are later trades in a market the wallet is
-already in, `series_recurrence:5m` a market of another length: all normal. Look into any other reason that is frequent.
-The block reads the newest 20,000 and 5,000 records, more than ten normal days. A trade the service never saw is in
-neither list; only the daily check finds that, by comparing with Polymarket's own list.
+`paper_fill_committed` are our copies. `not_first_entry` is a later buy in a market the wallet already entered;
+`not_an_entry` covers both non-opening buys and otherwise admitted first buys rejected during an ambiguous
+same-second bucket. `series_recurrence:5m` is an out-of-scope market length. Because `decision_pending`
+updates rows in place, this bounded `rowid` sample is diagnostic only; use the `paper_fills` query above and
+the daily missed-copy reconciliation for definitive counts.
 
 ## Deploy a merged change
 

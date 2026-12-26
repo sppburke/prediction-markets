@@ -21,20 +21,26 @@ portfolio admission, sealed holdout vetoes, Rust production parity and live roll
 
 ## 1. Non-negotiable data firewall and mission scope
 
-1. **Stage-1 `dev_train` ONLY:** Run inside `research/harness/scripts/sandbox.sh --mode=agent --stage=dev_train --pack <pack>`.
-   Never list, stat or read `private_exam` (`2026-12-01..2026-12-17`), `sealed_holdout` (`>= 2026-12-18`,
-   including TickFoundry cross-check slices and virgin native live L2), live credentials, live PnL, live
-   fills, or exam ledgers. Validate every input path with `pm_harness.firewall.validate_path_for_stage(..., "dev_train")`.
-2. **Return-blind execution physics ONLY:** Consume live execution reality strictly through sanitized
-   `execution_physics.v1` and `research/harness/configs/venue_physics.json` (fees, latencies, depth,
-   settlement clocks, venue rules — never live win/loss outcomes or PnL).
+1. **Stage-1 `dev_train` ONLY:** Run inside `research/harness/scripts/sandbox.sh --mode=agent --stage=dev_train --pack <pack> [--batch <batch_id>]`
+   against a host-staged, independently verified `dev_train` batch (`sandbox.sh` masks configured OOS/holdout
+   paths over a read-only host root rather than enforcing a strict positive-allowlist filesystem). Never
+   list, stat or read `private_exam` (`2026-12-01..2026-12-17`; external anchors `2026-01-01..2026-07-31`),
+   `sealed_holdout` (`>= 2026-12-18`, including TickFoundry cross-check slices and virgin native live L2;
+   external anchors `>= 2026-08-01`), live credentials, live PnL, live fills, or exam ledgers. Validate every
+   registered input path with `pm_harness.firewall.validate_path_for_stage(..., "dev_train")`.
+2. **Return-blind execution physics ONLY:** Consume live execution reality strictly through validated
+   `execution_physics.v1` (closed schema with `sample_signals` in multiples of `30`; source-side verified
+   for 30-fill aggregation and outcome removal) and `research/harness/configs/venue_physics.json` (fees,
+   latencies, depth, settlement clocks, venue rules — never live win/loss outcomes or PnL).
 3. **Closed dead-ends (never re-grind unless a new structural mechanism is proved):**
    - Blind two-sided market making without a superior fair-value model (empirical ordinary makers lose
      after adverse selection);
-   - Routine 50¢ binary taker trading (Kalshi `1.75¢`/side + spread requires `>52.25%` hurdle; PM US
+   - Routine 50¢ binary taker trading (Kalshi parabolic taker fee rounded up to `$0.01`/order = `2¢` at 1
+     contract / `1.75¢` per contract at 100 contracts + spread requires `>52.25%` hurdle; PM US
      post-Dec-31 standard taker fees eliminate thin taker edges);
-   - Naive taker-taker cross-venue binary arbitrage (post-Dec-31 combined taker fees `~3.49¢` at 50¢ +
-     spreads erase gaps and hide semantic non-fungibility);
+   - Naive taker-taker cross-venue binary arbitrage (post-Dec-31 combined taker fees at `50¢` via
+     `venue_physics.py` are `3.75¢` at 1 contract or `3.50¢`/contract at 100 contracts, plus spreads and
+     semantic non-fungibility risk);
    - Continuous expiry-minute linear perpetual delta hedging of ATM binaries (`~$835` notional per `$1`
      ATM binary destroys edge in hedge fees);
    - Naive day-before deterministic GFS weather bots (decayed ~76% in Q3 2026);
@@ -54,7 +60,9 @@ hypothesis concentration:
   active incumbents) before committing a full pack. Lock tight, high-power plans (`<= 2` free parameters,
   `<= 6` pre-registered rules) aimed at the highest-EV uncrowded frontiers for the active AUM tier.
 - **Balanced tier (`4–12` concurrent workers):** Interleave `40% Deeper / 40% Adjacent / 20% Different`
-  mechanisms plus literature-grounded wildcards while enforcing mechanism deduplication in `ledger.py`.
+  mechanisms plus literature-grounded wildcards while enforcing exact-cell deduplication
+  `(mechanism_key, venue, asset_class, params)` in `ledger.py` and coordinator review for near-duplicate
+  parameter variants.
 - **Surge tier (`13+` concurrent workers):** Fan out deduplicated pathway matrices across distinct causal
   mechanisms under strict memory (`MemAvailable >= 8 GiB`) and disk (`>= 255 GiB` free) admission guards.
 
@@ -94,12 +102,14 @@ PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism researc
 ```
 
    Both host-side `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir ...` and
-   `PYTHONPATH=research/harness/src python3 -B -m pm_harness lock-pack` enforce this gate fail-closed
-   (including `<= 2` free parameters across all arms and zero `private_exam` / `sealed_holdout` date or
-   verdict leaks). Because `sandbox.sh --mode=agent --pack <pack>` mounts the shared campaign ledger and
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness lock-pack` run the automated structural checks
+   (required headings, `<= 2` free parameters across static `PARAM_GRID` when present, `<= 6` arms, known
+   OOS/holdout pattern scan, and active-tier family check on `reserve`); the host coordinator additionally
+   reconciles frozen rules, Stage-1 evidence, trial records, and digest before exam admission. Because
+   `sandbox.sh --mode=agent --pack <pack>` mounts the shared campaign ledger and
    `research/memory/RESEARCH_PRIORS.md` read-only, the **host coordinator** runs `reserve` and
-   `complete --distill-priors` outside the sandbox while the worker writes strictly inside
-   `research/packs/<pack>` and `/tmp`.
+   `complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors` outside the sandbox
+   while the worker writes strictly inside `research/packs/<pack>` and `/tmp`.
 
 ## 4. Honest Stage-1 development screening
 
@@ -109,19 +119,31 @@ future rounds never repeat closed cells.
 1. **Causal strategy contract (`research/packs/<pack>/strategy.py`):** Self-contained, deterministic,
    zero-network module exporting `PACK_META` (`venue`, `asset_class`, `mode`, `aum_tier`, `mechanism_key`),
    `PARAM_GRID` (`<= 2` monotonic free parameters / `<= 6` arms), and pure causal `generate_signals(stream, params)`
-   using only information available at `ts_recv <= decision_ts`.
+   using only information available at `ts_recv_ns <= decision_ts_ns`.
 2. **Venue-exact L2 book-walk & fee physics (`pm_harness.venue_physics`):**
    - Price every fill against real L2 order-book depth (never mid-price or last-trade-price fills!) using
-     exact `Decimal` **post-Dec-31 standard fee schedules** (zero temporary promo rebates!).
-   - Respect exact settlement clocks & rules: Kalshi `[T-60, T]` CF Benchmarks RTI vs. Polymarket US
-     half-open `[T-60, T-1]` BRTI averaging; NWS station LST climate-day boundaries for weather; exact
-     London `10:30` / Tokyo `09:55` / WM/R `16:00` clocks for fixings; Shin/Power-devigged sharp books
-     (Pinnacle/Circa/Betfair) at frozen pre-game horizons (`6h`, `2h`, `30m`) for sports.
+     exact `Decimal` **post-Dec-31 standard fee schedules** at actual order sizes (`ceil` to `$0.01`/order
+     on Kalshi, `$0.0001`/order on PM US; zero temporary promo rebates!). Compiled `.pmticks` / `pm-replay`
+     are limited single-series book-replay and fee helpers (whole-contract rounded sizes; trade frames only
+     increment a counter while signal frames generate fills, assuming passive maker signals fill; unresolved
+     markouts are omitted from the mean and return `0` only when none resolve at that horizon) — treat them
+     as a fast helper only, and require per-market separation, preserved fractional sizes, modeled maker
+     fills, and observed markout coverage before accepting execution evidence.
+   - Respect exact settlement clocks & availability timestamps: Kalshi `[T-60, T]` CF Benchmarks RTI vs.
+     Polymarket US half-open `[T-60, T-1]` BRTI averaging; NWS station LST climate-day boundaries AND
+     demonstrated observation availability/receipt timestamps for weather nowcasting (historical IEM 1m
+     ASOS carries no receipt timestamp); exact `Europe/London` `10:30` (Gold) and `12:00` (Silver) / Tokyo
+     `09:55` / WM/R `16:00` clocks for fixings; Shin/Power-devigged sharp books (Pinnacle/Circa/Betfair) at
+     frozen pre-game horizons (`6h`, `2h`, `30m`) for sports.
    - For probability forecasters, compare **Proper Betting** (keyed to strictly proper scoring rules) vs.
      fractional Kelly — never assume raw Brier-score accuracy converts into positive trading PnL.
 3. **Mandatory Stage-1 survival checks (ALL required before locking):**
    - **Causality suite (`pm_harness.registration.verify_causality_suite`):** future-truncation invariance
-     + future-perturbation invariance across `>= 5` probes + deliberately peeking negative test.
+     + separate future-perturbation invariance (market quotes/price/size and `fair_prob` perturbed
+     independently while preserving numeric types and uncrossed quotes) across `>= 5` distinct **active
+     decision timestamps** covering the strategy's actual inputs (callers must verify non-zero decision
+     coverage rather than relying on default indices alone) + a separate deliberately peeking negative
+     control confirmed to fail.
    - **Execution & markout realism:**
      - Maker strategies: verify adverse-selection markouts clear Week-1 ceilings (`100ms <= 0.25¢`,
        `1s <= 0.35¢`, `5s <= 0.45¢`), include queue-position sensitivity, and test cancel-on-move behavior.
@@ -152,10 +174,13 @@ Only when a candidate clears **every** Stage-1 check above:
    read-only `0444` on locked artifacts).
 3. **Stop immediately at lock.** Never edit registered files after hashing, never inspect `private_exam`
    or `sealed_holdout` data, record the concise design-slice lesson in `RESULT.md` for the host
-   coordinator to close and distill into `research/memory/RESEARCH_PRIORS.md` via
-   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --distill-priors` (zero exam/holdout
-   content), and hand off to `.agents/skills/strategy-portfolio/SKILL.md`.
+   coordinator to close the reservation and distill into `research/memory/RESEARCH_PRIORS.md` via
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict SURVIVED_DEV --lesson "<lesson>" --distill-priors`
+   (`distill-lesson` alone does not close a reservation; zero exam/holdout content), and hand off to
+   `.agents/skills/strategy-portfolio/SKILL.md`.
 
 If no candidate clears Stage 1, leave no `REGISTRATION.sha256`, record all tested mechanisms, kill
-diagnostics, and the proposed design-slice lesson truthfully in `RESULT.md` so the host coordinator closes
-the reservation in `ledger.py` with `--distill-priors`, and clean all scratch files.
+diagnostics, exact `KILLED_*` / `NULL` / `FAILED` verdict, and the proposed design-slice lesson truthfully
+in `RESULT.md` so the host coordinator closes the reservation in `ledger.py` with
+`complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`, and clean all scratch
+files.

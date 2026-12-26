@@ -1,14 +1,15 @@
 # prediction-markets
 
-We look for Polymarket wallets that win on 15-minute markets and copy their first buys, on paper and, for
-accounts the owner has armed, with real money.
+We research systematic trading strategies for **Kalshi (Events and Perpetuals)**, **Polymarket US**,
+and **Crypto.com Exchange US** using local market data (`/mnt/data/market-data/local/`), isolated
+evaluation stages, and offline replay (`research/`).
 
-1. A loop on a small computer called Forge reads the trading history of the wallets it knows, simulates
-   copying them a moment later, and publishes a ranking.
-2. `pe-service`, a Rust program on a trading server, follows the wallets that passed every test, copies their
-   first buys and holds each one until its market settles.
-3. A website shows the results and holds the settings and accounts. A small program on a third machine warns
-   the owner when any of this stops working.
+The legacy Polymarket International 15-minute wallet copy-trading system (`strategies/copy-trade/`,
+`site/`, Forge ranking, and merlin monitoring) is **intentionally switched off (owner, 2026-12-24)**:
+
+1. A ranking loop on Forge reads wallet trading history, simulates delayed copies, and publishes batches to Supabase.
+2. `pe-service` on the trading server follows passing wallets on paper and, for armed accounts, live.
+3. `site/` shows results, settings, and accounts; merlin runs monitoring and missed-copy checks.
 
 ## Read next
 
@@ -25,10 +26,11 @@ accounts the owner has armed, with real money.
 | Research workspace for new venues and strategies | [research/README.md](research/README.md) |
 | A word you don't know | [the glossary](docs/glossary.md) |
 
-## Set up a development machine
+## Set up a development machine (root workspace and CI)
 
 You need Linux, a clone with the full history (one test reads an old commit), Docker, `rustup`, `psql`,
-`sqlite3`, `jq`, Python 3.11, `gh` for pull requests and, for the website, Node 24. Then:
+`sqlite3`, `jq`, Python 3.11, `gh` for pull requests and, for the website, Node 24. Give each worktree its
+own build directory on the large disk (`export CARGO_TARGET_DIR=/mnt/data/cargo-target/<worktree>`). Then:
 
 ```bash
 rustup toolchain install 1.95.0 --component rustfmt,clippy
@@ -39,16 +41,24 @@ python3.11 -m venv .venv-analysis
 .venv-analysis/bin/python -c "import duckdb; duckdb.connect().execute('INSTALL sqlite_scanner')"
 ```
 
-Run the tests of one crate, or every check that GitHub would run for what your branch has changed and committed:
+Run the tests of one crate, the standalone research replay engine, or every check that GitHub would run for
+what your branch has changed and committed:
 
 ```bash
 cargo nextest run -p pe-risk-engine
+cargo test --locked --manifest-path research/engine/Cargo.toml
 .venv-analysis/bin/python scripts/run_ci_suites.py local
 ```
 
-The tests need no accounts or keys. [.env.example](.env.example) lists what the programs themselves need. There
-is no way to try the whole system on a laptop: `pe-service` refuses to start without a complete set of settings
-and rankings in Supabase.
+Offline research isolation and Day-0 recorders (`research/`) additionally need `bwrap` (bubblewrap) for
+`research/harness/scripts/sandbox.sh`, `pyarrow` and `duckdb` (available in
+`/mnt/data/market-data/.venv/bin/python`), plus `cryptography` and `websockets` (installed separately for
+live WebSocket recorders and auth tests); see [research/harness/README.md](research/harness/README.md).
+
+The tests need no accounts or keys. [.env.example](.env.example) lists root service variables,
+[site/.env.example](site/.env.example) lists website variables, and offline recorders read credentials
+outside git from `~/.config/prediction-markets/recorders.env`. There is no way to try the whole copy-trade
+system on a laptop: `pe-service` refuses to start without a complete set of settings and rankings in Supabase.
 
 ## Folders
 
@@ -56,8 +66,8 @@ and rankings in Supabase.
 |---|---|
 | `platform/` | shared venue- and strategy-agnostic Rust crates |
 | `venues/` | exchange adapters, one folder per venue (`venues/polymarket-intl/` today) |
-| `strategies/` | strategy-specific crates, pipelines, schemas, deploys, monitoring and runbooks (`strategies/copy-trade/` today) |
-| `research/` | exploratory research and market-data studies for upcoming venues and strategies |
+| `strategies/` | strategy-specific crates, pipelines, schemas, deploys, monitoring and runbooks (`strategies/copy-trade/`, switched off) |
+| `research/` | offline US multi-venue strategy research harness, memory, Day-0 recorders, and standalone Rust replay engine |
 | `scripts/` | repository-wide CI, document, skill and SQL hygiene checks |
 | `site/` | the website |
 | `smoke-test/` | the settings file `pe-service` starts with |

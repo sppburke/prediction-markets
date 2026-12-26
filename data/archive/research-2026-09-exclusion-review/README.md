@@ -1,23 +1,24 @@
 # research-2026-09-exclusion-review — evidence for `docs/37-WALLET-EXCLUSION-DECISION-RECORD.md`
 
-The documents named below were removed from the repository in December 2026; read them with
-`git show 522f1f0:docs/<name>`.
+The referenced documents are stored at commit `522f1f0`; read them with `git show 522f1f0:docs/<name>`.
 
 Findings document: `docs/37-WALLET-EXCLUSION-DECISION-RECORD.md` (issue #589). Evidence class:
 **read-only review inputs and derived summaries**; nothing here authorizes a state change.
 
-Provenance: repository revision `ab120d9997f216a27dfdb0199739df695a65c9ac`; ranker-host cache
-(`/mnt/storage/prediction-markets/data/wallet_cache.db`, schema one) and its purge archive read
-with `mode=ro` URIs on 2026-09-10 21:11–21:52 UTC while the host checkout reported `8ea29a9`;
-public Polymarket activity pages fetched 2026-09-10. The `forge_ro*.py` scripts were piped to
-`python3 -` over ssh (`forge_ro6.py` reads the CSV address list on stdin) and their stdout captured
-verbatim; those raw captures copy cache rows and are therefore **retained privately**, not
-committed (git-ignored data root on the development box, `data/research-2026-09-exclusion-review/`,
-with its own SHA-256 manifest). `derive_summaries.py <private-root>` regenerates the committed
-summaries from them. The retained September 10 research bundle's summary files are copied
-unchanged; `manifest.json` carries the SHA-256 of every raw activity page in that bundle (the raw
-pages themselves expired with `/tmp`), and `recapture-summary.json` carries the SHA-256 of every
-recaptured page (retained privately, about 19 MB).
+Provenance: repository revision `ab120d9997f216a27dfdb0199739df695a65c9ac`; ranker-host checkout
+`8ea29a9` (`wallet_cache.db`, schema one, read via `mode=ro`). Raw query outputs copy cache rows and are
+retained privately (not committed) under git-ignored `data/research-2026-09-exclusion-review/` with their
+own SHA-256 manifest. To run `forge_ro6.py` on the intended host with the script file present, supply one
+address per line on stdin and redirect raw output directly into private mode-0700 storage rather than the
+terminal (`python3 forge_ro6.py < addresses.txt > "$private_root/raw-forge/forge_ro6.out.json"`). To
+regenerate the committed summaries from a private raw-capture directory:
+
+```bash
+python3 derive_summaries.py "$private_root"
+```
+
+`manifest.json` records SHA-256 digests of the raw activity pages in the retained bundle, and
+`recapture-summary.json` records SHA-256 digests of the recaptured pages (retained privately).
 
 | file | what it is |
 |---|---|

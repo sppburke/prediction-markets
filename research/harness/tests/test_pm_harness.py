@@ -635,6 +635,67 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                     literature_refs=[],
                     pack_dir=_mk_pack("p0"),
                 )
+            # Active-tier and authorized-family fail-closed enforcement.
+            with self.assertRaises(ValueError):
+                cl.reserve(
+                    trial_id="t_wrong_tier",
+                    pack_id="p_wrong_tier",
+                    mechanism_key="tier1_sports_test",
+                    family="sports_sharp_pregame",
+                    venue="kalshi_events",
+                    asset_class="sports",
+                    aum_tier="tier1",
+                    params={"a": 1},
+                    hypothesis_summary="Tier 1 blocked while tier0 active",
+                    literature_refs=[],
+                    pack_dir=_mk_pack("p_wrong_tier"),
+                )
+            with self.assertRaises(ValueError):
+                cl.reserve(
+                    trial_id="t_wrong_fam",
+                    pack_id="p_wrong_fam",
+                    mechanism_key="tier1_fam_in_tier0",
+                    family="sports_sharp_pregame",
+                    venue="kalshi_events",
+                    asset_class="sports",
+                    aum_tier="tier0",
+                    params={"a": 1},
+                    hypothesis_summary="Out-of-tier family blocked in tier0",
+                    literature_refs=[],
+                    pack_dir=_mk_pack("p_wrong_fam"),
+                )
+            bad_cfg_no_active = dict(cl.aum_config)
+            bad_cfg_no_active.pop("active_tier", None)
+            with self.assertRaises(ValueError):
+                ledger.CampaignLedger(lp, aum_config=bad_cfg_no_active).reserve(
+                    trial_id="t_no_active",
+                    pack_id="p_no_active",
+                    mechanism_key="missing_active_tier_test",
+                    family="weather_emos",
+                    venue="kalshi_events",
+                    asset_class="weather",
+                    aum_tier="tier0",
+                    params={"a": 1},
+                    hypothesis_summary="Missing active_tier must fail closed",
+                    literature_refs=[],
+                    pack_dir=_mk_pack("p_no_active"),
+                )
+            bad_cfg_empty_fams = json.loads(json.dumps(cl.aum_config))
+            bad_cfg_empty_fams["tiers"][0]["authorized_families"] = []
+            with self.assertRaises(ValueError):
+                ledger.CampaignLedger(lp, aum_config=bad_cfg_empty_fams).reserve(
+                    trial_id="t_empty_fams",
+                    pack_id="p_empty_fams",
+                    mechanism_key="empty_auth_fams_test",
+                    family="weather_emos",
+                    venue="kalshi_events",
+                    asset_class="weather",
+                    aum_tier="tier0",
+                    params={"a": 1},
+                    hypothesis_summary="Empty authorized_families must fail closed",
+                    literature_refs=[],
+                    pack_dir=_mk_pack("p_empty_fams"),
+                )
             # Reserve and complete a surviving trial.
             cl.reserve(
                 trial_id="t1",
@@ -706,19 +767,127 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                 self.assertIn("STAGNATION AUTOPSY DUE", brief_text)
                 self.assertEqual(cli.main(["verify-ledger", str(lp)]), 0)
 
-    def test_template_strategy_passes_causality_suite(self) -> None:
+    def test_trial_ledger_tracks_open_exam_start_until_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tl = evidence.TrialLedger(Path(td) / "exam_trials.jsonl")
+            tl.append("EXAM_START", {"trial_id": "exam_1", "pack_id": "p1"})
+            self.assertEqual(tl.open_trial_ids(), ["exam_1"])
+            # Dev terminal must NOT close an open exam.
+            tl.append("COMPLETED", {"trial_id": "exam_1"})
+            self.assertEqual(tl.open_trial_ids(), ["exam_1"])
+            tl.append("EXAM_COMPLETE", {"trial_id": "exam_1"})
+            self.assertEqual(tl.open_trial_ids(), [])
+            # A repeated EXAM_START re-opens the trial chronologically.
+            tl.append("EXAM_START", {"trial_id": "exam_1", "pack_id": "p1"})
+            self.assertEqual(tl.open_trial_ids(), ["exam_1"])
+            tl.append("EXAM_FAILED", {"trial_id": "exam_1"})
+            self.assertEqual(tl.open_trial_ids(), [])
+
+    def test_dutch_book_accepts_kalshi_events_and_rejects_unknown_venue(self) -> None:
+        e1 = venue_physics.dutch_book_net_edge(["0.48", "0.48"], venue="kalshi")
+        e2 = venue_physics.dutch_book_net_edge(["0.48", "0.48"], venue="kalshi_events")
+        self.assertEqual(e1, e2)
+        with self.assertRaises(ValueError):
+            venue_physics.dutch_book_net_edge(["0.48", "0.48"], venue="unknown_venue")
+
+    def test_template_strategy_passes_causality_suite_and_detects_cross_field_peek(self) -> None:
+        from decimal import Decimal
+
         template_dir = Path(__file__).resolve().parents[2] / "packs" / "_template"
         sys.path.insert(0, str(template_dir))
         try:
             import strategy as tpl_strategy  # type: ignore[import-not-found]
         finally:
             sys.path.remove(str(template_dir))
+        self.assertEqual(tpl_strategy.PACK_META["mode"], "taker")
         stream = [
-            {"ts_recv_ns": i * 1_000_000, "market_id": "KXHIGH-AUS", "best_bid": 0.45, "best_ask": 0.47, "fair_prob": 0.51 if i % 3 == 0 else 0.46}
+            {
+                "ts_recv_ns": i * 1_000_000,
+                "market_id": "KXHIGH-AUS",
+                "best_bid": "0.45",
+                "best_ask": "0.47",
+                "fair_prob": "0.51" if i % 3 == 0 else "0.46",
+                "size": "10",
+            }
             for i in range(25)
         ]
         ok, errs = registration.verify_causality_suite(tpl_strategy.generate_signals, stream, tpl_strategy.PARAM_GRID[0])
         self.assertTrue(ok, errs)
+
+        # Valid causal strategy relying on Decimal types, integer string size, and positive bid<ask spread must pass.
+        dec_stream = [
+            {
+                "ts_recv_ns": i * 1_000_000,
+                "price": Decimal("0.45"),
+                "size": Decimal("10"),
+                "best_bid": Decimal("0.45"),
+                "best_ask": Decimal("0.47"),
+                "int_size_str": "10",
+            }
+            for i in range(21)
+        ]
+
+        def _strict_causal(events, params):
+            out = []
+            for ev in events:
+                spread = ev["best_ask"] - ev["best_bid"]
+                assert spread > Decimal("0"), f"Invalid spread {spread}"
+                notional = ev["price"] * ev["size"]
+                out.append({"decision_ts_ns": ev["ts_recv_ns"], "notional": str(notional)})
+            return out
+
+        ok_dec, errs_dec = registration.verify_causality_suite(_strict_causal, dec_stream, {})
+        self.assertTrue(ok_dec, errs_dec)
+
+        # Valid causal strategy with integer cent quotes (45, 47) and integer-string size must preserve ints and spread > 0.
+        int_stream = [
+            {"ts_recv_ns": i * 1_000_000, "best_bid": 45, "best_ask": 47, "size": "10"}
+            for i in range(21)
+        ]
+
+        def _int_causal(events, params):
+            out = []
+            for ev in events:
+                spread = ev["best_ask"] - ev["best_bid"]
+                assert isinstance(ev["best_bid"], int) and isinstance(ev["best_ask"], int) and spread > 0
+                qty = int(ev["size"])
+                out.append({"decision_ts_ns": ev["ts_recv_ns"], "inv_spread": qty / spread})
+            return out
+
+        ok_int, errs_int = registration.verify_causality_suite(_int_causal, int_stream, {})
+        self.assertTrue(ok_int, errs_int)
+
+        # Constant-input strategy comparing NEXT event's price vs fair_prob with >= defeats simultaneous flip & truncation.
+        for price_s, fp_s in (("0.45", "0.48"), ("0.55", "0.58")):
+            const_stream = [
+                {"ts_recv_ns": i * 1_000_000, "price": price_s, "fair_prob": fp_s}
+                for i in range(21)
+            ]
+
+            def _cross_field_peeker(events, params):
+                out = []
+                for i, ev in enumerate(events):
+                    nxt = events[i + 1] if i + 1 < len(events) else ev
+                    if Decimal(nxt["fair_prob"]) >= Decimal(nxt["price"]):
+                        out.append({"decision_ts_ns": ev["ts_recv_ns"], "side": "buy"})
+                return out
+
+            ok_peek, errs_peek = registration.verify_causality_suite(_cross_field_peeker, const_stream, {})
+            self.assertFalse(ok_peek, f"Missed cross-field peek for {price_s}/{fp_s}")
+            self.assertTrue(any("perturbation" in e for e in errs_peek), errs_peek)
+
+        # Integer fair_prob=0 lookahead must also be caught.
+        zero_fp_stream = [{"ts_recv_ns": i * 1_000_000, "fair_prob": 0, "price": "0.45"} for i in range(21)]
+
+        def _zero_fp_peeker(events, params):
+            return [
+                {"decision_ts_ns": ev["ts_recv_ns"], "side": "yes" if events[min(i + 1, len(events) - 1)]["fair_prob"] > 0.5 else "no"}
+                for i, ev in enumerate(events)
+            ]
+
+        ok_z, errs_z = registration.verify_causality_suite(_zero_fp_peeker, zero_fp_stream, {})
+        self.assertFalse(ok_z)
+        self.assertTrue(any("perturbation" in e for e in errs_z), errs_z)
 
 
 if __name__ == "__main__":

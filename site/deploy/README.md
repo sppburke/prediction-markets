@@ -1,15 +1,21 @@
 # Deploying the website
 
-It runs on the trading server beside `pe-service`: nginx answers `https://polymarketpe.duckdns.org:3000` and
-passes requests to the unit `pe-site` on `127.0.0.1:3001`. Each release has its own folder,
-`/home/sean/releases/<release>/site`; the launcher `/home/sean/pe-site-run.sh` names the one that runs.
+> **Copy trading is intentionally stopped.** Inactivity is expected. Do not deploy, start, restore or
+> resume these components without explicit owner authorization (`AGENTS.md`).
+
+When active, it runs on the trading server beside `pe-service`: nginx answers
+`https://polymarketpe.duckdns.org:3000` and passes requests to the unit `pe-site` on `127.0.0.1:3001`. Each
+release has its own folder, `/home/sean/releases/<release>/site`; the launcher `/home/sean/pe-site-run.sh`
+names the one that runs.
 
 ## Deploy a release
 
-From a checkout of this repository, after the merge:
+Only when copy trading is active and deployment is authorized, from a checkout of this repository after the
+merge (set `merge_commit` to the reviewed full commit SHA):
 
 ```bash
-bash site/deploy/release.sh <merge commit>
+merge_commit='<reviewed-merge-commit>'
+bash site/deploy/release.sh "$merge_commit"
 ```
 
 It builds that commit on the server in a folder of its own (about a minute), switches the launcher, restarts

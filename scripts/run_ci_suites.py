@@ -66,6 +66,7 @@ LINT = {
     "dependency policy": "cargo deny check",
     "advisories": "cargo audit",
     "lockfile": "cargo metadata --locked --format-version 1 > /dev/null",
+    "research engine": "cargo test --locked --manifest-path research/engine/Cargo.toml",
     "layer boundaries": "python3 scripts/check_layer_boundaries.py",
     "vendored SDK": "bash scripts/check_polymarket_sdk_vendor.sh",
 }
@@ -80,11 +81,11 @@ SHARDS = {name: [f"{index}/{total}" for index in range(1, total + 1)]
           for name, total in {"nextest": 4, "generation": 3, "financial": 8}.items()}
 
 # A suite is skipped only when every changed file is one it cannot read, so a new kind of file runs it.
-NO_SUITE_READS = SITE_FILES + r"|\.agents/|\.claude/|docs/.*\.md$|strategies/[^/]+/docs/.*\.md$|research/.*|[^/]+\.md$"
+NO_SUITE_READS = SITE_FILES + r"|\.agents/|\.claude/|docs/.*\.md$|strategies/[^/]+/docs/.*\.md$|research/(?!engine/).*|[^/]+\.md$"
 CANNOT_READ = {
     "rust": NO_SUITE_READS + r"|strategies/copy-trade/deploy/systemd/"
             r"|strategies/copy-trade/monitoring/(test_)?(pe_watchdog|missed_copy_check)\.py$",
-    "drift": NO_SUITE_READS,
+    "drift": NO_SUITE_READS + r"|research/engine/.*",
 }
 # The activation suites read only these files. The workflow is listed because it defines their jobs.
 READS = {

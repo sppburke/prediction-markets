@@ -36,6 +36,7 @@ class Selection(unittest.TestCase):
             "strategies/copy-trade/docs/strategy.md": (),
             "research/README.md": (),
             "research/kalshi/notes.py": (),
+            "research/engine/src/main.rs": ("rust",),
             "site/app/page.tsx": (),
             ".github/workflows/site.yml": (),
             ".agents/skills/dev-cycle/SKILL.md": (),

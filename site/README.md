@@ -1,8 +1,12 @@
 # The website
 
+> **Copy trading is intentionally stopped.** Inactivity is expected. Do not deploy, start, restore or
+> resume `pe-site` without explicit owner authorization (`AGENTS.md`).
+
 Shows the wallets we follow, the paper results and, per account, live trading; lets the administrator change
 settings and accounts. Next.js, TypeScript, Tailwind. It reads Supabase; from Polymarket it asks only for recent
-prices (`site/app/api/marks`), and results that wait for a missing price are left out.
+prices (`site/app/api/marks`), returning cached prices after refresh failures and omitting unpriced positions, so
+unrealized totals can contain stale marks or be partial.
 
 ## Pages
 
@@ -23,12 +27,14 @@ of the build) or an account's `login_email`.
   ranked wallet without copies is not necessarily one we skipped: it may have made no copyable trade, or not
   have survived the ranking. The tab of watched wallets also shows wallets we no longer follow while a copy of
   theirs is open.
-- **Numbers on one page can differ in age.** Results per wallet come from a table that the database refreshes
-  every 20 seconds (`strategies/copy-trade/db/supabase_wallet_live_stats_mv.sql`), the number of open copies included; the
-  calendar and unrealized results come from the copies themselves; the time of the newest ranking is a third
-  read.
-- **A failed read is not a zero.** If the copies cannot be read, the calendar shows an error and unrealized
-  results show a dash.
+- **Numbers on one page can differ in age.** Results per wallet come from a materialized view refreshed by
+  `refresh_wallet_live_stats_mv` (`strategies/copy-trade/db/supabase_wallet_live_stats_mv.sql`, scheduled via
+  `pg_cron`), the number of open copies included; the calendar and unrealized results come from the copies
+  themselves; the time of the newest ranking is a third read.
+- **A failed read is not a zero, and unrealized totals can be partial or stale.** If the copies cannot be
+  read, the calendar shows an error and unrealized results show a dash. When mark refreshes fail,
+  `site/app/api/marks` falls back to cached marks and omits positions without marks, showing a dash only when
+  no position contributes.
 - **"Followed now" is what `pe-service` published last.** The site reads it between two reads of its version,
   tries once more when they differ, and then says "unavailable".
 - Amounts are rounded for display only (`site/lib/format.ts`).
@@ -49,5 +55,5 @@ npm run dev                     # http://localhost:3000
 npm run lint && npm run test && npm run build
 ```
 
-`python3 scripts/run_ci_suites.py local`, from the main folder, runs the same checks when a file under `site/`
+`.venv-analysis/bin/python scripts/run_ci_suites.py local`, from the main folder, runs the same checks when a file under `site/`
 changed. [Deploying the website](deploy/README.md) says how it gets to the server.

@@ -31,7 +31,7 @@ DEFAULT_DEV_LEDGER = Path(
 FRONTIER_FAMILIES = (
     ("weather_emos", "tier0", "Kalshi Weather EMOS + Intraday ASOS Nowcasting (24+ cities, 0c maker)"),
     ("crypto_15m_maker", "tier0", "Kalshi / PM US 5m & 15m Crypto 60s BRTI Averaging Skilled Maker"),
-    ("metals_fix_15m", "tier0", "Kalshi KXGOLD15M / KXSILVER15M London 10:30 Fix & Benchmark Maker"),
+    ("metals_fix_15m", "tier0", "Kalshi KXGOLD15M / KXSILVER15M London 10:30 Gold & 12:00 Silver Fix"),
     ("intra_venue_structural_arb", "tier0", "Intra-Venue Dutch-Book Baskets & Strike-Ladder Monotonicity"),
     ("sports_sharp_pregame", "tier1", "Pre-Game Sharp-Book Sports Singles (Shin/Power Devig vs Kalshi/PM US)"),
     ("fx_fix_15m", "tier1", "Kalshi 15m FX Fixings (Tokyo 09:55 USD/JPY, WM/R 16:00 EUR/GBP)"),
@@ -214,6 +214,22 @@ class CampaignLedger:
         valid_fams = {f[0] for f in FRONTIER_FAMILIES}
         if family not in valid_fams:
             raise ValueError(f"Unknown family {family!r}; expected one of {sorted(valid_fams)}")
+        active_tier = self.aum_config.get("active_tier")
+        if not isinstance(active_tier, str) or not active_tier.strip():
+            raise ValueError("aum_tiers.json must define a non-empty active_tier")
+        tier_obj = next((t for t in self.aum_config.get("tiers", []) if t.get("id") == aum_tier), None)
+        if tier_obj is None:
+            raise ValueError(f"Unknown aum_tier {aum_tier!r}")
+        if aum_tier != active_tier:
+            raise ValueError(f"aum_tier {aum_tier!r} is locked; active_tier is {active_tier!r}")
+        raw_fams = tier_obj.get("authorized_families")
+        if not isinstance(raw_fams, list) or not raw_fams:
+            raise ValueError(f"Tier {aum_tier!r} must define non-empty authorized_families")
+        auth_fams = set(raw_fams)
+        if "all_domestic_capped" not in auth_fams and family not in auth_fams:
+            raise ValueError(
+                f"Family {family!r} is not authorized in {aum_tier!r}; authorized: {sorted(auth_fams)}"
+            )
         if not isinstance(params, dict):
             raise ValueError("params must be a JSON object mapping parameter names to values")
         if len(params) > 2:

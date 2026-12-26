@@ -117,6 +117,26 @@ class ParquetSinkAndGuardsTests(unittest.TestCase):
             self.assertEqual(tbl.num_rows, 1)
             self.assertEqual(tbl.column("ticker").to_pylist(), ["KXBTC15M-TEST"])
 
+    @unittest.skipUnless(parquet_sink.HAS_PYARROW, "pyarrow not installed in minimal CI python")
+    def test_auto_flush_respects_default_date_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sink = parquet_sink.ParquetTableSink(
+                td,
+                "asos_tbl",
+                (("station", "string"), ("obs_utc", "string"), ("tmpf", "float64")),
+                flush_rows=2,
+                disk_guard_path=td,
+                min_free_gib=0,
+                min_mem_gib=0,
+                default_date_tag="2026-10",
+            )
+            sink.append(("KAUS", "2026-10-15 18:00", 88.0))
+            sink.append(("KAUS", "2026-10-15 18:01", 89.0))
+            out_files = list((Path(td) / "asos_tbl" / "2026-10").glob("*.parquet"))
+            self.assertEqual(len(out_files), 1)
+            date_dirs = [p.name for p in (Path(td) / "asos_tbl").iterdir() if p.is_dir()]
+            self.assertEqual(date_dirs, ["2026-10"])
+
 
 class ExchangeParserAndGateTests(unittest.TestCase):
     def test_kalshi_ws_v2_fixed_point_parsers(self) -> None:

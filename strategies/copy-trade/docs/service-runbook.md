@@ -1,8 +1,11 @@
 # Running pe-service
 
+> **Copy trading is intentionally stopped.** Inactivity is expected. Do not deploy, start, restore or
+> resume these components without explicit owner authorization (`AGENTS.md`).
+
 ## What runs where
-On the trading server `pe-service.service` polls Polymarket, runs optional WebSocket readers, keeps
-the paper book and sends orders for armed accounts. Supabase holds paper trades and balances. SQLite
+When active on the trading server, `pe-service.service` polls Polymarket, runs optional WebSocket readers,
+keeps the paper book and sends orders for armed accounts. Supabase holds paper trades and balances. SQLite
 records decisions. Nginx serves the [site](../../../site/deploy/README.md) over HTTPS on port 3000 and
 proxies to `127.0.0.1:3001` (`pe-site`). [Forge ranks wallets](ranking-runbook.md).
 The [canary](canary-runbook.md) runs separately. Keep a private Bash session on the server.
@@ -53,7 +56,7 @@ jq '{updated_at,uptime_secs,revision,status_error:.status_error.kind,disk_low,
      tasks:[.tasks[] | {name,class,state,failure:.failure.kind}],source_health,
      authoritative,open_positions,fills_total,settled_total,last_event_seq,watchlist_size,
      watchlist_target_size,effective_count:(.live_wallets | if . then length else null end)}' "$status"
-journalctl -u pe-service -n 50 --no-pager
+journalctl -u pe-service -n 50 --no-pager -o cat | jq -Rc 'fromjson? | {ts:.timestamp,level:.level,target:.target,msg:.message}'
 ```
 `/health/live` only answers `ok`. Readiness returns HTTP 200 with `ready=true` or 503 with `ready=false`
 and an `issues` list. Both carry `live_control_contract=owner_requested_mode_v1`.
@@ -72,10 +75,12 @@ and an `issues` list. Both carry `live_control_contract=owner_requested_mode_v1`
 | `activity_ws_redundancy_degraded` | One live reader remains. Check reconnects and row counts. |
 | `copy_admission_blocked` | WebSocket delivery and polling are both unhealthy. New copy work waits. |
 
-Live readers need recent accepted rows on this connection. Compare reconnects and
-`normalized_activity_rows_total`. Check freshness, `poll_last_round_age_secs` and `poll_error_streak`
-against `FRESHNESS_WINDOW_SECS`, `poll_round_stale_secs` and `POLL_UNHEALTHY_ERROR_STREAK` in
-`strategies/copy-trade/crates/service/src/health.rs`. Polling can cover outages. Poll-only mode omits `source_health`.
+Live readers need recent accepted rows on this connection, judged per reader against
+`ACTIVITY_WS_NORMALIZED_ACTIVITY_TIMEOUT_SECS`. Compare reconnects and `normalized_activity_rows_total`.
+Check overall source freshness, `poll_last_round_age_secs` and `poll_error_streak` against
+`FRESHNESS_WINDOW_SECS`, `poll_round_stale_secs` and `POLL_UNHEALTHY_ERROR_STREAK` in
+`strategies/copy-trade/crates/service/src/health.rs`. Polling can cover outages. Poll-only mode omits
+`source_health`.
 
 Require `authoritative=true` and running critical tasks. Check the journal for `orchestrator` paper write
 failures. Preserve pending decisions. Compare `watchlist_size` only with a positive `watchlist_target_size`.
@@ -86,19 +91,21 @@ With `status_error`, cash, positions, fills, settlements, anchor age and `last_e
 Fix the SQLite read first. `disk_low` warns independently of readiness.
 
 ## Deploy a release
-[AGENTS.md](../../../AGENTS.md#production) says what needs the owner's words. Keep evidence private. Look at the
-[account modes](#live-trading) first: a pending request can take effect at any successful account poll, also right
-after the start.
+[AGENTS.md](../../../AGENTS.md#production) says what needs the owner's words — while copy trading is switched
+off, do not deploy or start `pe-service` without explicit owner authorization. Keep evidence private. Look at
+the [account modes](#live-trading) first: a pending request can take effect at any successful account poll,
+also right after the start.
 
 Require [readiness](#is-it-healthy), at least two live activity readers and status updates well under two minutes
 apart. Apply approved settings before the deployment. The script asks `localhost:8080/health/ready` and expects
 three activity readers. It changes the program only, never settings or data. It brings its own helpers: the
 `scripts/` in the server's checkout are old.
 
-On the development machine, from a clean checkout of main:
+On the development machine, from a clean checkout of main with `CARGO_TARGET_DIR=/mnt/data/cargo-target/<worktree>`:
 ```bash
-cargo build --release -p pe-service &&
-  bash strategies/copy-trade/deploy/release_pe_service.sh "${CARGO_TARGET_DIR:-target}/release/pe-service"
+export CARGO_TARGET_DIR=/mnt/data/cargo-target/<worktree>
+cargo build --locked --release -p pe-service &&
+  bash strategies/copy-trade/deploy/release_pe_service.sh "$CARGO_TARGET_DIR/release/pe-service"
 ```
 The launcher reads the revision from the build and requires it on main. It refuses a build that does not contain
 the installed one, unless you add `--back`. It makes a folder on the server, `~/pe-deploy/<UTC time>-<revision>/`,
@@ -167,18 +174,23 @@ past them. After the script exits, take the [lock](#when-it-stops-or-does-not-st
 how the start ended and complete the recovery, including that of an exit 78. Only then archive `attempt.t0us`,
 remove `recovery-required`, both in the folder that `unfinished` names, and unlock.
 
-Then launch: the same build to go on, a build with a fix, or [the older one](#undo-a-deployment). While the
-service is down, do it without waiting for the owner's answer; if it runs, a launch is another restart. If the script
-stopped because of error lines in the boot journal, the same build fails on the same lines again. If you judge them
-harmless, resolve the start and leave it at that: the next deployment takes over.
+Then launch: the same build to go on, a build with a fix, or [the older one](#undo-a-deployment). Automatic
+recovery applies only when an authorized deployment interrupted a previously running service (while copy
+trading is switched off, never start or recover `pe-service` without explicit owner authorization); if it
+runs, a launch is another restart. If the script stopped because of error lines in the boot journal, the
+same build fails on the same lines again. If you judge them harmless, resolve the start and leave it at
+that: the next deployment takes over.
 
 ### After DEPLOY_DONE
 ```bash
 inv=$(systemctl show pe-service -p InvocationID --value)
 journalctl "_SYSTEMD_INVOCATION_ID=$inv" -o cat --no-pager \
-  --grep='source checkpoint|open decision continuations|service_config|pe-service listening' | cut -c1-300
+  --grep='source checkpoint|open decision continuations|service_config|pe-service listening' |
+  jq -Rc 'fromjson? | {ts:.timestamp,level:.level,msg:.message,checkpoint_used:.checkpoint_used,prefix_verification:.prefix_verification,live_wallets:.live_wallets}'
 jq -e '.retention_fence == true and .active == false' "$src.boot-checkpoint.invalidation"
 ```
+Never dump raw journal lines or truncated substrings (which can include `live_wallet_list` or settings); select
+only safe top-level flattened JSON event fields and counts (excluding `live_wallet_list`).
 Require `open decision continuations validated`, `source checkpoint verification completed`,
 `source checkpoint published` and a true fence check. For `deferred` expect `checkpoint_used=true` and
 `source checkpoint prefix verified` after listening. Explain `full_walk`. Hourly updates can replace the
@@ -246,7 +258,7 @@ Expect `OK`, `DEPLOY_DONE` and `EXIT=0`. Run the usual checks above.
 ## When it stops or does not start
 ```bash
 systemctl show pe-service -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts -p MainPID
-journalctl -u pe-service --no-pager -n 100 -o cat
+journalctl -u pe-service --no-pager -n 100 -o cat | jq -Rc 'fromjson? | {ts:.timestamp,level:.level,target:.target,msg:.message}'
 df -h -- "$db" "$src"
 ```
 Find the first error. Check space against `DISK_FREE_FLOOR_BYTES` in `strategies/copy-trade/crates/service/src/disk_monitor.rs`.
@@ -255,16 +267,23 @@ refusal, critical task failure or drain timeout. Exit 70 means a final wait expi
 failed to join. Authoritative mode refuses `--rebuild-state`. Local logs cannot prove what Supabase accepted.
 **Exit 78 blocks automatic restart.** Checkpoint invalidation or fencing failed. Record the exit. Fix storage.
 
-For recovery or capture use the helpers of the newest complete upload. Stop if the lock fails.
+For recovery or capture use the three required helper scripts (`deploy_pe_service.sh`,
+`pe_service_census.sh`, `generation_common.sh`) from the newest complete upload, verifying all three exact
+entries in `SHA256SUMS` strictly without `--ignore-missing` (excluding only the intentionally removed staged
+`pe-service` binary). Abort before taking the lock or defining helpers if any check fails.
 ```bash
 helpers=$(dirname "$(ls ~/pe-deploy/2*/SHA256SUMS | tail -n 1)") &&
-  (cd "$helpers" && sha256sum -c --ignore-missing SHA256SUMS)
-pe_owner() ( source "$helpers/generation_common.sh" && verify_installed_unit_owner )
-pe_census() {
-  bash "$helpers/pe_service_census.sh" --config smoke-test/service.toml --cwd-root "$PWD" \
-    --binary-glob 'target/release/pe-service*' --binary-glob "$HOME/pe-deploy/*/pe-service" "$@" >/dev/null
-}
-exec 9< ~/.pe-deploy.lock && flock -n 9
+  ( cd "$helpers" || exit 1
+    for f in deploy_pe_service.sh pe_service_census.sh generation_common.sh; do
+      test -f "$f" && grep -qE "^[0-9a-f]{64}  ${f%.sh}[.]sh\$" SHA256SUMS || exit 1
+    done
+    grep -vE '^[0-9a-f]{64}  pe-service$' SHA256SUMS | sha256sum -c - || exit 1 ) &&
+  exec 9< ~/.pe-deploy.lock && flock -n 9 &&
+  pe_owner() ( source "$helpers/generation_common.sh" && verify_installed_unit_owner ) &&
+  pe_census() {
+    bash "$helpers/pe_service_census.sh" --config smoke-test/service.toml --cwd-root "$PWD" \
+      --binary-glob 'target/release/pe-service*' --binary-glob "$HOME/pe-deploy/*/pe-service" "$@" >/dev/null
+  }
 ```
 Before an authorized stop let the running build prepare its checkpoint, and require exit zero and
 `source checkpoint published`. Then stop. Only the unit process may match before.
@@ -290,7 +309,8 @@ target/release/pe-service --recover-source-checkpoint --paper-state "$db" &&
 Expect `source checkpoint recovery` then `source checkpoint published` and exit zero. Recovery syncs active
 invalidation. After preparation require `active=false` and, if retention exists, `retention_fence=true`.
 Always require the fence after boot. Match retained `retention_epoch` to `.retention`'s `authority.epoch`.
-Stay stopped on failure. Record recovery. Only for capture or standalone recovery restart under lock.
+Stay stopped on failure. Record recovery. Only when copy trading is active (never while switched off without
+explicit owner authorization), for capture or standalone recovery restart under lock.
 ```bash
 pe_census && sudo -n systemctl enable pe-service && sudo -n systemctl start pe-service && pe_owner
 ```
@@ -315,9 +335,11 @@ even finalized ones. Rule out open decisions, unmatched financial writes, risk h
 
 Rehearse on the development machine, where no `pe-service` runs. The harness starts private databases and
 units there with new local keys. `--target-environment` is the reviewed production `.env` itself, secrets
-included, because the driver later compares its hash. Keep it with mode 600 in a folder with mode 700 and delete
-it after the reset. What the harness writes holds its own keys and addresses instead. The run directory must not
-exist yet and must lie outside the capture.
+included, because the driver later compares its hash. Keep it with mode 600 in a folder with mode 700 and
+delete it after the reset. Treat all rehearsal-generated environment files and derived copies as sensitive
+too (for example, `PE_POLYGON_RECEIPT_RPC_URL` is preserved when supplied): keep the rehearsal run tree
+mode 700, never print those files, and delete them cleanly once the reset concludes. The run directory must
+not exist yet and must lie outside the capture.
 
 Use the server's [locked stop](#when-it-stops-or-does-not-start). While stopped under lock capture
 verified `pe-activation.json` and `pe-financial-era.json`. Save the latter's SHA-256 as the predecessor hash.
@@ -336,15 +358,20 @@ verified `pe-activation.json` and `pe-financial-era.json`. Save the latter's SHA
   `environment_template_sha256` and `unit_policy_sha256`. Verify `copied.sha256` lists every file except
   itself by relative path. No links. Keep the capture intact. Never reuse a partial capture.
 
-Even on export failure use the restart and unlock above. Verify ownership and health. Record downtime.
-Work in a checkout of the reviewed commit. Leave the activity readers on: they connect to the real feed. For the
-venue's three HTTP services start a stand-in in a second shell that answers every request with an empty list, so
-that the rehearsal uses none of our quota.
+Even on export failure use the restart and unlock above (when authorized). Verify ownership and health. Record
+downtime. Work in a checkout of the reviewed commit. Leave the activity readers on: they connect to the real
+feed. For the venue's HTTP services start a stand-in in a second shell that returns the empty paginated
+envelope for `/v2/activity` and `/v2/positions` (stripping query strings) and `[]` for endpoints accepting
+arrays, with exact `Content-Length`, so that the rehearsal uses none of our quota.
 ```bash
-python3 -c 'import http.server as h
+python3 -c 'import http.server as h, urllib.parse as u
+V2_EMPTY = b"{\"data\":[],\"pagination\":{\"limit\":1000,\"offset\":0,\"has_more\":false,\"next_cursor\":null}}"
 class S(h.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
     def do_GET(self):
-        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"[]")
+        path = u.urlsplit(self.path).path
+        body = V2_EMPTY if path in ("/v2/activity", "/v2/positions") else b"[]"
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
 h.ThreadingHTTPServer(("127.0.0.1", 28009), S).serve_forever()'
 ```
 ```bash
@@ -449,8 +476,8 @@ groups the events since then in one message, at most `JOURNAL_LIMIT` journal ent
 can take several runs. A dry run does not move on. Some events are shown with the current time.
 
 `AUDIT_SLOT` in `strategies/copy-trade/monitoring/missed_copy_check.py` selects the day before the latest Chicago slot. The audit
-checks first public buys on 15-minute markets against paper fills and decisions with one extra hour
-of history (`LOOK_BACK_SECONDS`). Check earlier buys and fences for misses. Reports live in
+checks first public buys on 15-minute markets against paper fills and decisions with extra lookback history
+controlled by `LOOK_BACK_SECONDS`. Check earlier buys and fences for misses. Reports live in
 `~/.local/state/pe-watchdog/missed-copies/<day>.md`. Misses (`NOT CLEAN`) and incomplete evidence
 (`UNVERIFIED`) alert even on exit zero. Gaps alert from the latest earlier report or configured first day.
 

@@ -38,8 +38,8 @@ disk (`/mnt/data/cargo-target/pm-<slug>`). Never edit in the main checkout, and 
 per worktree.
 
 ```bash
-git fetch origin main && git worktree add /mnt/data/pm-<slug> -b feat/<slug> origin/main
-export CARGO_TARGET_DIR=/mnt/data/cargo-target/pm-<slug>
+git fetch origin main && git worktree add /mnt/data/pm-<slug> -b feat/<slug> origin/main &&
+  cd /mnt/data/pm-<slug> && export CARGO_TARGET_DIR=/mnt/data/cargo-target/pm-<slug>
 ```
 
 ## 3. Implement minimally, keep docs current and remediate inline
@@ -51,9 +51,10 @@ export CARGO_TARGET_DIR=/mnt/data/cargo-target/pm-<slug>
   inputs in tests (never the network), and sparse high-signal *why* comments with stale comments removed.
 - Write focused deterministic tests beside each changed behavior and confirm they fail before the fix.
 - **Inline remediation:** When you uncover a real defect inside the blast radius that would otherwise
-  become a follow-up issue, fold a lightweight delta into the plan, get delta review if material, and fix
-  it in this same pull request. Only split out genuinely large or separately authorized work, and tell the
-  owner why.
+  become a follow-up issue, fold a lightweight delta into the plan, get every added plan item reviewed,
+  consolidate accepted edits into the issue body, renew the `plan-review-receipt/v1` whenever the approved
+  issue body changes, and fix it in this same pull request. Only split out genuinely large or separately
+  authorized work, and tell the owner why.
 - **Mandatory documentation & contract sync:** Update every affected document (`AGENTS.md`, `README.md`,
   `docs/`, `research/`, strategy docs) in the same PR. After any skill edit, run
   `bash scripts/check_skill_parity.sh --sync` and `python3 scripts/check_documents.py`.
@@ -63,12 +64,15 @@ export CARGO_TARGET_DIR=/mnt/data/cargo-target/pm-<slug>
 
 1. **Change-type fast path while iterating:**
    - Rust crate edits: run narrow `cargo nextest run -p <crate> <test>` + `python3 scripts/check_layer_boundaries.py`.
-   - Research harness edits (`research/harness/`): run `PYTHONPATH=research/harness/src python3 -B -m unittest discover -s research/harness/tests` + `bash -n research/harness/scripts/sandbox.sh`.
+   - Research harness / engine edits (`research/harness/`, `research/engine/`): run the deterministic
+     fixture-only Python unit suite directly (`PYTHONPATH=research/harness/src python3 -B -m unittest discover -s research/harness/tests`),
+     `bash -n research/harness/scripts/sandbox.sh`, and `cargo test --locked --manifest-path research/engine/Cargo.toml`
+     (inheriting `CARGO_TARGET_DIR`). Use `sandbox.sh` for any run reading market data.
    - Docs/skills-only edits: run `bash scripts/check_skill_parity.sh`, `python3 scripts/check_documents.py` and `git diff --check`.
 2. **Representative end-to-end proof:** Run the plan's non-live end-to-end command through real owners and
    consumers and inspect the asserted goal-bearing outputs (never rely on exit code or unit tests alone).
 3. **Commit and audit deleted lines:** Stage intended paths explicitly by name, inspect
-   `git diff --cached --name-status` and audit every removed line (`git diff --output-indicator-old='<' origin/main...HEAD | grep '^<'`)
+   `git diff --cached --name-status` and audit every removed line (`git diff --cached --merge-base origin/main --output-indicator-old='<' | grep '^<'`)
    to ensure no concurrent `main` change was accidentally reverted. Commit cleanly.
 4. **Exact-commit local CI gate (mandatory before EVERY push):** On a clean worktree at the exact candidate
    `HEAD`, run:
@@ -114,8 +118,9 @@ python3 scripts/run_ci_suites.py local
 
 ## 7. Merge, verify hosted `main`, deploy if applicable and clean up
 
-1. Immediately before merge, re-fetch `origin/main`, re-scan comments and review threads, and squash-merge
-   the exact verified head (`gh pr merge <pr> --squash --match-head-commit "$(git rev-parse HEAD)"`).
+1. Immediately before merge, re-fetch `origin/main`, confirm `git merge-base --is-ancestor origin/main HEAD`,
+   re-scan comments and review threads, and squash-merge the exact verified head
+   (`gh pr merge <pr> --squash --match-head-commit "$(git rev-parse HEAD)"`).
 2. Watch every hosted workflow run on the merge commit on `main` (`gh run list` + `gh run watch`) until
    green. Never declare done while `main` CI is running or red.
 3. **Deployment gate:** Follow `.agents/skills/operate/SKILL.md` and `AGENTS.md` ("Production"). Because

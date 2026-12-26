@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from decimal import Decimal
 import hashlib
 import os
 import re
@@ -18,7 +19,7 @@ REQUIRED_MECHANISM_SUBSECTIONS = (
     "### 4. Non-Overlap with Closed Dead Ends",
 )
 _OOS_LEAK_PATTERNS = (
-    (re.compile(r"(?<!\d)2026-12-(?:0[1-9]|[12][0-9]|30)(?!\d)"), "unseen Dec-2026 private_exam/holdout date"),
+    (re.compile(r"(?<!\d)2026-12-(?:0[1-9]|[12][0-9]|3[01])(?!\d)"), "unseen Dec-2026 private_exam/holdout date"),
     (re.compile(r"(?<!\d)2027-\d{2}-\d{2}(?!\d)"), "future post-dev_train date"),
     (
         re.compile(r"\b(?:EXAM_START|EXAM_PASS|EXAM_FAIL|EXAM_FAILED|EXAM_COMPLETE|HOLDOUT_PASS|HOLDOUT_VETO)\b", re.I),
@@ -331,16 +332,84 @@ def verify_causality_suite(
         if trunc_sigs != base_prefix:
             failures.append(f"Truncation lookahead leak at probe idx={idx} (ts={probe_ts})")
 
-        # 2. Future-perturbation probe (flip prices/sizes strictly after probe_ts)
-        pert_stream = [dict(ev) for ev in stream]
+        # 2. Future-perturbation probes (perturb market quotes/price/size and fair_prob separately,
+        # preserving numeric representations, integer/cent scales, and valid uncrossed bid < ask pairs).
+        def _is_int_like(val: Any) -> bool:
+            return (isinstance(val, int) and not isinstance(val, bool)) or (
+                isinstance(val, str) and val.strip().lstrip("+-").isdigit()
+            )
+
+        def _cast_frac(orig: Any, val_str: str) -> Any:
+            if isinstance(orig, str):
+                return val_str
+            if isinstance(orig, Decimal):
+                return Decimal(val_str)
+            return float(val_str)
+
+        def _flip_scalar(orig: Any, lo_frac: str = "0.01", hi_frac: str = "0.99") -> Any:
+            if _is_int_like(orig):
+                iv = int(orig)
+                nv = (1 if iv == 0 else 0) if 0 <= iv <= 1 else (iv + 25 if iv < 50 else max(1, iv - 25))
+                return str(nv) if isinstance(orig, str) else nv
+            return _cast_frac(orig, hi_frac if float(orig) < 0.5 else lo_frac)
+
+        def _scale_size(orig: Any) -> Any:
+            if isinstance(orig, Decimal):
+                return orig * Decimal("100") + Decimal("999")
+            if isinstance(orig, int) and not isinstance(orig, bool):
+                return orig * 100 + 999
+            if isinstance(orig, str):
+                d = Decimal(orig)
+                scaled = d * Decimal("100") + Decimal("999")
+                return str(int(scaled)) if "." not in orig else str(scaled)
+            return float(orig) * 100.0 + 999.0
+
+        # 2a. Market price / bid-ask / size perturbation (fair_prob left intact)
+        pert_mkt = [dict(ev) for ev in stream]
         for j in range(idx + 1, n):
-            if "price" in pert_stream[j]:
-                pert_stream[j]["price"] = 0.99 if float(pert_stream[j]["price"]) < 0.5 else 0.01
-            if "size" in pert_stream[j]:
-                pert_stream[j]["size"] = float(pert_stream[j]["size"]) * 100.0 + 999.0
-        pert_sigs = [s for s in strategy_fn(pert_stream, params) if int(s["decision_ts_ns"]) <= probe_ts]
-        if pert_sigs != base_prefix:
-            failures.append(f"Future-perturbation lookahead leak at probe idx={idx} (ts={probe_ts})")
+            ev = pert_mkt[j]
+            if ev.get("price") is not None:
+                ev["price"] = _flip_scalar(ev["price"])
+            bid = ev.get("best_bid")
+            ask = ev.get("best_ask")
+            if bid is not None and ask is not None:
+                if _is_int_like(bid) and _is_int_like(ask):
+                    ib, ia = int(bid), int(ask)
+                    if max(ib, ia) <= 100:
+                        nb, na = (93, 98) if (ib + ia) < 100 else (2, 7)
+                        if (na - nb) == (ia - ib):
+                            na = min(99, na + 1)
+                    else:
+                        step = max(1, (ia - ib) + 1)
+                        nb = max(1, ib // 2) if ib >= 500_000 else ib + step * 2
+                        na = nb + step
+                    ev["best_bid"] = str(nb) if isinstance(bid, str) else nb
+                    ev["best_ask"] = str(na) if isinstance(ask, str) else na
+                else:
+                    mid = (float(bid) + float(ask)) / 2.0
+                    new_bid, new_ask = ("0.95", "0.98") if mid < 0.5 else ("0.02", "0.05")
+                    ev["best_bid"] = _cast_frac(bid, new_bid)
+                    ev["best_ask"] = _cast_frac(ask, new_ask)
+            elif bid is not None:
+                ev["best_bid"] = _flip_scalar(bid, "0.02", "0.95")
+            elif ask is not None:
+                ev["best_ask"] = _flip_scalar(ask, "0.05", "0.98")
+            if ev.get("size") is not None:
+                ev["size"] = _scale_size(ev["size"])
+        pert_mkt_sigs = [s for s in strategy_fn(pert_mkt, params) if int(s["decision_ts_ns"]) <= probe_ts]
+        if pert_mkt_sigs != base_prefix:
+            failures.append(f"Future-perturbation (market) lookahead leak at probe idx={idx} (ts={probe_ts})")
+
+        # 2b. Fair-probability perturbation (market quotes left intact)
+        if any(stream[j].get("fair_prob") is not None for j in range(idx + 1, n)):
+            pert_fp = [dict(ev) for ev in stream]
+            for j in range(idx + 1, n):
+                fp = pert_fp[j].get("fair_prob")
+                if fp is not None:
+                    pert_fp[j]["fair_prob"] = _flip_scalar(fp)
+            pert_fp_sigs = [s for s in strategy_fn(pert_fp, params) if int(s["decision_ts_ns"]) <= probe_ts]
+            if pert_fp_sigs != base_prefix:
+                failures.append(f"Future-perturbation (fair_prob) lookahead leak at probe idx={idx} (ts={probe_ts})")
 
     return len(failures) == 0, failures
 

@@ -34,13 +34,20 @@ prompts.
      / `+500ms` latency delay.
    - **Chronological split-half consistency:** Positive post-fee net EV separately on BOTH halves of
      `private_exam` (`H1` and `H2`) and ex-top-2 trades / ex-best-day survival.
-   - **Markout & calibration:** Maker markouts remain strictly below Week-1 kill ceilings (`100ms <= 0.25¢`,
+   - **Markout & calibration:** Maker markouts remain at or below Week-1 kill ceilings (`100ms <= 0.25¢`,
      `1s <= 0.35¢`, `5s <= 0.45¢`); binary forecasters beat market Brier/log-loss and break-even win rate.
    - **Multiple-testing control:** Step-up Benjamini-Hochberg (`q <= 0.05`) across all registered arms in
      the pack and multi-pack batch, plus Romano-Wolf `maxT` (`alpha_s = 0.10 / (s·(s+1))`) on circular-block
-     bootstraps across both block lengths (`L ∈ {5, 21}` days).
-   - **Tamper-evident recording:** Record `EXAM_START` before scoring and `EXAM_COMPLETE` (or `EXAM_FAILED`)
-     in the lead-only hash-chained ledger (`evidence.TrialLedger`) and seal an immutable `EvidenceEnvelope`.
+     bootstraps across both block lengths (`L ∈ {5, 21}` days). Because `stats.py` requires
+     `1 <= block_len <= n` (and exact `n = 21` yields degenerate complete-sample rotations for `L = 21`),
+     the 17-day `2026-12-01..2026-12-17` slice cannot satisfy `L = 21` days on its own: score `L = 5` on
+     `Dec 1–17`, and classify `<= 21` daily observations as insufficient for `L = 21` graduation until
+     multiple unseen blocks (`n > 21` unseen exam days) accumulate (or an explicitly pre-registered
+     short-window statistical design is owner-approved).
+   - **Tamper-evident recording:** Record `EXAM_START` with a unique attempt `trial_id` before scoring and
+     `EXAM_PASS`, `EXAM_COMPLETE`, or `EXAM_FAILED` in the lead-only hash-chained ledger
+     (`evidence.TrialLedger`, whose `open_trial_ids()` tracks `PRE_REGISTERED` and `EXAM_START`
+     chronologically and keeps exam/dev terminals separate) and seal an immutable `EvidenceEnvelope`.
 4. **Independent zero-shared-code reproduction:** Before advancing any `EXAM_PASS` candidate, an independent
    auditor re-implements the frozen `REGISTRATION.md` rules from raw data without importing the author's
    `strategy.py` and verifies exact trade/fill/PnL parity (`0` unexplained diffs).
@@ -69,20 +76,29 @@ growth under `research/harness/configs/aum_tiers.json`:
      `$6M` Kalshi Perps, `$2M` PM US, `$1M` Crypto.com US; `$25M–$50M` only with institutional DMM/RFQ)
      and rotate `10% → 95%` into external CME/Cboe/Prime FX venues.
 3. **Mandatory Equivalence Certificate for cross-venue basis arbitrage:** No passive-taker cross-venue
-   strategy (Kalshi ↔ PM US or Perps ↔ Spot) may advance without a signed machine-checked certificate
-   (`pm_harness.venue_physics.validate_equivalence_certificate`) proving identical underlying oracle, exact
-   1-second averaging boundary alignment, identical tie/OT/forfeit/void handling, and explicit expiry date.
+   strategy (Kalshi ↔ PM US or Perps ↔ Spot) may advance without a signed Equivalence Certificate passing
+   both the structural schema check (`pm_harness.venue_physics.validate_equivalence_certificate`, which
+   validates required fields, distinct venues, and boolean flags) and independent lead verification of
+   signatures, expiration date, identical underlying oracle, exact 1-second averaging boundaries, and
+   identical tie/OT/forfeit/void settlement rules.
 
 ## 3. Sealed single-use holdout veto (`--stage=holdout`)
 
 1. The sealed holdout (`>= 2026-12-18` cross-vendor Kalshi Eye + TickFoundry + PMData + Odds API overlap,
    plus virgin native Day-0 L2 `>= 2026-12-25`) is strictly a **single-use veto**, never proof of edge and
    never re-opened for tuning.
-2. Unlock ONLY via explicit lead-only holdout receipt after: (a) `EXAM_PASS`, (b) independent
-   zero-shared-code reproduction, (c) cross-vendor clock/fill sanity check (e.g. Kalshi Eye vs TickFoundry),
-   (d) frozen git commit, and (e) explicit written owner approval.
+2. Unlock ONLY via explicit lead-only holdout receipt after: (a) `EXAM_PASS` on an adequate unseen sample,
+   (b) independent zero-shared-code reproduction, (c) portfolio admission approval, (d) frozen git commit,
+   and (e) explicit written owner approval. Perform the Kalshi Eye vs. TickFoundry (`2026-12-18..2026-12-24`)
+   cross-vendor clock/fill audit **inside** the authorized single-use holdout veto (never before unlock, as
+   TickFoundry is itself a sealed-holdout dataset).
 
-## 4. Rust graduation, centralized risk/netting and staged live rollout
+## 4. Rust graduation prerequisites, centralized risk/netting and staged live rollout
+
+Currently `Cargo.toml` contains only the switched-off Polymarket International adapter and copy-trade
+strategy. Domestic venue adapters under `venues/` (Kalshi, Polymarket US, Crypto.com US), centralized
+risk/netting/SMP, live drift monitoring, and Page-CUSUM shelving automation are **graduation prerequisites**
+that must be built and verified via `dev-cycle` before any domestic strategy runs live.
 
 1. **Production graduation (`dev-cycle`):** Translate verified strategy logic cleanly into pure Rust under
    `strategies/<strategy>/` emitting typed `OrderIntent`s only (`rust_decimal`, zero floats, deterministic
@@ -92,24 +108,31 @@ growth under `research/harness/configs/aum_tiers.json`:
    production replay on identical recorded L2 inputs.
 2. **Staged live activation (explicit owner go-ahead required per `AGENTS.md`):**
    - **Stage A — Native Production Shadow (`>= 14–30` days):** Run against live production WebSocket L2
-     (never Kalshi Demo!) recording hypothetical fills, queue estimates, markouts and latency waterfalls.
+     (never Kalshi Demo!; for Polymarket US, documented written Participant Agreement §19 archival approval
+     and `--confirm-s19-approved` are required before production WebSocket recording) recording
+     hypothetical fills, queue estimates, markouts and latency waterfalls.
    - **Stage B — Minimum-Size Live Pilot:** 1 venue & 1 strategy at a time, `$1/event`, `$10` open cap,
      `$10` Week-1 venue loss cap, live markout kill switches (`100ms > 0.25¢`, `1s > 0.35¢`, `5s > 0.45¢`).
    - **Stage C — Tier Scaling:** Graduate only after post-settlement live-vs-backtest parity (`0` outcome
      or clock mismatches) and realized markout/slippage reconciliation confirm modeled execution costs.
 
-## 5. Live drift monitoring, outcome-blind firewall and auto-shelving
+## 5. Live drift monitoring, outcome-blind firewall and shelving (graduation prerequisites)
 
 - **Post-settlement live-vs-backtest parity:** Compare every settled live trade 1-for-1 against recorded
   L2 + settlement-oracle replay (exact `[T-60, T]` / `[T-60, T-1]` window, station CLI report, fees). Any
   outcome or clock mismatch halts that strategy immediately as a P0 execution bug.
-- **Outcome-blind live-to-research firewall (`execution_physics.v1`):** Publish ONLY fixed-schema,
-  outcome-stripped execution aggregates (realized fee rates, dispatch/fill latency waterfalls, pooled
-  entry/exit slippage, L2 depth depletion, venue rule quirks) at fixed multiples of `30` verified fills.
-  Never pass live PnL, win rates, equity curves or shelving outcomes back into `strategy-research`.
-- **Resetting Page-CUSUM auto-shelving (`pm_harness.venue_physics.page_cusum_shelve`):** Monitor live
-  realized edge vs. modeled edge; automatically shelve to shadow when cumulative drift breaches threshold
-  or live markout exceeds break-even bounds, preserving capital without manual intervention.
+- **Outcome-blind live-to-research firewall (`execution_physics.v1`):** Publish ONLY the closed-schema,
+  outcome-stripped fields validated by `pm_harness.firewall.validate_execution_physics` (`schema`,
+  `generated_utc`, `venue`, `sample_signals` in multiples of `30`, `fee_schedule_verified`,
+  `dispatch_latency_ms_p50`, `dispatch_latency_ms_p95`, `fill_latency_ms_p50`, `fill_latency_ms_p95`,
+  `pooled_entry_slippage_cents`, `pooled_exit_slippage_cents`, `clock_skew_ms_max`, `venue_rule_notes`),
+  with source-side verification that publication occurs at multiples of `30` verified fills and strips all
+  outcomes. Never pass live PnL, win rates, equity curves or shelving outcomes back into
+  `strategy-research`.
+- **Resetting Page-CUSUM shelving (`pm_harness.venue_physics.page_cusum_shelve`):** The harness currently
+  provides the pure drift detector only; production integration that monitors live realized edge vs.
+  modeled edge and shelves a strategy to shadow on drift or markout breach is a graduation prerequisite
+  and must obey `AGENTS.md` ("Production") owner authorization before activation or intervention.
 - **Living Alpha Anatomy refresh (design-slice only):** Whenever any strategy graduates into shadow/live
   baseline or is shelved via Page-CUSUM, the lead runs a fresh `dev_train`-only forensic anatomy update of
   the active baseline portfolio in `research/memory/ALPHA_ANATOMY.md` and refreshes the pinned (`< 80`
