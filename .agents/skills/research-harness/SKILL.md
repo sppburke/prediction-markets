@@ -71,7 +71,8 @@ and stage-local `preflight_manifest.json`):
 | Module | Owns | Non-negotiable invariant |
 |---|---|---|
 | `firewall.py` + `configs/datasets.json` | Fail-closed path validation (`validate_path_for_stage`, lower+upper bounds, BI5 0-based months, unregistered hub rejection) and closed-7-key mechanical `execution_physics.v1` validator | Rejects `.env*`, credentials, cross-stage paths, invalid dates, aggregate host `MANIFEST.json`, and any outcome/timestamp/count/free-text key in telemetry |
-| `preflight.py` | `<100 ms` zero-scan `preflight_manifest.json` validator (`check_preflight`, `BatchContext`) and read-only UTC DuckDB connection helper | Blocks missing tables, missing trades (`book_without_trade_series`), missing sports, or missing settlements as `BLOCKED_DATA` before strategy coding |
+| `preflight.py` | Fast manifest-only `check_preflight`, assignment-bound `check_assignment` and read-only `BatchContext` projections | The host verifies the publication receipt, then the sandbox checks the exact stage manifest digest, authorized paths, contract-day overlap, terms, fees, settlements and requested weather evidence |
+| `l2_stream.py` and `weather.py` | Receipt-ordered execution using the shared replay primitives and causal source alignment | Preserve native Arrow nanoseconds, both development bounds, invalid book states and every eligible fill in coverage. Require verified per-revision availability and the frozen forecast schedule |
 | `telemetry_physics.py` | Outcome-blind aggregate builder, temporal eligibility filter (`max(ts_event, ts_recv, ts_avail, ts_horizon_end) <= cutoff_ns`), fixed `30`-event cadence publisher, private receipt, and independent SHA-256 verifier (`publish-telemetry` / `verify-telemetry`) | Single execution mode only; per-metric `>= 30` support; partial batches leave bytes unchanged; raw telemetry, receipts, and release history stay lead-only |
 | `venue_physics.py` + `configs/venue_physics.json` | Exact `Decimal` fee schedules (`resolve_kalshi_event_fee` failing closed on missing `fee_type`/`fee_multiplier`, fractional sizes), verified 60-sample `[T-60, T-1]` BRTI averaging (`require_complete=True`), `MATCH`/`MISMATCH`/`UNKNOWN` Equivalence Certificates, `sqrt_impact_capacity`, markout ceilings with coverage check, Page-CUSUM | Zero floating-point money/fee math; never guess missing fee metadata or assume expired 2026 promos |
 | `replay.py` | Shared exact-`Decimal` `L2Book` (Kalshi Eye two-type empty-snapshot semantics + negative-depth invalidation + `walk_taker`) and `FifoMakerOrder` (queue sensitivity + cancel-race tagging) | Eliminates per-pack replay duplication and preserves exact `Decimal` fills |
@@ -83,9 +84,22 @@ and stage-local `preflight_manifest.json`):
 
 ## 4. Standard verification commands
 
+`preflight --dataset` is a zero-scan diagnostic. On the host, `preflight --batch-dir "$BATCH_DIR" --assignment "$ASSIGNMENT"`
+verifies the frozen assignment without writing to the ledger. Both reservation stages require those
+two paths and repeat the check. Follow the [dispatch procedure](../../../research/harness/PLAYBOOK.md).
+Set assignment `venue` and `reserve --venue` to `kalshi` for `kalshi_eye` or `polymarket_us` for
+`pmdata_polymarket_us`. Both `iem_asos_1m` and `iem_cli` require verified `standard_utc_offset_minutes`.
+Each assignment failure records one operational block. Preserve the guard exit code and do not call
+`record-block` or `complete` for that attempt.
+
 ```bash
-# Pure-Python deterministic harness unit suite (<1s, zero external data required)
-PYTHONPATH=research/harness/src python3 -B -m unittest discover -s research/harness/tests
+# Portable governance tests, then required local producer, sandbox, oracle and full suites
+export PYTHONPATH=research/harness/src
+python3 -B scripts/run_ci_suites.py harness
+HUB_PY=/mnt/data/market-data/.venv/bin/python
+"$HUB_PY" -B scripts/run_ci_suites.py harness test_staging_preflight.py
+"$HUB_PY" -B scripts/run_ci_suites.py harness test_accelerator_parity.py
+"$HUB_PY" -B -m unittest discover -s research/harness/tests
 
 # Sandbox shell syntax and read-only literature query check
 bash -n research/harness/scripts/sandbox.sh

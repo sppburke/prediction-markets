@@ -16,7 +16,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Sequence
 
-from . import registration
+from . import preflight, registration
 from .evidence import GENESIS_PREV, TrialLedger, canonical_json_bytes
 
 AUM_TIERS_PATH = Path(__file__).resolve().parents[2] / "configs" / "aum_tiers.json"
@@ -623,6 +623,8 @@ class CampaignLedger:
         hypothesis_summary: str,
         literature_refs: list[str],
         pack_dir: str | Path,
+        batch_dir: str | Path,
+        assignment: str | Path,
         execution_profile_sha256: str = "",
         provenance: str = "unspecified",
         screen_stage: str = "full_pack",
@@ -669,7 +671,25 @@ class CampaignLedger:
         fp = mechanism_fingerprint(mechanism_key, venue, asset_class, params)
         auto_cool_streak = int(self.recursive_cfg["auto_cool_null_streak"])
 
+        # Only the final duplicate, cooling and index checks need the append lock.
+        result = preflight.verify_assignment(
+            batch_dir, assignment, trial_id=trial_id, pack_id=pack_id, venue=venue, screen_stage=screen_stage,
+        )
+        if not result.passed:
+            code = result.reasons[0]
+            verdict = "BLOCKED_INFRA" if code == "PREFLIGHT_INFRA_FAILURE" else "BLOCKED_DATA"
+            record = self.record_preflight_block(
+                trial_id=trial_id, pack_id=pack_id, mechanism_key=mechanism_key,
+                family=family, venue=venue, asset_class=asset_class, aum_tier=aum_tier,
+                params=params, provenance=provenance, block_reason=code, verdict=verdict,
+                failure_tags=[verdict.lower()],
+            )
+            raise preflight.AssignmentBlocked(record, result.exit_code)
+
         payload: dict[str, Any] = {
+            "batch_id": result.batch_id,
+            "preflight_sha256": result.preflight_sha256,
+            "assignment_sha256": result.assignment_sha256,
             "trial_id": trial_id,
             "pack_id": pack_id,
             "pack_dir": resolved_pack_dir,

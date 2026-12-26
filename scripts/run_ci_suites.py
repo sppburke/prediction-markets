@@ -4,6 +4,7 @@
     run_ci_suites.py scope BASE          which suites the change since BASE needs, as GitHub job outputs
     run_ci_suites.py contracts | lint | drift | postgres
                                          one group; each is a CI job
+    run_ci_suites.py harness [MODULE]    portable tests or one mandatory host integration
     run_ci_suites.py local [--jobs N]    every suite CI would run for this commit against main
 
 Suites run as isolated processes, bounded by --jobs. Their mutable fixtures are temporary or in-memory;
@@ -44,12 +45,16 @@ DRIFT_SUITES = (
     "strategies/copy-trade/tools/test_probe_gamma_ua.py",
 )
 DRIFT_SHARDS = {"strategies/copy-trade/ranking/test_rank_and_push.py": 4}
+HUB_PYTHON = "/mnt/data/market-data/.venv/bin/python"
+HARNESS_INTEGRATIONS = {
+    "staging preflight": "test_staging_preflight.py",
+    "accelerator parity": "test_accelerator_parity.py",
+}
 CONTRACTS = {
     "skill projections": "bash scripts/check_skill_parity.sh && bash scripts/check_skill_parity.sh --sync"
                          " && git diff --exit-code -- .claude CLAUDE.md",
     "documents": "python3 scripts/check_documents.py",
-    "research harness": "PYTHONPATH=research/harness/src python3 -B -m unittest discover"
-                        " -s research/harness/tests",
+    "research harness": "PYTHONPATH=research/harness/src python3 -B scripts/run_ci_suites.py harness",
     "research recorders": "PYTHONPATH=research/recorders:research/harness/src python3 -B -m unittest discover"
                           " -s research/recorders/tests",
     # `bash -n a.sh b.sh` checks only the first file, so each script gets its own call.
@@ -169,6 +174,24 @@ def commands(group):
     return [(name, ["bash", "-c", command], {}, ROOT) for name, command in group.items()]
 
 
+def run_harness(module):
+    """Exclude host dependencies before importing any tests on hosted CI."""
+    import unittest
+
+    tests = ROOT / "research/harness/tests"
+    if module and module not in HARNESS_INTEGRATIONS.values():
+        sys.exit(f"unknown harness integration: {module}")
+    patterns = [module] if module else [
+        path.name for path in sorted(tests.glob("test*.py")) if path.name not in HARNESS_INTEGRATIONS.values()
+    ]
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite(loader.discover(str(tests), pattern) for pattern in patterns)
+    result = unittest.TextTestRunner().run(suite)
+    if not result.testsRun or (module and result.skipped):
+        sys.exit(f"{module or 'portable harness'}: ran {result.testsRun}, skipped {len(result.skipped)}")
+    return int(not result.wasSuccessful())
+
+
 def drift_suites():
     return ([(f"{Path(path).name} {index}/{total}", [sys.executable, str(ROOT / path)],
               {"SHARD": f"{index}/{total}"}, None)
@@ -235,6 +258,10 @@ def local_suites(stack):
         suites += drift_suites()
     if any(re.match(SITE_FILES, path) for path in changed):
         suites += commands(SITE)
+    if any(re.match(r"research/harness/|scripts/(test_)?run_ci_suites\.py$", path) for path in changed):
+        suites += [(name, [HUB_PYTHON, "-B", "scripts/run_ci_suites.py", "harness", module],
+                    {"PYTHONPATH": "research/harness/src"}, ROOT)
+                   for name, module in HARNESS_INTEGRATIONS.items()]
     return suites + commands(CONTRACTS)
 
 
@@ -290,10 +317,12 @@ def run_suites(suites, workers):
 def main():
     cores = int(subprocess.check_output(["nproc"], text=True).strip())
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=("scope", "contracts", "lint", "drift", "postgres", "local"))
-    parser.add_argument("base", nargs="?", help="scope: the commit the change is compared with")
+    parser.add_argument("action", choices=("scope", "contracts", "harness", "lint", "drift", "postgres", "local"))
+    parser.add_argument("base", nargs="?", help="scope: comparison commit. harness: integration module filename")
     parser.add_argument("--jobs", type=int, help="most processes at once (default: nproc; for local, half of it)")
     args = parser.parse_args()
+    if args.action == "harness":
+        return run_harness(args.base)
     if args.action == "scope":
         scope(args.base)
         return 0

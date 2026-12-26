@@ -12,23 +12,52 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
    inside active-tier authorized families rather than blind fixed quotas) to pick an uncrowded family
    strictly inside the active tier's `authorized_families` in `research/harness/configs/aum_tiers.json`
    and verify the mechanism is NOT in `closed_dead_ends`.
-2. **Preflight first (`< 100 ms`):** Run `pm_harness preflight` (reading the staged
-   `<stage>/preflight_manifest.json`) BEFORE writing `strategy.py` to verify that required datasets,
-   tables, series/sports, date overlap, trade tapes, and official settlement metadata actually exist.
+2. **Publish on the host before assigning a worker.** Use a fresh batch ID for each build. Select
+   registered sources, including `pmdata_polymarket_us` for Polymarket US. Rebuild incomplete or
+   manually linked batches through the publisher. Never patch a published directory.
+
+   ```bash
+   HUB_ROOT=/mnt/data/market-data
+   TZ=UTC "$HUB_ROOT/.venv/bin/python" -B "$HUB_ROOT/scripts/hub_stage.py" build \
+     --stage dev_train --batch "$BATCH" --manifest "$PWD/research/harness/configs/datasets.json" \
+     --datasets kalshi_eye,weather_free
+   BATCH_DIR="$HUB_ROOT/local/batches/$BATCH"
+   ```
+
+   Check the host `MANIFEST.json` completion receipt. The fast `preflight --dataset` diagnostic
+   reads only the stage manifest. Before seeing outcomes, freeze the
+   [assignment](README.md#assignment-evidence) with the exact published digest, identity, decision
+   windows, contracts, sources and minimum coverage. Keep the host receipt out of worker inputs.
+   Match the assignment's `venue` and the reservation's `$VENUE` to the registered dataset. Use
+   `kalshi` for `kalshi_eye` and `polymarket_us` for `pmdata_polymarket_us`. Replace the template's
+   `kalshi_events` placeholder in your pack copy. For `iem_asos_1m` and `iem_cli`, supply the station's
+   verified `standard_utc_offset_minutes` for local standard time year-round.
 3. Mine `~/git/academic-papers` via `research/harness/scripts/query_papers_ro.py` and complete ALL FOUR
    required subsections under `## Explain the Mechanism First` in `research/packs/<pack>/HYPOTHESIS.md`
    (interaction with live alpha & capital displacement, economic mechanism & counterparty, regime-shift
    survival with `<= 2` free parameters, and non-overlap with closed dead ends) plus citations, explicit
    `mechanism_key` / `asset_class` / `venue`, and explicit falsifiers BEFORE writing `strategy.py`.
 4. Validate the gate (`PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>`).
-   Then the **host coordinator** verifies the continuing `PM_RESEARCH_LEDGER` file exists and matches prior
-   campaign history, reserves `(mechanism_key, venue, asset_class, params)` in `CampaignLedger`
-   (`PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> --screen-stage <tier0_prescreen|full_pack> --provenance <...> ...`)
-   outside the read-only sandbox BEFORE running any backtest (capturing resolved `pack_dir` identity,
-   enforcing hard family auto-cooling after `10` consecutive scientific failures until explicit
-   `unlock-family`, and emitting campaign-wide `assigned_study_index_s`). The coordinator passes that exact
-   integer `assigned_study_index_s` into the worker invocation so ungrounded ideas, cooled families,
-   out-of-tier families, and canonicalized duplicates fail at zero compute cost.
+   The host verifies the continuing `PM_RESEARCH_LEDGER` and prior campaign history, then runs
+
+   ```bash
+   PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve \
+     --ledger "$PM_RESEARCH_LEDGER" --batch-dir "$BATCH_DIR" --assignment "$ASSIGNMENT" \
+     --trial-id "$TRIAL_ID" --pack-id "$PACK" --pack-dir "research/packs/$PACK" \
+     --mechanism-key "$MECHANISM_KEY" --family "$FAMILY" --venue "$VENUE" \
+     --asset-class "$ASSET_CLASS" --screen-stage "$SCREEN_STAGE" --provenance "$PROVENANCE" \
+     --params-json "$PARAMS_JSON" --hypothesis "$HYPOTHESIS"
+   ```
+
+   Both `tier0_prescreen` and `full_pack` require the assignment. The coordinator verifies publication,
+   runs the row checks in the development sandbox, then checks duplicates, cooling and study allocation
+   under the ledger lock. Dispatch only on exit zero and `PRE_REGISTERED`, matching `batch_id`,
+   `preflight_sha256` and `assignment_sha256`, and a positive integer `payload.assigned_study_index_s`.
+   Pass that exact integer into screening. Promote a scout under its original reservation.
+   A failed assignment records one operational block. Do not launch, complete or record another block.
+   Repair the evidence before retrying the same trial. Preserve guard exits 42 and 46.
+   After verifying an operational fix, use `record-mutation --failure-tag blocked_data --mutation-type harness_data_unlock`
+   with a summary and evidence reference. A reservation alone leaves prior alerts in force.
 5. On round completion, the worker records the design-slice lesson and exact verdict in `RESULT.md`, and
    the **host coordinator** closes the reservation with coordinator-measured telemetry (`--wall-seconds`,
    `--tokens-used`, verdict-compatible `--failure-tag`, optional `--near-miss`, and reservation-bound
@@ -42,7 +71,7 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
 
 ## Phase 1 — Stage-1 `dev_train` Discovery (`sandbox.sh --mode=agent --stage=dev_train --pack "$PACK"`)
 
-- Stage and independently verify stage-only batch workspaces on the host (`TZ=UTC hub_stage.py build --stage dev_train`).
+- Use the verified development batch from Phase 0 and pass `--batch "$BATCH"` to every data job.
   `sandbox.sh` enforces a **positive allowlist** over `/mnt/data/market-data/local/` (bind-mounting ONLY the
   approved `<batch>/<stage>/`, `<stage>.duckdb`, and optional `pmticks_<stage>` while keeping raw archives,
   `local/clean/`, `.env*`, host `MANIFEST.json`, and sibling stages absent from the sandbox namespace), backed

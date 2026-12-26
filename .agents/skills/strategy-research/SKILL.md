@@ -106,7 +106,14 @@ python3 -B research/harness/scripts/query_papers_ro.py research-brief --query "<
 PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>
 ```
 
-   Both host-side `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir ... --screen-stage <tier0_prescreen|full_pack>` and
+   Before examining outcomes, the host freezes the [assignment](../../../research/harness/README.md#assignment-evidence)
+   against the completed publisher receipt. Replace `kalshi_events` in the template copy. Use `kalshi`
+   for `kalshi_eye` or `polymarket_us` for `pmdata_polymarket_us` in the pack, assignment and `$VENUE`.
+   Both `iem_asos_1m` and `iem_cli` require the station's verified `standard_utc_offset_minutes`.
+   The development sandbox checks contract, day and weather evidence. Launch screening only for a matching
+   `PRE_REGISTERED` record with an integer study index. An automatic block needs no second ledger entry.
+
+   Both host-side `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --batch-dir "$BATCH_DIR" --assignment "$ASSIGNMENT" --venue "$VENUE" --pack-dir ... --screen-stage <tier0_prescreen|full_pack>` and
    `PYTHONPATH=research/harness/src python3 -B -m pm_harness lock-pack` run the automated structural checks
    (required headings, `<= 2` free parameters across static `PARAM_GRID` when present, `<= 6` arms, known
    OOS/holdout pattern scan, active-tier family check, and hard auto-cooling check on `reserve`); the host

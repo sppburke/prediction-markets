@@ -42,6 +42,10 @@ TZ=UTC "$HUB_PY" -B "$HUB_ROOT/scripts/hub_stage.py" build \
   --datasets kalshi_eye,weather_free,the_odds_api
 ```
 
+Use a fresh batch ID and rebuild incomplete batches. Never retrofit a manifest or hand-link files.
+The host checks the final `market-data-batch/v2` receipt in `MANIFEST.json` against the configured
+root, stage paths, configuration hash and exact preflight bytes. Keep the receipt on the host.
+
 What `hub_stage.py build` publishes atomically under `/mnt/data/market-data/local/batches/<batch>/`:
 - `<stage>/` — `0`-byte POSIX hard links to Parquet and Dukascopy BI5 files whose semantic path dates all
   lie strictly inside `[stage_start, stage_end]`, plus UTC `[stage_start, stage_end]`-filtered copies of
@@ -75,11 +79,18 @@ PYTHONPATH=research/harness/src python3 -B -m pm_harness preflight \
   --require-maker-replay --require-markets --require-official-settlement
 ```
 
-3. Use `pm_harness.preflight.BatchContext().connect_duckdb()` (or open `<stage>.duckdb` read-only with
-   `SET TimeZone = 'UTC'`, `SET temp_directory = '/tmp/duckdb_pm'`, `SET memory_limit = '2GB'`,
-   `SET threads = 1`). Because `pytz` is not installed in `.venv`, always export timestamps as integer
-   nanoseconds (`epoch_ns(ts_recv)` or `epoch_ns(ts_recv) // 1000000000`; never `CAST(epoch(ts_recv) AS BIGINT)`,
-   which rounds `23:59:59.900Z` UP across UTC midnight!).
+3. The host freezes [assignment evidence](../../../research/harness/README.md#assignment-evidence)
+   before inspecting outcomes. For either screening stage pass `--batch-dir "$BATCH_DIR" --assignment "$ASSIGNMENT"`
+   to `pm_harness reserve`. It runs the exact contract and weather checks in the development sandbox.
+   Match assignment `venue` and `--venue` to the registered dataset with `kalshi` for `kalshi_eye`
+   and `polymarket_us` for `pmdata_polymarket_us`.
+   Use `BatchContext.connect_duckdb()` for read-only UTC catalog access. Before adopting
+   `BatchContext.replay_events`, `l2_stream` or the weather helpers for screening, verify independent
+   parity, source availability and time savings from staging through screening on representative
+   cold and warm runs. Extract native Arrow nanoseconds with
+   `batch[col].view(pa.int64())` after verifying the source units and UTC convention. Timezone-aware
+   DuckDB timestamps can lose sub-microsecond precision even with `epoch_ns`. Apply both development
+   bounds to receipts and all non-null venue clocks before initialization, counts, updates or tails.
 4. **Verified vendor physics rules:**
    - **Kalshi (`kalshi_eye`):** `book_l2` and `trades` are independent tables (`book_l2` has 236 series vs
      fewer trade series); `markets` and `settlements` are date-partitioned (`markets/date=.../`); resolve
@@ -88,14 +99,17 @@ PYTHONPATH=research/harness/src python3 -B -m pm_harness preflight \
      fractional `DOUBLE` sizes); CF Benchmarks BRTI settles on the 60 samples `[T-60, T-1]` (verified
      `3,666/3,666` in `r11`).
    - **Polymarket US (`pmdata_polymarket_us`):** `offer_prices` are YES asks; `[T-60, T-1]` BRTI averaging;
-     pre-`2026-11-11` Up/Down files had recording gaps; preserve `(market_slug, timestamp, local_timestamp)`
-     order; `markets.parquet` lacks official strikes/settlement winners (never promote terminal quotes!).
+     pre-`2026-11-11` Up/Down files had recording gaps; replay each `market_slug` in `local_timestamp` receipt order
+     and reject stale venue snapshots; `markets.parquet` lacks official strikes/settlement winners (never promote terminal quotes!).
    - **The Odds API (`the_odds_api`):** Clean tree preserves `<sport>__<tier>__<date>.parquet` (zero
      multi-sport collisions).
    - **Dukascopy BI5 (`dukascopy_s3`):** Zero-based months (`00`..`11`); FX pairs (`EURUSD`, `GBPUSD`,
      `USDJPY`, `USDCAD`) start `2025-05-20`, while metals/energy/indices span `2012–2025`.
    - **Weather (`weather_free`):** NOAA NBM `is_high = true` `valid_utc` (`fhr=24`, `00:00Z`) maps to the
-     previous local climate day (`-12h` shift); historical NBM/ASOS lack observed vendor receipt timestamps.
+     previous climate day. Keep `noaa_hrrr_3km` separate from `noaa_hrrr_3km_f00_f18`. Use the
+     named `weather_free__<table>` views for HRRR, NBM v5, MOS, ASOS and CLI. Parse monthly ASOS
+     `obs_utc` as UTC minutes. Both `iem_asos_1m` and `iem_cli` require the station's verified fixed
+     `standard_utc_offset_minutes`. Missing individual publication or receipt evidence blocks executable use.
    - **Strictly sealed holdout datasets:** `tickfoundry-kalshi` (`2026-12-18..2026-12-24`) and Day-0
      `native-live` (`>= 2026-12-25`) are excluded from `dev_train` and `private_exam` batches.
 
