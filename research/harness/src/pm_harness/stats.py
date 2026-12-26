@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import random
-from typing import Sequence
+from typing import Any, Sequence
 
 
 def _check_finite_seq(xs: Sequence[float], name: str = "values") -> list[float]:
@@ -128,67 +128,100 @@ def circular_block_bootstrap_means(
     return means
 
 
-def romano_wolf_maxt_pvalues(
+def _circular_block_joint_core(
     arm_series: Sequence[Sequence[float]],
     *,
     block_len: int,
     replicates: int = 1000,
     seed: int = 0,
-) -> list[float]:
-    """Single-step shared-draw circular-block maxT FWER p-values (one-sided, H0: mean <= 0)."""
+    check_per_arm_collapse: bool = False,
+) -> dict[str, Any]:
+    """Shared exact ordered per-draw circular-block bootstrap core (one-sided, H0: mean <= 0).
+
+    Retains exact ordered float arithmetic per draw while constructing each arm's contiguous
+    circular block draw via doubled-array slices and accumulating marginal and joint exceedances
+    in one pass.
+    """
     if not arm_series:
         raise ValueError("arm_series must be non-empty")
+    if isinstance(replicates, bool) or not isinstance(replicates, int) or replicates < 1:
+        raise ValueError(f"replicates must be an integer >= 1, got {replicates!r}")
     arms = [_check_finite_seq(s, f"arm[{i}]") for i, s in enumerate(arm_series)]
     n = len(arms[0])
     if any(len(a) != n for a in arms):
         raise ValueError("All arms must have identical session length")
     validate_block_length(n, block_len)
 
+    k = len(arms)
+    denom_nm1 = max(n - 1, 1)
+    sqrt_n = math.sqrt(n)
     obs_means = [sum(a) / n for a in arms]
     obs_t: list[float] = []
     for idx_a, (a, m) in enumerate(zip(arms, obs_means)):
         if min(a) == max(a):
             raise ValueError(f"arm[{idx_a}] has zero variance (constant series); t-statistic is undefined")
-        sd = math.sqrt(sum((x - m) ** 2 for x in a) / max(n - 1, 1))
+        sd = math.sqrt(sum((x - m) ** 2 for x in a) / denom_nm1)
         if sd == 0.0:
             raise ValueError(f"arm[{idx_a}] has zero variance; t-statistic is undefined")
-        obs_t.append(m / (sd / math.sqrt(n)))
+        obs_t.append(m / (sd / sqrt_n))
+
     centered = [[x - m for x in a] for a, m in zip(arms, obs_means)]
+    doubled = [c + c for c in centered]
 
     rng = random.Random(seed)
     n_blocks = (n + block_len - 1) // block_len
-    exceed = [0] * len(arms)
+    full_nb = n_blocks - 1
+    tail_len = n - full_nb * block_len
+
+    exceed_raw = [0] * k
+    exceed_max = [0] * k
     all_degenerate_draws = 0
     min_null_max_t = math.inf
     max_null_max_t = -math.inf
 
+    arm_degenerate = [0] * k
+    arm_min_t = [math.inf] * k
+    arm_max_t = [-math.inf] * k
+
     for _ in range(replicates):
-        idxs: list[int] = []
-        for _ in range(n_blocks):
-            st = rng.randrange(n)
-            for off in range(block_len):
-                if len(idxs) >= n:
-                    break
-                idxs.append((st + off) % n)
+        starts = [rng.randrange(n) for _ in range(n_blocks)]
+        last_st = starts[-1]
         max_null_t = -math.inf
         any_non_degenerate = False
-        for c_arm in centered:
-            vals = [c_arm[i] for i in idxs]
+        for j in range(k):
+            d_arm = doubled[j]
+            vals: list[float] = []
+            ext = vals.extend
+            for bi in range(full_nb):
+                st = starts[bi]
+                ext(d_arm[st : st + block_len])
+            ext(d_arm[last_st : last_st + tail_len])
+
             bm = sum(vals) / n
             if min(vals) == max(vals):
                 # Consistent sign limit for zero-variance centered bootstrap resample:
                 # positive constant centered sample yields +inf (never 0.0!), negative yields -inf.
                 bt = math.inf if bm > 0.0 else (-math.inf if bm < 0.0 else 0.0)
+                arm_degenerate[j] += 1
             else:
-                bvar = sum((v - bm) ** 2 for v in vals) / max(n - 1, 1)
+                bvar = sum((v - bm) ** 2 for v in vals) / denom_nm1
                 bsd = math.sqrt(bvar)
                 if bsd == 0.0:
                     bt = math.inf if bm > 0.0 else (-math.inf if bm < 0.0 else 0.0)
+                    arm_degenerate[j] += 1
                 else:
                     any_non_degenerate = True
-                    bt = bm / (bsd / math.sqrt(n))
+                    bt = bm / (bsd / sqrt_n)
+
+            if bt < arm_min_t[j]:
+                arm_min_t[j] = bt
+            if bt > arm_max_t[j]:
+                arm_max_t[j] = bt
+            if bt >= obs_t[j]:
+                exceed_raw[j] += 1
             if bt > max_null_t:
                 max_null_t = bt
+
         if not any_non_degenerate:
             all_degenerate_draws += 1
         if max_null_t < min_null_max_t:
@@ -197,12 +230,94 @@ def romano_wolf_maxt_pvalues(
             max_null_max_t = max_null_t
         for a_idx, t_val in enumerate(obs_t):
             if max_null_t >= t_val:
-                exceed[a_idx] += 1
+                exceed_max[a_idx] += 1
 
     if all_degenerate_draws == replicates or (replicates >= 2 and abs(max_null_max_t - min_null_max_t) <= 1e-12):
         raise ValueError("Collapsed zero-variance null bootstrap distribution across replicates")
 
-    return [(e + 1) / (replicates + 1) for e in exceed]
+    if check_per_arm_collapse:
+        for j in range(k):
+            if arm_degenerate[j] == replicates or (
+                replicates >= 2 and (arm_max_t[j] == arm_min_t[j] or abs(arm_max_t[j] - arm_min_t[j]) <= 1e-12)
+            ):
+                raise ValueError(f"Collapsed zero-variance marginal null bootstrap distribution on arm[{j}]")
+
+    denom = replicates + 1
+    return {
+        "obs_means": obs_means,
+        "obs_t": obs_t,
+        "raw_p": [(e + 1) / denom for e in exceed_raw],
+        "maxt_p": [(e + 1) / denom for e in exceed_max],
+        "block_len": block_len,
+        "replicates": replicates,
+        "n_obs": n,
+        "k_arms": k,
+    }
+
+
+def romano_wolf_maxt_pvalues(
+    arm_series: Sequence[Sequence[float]],
+    *,
+    block_len: int,
+    replicates: int = 1000,
+    seed: int = 0,
+) -> list[float]:
+    """Single-step shared-draw circular-block maxT FWER p-values (one-sided, H0: mean <= 0)."""
+    core = _circular_block_joint_core(
+        arm_series,
+        block_len=block_len,
+        replicates=replicates,
+        seed=seed,
+        check_per_arm_collapse=False,
+    )
+    return list(core["maxt_p"])
+
+
+def circular_block_joint_inference(
+    arm_series: Sequence[Sequence[float]],
+    *,
+    block_len: int,
+    replicates: int = 1000,
+    seed: int = 0,
+    q: float = 0.05,
+    study_index_s: int | None = None,
+) -> dict[str, Any]:
+    """Shared-draw circular-block studentized-mean inference returning raw p, BH q, and Romano-Wolf maxT."""
+    if study_index_s is not None:
+        if isinstance(study_index_s, bool) or not isinstance(study_index_s, int) or study_index_s < 1:
+            raise ValueError(f"study_index_s must be an integer >= 1, got {study_index_s!r}")
+        req_b = required_bootstrap_replicates(study_index_s)
+        if isinstance(replicates, bool) or not isinstance(replicates, int) or replicates < req_b:
+            raise ValueError(
+                f"replicates={replicates} is under-powered for study_index_s={study_index_s} "
+                f"(requires >= {req_b} via required_bootstrap_replicates)"
+            )
+    core = _circular_block_joint_core(
+        arm_series,
+        block_len=block_len,
+        replicates=replicates,
+        seed=seed,
+        check_per_arm_collapse=True,
+    )
+    bh_rows = benjamini_hochberg(core["raw_p"], q=q)
+    out: dict[str, Any] = {
+        "obs_means": core["obs_means"],
+        "obs_t": core["obs_t"],
+        "raw_p": core["raw_p"],
+        "bh_q": [float(r["q_adjusted"]) for r in bh_rows],
+        "bh_passed": [bool(r["passed"]) for r in bh_rows],
+        "maxt_p": core["maxt_p"],
+        "block_len": core["block_len"],
+        "replicates": core["replicates"],
+        "n_obs": core["n_obs"],
+        "k_arms": core["k_arms"],
+    }
+    if study_index_s is not None:
+        thr = alpha_spending_threshold(study_index_s)
+        out["study_index_s"] = study_index_s
+        out["alpha_spending_threshold"] = thr
+        out["passes_alpha_spending"] = [p <= thr for p in out["maxt_p"]]
+    return out
 
 
 def benjamini_hochberg(p_values: Sequence[float], *, q: float = 0.05) -> list[dict[str, float | int | bool]]:

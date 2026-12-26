@@ -106,15 +106,20 @@ python3 -B research/harness/scripts/query_papers_ro.py research-brief --query "<
 PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>
 ```
 
-   Both host-side `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir ...` and
+   Both host-side `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir ... --screen-stage <tier0_prescreen|full_pack>` and
    `PYTHONPATH=research/harness/src python3 -B -m pm_harness lock-pack` run the automated structural checks
    (required headings, `<= 2` free parameters across static `PARAM_GRID` when present, `<= 6` arms, known
-   OOS/holdout pattern scan, and active-tier family check on `reserve`); the host coordinator additionally
-   reconciles frozen rules, Stage-1 evidence, trial records, and digest before exam admission. Because
+   OOS/holdout pattern scan, active-tier family check, and hard auto-cooling check on `reserve`); the host
+   coordinator additionally binds resolved `pack_dir` identity, conveys the exact returned integer
+   `assigned_study_index_s` into the worker invocation, owns wall/token telemetry recording, and reconciles
+   frozen rules, Stage-1 evidence, trial records, and reservation-bound manifest verification
+   (`complete --pack-dir ...`) before exam admission. Tier-0 `$0` scouts reserve hypothesis-only directories
+   with `--screen-stage tier0_prescreen` and can promote to `SURVIVED_DEV` ONLY via `--screen-stage full_pack`
+   plus verified `REGISTRATION.sha256` on the exact reserved pack directory. Because
    `sandbox.sh --mode=agent --pack <pack>` mounts the shared campaign ledger and
-   `research/memory/RESEARCH_PRIORS.md` read-only, the **host coordinator** runs `reserve` and
-   `complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors` outside the sandbox
-   while the worker writes strictly inside `research/packs/<pack>` and `/tmp`.
+   `research/memory/RESEARCH_PRIORS.md` read-only and strips host env vars, the **host coordinator** runs
+   `reserve` and `complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors` outside
+   the sandbox while the worker writes strictly inside `research/packs/<pack>` and `/tmp`.
 
 ## 4. Honest Stage-1 development screening
 
@@ -162,7 +167,11 @@ future rounds never repeat closed cells.
        both chronological halves of `dev_train` (`H1` and `H2`) plus worst week / leave-one-week-out.
      - Parameter plateau: verify `±15%` neighboring parameter stability (reject single-point spikes).
      - Honest trial count: record EVERY hypothesis and parameter arm tried in `TrialLedger` (no silent
-       pruning); evaluate family-wise error control (`pm_harness.stats`) with `B >= max(1000, ceil(10·s·(s+1)))`.
+       pruning); evaluate family-wise error control via
+       `pm_harness.stats.circular_block_joint_inference(..., study_index_s=assigned_study_index_s)`
+       (exact single-pass raw `p`, step-up BH `q <= 0.05`, and Romano-Wolf `maxT` with per-arm marginal
+       collapse checks and mandatory `B >= max(1000, ceil(10·s·(s+1)))` using the coordinator-supplied
+       campaign-wide `assigned_study_index_s`).
    - **Capacity & orthogonality check:**
      - Compute standalone square-root impact capacity (`pm_harness.venue_physics.sqrt_impact_capacity`:
        marginal-Sharpe cliff at `1/9` break-even, peak dollar profit at `4/9`).
@@ -183,12 +192,13 @@ Only when a candidate clears **every** Stage-1 check above:
 3. **Stop immediately at lock.** Never edit registered files after hashing, never inspect `private_exam`
    or `sealed_holdout` data, record the concise design-slice lesson in `RESULT.md` for the host
    coordinator to close the reservation and distill into `research/memory/RESEARCH_PRIORS.md` via
-   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict SURVIVED_DEV --lesson "<lesson>" --distill-priors`
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict SURVIVED_DEV --screen-stage full_pack --pack-dir research/packs/<pack> --lesson "<lesson>" --distill-priors`
    (`distill-lesson` alone does not close a reservation; zero exam/holdout content), and hand off to
    `.agents/skills/strategy-portfolio/SKILL.md`.
 
 If no candidate clears Stage 1, leave no `REGISTRATION.sha256`, record all tested mechanisms, kill
 diagnostics, exact `KILLED_*` / `NULL` / `FAILED` verdict, and the proposed design-slice lesson truthfully
 in `RESULT.md` so the host coordinator closes the reservation in `ledger.py` with
-`complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`, and clean all scratch
-files.
+`complete --trial-id <id> --verdict <verdict> [--screen-stage full_pack] --lesson "<lesson>" --distill-priors`
+(passing `--screen-stage full_pack` when a scout promoted to full-pack evaluation before failing), and clean
+all scratch files.

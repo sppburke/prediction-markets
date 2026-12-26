@@ -65,17 +65,25 @@ Forensics** allocator enforced by `research/harness/src/pm_harness/ledger.py`:
    - The worker drafts `research/packs/<pack>/HYPOTHESIS.md` and validates it inside the sandbox via
      `PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>` (all 4
      Explain-the-Mechanism-First sections, `<= 2` free parameters, zero OOS/holdout leaks).
-   - The **host coordinator** runs
-     `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> ...`
-     BEFORE granting `strategy.py` sweeps so ungrounded ideas, out-of-tier families, exact-cell duplicates,
-     and closed dead-ends fail at `$0` compute cost, and manually checks for structurally equivalent
-     parameter variants across worktrees (using a shared `PM_RESEARCH_LEDGER` if multiple worktrees run).
-3. **Self-compounding design-slice memory & mandatory cleanup on exit:** After every completed round
-   (survivor, kill or null), the **host coordinator** closes the reservation and distills newly verified
-   `dev_train`-only lessons (never `private_exam` or `sealed_holdout` answers) back into
-   `research/memory/RESEARCH_PRIORS.md` via:
-   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`
-   supervising host process/cleanup trap responsible for removing temporary scratch directories and
+   - The **host coordinator** explicitly binds `PM_RESEARCH_LEDGER` to the continuing campaign ledger
+     (verifying the file exists and matches expected prior trial count before launching in any new worktree
+     because `sandbox.sh` strips host env vars and `verify-ledger` reports `OK (0 records)` on missing files),
+     runs `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> --screen-stage <tier0_prescreen|full_pack> --provenance <...> ...`
+     BEFORE granting `strategy.py` sweeps so ungrounded ideas, hard-cooled families, out-of-tier families,
+     canonicalized legacy/exact-cell duplicates, and closed dead-ends fail at `$0` compute cost, extracts the
+     returned campaign-wide `assigned_study_index_s`, and passes that exact integer explicitly into the
+     worker's screening command.
+3. **Self-compounding design-slice memory, coordinator telemetry & mandatory cleanup on exit:** After every
+   completed round (survivor, kill or null), the **host coordinator** owns process telemetry measurement
+   (`--wall-seconds`, `--tokens-used` kept distinct from unknown/`None`, verdict-compatible `--failure-tag`,
+   optional `--near-miss`, and reservation-bound `--pack-dir` verification when promoting a
+   `tier0_prescreen` scout to a locked `full_pack` survivor — interrupted scouts stay open until closed as
+   `BLOCKED_INFRA`/`FAILED` and can never close as unsupported survivors), closes the reservation, and
+   distills newly verified `dev_train`-only lessons (never `private_exam` or `sealed_holdout` answers) back
+   into `research/memory/RESEARCH_PRIORS.md` via:
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> [--screen-stage full_pack --pack-dir research/packs/<pack>] --lesson "<lesson>" --distill-priors`
+   (passing `--screen-stage full_pack` on promoted full-pack outcomes and `--pack-dir` for reservation-bound
+   manifest verification on promoted `SURVIVED_DEV`), with the supervising host process/cleanup trap responsible for removing temporary scratch directories and
    checking that no orphan processes remain. Run sandboxed workers with both `systemd-run --user` and
    `bwrap` installed so cgroup/wall-time caps apply (`CPUQuota=400%`, `MemoryMax=8G`, `MemorySwapMax=0`,
    disk floor `PM_HARNESS_MIN_DISK_GIB`, memory floor `PM_HARNESS_MIN_MEM_GIB` in
@@ -87,18 +95,26 @@ Forensics** allocator enforced by `research/harness/src/pm_harness/ledger.py`:
    lead-only `strategy-portfolio` private unseen exam and zero-shared-code audit (never wait for an entire
    wave to finish before grading verified locks).
 
-## 4. Stagnation circuit-breaker & live-to-research firewall
+## 4. Immutable Judge vs. Recursive Search Engine, hard cooling & firewall
 
-- **Stagnation circuit-breaker (`stagnation_breaker_due`) & non-scientific block separation:** Scientific
-  verdicts are `SURVIVED_DEV`, `NULL`, `FAILED`, and `KILLED_*` (`KILLED_FEES`, `KILLED_MARKOUT`,
-  `KILLED_DELAY`, `KILLED_LEAKAGE`, `KILLED_CORRELATION`, `KILLED_CAPACITY`, `KILLED_OVERFIT`). Infrastructure
-  or coverage blocks (`BLOCKED_DATA`, `BLOCKED_INFRA`, `BLOCKED_POWER` — caught before coding via
-  `pm_harness preflight`) are recorded separately and **never** increment `consecutive_nulls` or poison
-  stagnation autopsies. When `ledger.py` sets `stagnation_breaker_due: true` (after `10` consecutive
-  scientific non-`SURVIVED_DEV` runs in a family), pause incremental variants on that family and execute a
-  mandatory first-principles failure-mode autopsy plus a fresh `~/git/academic-papers` literature pass
-  (`python3 -B research/harness/scripts/query_papers_ro.py research-brief --query "<topic>"`) to pivot
-  structurally.
+- **Split governance (Immutable Judge vs. Recursive Search Engine):** The recursive pipeline NEVER alters
+  acceptance, fee, slippage, causality, firewall, or holdout rules (`firewall.py`, `registration.py`,
+  `venue_physics.py`, `portfolio.py`, `telemetry_physics.py`, `sandbox.sh` stay frozen). Only discovery
+  search efficiency improves via `pm_harness scorecard` (`dev_train`-only):
+  - **Hard family auto-cooling (`auto_cooled`):** Infrastructure/coverage blocks (`BLOCKED_DATA`,
+    `BLOCKED_INFRA`, `BLOCKED_POWER` — tracked separately in `operational_block_alerts`, never entering
+    scientific mutations) never increment `consecutive_nulls`. After `10` consecutive scientific
+    non-`SURVIVED_DEV` trials in a family (`aum_tiers.json:recursive_loop.auto_cool_null_streak`),
+    `CampaignLedger` latches `auto_cooled = True`, zeros `voi_score`, excludes the family from BOTH VOI and
+    Protected `20%` exploration pools, and rejects new reservations inside `reserve()` (even if a concurrent
+    already-open trial later closes `SURVIVED_DEV`) until an explicit structural unlock is recorded via
+    `pm_harness unlock-family` (preserving cumulative `study_index_s`).
+  - **Forced 5-kill mutations, near-miss autopsies & 20-study retrospectives:** When any scientific failure
+    tag accumulates `>= 5` kills since its last `PIPELINE_MUTATION`, record a verified structural fix via
+    `pm_harness record-mutation`; close every flagged `--near-miss` trial with a targeted autopsy via
+    `pm_harness record-autopsy`; and every `20` completed scientific trials run a read-only dev-only
+    retrospective recorded via `pm_harness record-retrospective` (proposing bounded harness/tooling
+    upgrades delivered via `feature-dev` -> `plan-review` -> `dev-cycle`).
 - **One-way outcome-blind firewall (zero tolerance):** Slot 11 operates in two physically separated
   contexts. Development forensics uses approved `dev_train` evidence only. Operational forensics remains
   lead-only and may inspect authorized private telemetry for execution integrity and drift monitoring.

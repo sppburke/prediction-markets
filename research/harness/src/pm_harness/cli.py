@@ -3,9 +3,37 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import tempfile
 
-from . import evidence, firewall, ledger as camp_ledger, preflight, registration, telemetry_physics, venue_physics
+from . import evidence, firewall, ledger as camp_ledger, preflight, recursive, registration, telemetry_physics, venue_physics
+
+
+def _atomic_write_report(dest: Path, content: str, *, input_ledger: Path) -> None:
+    """Atomically write Markdown report via a unique temp file while refusing to overwrite the input ledger."""
+    dest_res = dest.resolve()
+    ledger_res = input_ledger.resolve()
+    if dest_res == ledger_res or (dest_res.exists() and ledger_res.exists() and os.path.samefile(dest_res, ledger_res)):
+        raise ValueError("--write output path must not resolve to the input ledger file")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_name = tf.name
+            tf.write(content)
+        os.replace(tmp_name, dest)
+        tmp_name = None
+    finally:
+        if tmp_name is not None and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -67,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--lit-ref", action="append", default=[])
     p_res.add_argument("--pack-dir", type=Path, required=True, help="Pack dir validated via Explain-the-Mechanism-First before reserving")
     p_res.add_argument("--execution-profile-sha256", default="", help="Optional frozen execution_physics.v1 SHA-256 bound to this reservation")
+    p_res.add_argument("--provenance", default="unspecified", choices=sorted(camp_ledger.PROVENANCE_VALUES))
+    p_res.add_argument("--screen-stage", default="full_pack", choices=sorted(camp_ledger.SCREEN_STAGES))
 
     p_rb = sub.add_parser("record-block", help="Record a pre-reservation BLOCKED_DATA/INFRA/POWER event without locking the fingerprint")
     p_rb.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
@@ -80,6 +110,10 @@ def main(argv: list[str] | None = None) -> int:
     p_rb.add_argument("--params-json", default="{}")
     p_rb.add_argument("--reason", required=True)
     p_rb.add_argument("--verdict", default="BLOCKED_DATA", choices=sorted(camp_ledger.NON_SCIENTIFIC_VERDICTS))
+    p_rb.add_argument("--provenance", default="unspecified", choices=sorted(camp_ledger.PROVENANCE_VALUES))
+    p_rb.add_argument("--wall-seconds", type=float, default=None)
+    p_rb.add_argument("--tokens-used", type=int, default=None)
+    p_rb.add_argument("--failure-tag", action="append", default=None, choices=sorted(camp_ledger.OPERATIONAL_BLOCK_TAGS))
 
     p_cmp = sub.add_parser("complete", help="Atomically close an open dev_train trial in the campaign ledger")
     p_cmp.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
@@ -89,8 +123,52 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--kill-reason", default="")
     p_cmp.add_argument("--lesson", default="")
     p_cmp.add_argument("--registration-sha256", default="")
+    p_cmp.add_argument("--wall-seconds", type=float, default=None)
+    p_cmp.add_argument("--tokens-used", type=int, default=None)
+    p_cmp.add_argument("--failure-tag", action="append", default=None, choices=sorted(camp_ledger.FAILURE_TAGS))
+    p_cmp.add_argument("--near-miss", action="store_true")
+    p_cmp.add_argument("--screen-stage", default=None, choices=sorted(camp_ledger.SCREEN_STAGES))
+    p_cmp.add_argument("--pack-dir", type=Path, default=None, help="Reserved pack dir verified via verify_registration_manifest")
     p_cmp.add_argument("--distill-priors", action="store_true", help="Also append sanitized design-slice lesson to RESEARCH_PRIORS.md")
     p_cmp.add_argument("--priors", type=Path, default=camp_ledger.DEFAULT_PRIORS_PATH)
+
+    p_uf = sub.add_parser("unlock-family", help="Explicitly unlock an auto-cooled family after structural change")
+    p_uf.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
+    p_uf.add_argument("--family", required=True, choices=[f[0] for f in camp_ledger.FRONTIER_FAMILIES])
+    p_uf.add_argument("--unlock-type", required=True, choices=sorted(camp_ledger.UNLOCK_TYPES))
+    p_uf.add_argument("--reason", required=True)
+    p_uf.add_argument("--ref-id", default="")
+
+    p_rm = sub.add_parser("record-mutation", help="Record a verified pipeline mutation addressing a failure tag")
+    p_rm.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
+    p_rm.add_argument("--failure-tag", required=True, choices=sorted(camp_ledger.FAILURE_TAGS))
+    p_rm.add_argument("--mutation-type", required=True, choices=sorted(camp_ledger.MUTATION_TYPES))
+    p_rm.add_argument("--summary", required=True)
+    p_rm.add_argument("--ref-id", default="")
+
+    p_ra = sub.add_parser("record-autopsy", help="Record a completed path-level forensic autopsy for a closed trial")
+    p_ra.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
+    p_ra.add_argument("--source-trial-id", required=True)
+    p_ra.add_argument("--summary", required=True)
+    p_ra.add_argument("--spawned-trial-id", default="")
+    p_ra.add_argument("--mutation-ref", default="")
+
+    p_rr = sub.add_parser("record-retrospective", help="Record a scheduled dev-only pipeline retrospective checkpoint")
+    p_rr.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
+    p_rr.add_argument("--summary", required=True)
+    p_rr.add_argument("--window-trials", type=int, default=None)
+    p_rr.add_argument("--proposal", action="append", default=[])
+
+    p_sc = sub.add_parser("scorecard", help="Render dev_train-only recursive research yield scorecard")
+    p_sc.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
+    p_sc.add_argument("--window", type=int, default=None)
+    p_sc.add_argument("--markdown", action="store_true")
+    p_sc.add_argument("--write", type=Path, default=None, help="Write rendered Markdown scorecard atomically to path")
+
+    p_eb = sub.add_parser("exam-brake", help="Lead-only, read-only coarse aggregate exam conversion monitor")
+    p_eb.add_argument("--dev-ledger", type=Path, required=True)
+    p_eb.add_argument("--exam-ledger", type=Path, required=True)
+    p_eb.add_argument("--markdown", action="store_true")
 
     p_st = sub.add_parser("frontier", help="Show campaign ledger summary or render FRONTIER_BRIEF.md")
     p_st.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
@@ -230,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
             literature_refs=args.lit_ref,
             pack_dir=args.pack_dir,
             execution_profile_sha256=args.execution_profile_sha256,
+            provenance=args.provenance,
+            screen_stage=args.screen_stage,
         )
         print(json.dumps(rec, indent=2))
         return 0
@@ -247,6 +327,10 @@ def main(argv: list[str] | None = None) -> int:
             params=json.loads(args.params_json),
             block_reason=args.reason,
             verdict=args.verdict,
+            provenance=args.provenance,
+            wall_seconds=args.wall_seconds,
+            tokens_used=args.tokens_used,
+            failure_tags=args.failure_tag,
         )
         print(json.dumps(rec, indent=2))
         return 0
@@ -264,9 +348,14 @@ def main(argv: list[str] | None = None) -> int:
             kill_reason=args.kill_reason,
             lessons_learned=args.lesson,
             registration_sha256=args.registration_sha256,
+            wall_seconds=args.wall_seconds,
+            tokens_used=args.tokens_used,
+            failure_tags=args.failure_tag,
+            near_miss=args.near_miss,
+            screen_stage=args.screen_stage,
+            pack_dir=args.pack_dir,
         )
         if args.distill_priors:
-            # Look up family from ledger reservation so the distilled bullet stays canonical.
             fam = next(
                 (r["payload"]["family"] for r in cl.ledger.read_all()
                  if r.get("event") == "PRE_REGISTERED" and r.get("payload", {}).get("trial_id") == args.trial_id),
@@ -282,14 +371,74 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rec, indent=2))
         return 0
 
+    if args.cmd == "unlock-family":
+        cl = camp_ledger.CampaignLedger(args.ledger)
+        rec = cl.record_family_unlock(
+            family=args.family,
+            unlock_type=args.unlock_type,
+            reason=args.reason,
+            ref_id=args.ref_id,
+        )
+        print(json.dumps(rec, indent=2))
+        return 0
+
+    if args.cmd == "record-mutation":
+        cl = camp_ledger.CampaignLedger(args.ledger)
+        rec = cl.record_pipeline_mutation(
+            failure_tag=args.failure_tag,
+            mutation_type=args.mutation_type,
+            summary=args.summary,
+            ref_id=args.ref_id,
+        )
+        print(json.dumps(rec, indent=2))
+        return 0
+
+    if args.cmd == "record-autopsy":
+        cl = camp_ledger.CampaignLedger(args.ledger)
+        rec = cl.record_autopsy_completed(
+            source_trial_id=args.source_trial_id,
+            summary=args.summary,
+            spawned_trial_id=args.spawned_trial_id,
+            mutation_ref=args.mutation_ref,
+        )
+        print(json.dumps(rec, indent=2))
+        return 0
+
+    if args.cmd == "record-retrospective":
+        cl = camp_ledger.CampaignLedger(args.ledger)
+        rec = cl.record_retrospective(
+            summary=args.summary,
+            window_trials=args.window_trials,
+            proposals=args.proposal,
+        )
+        print(json.dumps(rec, indent=2))
+        return 0
+
+    if args.cmd == "scorecard":
+        sc = recursive.build_yield_scorecard(args.ledger, window=args.window)
+        if args.write is not None:
+            md = recursive.render_scorecard_markdown(sc)
+            _atomic_write_report(args.write, md, input_ledger=args.ledger)
+            print(json.dumps({"wrote": str(args.write), "bytes": len(md.encode("utf-8"))}))
+        elif args.markdown:
+            print(recursive.render_scorecard_markdown(sc), end="")
+        else:
+            print(json.dumps(sc, indent=2))
+        return 0
+
+    if args.cmd == "exam-brake":
+        rep = recursive.evaluate_lead_overfit_brake(args.dev_ledger, args.exam_ledger)
+        if args.markdown:
+            print(recursive.render_exam_brake_markdown(rep), end="")
+        else:
+            print(json.dumps(rep, indent=2))
+        return 0
+
     if args.cmd == "frontier":
         cl = camp_ledger.CampaignLedger(args.ledger)
         if args.write is not None:
             brief = cl.render_frontier_brief(priors_path=args.priors, worker_count=args.workers)
-            args.write.parent.mkdir(parents=True, exist_ok=True)
-            tmp = args.write.with_suffix(args.write.suffix + ".tmp")
-            tmp.write_text(brief, encoding="utf-8")
-            tmp.replace(args.write)
+            _atomic_write_report(args.write, brief, input_ledger=args.ledger)
             print(json.dumps({"wrote": str(args.write), "bytes": len(brief.encode("utf-8"))}))
         elif args.markdown:
             print(cl.render_frontier_brief(priors_path=args.priors, worker_count=args.workers), end="")

@@ -48,8 +48,13 @@ prompts.
      positive matched-day `incremental_log_growth` ($\Delta g > 0$) against the incumbent portfolio.
    - **Tamper-evident recording:** Record `EXAM_START` with a unique attempt `trial_id` before scoring and
      `EXAM_PASS`, `EXAM_COMPLETE`, or `EXAM_FAILED` in the lead-only hash-chained ledger
-     (`evidence.TrialLedger`, whose `open_trial_ids()` tracks `PRE_REGISTERED` and `EXAM_START`
-     chronologically and keeps exam/dev terminals separate) and seal an immutable `EvidenceEnvelope`.
+     (`evidence.TrialLedger`, kept strictly outside every worker-mounted repository root).
+     Periodically audit overall and rolling `EXAM_PASS / (EXAM_PASS + EXAM_FAILED)` conversion strictly on
+     the lead host via `PYTHONPATH=research/harness/src python3 -B -m pm_harness exam-brake --dev-ledger <dev_trials.jsonl> --exam-ledger <external_exam_ledger.jsonl> --markdown`
+     (which fails closed inside worker environments or on repo-internal exam paths, enforces the 4-event
+     exam allowlist, excludes ungraded `EXAM_COMPLETE` and open attempts, and emits coarse aggregate metrics
+     only — NEVER feed its output back into Stage-1 workers, `frontier`, `scorecard`, or `RESEARCH_PRIORS.md`).
+     Seal every exam with an immutable `EvidenceEnvelope`.
 4. **Independent zero-shared-code reproduction:** Before advancing any `EXAM_PASS` candidate, an independent
    auditor re-implements the frozen `REGISTRATION.md` rules from raw data without importing the author's
    `strategy.py` and verifies exact trade/fill/PnL parity (`0` unexplained diffs).

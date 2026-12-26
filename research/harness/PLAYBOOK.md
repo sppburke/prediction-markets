@@ -21,14 +21,24 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
    survival with `<= 2` free parameters, and non-overlap with closed dead ends) plus citations, explicit
    `mechanism_key` / `asset_class` / `venue`, and explicit falsifiers BEFORE writing `strategy.py`.
 4. Validate the gate (`PYTHONPATH=research/harness/src python3 -B -m pm_harness check-mechanism research/packs/<pack>`).
-   Then the **host coordinator** reserves `(mechanism_key, venue, asset_class, params)` in `CampaignLedger`
-   (`PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> ...`)
-   outside the read-only sandbox BEFORE running any backtest so ungrounded ideas, out-of-tier families,
-   and exact-cell duplicates fail at zero compute cost.
+   Then the **host coordinator** verifies the continuing `PM_RESEARCH_LEDGER` file exists and matches prior
+   campaign history, reserves `(mechanism_key, venue, asset_class, params)` in `CampaignLedger`
+   (`PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> --screen-stage <tier0_prescreen|full_pack> --provenance <...> ...`)
+   outside the read-only sandbox BEFORE running any backtest (capturing resolved `pack_dir` identity,
+   enforcing hard family auto-cooling after `10` consecutive scientific failures until explicit
+   `unlock-family`, and emitting campaign-wide `assigned_study_index_s`). The coordinator passes that exact
+   integer `assigned_study_index_s` into the worker invocation so ungrounded ideas, cooled families,
+   out-of-tier families, and canonicalized duplicates fail at zero compute cost.
 5. On round completion, the worker records the design-slice lesson and exact verdict in `RESULT.md`, and
-   the **host coordinator** closes the reservation and distills verified design-slice lessons (never
+   the **host coordinator** closes the reservation with coordinator-measured telemetry (`--wall-seconds`,
+   `--tokens-used`, verdict-compatible `--failure-tag`, optional `--near-miss`, and reservation-bound
+   `--pack-dir` verification on promotion/lock) and distills verified design-slice lessons (never
    exam/holdout answers) back into `research/memory/RESEARCH_PRIORS.md` via
-   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`.
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> [--screen-stage full_pack --pack-dir research/packs/<pack>] --lesson "<lesson>" --distill-priors`
+   (passing `--screen-stage full_pack` on promoted full-pack outcomes and `--pack-dir` for verified `SURVIVED_DEV` locks).
+   Track dev-only yield, token coverage, wasted compute, scientific 5-kill forced mutations
+   (`record-mutation`), near-miss autopsies (`record-autopsy`), and 20-study retrospectives
+   (`record-retrospective`) via `PYTHONPATH=research/harness/src python3 -B -m pm_harness scorecard --markdown`.
 
 ## Phase 1 — Stage-1 `dev_train` Discovery (`sandbox.sh --mode=agent --stage=dev_train --pack "$PACK"`)
 
@@ -63,8 +73,10 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
      `5s <= 0.45c`), queue-position sensitivity, and cancel-on-move stress.
   4. Binary calibration (Brier score, log-loss, ECE, break-even win rate) plus chronological split-half
      (`H1` and `H2`) net EV > 0, worst-week / leave-one-week-out stability, and `+-15%` parameter plateau.
-  5. Honest trial count logged in `TrialLedger`; family-wise testing (`pm_harness.stats`: BH `q <= 0.05`
-     and Romano-Wolf `maxT`, `B >= max(1000, ceil(10 * s * (s + 1)))`).
+  5. Honest trial count logged in `TrialLedger`; family-wise testing (`pm_harness.stats.circular_block_joint_inference`
+     returning exact single-pass raw `p`, step-up BH `q <= 0.05`, and Romano-Wolf `maxT` with per-arm
+     marginal collapse checks and `study_index_s=assigned_study_index_s` enforcing
+     `B >= max(1000, ceil(10 * s * (s + 1)))` and `alpha_spending_threshold(s)`).
   6. Per-book correlation `max(|rho_daily|, |rho_trade|) <= 0.35` against EVERY active incumbent separately
      (evaluating daily and trade series separately on non-constant inputs).
   7. Square-root impact capacity check (`marginal_sharpe_cliff = 1/9` break-even, `peak_profit = 4/9`) and
@@ -105,6 +117,11 @@ Executed solely by the lead (`.agents/skills/strategy-portfolio/SKILL.md`) on `2
 - For any cross-venue basis strategy, require a signed Equivalence Certificate passing both structural
   validation (`venue_physics.validate_equivalence_certificate`) and independent lead verification of
   signatures, expiration, oracle, 1s averaging boundaries, and settlement rules.
+- **Lead-only conversion monitoring (`pm_harness exam-brake`):** Periodically run the read-only,
+  coarse-aggregate `exam-brake` monitor strictly on the lead host against an external exam ledger outside
+  the repository root to audit overall and rolling `EXAM_PASS / (EXAM_PASS + EXAM_FAILED)` conversion.
+  Never feed even aggregate brake output back into Stage-1 workers, `frontier`, `scorecard`, or shared
+  `RESEARCH_PRIORS.md`.
 
 ## Phase 4 — Single-Use Sealed Holdout Veto (`--stage=holdout`)
 
