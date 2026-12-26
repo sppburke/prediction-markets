@@ -635,6 +635,35 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                     literature_refs=[],
                     pack_dir=_mk_pack("p0"),
                 )
+            # Active-tier and authorized-family enforcement.
+            with self.assertRaises(ValueError):
+                cl.reserve(
+                    trial_id="t_wrong_tier",
+                    pack_id="p_wrong_tier",
+                    mechanism_key="tier1_sports_test",
+                    family="sports_sharp_pregame",
+                    venue="kalshi_events",
+                    asset_class="sports",
+                    aum_tier="tier1",
+                    params={"a": 1},
+                    hypothesis_summary="Tier 1 blocked while tier0 active",
+                    literature_refs=[],
+                    pack_dir=_mk_pack("p_wrong_tier"),
+                )
+            with self.assertRaises(ValueError):
+                cl.reserve(
+                    trial_id="t_wrong_fam",
+                    pack_id="p_wrong_fam",
+                    mechanism_key="tier1_fam_in_tier0",
+                    family="sports_sharp_pregame",
+                    venue="kalshi_events",
+                    asset_class="sports",
+                    aum_tier="tier0",
+                    params={"a": 1},
+                    hypothesis_summary="Out-of-tier family blocked in tier0",
+                    literature_refs=[],
+                    pack_dir=_mk_pack("p_wrong_fam"),
+                )
             # Reserve and complete a surviving trial.
             cl.reserve(
                 trial_id="t1",
@@ -706,19 +735,46 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                 self.assertIn("STAGNATION AUTOPSY DUE", brief_text)
                 self.assertEqual(cli.main(["verify-ledger", str(lp)]), 0)
 
-    def test_template_strategy_passes_causality_suite(self) -> None:
+    def test_trial_ledger_tracks_open_exam_start_until_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tl = evidence.TrialLedger(Path(td) / "exam_trials.jsonl")
+            tl.append("EXAM_START", {"trial_id": "exam_1", "pack_id": "p1"})
+            self.assertEqual(tl.open_trial_ids(), ["exam_1"])
+            tl.append("EXAM_PASS", {"trial_id": "exam_1"})
+            self.assertEqual(tl.open_trial_ids(), [])
+            tl.append("EXAM_START", {"trial_id": "exam_2", "pack_id": "p2"})
+            self.assertEqual(tl.open_trial_ids(), ["exam_2"])
+            tl.append("EXAM_FAILED", {"trial_id": "exam_2"})
+            self.assertEqual(tl.open_trial_ids(), [])
+
+    def test_template_strategy_passes_causality_suite_and_detects_fair_prob_peek(self) -> None:
         template_dir = Path(__file__).resolve().parents[2] / "packs" / "_template"
         sys.path.insert(0, str(template_dir))
         try:
             import strategy as tpl_strategy  # type: ignore[import-not-found]
         finally:
             sys.path.remove(str(template_dir))
+        self.assertEqual(tpl_strategy.PACK_META["mode"], "taker")
         stream = [
-            {"ts_recv_ns": i * 1_000_000, "market_id": "KXHIGH-AUS", "best_bid": 0.45, "best_ask": 0.47, "fair_prob": 0.51 if i % 3 == 0 else 0.46}
+            {
+                "ts_recv_ns": i * 1_000_000,
+                "market_id": "KXHIGH-AUS",
+                "best_bid": "0.45",
+                "best_ask": "0.47",
+                "fair_prob": "0.51" if i % 3 == 0 else "0.46",
+            }
             for i in range(25)
         ]
         ok, errs = registration.verify_causality_suite(tpl_strategy.generate_signals, stream, tpl_strategy.PARAM_GRID[0])
         self.assertTrue(ok, errs)
+
+        def _peeking_fair_prob(events, params):
+            future_fp = str(events[-1]["fair_prob"])
+            return [{"decision_ts_ns": events[0]["ts_recv_ns"], "future_fp": future_fp}]
+
+        ok_peek, errs_peek = registration.verify_causality_suite(_peeking_fair_prob, stream, tpl_strategy.PARAM_GRID[0])
+        self.assertFalse(ok_peek)
+        self.assertTrue(any("perturbation" in e or "truncation" in e for e in errs_peek), errs_peek)
 
 
 if __name__ == "__main__":

@@ -16,13 +16,17 @@ launching rounds. `AGENTS.md` applies without restatement.
 
 ## 1. Active mission & AUM-tier lock
 
-Do not drift into out-of-tier venues or strategies on your own. Active research tracks follow the locked
-roadmap in `research/ROADMAP_AND_EXECUTION_PLAN.md` and `research/harness/configs/aum_tiers.json`:
+Do not drift into out-of-tier venues or strategies on your own. Active research tracks follow
+`research/harness/configs/aum_tiers.json` (`active_tier` is currently `tier0`) and
+`research/ROADMAP_AND_EXECUTION_PLAN.md`. Before dispatching or reserving any pack, the host coordinator
+MUST intersect the proposed `family` with the active tier's `authorized_families` (enforced fail-closed by
+`CampaignLedger.reserve()`):
 
-| Active Tier | Status | Authorized Research Tracks | Data Substrates (Dev-Train Only) |
+| Tier (`aum_tiers.json`) | Status | Authorized Research Tracks | Data Substrates (Dev-Train Only) |
 |---|---|---|---|
-| **Tier 0–1 (ACTIVE NOW: `$3k → $100k`)** | **ACTIVE** | **Track 1:** Kalshi Weather EMOS + Intraday ASOS Nowcasting (`24+` cities, coherent 6-bracket 0¢ maker)<br>**Track 2:** `KXBTC15M` / `KXETH15M` / `KXGOLD15M` / altcoin 15m 60s BRTI averaging & London `10:30` gold fix skilled maker<br>**Track 3:** Intra-venue structural arb (Dutch-book baskets & strike-ladder monotonicity)<br>**Track 4:** Pre-game sharp-book sports singles (`S1` — Shin/Power-devigged Pinnacle/Circa/Betfair vs Kalshi & PM US at `6h`/`2h`/`30m`)<br>**Track 5 (shadow prep):** Passive-taker cross-venue basis arb (requires Equivalence Certificate) | Kalshi Eye (`2026-10-12..2026-11-30`), PMData Polymarket US (`2026-11-11..2026-11-30`) + Direct Chainlink (`2026-06-07..2026-11-30`), The Odds API (`<= 2026-11-30`), CME 1s (`<= 2025-12-31`), Dukascopy (`<= 2025-12-31`), NOAA NBM/HRRR/ECMWF/IEM |
-| **Tier 2 (`$100k → $1M`)** | **STAGED (unlock after Tier 0–1 shadow passes)** | Kalshi Perpetuals (Gold/FX/Indices/Crypto trend/carry/fixings), Multi-Market Logit-Space 0¢ MM, Breeden-Litzenberger SPXW Options Ladders, Sports Combo Copula Pilots | Above + ThetaData/SPXW 0DTE + CME/Databento 16-yr futures |
+| **Tier 0 (ACTIVE NOW: `$3k → $15k`)** | **ACTIVE** | **Track 1 (`weather_emos`):** Kalshi Weather EMOS + intraday ASOS nowcasting (`24+` cities, coherent 6-bracket 0¢ maker)<br>**Track 2a (`crypto_15m_maker`):** `KXBTC15M` / `KXETH15M` / `KXSOL15M` / PM US 5m & 15m 60s BRTI averaging skilled maker<br>**Track 2b (`metals_fix_15m`):** `KXGOLD15M` / `KXSILVER15M` London local-time metals fix<br>**Track 3 (`intra_venue_structural_arb`):** Intra-venue structural arb (Dutch-book baskets & strike-ladder monotonicity) | Kalshi Eye (`2026-10-12..2026-11-30`), PMData Polymarket US (`2026-11-11..2026-11-30`) + Direct Chainlink (`2026-06-07..2026-11-30`), CME 1s (`<= 2025-12-31`), Dukascopy (`<= 2025-12-31`), implemented free weather archives (`<= 2026-11-30`: NOAA NBM, IEM NWS CLI, IEM 1m ASOS; external HRRR/GEFS/ECMWF only if independently acquired and staged) |
+| **Tier 1 (`$15k → $100k`)** | **STAGED (owner pivot)** | Pre-game sharp-book sports singles (`sports_sharp_pregame`), passive-taker cross-venue basis arb (`cross_venue_passive_basis`, requires Equivalence Certificate), FX 15m fixings (`fx_fix_15m`), semantic/mentions (`semantic_proper_betting`) | Above + The Odds API (`<= 2026-11-30`) |
+| **Tier 2 (`$100k → $1M`)** | **STAGED (owner pivot)** | Kalshi Perpetuals (Gold/FX/Indices/Crypto trend/carry/fixings), Multi-Market Logit-Space 0¢ MM, Breeden-Litzenberger SPXW Options Ladders, Sports Combo Copula Pilots | Above + ThetaData/SPXW 0DTE (`<= 2025-12-31`) |
 | **Tier 3–5 (`$1M → $300M+`)** | **LOCKED (owner pivot)** | Kalshi Institutional RFQ Combos, Crypto.com US VIP 2 300-pair stat-arb, External CME/Cboe/Prime FX scaling | Unlocked only by explicit owner pivot |
 
 ## 2. The 10+1 slot architecture & concurrency-adaptive scaling
@@ -39,8 +43,10 @@ Preserve the `40 / 40 / 20 + Forensics` portfolio diversity split at EVERY worke
 **Adapt worker depth to available compute capacity without weakening any gate:**
 - **`1–3` concurrent workers (`Precision`):** Require fast deterministic dev-only scout pre-filtering before
   launching a full pack; cap each plan at `<= 6` high-conviction rules on the highest-EV uncrowded tracks.
-- **`4–12` concurrent workers (`Balanced`):** Run interleaved `40/40/20` waves across Tracks 1–4 with
-  automatic mechanism deduplication via `research/harness/src/pm_harness/ledger.py`.
+- **`4–12` concurrent workers (`Balanced`):** Run interleaved `40/40/20` waves across active-tier tracks
+  with exact-cell deduplication `(mechanism_key, venue, asset_class, params)` via
+  `research/harness/src/pm_harness/ledger.py` plus coordinator review to avoid near-duplicate parameter
+  grinding (set `PM_RESEARCH_LEDGER` to a shared path when coordinating multiple worktrees).
 - **`13+` concurrent workers (`Surge`):** Expand deduplicated pathway matrices across bounded worker pools
   while strictly serializing heavy `sweep` / `private_exam` jobs (`flock` single-slot admission).
 
@@ -60,32 +66,44 @@ Preserve the `40 / 40 / 20 + Forensics` portfolio diversity split at EVERY worke
      Explain-the-Mechanism-First sections, `<= 2` free parameters, zero OOS/holdout leaks).
    - The **host coordinator** runs
      `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> ...`
-     BEFORE granting `strategy.py` sweeps so ungrounded ideas, duplicate mechanisms, and closed dead-ends
-     fail at `$0` compute cost.
+     BEFORE granting `strategy.py` sweeps so ungrounded ideas, out-of-tier families, exact-cell duplicates,
+     and closed dead-ends fail at `$0` compute cost, and manually checks for structurally equivalent
+     parameter variants across worktrees (using a shared `PM_RESEARCH_LEDGER` if multiple worktrees run).
 3. **Self-compounding design-slice memory & mandatory cleanup on exit:** After every completed round
    (survivor, kill or null), the **host coordinator** closes the reservation and distills newly verified
    `dev_train`-only lessons (never `private_exam` or `sealed_holdout` answers) back into
-   `research/memory/RESEARCH_PRIORS.md` via
-   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --distill-priors ...` (or
-   `distill-lesson`). Every worker cleans its temporary scratch directory via `trap` on exit, never leaves
-   orphan processes, and respects `sandbox.sh` caps (`CPUQuota=400%`, `MemoryMax=8G`, `MemorySwapMax=0`,
-   `/mnt/data >= 255 GiB` free, `MemAvailable >= 8 GiB`).
-4. **Immediate lead handoff:** As soon as a Stage-1 pack writes a valid `REGISTRATION.sha256`, queue it
-   immediately for lead-only `strategy-portfolio` private unseen exam and zero-shared-code P0 audit (never
-   wait for an entire wave to finish before grading verified locks).
+   `research/memory/RESEARCH_PRIORS.md` via:
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`
+   (`distill-lesson` appends a lesson alone and does NOT close a reservation). Run sandboxed workers with
+   both `systemd-run --user` and `bwrap` installed so cgroup/wall-time caps apply (`CPUQuota=400%`,
+   `MemoryMax=8G`, `MemorySwapMax=0`, `/mnt/data >= 255 GiB` free, `MemAvailable >= 8 GiB`); keep a
+   supervising host process/cleanup trap responsible for removing temporary scratch directories and
+   checking that no orphan processes remain.
+4. **Immediate lead handoff:** As soon as a Stage-1 pack writes a valid `REGISTRATION.sha256`, the host
+   coordinator reconciles the registered arms, frozen rules, Stage-1 evidence, trial records, and manifest
+   digest (`verify-pack` checks file hashes, required headings, static `PARAM_GRID` when present, and
+   known leak patterns, not full statistical completeness), then immediately queues valid candidates for
+   lead-only `strategy-portfolio` private unseen exam and zero-shared-code audit (never wait for an entire
+   wave to finish before grading verified locks).
 
 ## 4. Stagnation circuit-breaker & live-to-research firewall
 
-- **Stagnation circuit-breaker (`10–15` consecutive nulls):** If `10–15` consecutive completed runs in a
-  track return `KEEP` / `REJECT` / `INSUFFICIENT_EVIDENCE`, pause incremental variants on that track and
-  execute a mandatory first-principles failure-mode autopsy + fresh `~/git/academic-papers` literature
-  mining pass (`query_papers_ro.py research-brief`) to pivot structurally (different pricing model,
-  feature class, execution order type or contract horizon).
+- **Stagnation circuit-breaker (`stagnation_breaker_due`):** Valid ledger verdicts are `SURVIVED_DEV`,
+  `NULL`, `FAILED`, and `KILLED_*` (`KILLED_FEES`, `KILLED_MARKOUT`, `KILLED_DELAY`, `KILLED_LEAKAGE`,
+  `KILLED_CORRELATION`, `KILLED_CAPACITY`, `KILLED_OVERFIT`). When `ledger.py` sets `stagnation_breaker_due: true` (after
+  `10` consecutive non-`SURVIVED_DEV` completed runs in a family), pause incremental variants on that
+  family and execute a mandatory first-principles failure-mode autopsy plus a fresh
+  `~/git/academic-papers` literature pass
+  (`python3 -B research/harness/scripts/query_papers_ro.py research-brief --query "<topic>"`) to pivot
+  structurally (different pricing model, feature class, execution order type or contract horizon).
 - **One-way outcome-blind firewall (zero tolerance):** Live fills, win/loss flags, PnL, equity curves,
   `private_exam` scores and `sealed_holdout` outcomes NEVER enter Stage-1 prompts, priorities or inputs.
-  Only validated `execution_physics.v1` JSON (published strictly at multiples of `30` verified fills) may
-  update research cost/latency/depth assumptions. Any firewall breach immediately invalidates the round
-  (`HOLD` / development-only), patches isolation and restarts under a fresh pack ID.
+  Only validated `execution_physics.v1` JSON (closed schema: `schema_version`, `published_at_utc`,
+  `venue`, `sample_signals` in multiples of `30`, `p50_dispatch_ms`, `p95_dispatch_ms`, `p99_dispatch_ms`,
+  `median_slippage_ticks`, `maker_fill_rate`, optional `notes`; with source-side verification that
+  publication occurs at multiples of `30` verified fills and strips all outcomes) may update research
+  cost/latency/depth assumptions. Any firewall breach immediately invalidates the round (`HOLD` /
+  development-only), patches isolation and restarts under a fresh pack ID.
 - **No silent activation:** Passing offline research, private exam and holdout veto authorizes a Rust
   `dev-cycle` graduation PR; starting any live trading or real-money account always obeys `AGENTS.md`
   ("Production") and explicit owner authorization.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from decimal import Decimal
 import hashlib
 import os
 import re
@@ -18,7 +19,7 @@ REQUIRED_MECHANISM_SUBSECTIONS = (
     "### 4. Non-Overlap with Closed Dead Ends",
 )
 _OOS_LEAK_PATTERNS = (
-    (re.compile(r"(?<!\d)2026-12-(?:0[1-9]|[12][0-9]|30)(?!\d)"), "unseen Dec-2026 private_exam/holdout date"),
+    (re.compile(r"(?<!\d)2026-12-(?:0[1-9]|[12][0-9]|3[01])(?!\d)"), "unseen Dec-2026 private_exam/holdout date"),
     (re.compile(r"(?<!\d)2027-\d{2}-\d{2}(?!\d)"), "future post-dev_train date"),
     (
         re.compile(r"\b(?:EXAM_START|EXAM_PASS|EXAM_FAIL|EXAM_FAILED|EXAM_COMPLETE|HOLDOUT_PASS|HOLDOUT_VETO)\b", re.I),
@@ -331,13 +332,23 @@ def verify_causality_suite(
         if trunc_sigs != base_prefix:
             failures.append(f"Truncation lookahead leak at probe idx={idx} (ts={probe_ts})")
 
-        # 2. Future-perturbation probe (flip prices/sizes strictly after probe_ts)
+        # 2. Future-perturbation probe (flip prices/quotes/probabilities/sizes strictly after probe_ts)
         pert_stream = [dict(ev) for ev in stream]
         for j in range(idx + 1, n):
-            if "price" in pert_stream[j]:
-                pert_stream[j]["price"] = 0.99 if float(pert_stream[j]["price"]) < 0.5 else 0.01
-            if "size" in pert_stream[j]:
-                pert_stream[j]["size"] = float(pert_stream[j]["size"]) * 100.0 + 999.0
+            for pfield in ("price", "best_bid", "best_ask", "fair_prob"):
+                val = pert_stream[j].get(pfield)
+                if val is not None:
+                    flipped = "0.99" if float(val) < 0.5 else "0.01"
+                    if isinstance(val, str):
+                        pert_stream[j][pfield] = flipped
+                    elif isinstance(val, Decimal):
+                        pert_stream[j][pfield] = Decimal(flipped)
+                    else:
+                        pert_stream[j][pfield] = float(flipped)
+            if "size" in pert_stream[j] and pert_stream[j]["size"] is not None:
+                val = pert_stream[j]["size"]
+                mutated = float(val) * 100.0 + 999.0
+                pert_stream[j]["size"] = str(mutated) if isinstance(val, str) else mutated
         pert_sigs = [s for s in strategy_fn(pert_stream, params) if int(s["decision_ts_ns"]) <= probe_ts]
         if pert_sigs != base_prefix:
             failures.append(f"Future-perturbation lookahead leak at probe idx={idx} (ts={probe_ts})")

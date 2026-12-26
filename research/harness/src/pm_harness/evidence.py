@@ -298,8 +298,8 @@ class TrialLedger:
             tid = rec.get("payload", {}).get("trial_id")
             if not tid:
                 continue
-            if ev == "PRE_REGISTERED":
+            if ev in ("PRE_REGISTERED", "EXAM_START"):
                 opened.add(tid)
-            elif ev in ("COMPLETED", "KILLED", "FAILED"):
+            elif ev in ("COMPLETED", "KILLED", "FAILED", "EXAM_PASS", "EXAM_FAILED", "EXAM_COMPLETE"):
                 closed.add(tid)
         return sorted(opened - closed)

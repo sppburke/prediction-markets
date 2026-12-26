@@ -279,11 +279,12 @@ def collect_iem_cli(out_root: Path, stations: Sequence[str], year: int, min_free
 
 def collect_nws_live(out_root: Path, stations: Sequence[str], limit: int, min_free_gib: int) -> int:
     sink = ParquetTableSink(out_root, "nws_obs_5m", NWS_OBS_SCHEMA, min_free_gib=min_free_gib)
-    recv_ns = time.time_ns()
     for st in stations:
         url = NWS_OBS_URL.format(station=st, limit=limit)
         try:
-            doc = json.loads(_http_get_bytes(url, timeout=20).decode("utf-8"))
+            raw = _http_get_bytes(url, timeout=20)
+            recv_ns = time.time_ns()
+            doc = json.loads(raw.decode("utf-8"))
             sink.extend(parse_nws_observations_json(st, doc, recv_ns))
             time.sleep(0.15)
         except urllib.error.HTTPError as e:
@@ -296,7 +297,13 @@ def collect_asos_1m(out_root: Path, stations: Sequence[str], year_month: str, mi
     y, m = (int(x) for x in year_month.split("-", 1))
     d1 = date(y, m, 1)
     d2 = date(y + (1 if m == 12 else 0), 1 if m == 12 else m + 1, 1)
-    sink = ParquetTableSink(out_root, "iem_asos_1m", ASOS1M_SCHEMA, min_free_gib=min_free_gib)
+    sink = ParquetTableSink(
+        out_root,
+        "iem_asos_1m",
+        ASOS1M_SCHEMA,
+        min_free_gib=min_free_gib,
+        default_date_tag=year_month,
+    )
     for st in stations:
         st3 = st[1:] if len(st) == 4 and st.startswith("K") else st
         url = (

@@ -1,5 +1,8 @@
 # The ranking loop on Forge
 
+> **Copy trading is intentionally stopped.** Inactivity is expected. Do not deploy, start, restore or
+> resume these components without explicit owner authorization (`AGENTS.md`).
+
 ## What one cycle does
 Forge publishes [wallet rankings](strategy.md) to Supabase.
 [Service admission](service-runbook.md) decides whom to follow.
@@ -131,26 +134,30 @@ forge_control pause && forge_control status
 pgrep -f 'rank_and_push|pe-bootstrap|rank_72hr|export_trades|latency_shift|push_ranking|rank_cycle_manifest'
 if [[ -n ${side:-} && -e $side.lock ]]; then flock -n "$side.lock" true && echo free; fi
 ```
-The probe spans both checkouts. A pause can defer cleanup. **Restore** only your own pause.
-Check `prior_flag`, `prior_enabled` and `prior_active`. Pause reuses the record. Only a fresh
-post-drain record guarantees `stop` and inactivity on restore.
+The probe spans both checkouts. A pause can defer cleanup. **Restore** only your own pause, and only when
+copy trading is authorized to run (while switched off, never restore or start the loop without explicit
+owner authorization). Check `prior_flag`, `prior_enabled` and `prior_active`. Pause reuses the record. Only
+a fresh post-drain record guarantees `stop` and inactivity on restore.
 ```bash
 forge_control restore && forge_control status
 ```
-Expect the saved values and a null record. Restart a previously running loop only when ready to resume.
+Expect the saved values and a null record. Restart a previously running loop only when authorized and ready
+to resume.
 ```bash
 rank_flag run && systemctl --user start "$unit" && forge_control status
 ```
 Check all three pre-drain values. After interruption check status before continuing.
 
 ## Install a release between cycles
-Keep the loop running until the drain. Forge does no builds. On the development machine use a clean
-checkout of the merged commit. Build outside the repository in a folder reserved for this release.
+Only when copy trading is active and deployment is authorized: keep the loop running until the drain. Forge
+does no builds. On the development machine use a clean checkout of the merged commit. Build outside the
+repository under that worktree's Cargo target directory (`/mnt/data/cargo-target/<worktree>`).
 ```bash
 ( set -e
   changes=$(git status --porcelain); test -z "$changes"
   revision=$(git rev-parse HEAD); echo "$revision"
-  build=$(mktemp -d /mnt/data/forge-release.XXXXXXXX)
+  mkdir -p "${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR=/mnt/data/cargo-target/<worktree>}"
+  build=$(mktemp -d "$CARGO_TARGET_DIR/forge-release.XXXXXXXX")
   cross build --release --locked -p pe-bootstrap --target aarch64-unknown-linux-gnu --target-dir "$build"
   binary="$build/aarch64-unknown-linux-gnu/release/pe-bootstrap"
   sha256sum "$binary"
@@ -349,7 +356,9 @@ rank_env PE_BOOTSTRAP_ACTIVATION_BATCH_WALLETS="$count" "$boot" activate-next --
 Compare the audit with the preview and `activated_count`. On interruption or audit failure repeat with
 the same ID, count and path. Clear holds and rerun under `prepare` as in No request yet.
 
-## 15/5-minute loop: seeded cache
+## `-15m5m` checkout and unit: seeded cache
+The `-15m5m` suffix identifies the checkout and systemd unit name; `pe-service` rejects 5-minute markets, so
+this strategy requires both ranking recurrence settings below to select only `15m`.
 Drain the outgoing checkout after verified publication. Require `stop`, inactivity, free locks,
 no workers, no pointers and no pause record. Keep both caches.
 ```bash
@@ -375,8 +384,9 @@ cache=/mnt/t7/cache-15m5m
 )
 ```
 In the destination's `.env` set `PE_RANK_SCHEMA_TWO_CUTOVER=prepare`,
-`PE_BOOTSTRAP_ACTIVATION_BATCH_WALLETS=0` and `PE_RANK_CAPACITY_SAMPLE_SECS=10`. Match source recurrences.
-For 15 minutes use `PE_RANK_MARKET_RECURRENCES=15m` and `PE_BOOTSTRAP_MARKET_RECURRENCES='["15m"]'`.
+`PE_BOOTSTRAP_ACTIVATION_BATCH_WALLETS=0` and `PE_RANK_CAPACITY_SAMPLE_SECS=10`. Require both recurrence
+settings to select only 15-minute markets (`PE_RANK_MARKET_RECURRENCES=15m` and
+`PE_BOOTSTRAP_MARKET_RECURRENCES='["15m"]'`), matching `pe-service`.
 Leave service limits unchanged. Check space before every start, retry or manual collection.
 First allow three times the seeds' full certified history size plus the source's last payout tables, spool
 and exports. For a return allow installed size, catch-up growth, spool and write-ahead log. Add 50 GB

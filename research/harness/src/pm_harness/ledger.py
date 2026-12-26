@@ -214,6 +214,17 @@ class CampaignLedger:
         valid_fams = {f[0] for f in FRONTIER_FAMILIES}
         if family not in valid_fams:
             raise ValueError(f"Unknown family {family!r}; expected one of {sorted(valid_fams)}")
+        active_tier = self.aum_config.get("active_tier")
+        tier_obj = next((t for t in self.aum_config.get("tiers", []) if t.get("id") == aum_tier), None)
+        if tier_obj is None:
+            raise ValueError(f"Unknown aum_tier {aum_tier!r}")
+        if active_tier and aum_tier != active_tier:
+            raise ValueError(f"aum_tier {aum_tier!r} is locked; active_tier is {active_tier!r}")
+        auth_fams = set(tier_obj.get("authorized_families", []))
+        if auth_fams and "all_domestic_capped" not in auth_fams and family not in auth_fams:
+            raise ValueError(
+                f"Family {family!r} is not authorized in {aum_tier!r}; authorized: {sorted(auth_fams)}"
+            )
         if not isinstance(params, dict):
             raise ValueError("params must be a JSON object mapping parameter names to values")
         if len(params) > 2:

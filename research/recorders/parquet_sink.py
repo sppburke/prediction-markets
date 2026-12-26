@@ -130,6 +130,7 @@ class ParquetTableSink:
         disk_guard_path: str | Path = "/mnt/data",
         min_free_gib: int = DEFAULT_MIN_FREE_GIB,
         min_mem_gib: int = DEFAULT_MIN_MEM_GIB,
+        default_date_tag: str | None = None,
     ) -> None:
         self.root_dir = Path(root_dir)
         self.dataset = dataset
@@ -139,6 +140,7 @@ class ParquetTableSink:
         self.disk_guard_path = disk_guard_path
         self.min_free_gib = min_free_gib
         self.min_mem_gib = min_mem_gib
+        self.default_date_tag = default_date_tag
         self._rows: list[tuple[Any, ...]] = []
         self._last_flush = time.monotonic()
         self._seq = 0
@@ -177,7 +179,7 @@ class ParquetTableSink:
             min_mem_gib=self.min_mem_gib,
         )
         now = datetime.now(timezone.utc)
-        day = date_tag or now.strftime("%Y-%m-%d")
+        day = date_tag or self.default_date_tag or now.strftime("%Y-%m-%d")
         out_dir = self.root_dir / self.dataset / day
         out_dir.mkdir(parents=True, exist_ok=True)
         fname = f"{self.dataset}_{now.strftime('%H%M%S')}_{os.getpid()}_{self._seq:05d}.parquet"

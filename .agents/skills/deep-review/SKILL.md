@@ -71,7 +71,9 @@ Send one identical, anonymized cross-examination brief (`R1`/`R2`/`R3`) to each 
 Shrink scope strictly to remaining splits and ask at least one question **attacking the emerging
 consensus** (to catch over-correction or wrapper churn). Stop as soon as remaining differences are either
 resolved or strictly evidence-gated (everyone agrees on the exact measurement/fact that would settle it).
-Two to three rounds is normal; cap at five rounds and record residual evidence-gated disagreements cleanly.
+Two to three rounds is normal; cap cross-examination of a single frozen artifact at five rounds and record
+residual evidence-gated disagreements cleanly (revised plans still follow `plan-review`'s three-round
+redesign rule).
 
 ## 6. Consolidated output
 

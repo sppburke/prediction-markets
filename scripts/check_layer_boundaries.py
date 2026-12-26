@@ -31,6 +31,7 @@ def classify(rel_path: str) -> tuple[str, str]:
 
 def check_graph(packages: list[dict], root: Path) -> list[str]:
     by_name: dict[str, tuple[str, str, str]] = {}
+    workspace_dirs: set[Path] = set()
     errors: list[str] = []
     for pkg in packages:
         manifest = Path(pkg["manifest_path"]).resolve()
@@ -42,6 +43,7 @@ def check_graph(packages: list[dict], root: Path) -> list[str]:
             errors.append(f"{pkg['name']} at {rel}: must live under platform/, venues/<venue>/, or strategies/<strategy>/")
             continue
         by_name[pkg["name"]] = (layer, scope, rel)
+        workspace_dirs.add(manifest.parent)
 
     for pkg in packages:
         name = pkg["name"]
@@ -53,9 +55,13 @@ def check_graph(packages: list[dict], root: Path) -> list[str]:
             if dep.get("path"):
                 dep_path = Path(dep["path"]).resolve()
                 if not dep_path.is_relative_to(root):
+                    errors.append(f"{name} ({src_rel}) must not depend on external local path {dep_name} ({dep_path})")
                     continue
                 dst_rel = dep_path.relative_to(root).as_posix()
                 if Path(dst_rel).parts[:1] == ("third_party",):
+                    continue
+                if dep_path not in workspace_dirs:
+                    errors.append(f"{name} ({src_rel}) must not depend on non-workspace local path {dep_name} ({dst_rel})")
                     continue
                 dst_layer, dst_scope = classify(dst_rel)
                 if dst_layer == "invalid":
@@ -92,6 +98,8 @@ def self_test() -> None:
          "dependencies": [
              {"name": "pe-strategy-a"},
              {"name": "vendored-sdk", "path": "/repo/third_party/sdk"},
+             {"name": "unlisted-helper", "path": "/repo/venues/kalshi/helper"},
+             {"name": "external-local", "path": "/tmp/outside-crate"},
          ]},
         {"name": "pe-source-kalshi", "manifest_path": "/repo/venues/kalshi/source/Cargo.toml",
          "dependencies": [{"name": "pe-venue-kalshi"}]},
@@ -104,8 +112,8 @@ def self_test() -> None:
         {"name": "pe-exp", "manifest_path": "/repo/research/exp/Cargo.toml", "dependencies": []},
     ]
     found = check_graph(bad, fake_root)
-    if len(found) != 7:
-        raise RuntimeError(f"self-test expected 7 violations, got {len(found)}: {found!r}")
+    if len(found) != 9:
+        raise RuntimeError(f"self-test expected 9 violations, got {len(found)}: {found!r}")
 
 
 def main() -> int:

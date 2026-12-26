@@ -79,10 +79,14 @@ realized avg; up to `1.75c` at `50c`) plus adverse selection, which is negative 
 | `KXGOLD15M` `10:30Z` (not fix yet) | BST (`Oct 12–24`) | 11 | 6 | 45.5% | — | — | — |
 | `KXGOLD15M` `10:30Z` (London `10:30` GMT) | GMT (`Oct 25–Nov 30`) | 26 | 3 | **88.5%** | 58.2c / 59.1c | **+29.11c** | **+26.82c** |
 | `KXGOLD15M` `10:45Z` / `11:00Z` (post-fix) | GMT (`Oct 25–Nov 30`) | 26 / 26 | 18 / 19 | 30.8% / 26.9% | — | — | — |
-| `KXSILVER15M` `12:00Z` (London Silver Fix) | Full `dev_train` | 36 | 7 | **80.6%** | 52.8c / 53.8c | **+21.21c** | **+18.93c** |
+| `KXSILVER15M` `12:00Z` (fixed-UTC exploratory slice — NOT BST-aligned) | Mixed (`Oct 12–24` BST = `11:00Z` fix; `Oct 25–Nov 30` GMT = `12:00Z` fix) | 36 | 7 | 80.6% (unaligned) | 52.8c / 53.8c | +21.21c | +18.93c |
 
 Across all 36 `dev_train` trading days, `KXGOLD15M` at `Europe/London 10:30` settled NO `31/36` (`86.1%`,
 binomial `p = 1.3e-5`), bleeding passive makers `-2.813c`/contract on `$5.09M` of `10:30Z` flow.
+*(Correction note: LBMA Silver Price is set at `12:00 Europe/London` — `11:00Z` before the Oct 25 UK clock
+change and `12:00Z` afterward. The fixed-`12:00Z` `29/36` row above mixed 10 post-fix BST sessions with 26
+GMT fix sessions and is withdrawn as an auction-specific count; Stage-1 packs must anchor silver strictly
+to `Europe/London 12:00`.)*
 
 ---
 
@@ -140,8 +144,9 @@ binomial `p = 1.3e-5`), bleeding passive makers `-2.813c`/contract on `$5.09M` o
    upfront collateral (`sum w_i <= 1`). Under continuous utilization, a 15m sleeve (`0.25h` avg hold) turns
    over `48x–72x` faster than a `12–18h` morning weather lockup (`12x–32x` faster than a `3–8h` afternoon
    hold). A slow sleeve therefore cannot win dollar-for-dollar competition against active 15m slots unless
-   its edge per locked dollar exceeds `48x–72x` (`12x–32x` afternoon); instead, it MUST sit in a capped
-   non-competing collateral slice (`<= 35%` Kalshi NAV) selected for uncorrelated portfolio Sharpe.
+   its edge per locked dollar exceeds `48x–72x` (`12x–32x` afternoon); as an **untested allocation
+   hypothesis** (not an `aum_tiers.json` configured cap), placing slow sleeves in a capped non-competing
+   collateral slice (e.g., `<= 35%` Kalshi NAV) preserves turnover while capturing uncorrelated Sharpe.
 2. **Correlated ruin clusters observed on `dev_train`:**
    - **Metals Sunday futures reopen:** The 3 worst blind-maker days for BOTH `KXGOLD15M` (`-1.74c`, `-1.39c`,
      `-1.19c`) and `KXSILVER15M` (`-3.39c`, `-2.25c`, `-2.15c`) were the exact same 3 Sundays (`2026-11-01`,
@@ -157,13 +162,15 @@ binomial `p = 1.3e-5`), bleeding passive makers `-2.813c`/contract on `$5.09M` o
 
 ## 5. Unharvested Edge Map (States Where Baselines Are Flat or Weak)
 
-- **LBMA Gold (`10:30` London) & Silver (`12:00Z`) Fix + Post-Fix Rebound:** Structurally unharvested by
-  passive makers (`-2.81c` maker bleed; `+18.9c` to `+29.1c` directional EV on `dev_train`); zero overlap
-  with crypto or weather.
+- **LBMA Gold (`10:30 Europe/London`) & Silver (`12:00 Europe/London`) Fix + Post-Fix Rebound:**
+  Structurally unharvested by passive makers (`-2.81c` gold maker bleed); zero overlap with crypto or
+  weather. Anchor both metals to `Europe/London` local time across UK BST/GMT transitions.
 - **Afternoon/Post-Peak Weather (`0h–10h` TTE, `20–39c` & `80–99c`):** Wide `2.34c` spreads, high `0c` maker
   EV (`+0.57c` to `+1.60c`), and `3x` faster capital turnover than overnight quotes — while staying strictly
-  flat during toxic `10h–16h` morning `60–79c` sharp-bot sniping (`-3.03c`). *(Note: re-partition Oct–Nov
-  `iem_asos_1m` files by observation month `2026-10`/`2026-11` so all 25 stations pass `firewall.py`.)*
+  flat during toxic `10h–16h` morning `60–79c` sharp-bot sniping (`-3.03c`). *(Note: separate retrospective
+  calibration from point-in-time causal replay because historical IEM 1m ASOS carries no receipt timestamp;
+  use host-generated daily `obs_utc` partitions preserving immutable raw archives and verify station/date
+  coverage before screening weather packs.)*
 - **NBA Sharp-Book Pre-Game Singles (`Tier 1`):** `KXNBAGAME` (`$1.06B` `dev_train` notional) diverges
   `>= 3c` from Pinnacle on `5.4%` of 5m snapshots (`5.6%` on Polymarket US) — `4.5x` NFL's `1.2%` — with
   lower headline vig (`4.06%` Kalshi / `3.93%` PM US) than Pinnacle (`6.33%`).

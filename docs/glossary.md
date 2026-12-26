@@ -66,8 +66,9 @@ the top of `strategies/copy-trade/ranking/rank_and_push.sh`.
 - **Decision continuation**: a decision that was written down before it finished, with the version of the rules
   it started under. A restart completes it under those rules.
 - **Dispatch seed**: the record that a decision has to be sent to live accounts.
-- **Prepared, final**: the two records around every change of money. A prepared one without a final is
-  completed at the next start.
+- **Prepared, final**: the two paper-log records around every paper change of money. On restart, an
+  unmatched prepared record is retried and blocks recovery if it cannot complete. Live orders use a separate
+  live-journal lifecycle.
 - **Generation**: one set of logs and state files. **Financial era**: the part of a generation since the last
   paper P&L reset. **Start** is the record that opens an era. A **seal** ends the measurement of a generation.
 - **Checkpoint**: recorded progress through the source event log, so that a restart need not read it all first.
@@ -79,6 +80,20 @@ the top of `strategies/copy-trade/ranking/rank_and_push.sh`.
   effect. An account trades only when both say `live_tiny`.
 - **Sealed credentials**: an account's keys, encrypted so that only the service can open them.
 - **Fill or kill (FOK)**: an order that is filled completely at once or not at all.
-- **Redemption**: turning winning shares into dollars on chain. The **Relayer** is Polymarket's service that
+- **Redemption**: exchanging settled shares for their payout on chain (including split payouts). The **Relayer** is Polymarket's service that
   sends that transaction.
 - **Canary**: [a separate, switched-off program](../strategies/copy-trade/docs/canary-runbook.md) that tests live orders.
+
+## Offline research (`research/`)
+
+- **`dev_train` / `private_exam` / `sealed_holdout`**: the three non-overlapping evaluation splits defined in
+  `research/harness/configs/datasets.json`. Stage-1 workers see only `dev_train`; the lead runs `private_exam`
+  on locked packs; `sealed_holdout` is a single-use veto.
+- **Strategy pack**: a self-contained folder under `research/packs/<pack>/` holding `HYPOTHESIS.md`,
+  `strategy.py`, `RESULT.md`, and—only on Stage-1 pass—`REGISTRATION.md` locked by `REGISTRATION.sha256`.
+- **`execution_physics.v1`**: closed-key, outcome-stripped execution telemetry schema validated by
+  `pm_harness.firewall.validate_execution_physics` (fees, latency, slippage, never PnL or win rates).
+- **Equivalence Certificate**: lead-verified cross-venue contract equivalence record (checked structurally by
+  `pm_harness.venue_physics.validate_equivalence_certificate`) required before cross-venue basis arbitrage.
+- **`pm-replay`**: standalone Rust binary in `research/engine/` that replays packed binary-book frames with
+  exact integer fee arithmetic.
