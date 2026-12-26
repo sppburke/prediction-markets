@@ -336,6 +336,12 @@ class ExchangeParserAndGateTests(unittest.TestCase):
                     {"slug": "cpc-btc-1", "active": True, "closed": False},  # duplicate skipped
                     {"slug": "windcli-1", "active": True, "closed": False},
                 ]}
+            if "categories=finance" in pq:
+                return {"markets": [{"slug": "kpic-1", "active": True, "closed": False}]}
+            if "categories=macro" in pq:
+                return {"markets": [{"slug": "aaagaspc-1", "active": True, "closed": False}]}
+            if "categories=sports" in pq:
+                return {"markets": [{"slug": "astatc-1", "active": True, "closed": False}]}
             # Top-volume fallback paginated across 2 pages when requested.
             if "offset=200" in pq:
                 return {"markets": [{"slug": f"vol-{i}", "active": True, "closed": False} for i in range(200, 260)]}
@@ -351,7 +357,9 @@ class ExchangeParserAndGateTests(unittest.TestCase):
             "k", "s", categories=("crypto", "climate", "finance", "macro", "sports"),
             max_slugs=5, fetch_json_fn=fake_fetch,
         )
+        self.assertEqual(len(small), 5)
         self.assertIn("tec-nfl-1", small)
+        self.assertTrue(any("orderBy=volume" in c for c in calls))
         self.assertNotIn("cpc-closed", small)
         self.assertNotIn("cpc-missing-flags", small)
         self.assertNotIn("cpc-str-flags", small)

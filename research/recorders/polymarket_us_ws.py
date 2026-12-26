@@ -311,11 +311,12 @@ async def record_ws(
             async def _send_subs(ws_conn: Any, batch_slugs: Sequence[str]) -> None:
                 nonlocal req_id
                 msgs, req_id = build_subscribe_messages(batch_slugs, start_req_id=req_id)
+                # Register slugs before awaiting sends so mid-batch WS rejections are never overwritten.
+                subscribed.update(batch_slugs)
                 for payload in msgs:
                     sub = payload["subscribe"]
                     req_slugs[str(sub["requestId"])] = list(sub["marketSlugs"])
                     await ws_conn.send(json.dumps(payload))
-                subscribed.update(batch_slugs)
 
             async def _refresh_loop(ws_conn: Any) -> None:
                 nonlocal reconnect_requested
@@ -378,7 +379,7 @@ async def record_ws(
                             )
                             continue
                         if isinstance(obj, dict) and "error" in obj:
-                            rid = str(obj.get("requestId") or "")
+                            rid = str(obj.get("requestId") or obj.get("request_id") or "")
                             rejected = req_slugs.pop(rid, [])
                             if rejected:
                                 subscribed.difference_update(rejected)
