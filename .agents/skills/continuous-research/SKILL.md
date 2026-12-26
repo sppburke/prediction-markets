@@ -81,8 +81,9 @@ Forensics** allocator enforced by `research/harness/src/pm_harness/ledger.py`:
    `BLOCKED_INFRA`/`FAILED` and can never close as unsupported survivors), closes the reservation, and
    distills newly verified `dev_train`-only lessons (never `private_exam` or `sealed_holdout` answers) back
    into `research/memory/RESEARCH_PRIORS.md` via:
-   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`
-   with the supervising host process/cleanup trap responsible for removing temporary scratch directories and
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> [--screen-stage full_pack --pack-dir research/packs/<pack>] --lesson "<lesson>" --distill-priors`
+   (passing `--screen-stage full_pack` on promoted full-pack outcomes and `--pack-dir` for reservation-bound
+   manifest verification on promoted `SURVIVED_DEV`), with the supervising host process/cleanup trap responsible for removing temporary scratch directories and
    checking that no orphan processes remain. Run sandboxed workers with both `systemd-run --user` and
    `bwrap` installed so cgroup/wall-time caps apply (`CPUQuota=400%`, `MemoryMax=8G`, `MemorySwapMax=0`,
    disk floor `PM_HARNESS_MIN_DISK_GIB`, memory floor `PM_HARNESS_MIN_MEM_GIB` in

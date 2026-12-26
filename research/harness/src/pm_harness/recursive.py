@@ -85,35 +85,11 @@ def _cohort_metrics(attempts: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def build_yield_scorecard(
-    ledger_path: str | Path = camp_ledger.DEFAULT_DEV_LEDGER,
-    *,
-    aum_config: dict[str, Any] | None = None,
-    window: int | None = None,
+def _cohort_breakdowns(
+    attempts: list[dict[str, Any]],
+    hist: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build dev_train-only recursive yield scorecard delegating history reduction to CampaignLedger."""
-    cl = camp_ledger.CampaignLedger(ledger_path, aum_config=aum_config)
-    ok_chain, chain_msg = cl.ledger.verify_chain()
-    if not ok_chain:
-        raise ValueError(f"Development ledger hash-chain verification failed: {chain_msg}")
-
-    rec_cfg = cl.recursive_cfg
-    win = int(rec_cfg["scorecard_window"]) if window is None else window
-    if isinstance(win, bool) or not isinstance(win, int) or win < 1:
-        raise ValueError(f"window must be an integer >= 1, got {win!r}")
-
-    hist = cl.reduce_history()
-    queues = cl.compute_action_queues(hist)
-    closed = hist["closed_attempts"]
-
-    sci_attempts = [a for a in closed if a["is_scientific"]]
-    if not sci_attempts:
-        rolling_attempts = list(closed)
-    else:
-        win_sci = sci_attempts[-win:]
-        min_seq = win_sci[0]["seq"]
-        rolling_attempts = [a for a in closed if a["seq"] >= min_seq]
-
+    """Compute per-family, extra-historical, per-provenance, and partitioned failure breakdowns for one cohort."""
     by_family: dict[str, dict[str, Any]] = {}
     for fam, tier, _desc in camp_ledger.FRONTIER_FAMILIES:
         by_family[fam] = {
@@ -133,9 +109,14 @@ def build_yield_scorecard(
         "prescreen_kills": 0,
     }
     extra_names: set[str] = set()
-
     by_provenance: dict[str, dict[str, int]] = {}
-    for att in closed:
+    sci_fail: dict[str, int] = {}
+    sci_since: dict[str, int] = {}
+    ops_fail: dict[str, int] = {}
+    ops_since: dict[str, int] = {}
+    last_mut = hist["last_mutation_seq"]
+
+    for att in attempts:
         fam = att["family"]
         if fam in by_family:
             target = by_family[fam]
@@ -148,8 +129,19 @@ def build_yield_scorecard(
                 target["survived_trials"] += 1
             elif att["screen_stage"] == "tier0_prescreen":
                 target["prescreen_kills"] += 1
+            if att["verdict"] != "SURVIVED_DEV":
+                for tag in att["effective_tags"]:
+                    if tag in camp_ledger.SCIENTIFIC_FAILURE_TAGS:
+                        sci_fail[tag] = sci_fail.get(tag, 0) + 1
+                        if att["seq"] > last_mut.get(tag, 0):
+                            sci_since[tag] = sci_since.get(tag, 0) + 1
         else:
             target["blocked_attempts"] += 1
+            for tag in att["effective_tags"]:
+                if tag in camp_ledger.OPERATIONAL_BLOCK_TAGS:
+                    ops_fail[tag] = ops_fail.get(tag, 0) + 1
+                    if att["seq"] > last_mut.get(tag, 0):
+                        ops_since[tag] = ops_since.get(tag, 0) + 1
 
         prov = att["provenance"]
         p_row = by_provenance.setdefault(
@@ -163,33 +155,26 @@ def build_yield_scorecard(
         else:
             p_row["blocked_attempts"] += 1
 
-    fam_rows = []
-    for fam, row in by_family.items():
-        fam_rows.append({
+    fam_rows = [
+        {
             **row,
             "stage1_yield_per_100": (
                 None if row["scientific_trials"] == 0 else 100.0 * row["survived_trials"] / row["scientific_trials"]
             ),
-        })
-
-    prov_rows = []
-    for prov, row in sorted(by_provenance.items()):
-        prov_rows.append({
+        }
+        for row in by_family.values()
+    ]
+    prov_rows = [
+        {
             "provenance": prov,
             **row,
             "stage1_yield_per_100": (
                 None if row["scientific_trials"] == 0 else 100.0 * row["survived_trials"] / row["scientific_trials"]
             ),
-        })
-
+        }
+        for prov, row in sorted(by_provenance.items())
+    ]
     return {
-        "schema": "pm-dev-yield-scorecard/v1",
-        "chain_ok": ok_chain,
-        "chain_msg": chain_msg,
-        "window_scientific_size": win,
-        "open_trials_count": len(hist["open_trial_ids"]),
-        "overall": _cohort_metrics(closed),
-        "rolling": _cohort_metrics(rolling_attempts),
         "by_family": fam_rows,
         "extra_historical_families": {
             "families": sorted(extra_names),
@@ -199,6 +184,57 @@ def build_yield_scorecard(
             ),
         },
         "by_provenance": prov_rows,
+        "scientific_failure_counts": dict(sorted(sci_fail.items())),
+        "scientific_since_last_mutation": dict(sorted(sci_since.items())),
+        "operational_block_counts": dict(sorted(ops_fail.items())),
+        "operational_since_last_mutation": dict(sorted(ops_since.items())),
+    }
+
+
+def build_yield_scorecard(
+    ledger_path: str | Path = camp_ledger.DEFAULT_DEV_LEDGER,
+    *,
+    aum_config: dict[str, Any] | None = None,
+    window: int | None = None,
+) -> dict[str, Any]:
+    """Build dev_train-only recursive yield scorecard delegating history reduction to CampaignLedger."""
+    cl = camp_ledger.CampaignLedger(ledger_path, aum_config=aum_config)
+    snapshot = cl.ledger.read_all()
+    ok_chain, chain_msg = camp_ledger.verify_records_chain(snapshot)
+    if not ok_chain:
+        raise ValueError(f"Development ledger hash-chain verification failed: {chain_msg}")
+
+    rec_cfg = cl.recursive_cfg
+    win = int(rec_cfg["scorecard_window"]) if window is None else window
+    if isinstance(win, bool) or not isinstance(win, int) or win < 1:
+        raise ValueError(f"window must be an integer >= 1, got {win!r}")
+
+    hist = cl.reduce_history(snapshot)
+    queues = cl.compute_action_queues(hist)
+    closed = hist["closed_attempts"]
+
+    sci_attempts = [a for a in closed if a["is_scientific"]]
+    if not sci_attempts:
+        rolling_attempts = list(closed)
+    else:
+        win_sci = sci_attempts[-win:]
+        min_seq = win_sci[0]["seq"]
+        rolling_attempts = [a for a in closed if a["seq"] >= min_seq]
+
+    overall_bd = _cohort_breakdowns(closed, hist)
+    rolling_bd = _cohort_breakdowns(rolling_attempts, hist)
+
+    return {
+        "schema": "pm-dev-yield-scorecard/v1",
+        "chain_ok": ok_chain,
+        "chain_msg": chain_msg,
+        "window_scientific_size": win,
+        "open_trials_count": len(hist["open_trial_ids"]),
+        "overall": _cohort_metrics(closed),
+        "rolling": {**_cohort_metrics(rolling_attempts), **rolling_bd},
+        "by_family": overall_bd["by_family"],
+        "extra_historical_families": overall_bd["extra_historical_families"],
+        "by_provenance": overall_bd["by_provenance"],
         "scientific_failure_counts": queues["scientific_failure_counts"],
         "scientific_since_last_mutation": queues["scientific_since_last_mutation"],
         "operational_block_counts": queues["operational_block_counts"],
@@ -302,16 +338,17 @@ def evaluate_lead_overfit_brake(
     roll_win = int(rec_cfg["exam_brake_rolling_window"])
 
     dev_cl = camp_ledger.CampaignLedger(dev_res, aum_config=aum_config)
-    dev_ok, dev_msg = dev_cl.ledger.verify_chain()
+    dev_recs = dev_cl.ledger.read_all()
+    dev_ok, dev_msg = camp_ledger.verify_records_chain(dev_recs)
     if not dev_ok:
         raise ValueError(f"Dev ledger hash-chain verification failed: {dev_msg}")
-    dev_hist = dev_cl.reduce_history()
+    dev_hist = dev_cl.reduce_history(dev_recs)
 
     exam_tl = TrialLedger(exam_res)
-    exam_ok, exam_msg = exam_tl.verify_chain()
+    exam_recs = exam_tl.read_all()
+    exam_ok, exam_msg = camp_ledger.verify_records_chain(exam_recs)
     if not exam_ok:
         raise ValueError(f"Exam ledger hash-chain verification failed: {exam_msg}")
-    exam_recs = exam_tl.read_all()
 
     # Chronological exam state reduction with strict 4-event allowlist.
     attempt_state: dict[str, tuple[str, int]] = {}

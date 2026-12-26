@@ -34,7 +34,8 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
    `--tokens-used`, verdict-compatible `--failure-tag`, optional `--near-miss`, and reservation-bound
    `--pack-dir` verification on promotion/lock) and distills verified design-slice lessons (never
    exam/holdout answers) back into `research/memory/RESEARCH_PRIORS.md` via
-   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`.
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict <verdict> [--screen-stage full_pack --pack-dir research/packs/<pack>] --lesson "<lesson>" --distill-priors`
+   (passing `--screen-stage full_pack` on promoted full-pack outcomes and `--pack-dir` for verified `SURVIVED_DEV` locks).
    Track dev-only yield, token coverage, wasted compute, scientific 5-kill forced mutations
    (`record-mutation`), near-miss autopsies (`record-autopsy`), and 20-study retrospectives
    (`record-retrospective`) via `PYTHONPATH=research/harness/src python3 -B -m pm_harness scorecard --markdown`.

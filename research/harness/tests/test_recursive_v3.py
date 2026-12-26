@@ -15,7 +15,6 @@ import unittest
 from pm_harness import evidence, ledger, recursive, registration, stats
 
 HARNESS_SRC = Path(__file__).resolve().parents[1] / "src"
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _frozen_head_romano_wolf_maxt(
@@ -158,7 +157,13 @@ class CircularBlockJointInferenceTests(unittest.TestCase):
                 got_joint = stats.circular_block_joint_inference(arms, block_len=blen, replicates=reps, seed=seed)
                 self.assertEqual(got_rw, ref)
                 self.assertEqual(got_joint["maxt_p"], ref)
-                bh_ref = stats.benjamini_hochberg(got_joint["raw_p"], q=0.05)
+                # Independently verify each arm's marginal raw_p against single-arm frozen HEAD reference.
+                exp_raw = [
+                    _frozen_head_romano_wolf_maxt([arm], block_len=blen, replicates=reps, seed=seed)[0]
+                    for arm in arms
+                ]
+                self.assertEqual(got_joint["raw_p"], exp_raw)
+                bh_ref = stats.benjamini_hochberg(exp_raw, q=0.05)
                 self.assertEqual(got_joint["bh_q"], [float(r["q_adjusted"]) for r in bh_ref])
                 self.assertEqual(got_joint["bh_passed"], [bool(r["passed"]) for r in bh_ref])
 
@@ -185,8 +190,14 @@ class CircularBlockJointInferenceTests(unittest.TestCase):
             stats.circular_block_joint_inference([good], block_len=5, replicates=1000, seed=0, study_index_s=10)
         res = stats.circular_block_joint_inference([good], block_len=5, replicates=1100, seed=0, study_index_s=10)
         self.assertEqual(res["study_index_s"], 10)
-        self.assertAlmostEqual(res["alpha_spending_threshold"], stats.alpha_spending_threshold(10))
-        self.assertEqual(len(res["passes_alpha_spending"]), 1)
+        thr10 = stats.alpha_spending_threshold(10)
+        self.assertAlmostEqual(res["alpha_spending_threshold"], thr10)
+        self.assertEqual(res["passes_alpha_spending"], [p <= thr10 for p in res["maxt_p"]])
+        self.assertEqual(res["passes_alpha_spending"], [True])
+        # Verify negative spending decision on a zero-mean noisy arm.
+        weak = [(-1.0) ** i for i in range(20)]
+        res_weak = stats.circular_block_joint_inference([weak], block_len=5, replicates=1100, seed=0, study_index_s=10)
+        self.assertEqual(res_weak["passes_alpha_spending"], [False])
 
 
 class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
@@ -238,8 +249,17 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             self.assertEqual(r2["payload"]["assigned_study_index_s"], 2)
 
             # Scout cannot close as SURVIVED_DEV without promotion + pack_dir.
-            with self.assertRaisesRegex(ValueError, "tier0_prescreen"):
+            with self.assertRaisesRegex(ValueError, "full_pack"):
                 cl.complete(trial_id="scout_a", verdict="SURVIVED_DEV", dev_metrics={})
+
+            # Even a full_pack reservation cannot downgrade to screen_stage="tier0_prescreen" on SURVIVED_DEV!
+            with self.assertRaisesRegex(ValueError, "full_pack"):
+                cl.complete(
+                    trial_id="full_b",
+                    verdict="SURVIVED_DEV",
+                    dev_metrics={},
+                    screen_stage="tier0_prescreen",
+                )
 
             # Scout rejects differently named locked pack.
             with self.assertRaisesRegex(ValueError, "does not match reserved pack_dir"):
@@ -424,11 +444,11 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             self.assertEqual(by_fam["crypto_15m_maker"]["allocation_bucket"], "AUTO_COOLED_0PCT")
             self.assertEqual(by_fam["crypto_15m_maker"]["study_index_s"], 11)
 
-            # Explicit FAMILY_UNLOCKED clears cooling while preserving cumulative study_index_s!
+            # Explicit FAMILY_UNLOCKED (positional signature check!) clears cooling while preserving study_index_s!
             cl.record_family_unlock(
-                family="crypto_15m_maker",
-                unlock_type="new_dataset",
-                reason="Added full native L2 depth stream",
+                "crypto_15m_maker",
+                "new_dataset",
+                "Added full native L2 depth stream",
                 ref_id="unlock-1",
             )
             summ2 = cl.summarize(worker_count=10)
@@ -565,8 +585,8 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             self.assertIsNone(sc_ps["overall"]["yield_per_10m_tokens"])
             self.assertEqual(len(sc_ps["near_miss_autopsies_due"]), 1)
 
-            # Record autopsy -> clears near_miss_autopsies_due.
-            cl.record_autopsy_completed(source_trial_id="retry_same_id", summary="Fee drag autopsy complete")
+            # Record autopsy (positional args check!) -> clears near_miss_autopsies_due.
+            cl.record_autopsy_completed("retry_same_id", "Fee drag autopsy complete")
             self.assertEqual(recursive.build_yield_scorecard(lp)["near_miss_autopsies_due"], [])
 
             # 4. Legacy alias events (SURVIVED_DEV, DEV_COMPLETE before COMPLETED) + extra historical family
@@ -650,11 +670,23 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             self.assertEqual([m["failure_tag"] for m in sc_mid["forced_mutations_due"]], ["fee_death"])
 
             cl.record_pipeline_mutation(
-                failure_tag="fee_death",
-                mutation_type="tier0_prescreen_guard",
-                summary="Added 2x fee prescreen hurdle",
+                "fee_death",
+                "tier0_prescreen_guard",
+                "Added 2x fee prescreen hurdle",
             )
             self.assertEqual(recursive.build_yield_scorecard(lp)["forced_mutations_due"], [])
+
+            # Rolling breakdown test across window=1 vs window=4 (plus both operational block types).
+            sc_w1 = recursive.build_yield_scorecard(lp, window=1)
+            sc_w4 = recursive.build_yield_scorecard(lp, window=4)
+            w1_fams = {f["family"]: f["scientific_trials"] for f in sc_w1["rolling"]["by_family"]}
+            w4_fams = {f["family"]: f["scientific_trials"] for f in sc_w4["rolling"]["by_family"]}
+            self.assertEqual(w1_fams["weather_emos"], 1)
+            self.assertEqual(w1_fams["metals_fix_15m"], 0)
+            self.assertEqual(w4_fams["metals_fix_15m"], 3)
+            self.assertEqual(sc_w1["rolling"]["scientific_failure_counts"], {})
+            self.assertEqual(sc_w4["rolling"]["scientific_failure_counts"]["fee_death"], 3)
+            self.assertNotEqual(sc_w1["rolling"]["by_provenance"], sc_w4["rolling"]["by_provenance"])
 
             # Push to 20 scientific trials -> retrospective_due True, then reset after RETROSPECTIVE_COMPLETED.
             for idx in range(13):
@@ -678,7 +710,12 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             self.assertEqual(sc_20["overall"]["scientific_trials"], 20)
             self.assertEqual(sc_20["scientific_failure_counts"].get("null_edge", 0), 0)
             self.assertTrue(sc_20["retrospective_due"])
-            cl.record_retrospective(summary="20-study review completed", proposals=["Upgrade prescreen"])
+            # Dynamic cadence label check (custom cadence=1 renders "1-study", not hardcoded "20-study").
+            cfg1 = copy.deepcopy(ledger.load_aum_config())
+            cfg1["recursive_loop"]["retrospective_cadence"] = 1
+            brief_c1 = ledger.CampaignLedger(lp, aum_config=cfg1).render_frontier_brief()
+            self.assertIn("1-study pipeline retrospective due", brief_c1)
+            cl.record_retrospective("20-study review completed", proposals=["Upgrade prescreen"])
             self.assertFalse(recursive.build_yield_scorecard(lp)["retrospective_due"])
 
     def test_exam_brake_isolation_allowlist_grading_and_zero_leak_invariance(self) -> None:
@@ -747,13 +784,34 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             self.assertIsNone(rep_ug["overall_conversion_rate"])
             self.assertEqual(rep_ug["status"], "INSUFFICIENT_SAMPLE")
 
-            # 4. Mixed-ledger rejection in BOTH directions (including PREFLIGHT_BLOCKED & COMPLETED in exam ledger).
+            # 4. Mixed-ledger rejection in BOTH directions (including EXAM_FAIL in dev, PREFLIGHT_BLOCKED & COMPLETED in exam,
+            #    AND refusing all 4 dev writers from contaminating an exam ledger while leaving bytes unchanged!).
             mixed_dev = fake_repo / "mixed_dev.jsonl"
             evidence.TrialLedger(mixed_dev).append("EXAM_START", {"trial_id": "leak_1"})
             with self.assertRaises(PermissionError):
                 recursive.evaluate_lead_overfit_brake(mixed_dev, exam_lp, repo_root=fake_repo)
             with self.assertRaises(PermissionError):
                 ledger.CampaignLedger(mixed_dev).summarize()
+
+            mixed_dev_fail = fake_repo / "mixed_dev_exam_fail.jsonl"
+            evidence.TrialLedger(mixed_dev_fail).append("EXAM_FAIL", {"trial_id": "leak_2"})
+            with self.assertRaises(PermissionError):
+                ledger.CampaignLedger(mixed_dev_fail).reduce_history()
+
+            exam_bytes_guard = exam_lp.read_bytes()
+            exam_cl = ledger.CampaignLedger(exam_lp)
+            with self.assertRaises(PermissionError):
+                exam_cl.record_preflight_block(
+                    trial_id="bad_blk", pack_id="p", mechanism_key="m", family="weather_emos",
+                    venue="kalshi", asset_class="weather", aum_tier="tier0", params={}, block_reason="err",
+                )
+            with self.assertRaises(PermissionError):
+                exam_cl.record_family_unlock("weather_emos", "new_dataset", "reason")
+            with self.assertRaises(PermissionError):
+                exam_cl.record_pipeline_mutation("fee_death", "priors_rule", "summary")
+            with self.assertRaises(PermissionError):
+                exam_cl.record_retrospective("summary")
+            self.assertEqual(exam_lp.read_bytes(), exam_bytes_guard)
 
             for bad_ev, bad_name in (
                 ("PREFLIGHT_BLOCKED", "mixed_exam_preflight.jsonl"),
@@ -1042,6 +1100,7 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
             inf10 = stats.circular_block_joint_inference([sample], block_len=5, replicates=1100, seed=0, study_index_s=returned_s)
             self.assertEqual(inf10["study_index_s"], 10)
             self.assertAlmostEqual(inf10["alpha_spending_threshold"], stats.alpha_spending_threshold(10))
+            self.assertEqual(inf10["passes_alpha_spending"], [True])
 
             c10 = _run_cli(
                 [
@@ -1096,17 +1155,71 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
             self.assertNotEqual(denied.returncode, 0)
             self.assertIn("auto-cooled", denied.stderr)
 
-            # 6. Check scorecard JSON + Markdown + --write before governance resets.
+            # 6. Check scorecard JSON + --markdown + --write byte parity, refuse --write to input ledger, and check exact numbers!
             sc_json = _run_cli(["scorecard"], cwd=tree_a, extra_env=env_shared)
             self.assertEqual(sc_json.returncode, 0, sc_json.stderr)
             sc_data = json.loads(sc_json.stdout)
+            self.assertEqual(sc_data["overall"]["scientific_trials"], 11)
+            self.assertEqual(sc_data["overall"]["blocked_attempts"], 2)
+            self.assertEqual(sc_data["overall"]["wasted_attempts"], 12)
+            self.assertEqual(sc_data["overall"]["total_closed_attempts"], 13)
             self.assertEqual([m["failure_tag"] for m in sc_data["forced_mutations_due"]], ["fee_death"])
             self.assertEqual([m["trial_id"] for m in sc_data["near_miss_autopsies_due"]], ["t_m_0"])
 
+            # Refuse overwriting input ledger on BOTH scorecard --write and frontier --write!
+            ledger_bytes_safe = shared_ledger.read_bytes()
+            bad_sw = _run_cli(["scorecard", "--write", str(shared_ledger)], cwd=tree_a, extra_env=env_shared)
+            self.assertNotEqual(bad_sw.returncode, 0)
+            bad_fw = _run_cli(["frontier", "--write", str(shared_ledger)], cwd=tree_a, extra_env=env_shared)
+            self.assertNotEqual(bad_fw.returncode, 0)
+            self.assertEqual(shared_ledger.read_bytes(), ledger_bytes_safe)
+
+            sc_md = _run_cli(["scorecard", "--markdown"], cwd=tree_a, extra_env=env_shared)
+            self.assertEqual(sc_md.returncode, 0, sc_md.stderr)
             sc_out = root / "SCORECARD.md"
             sc_w = _run_cli(["scorecard", "--write", str(sc_out)], cwd=tree_a, extra_env=env_shared)
             self.assertEqual(sc_w.returncode, 0, sc_w.stderr)
-            self.assertIn("Research Yield Scorecard", sc_out.read_text(encoding="utf-8"))
+            self.assertEqual(sc_md.stdout, sc_out.read_text(encoding="utf-8"))
+            self.assertIn("13 (11 / 2)", sc_md.stdout)
+            self.assertIn("92.3%", sc_md.stdout)
+
+            # Simultaneous parallel subprocess reserve contention test (proving flock serialization & distinct monotonic s).
+            pk_p1 = _make_hypothesis_pack(tree_a / "research" / "packs" / "par_1", tag="p1")
+            pk_p2 = _make_hypothesis_pack(tree_b / "research" / "packs" / "par_2", tag="p2")
+            env_par = os.environ.copy()
+            env_par["PYTHONPATH"] = str(HARNESS_SRC)
+            env_par["PM_RESEARCH_LEDGER"] = str(shared_ledger)
+            env_par.pop("PM_HARNESS_STAGE", None)
+            env_par.pop("PM_MARKET_DATA_BATCH", None)
+            proc1 = subprocess.Popen(
+                [
+                    sys.executable, "-B", "-m", "pm_harness", "reserve",
+                    "--trial-id", "t_par_1", "--pack-id", "par_1", "--mechanism-key", "mech_par_1",
+                    "--family", "weather_emos", "--venue", "kalshi", "--asset-class", "weather",
+                    "--params-json", '{"p": 1}', "--hypothesis", "Parallel 1", "--pack-dir", str(pk_p1),
+                ],
+                cwd=str(tree_a), env=env_par, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            proc2 = subprocess.Popen(
+                [
+                    sys.executable, "-B", "-m", "pm_harness", "reserve",
+                    "--trial-id", "t_par_2", "--pack-id", "par_2", "--mechanism-key", "mech_par_2",
+                    "--family", "weather_emos", "--venue", "kalshi", "--asset-class", "weather",
+                    "--params-json", '{"p": 2}', "--hypothesis", "Parallel 2", "--pack-dir", str(pk_p2),
+                ],
+                cwd=str(tree_b), env=env_par, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            out1, err1 = proc1.communicate(timeout=30)
+            out2, err2 = proc2.communicate(timeout=30)
+            self.assertEqual(proc1.returncode, 0, err1)
+            self.assertEqual(proc2.returncode, 0, err2)
+            s_pair = sorted([
+                json.loads(out1)["payload"]["assigned_study_index_s"],
+                json.loads(out2)["payload"]["assigned_study_index_s"],
+            ])
+            self.assertEqual(s_pair, [13, 14])
+            self.assertEqual(_run_cli(["complete", "--trial-id", "t_par_1", "--verdict", "NULL"], cwd=tree_a, extra_env=env_shared).returncode, 0)
+            self.assertEqual(_run_cli(["complete", "--trial-id", "t_par_2", "--verdict", "NULL"], cwd=tree_b, extra_env=env_shared).returncode, 0)
 
             # 7. Run governance CLI commands (unlock-family, record-mutation, record-autopsy, record-retrospective).
             self.assertEqual(

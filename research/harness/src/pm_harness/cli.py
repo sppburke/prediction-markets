@@ -389,6 +389,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "scorecard":
         sc = recursive.build_yield_scorecard(args.ledger, window=args.window)
         if args.write is not None:
+            if args.write.resolve() == args.ledger.resolve():
+                raise ValueError("--write output path must not resolve to the input ledger file")
             md = recursive.render_scorecard_markdown(sc)
             args.write.parent.mkdir(parents=True, exist_ok=True)
             tmp = args.write.with_suffix(args.write.suffix + ".tmp")
@@ -412,6 +414,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "frontier":
         cl = camp_ledger.CampaignLedger(args.ledger)
         if args.write is not None:
+            if args.write.resolve() == args.ledger.resolve():
+                raise ValueError("--write output path must not resolve to the input ledger file")
             brief = cl.render_frontier_brief(priors_path=args.priors, worker_count=args.workers)
             args.write.parent.mkdir(parents=True, exist_ok=True)
             tmp = args.write.with_suffix(args.write.suffix + ".tmp")

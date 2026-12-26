@@ -192,12 +192,13 @@ Only when a candidate clears **every** Stage-1 check above:
 3. **Stop immediately at lock.** Never edit registered files after hashing, never inspect `private_exam`
    or `sealed_holdout` data, record the concise design-slice lesson in `RESULT.md` for the host
    coordinator to close the reservation and distill into `research/memory/RESEARCH_PRIORS.md` via
-   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict SURVIVED_DEV --lesson "<lesson>" --distill-priors`
+   `PYTHONPATH=research/harness/src python3 -B -m pm_harness complete --trial-id <id> --verdict SURVIVED_DEV --screen-stage full_pack --pack-dir research/packs/<pack> --lesson "<lesson>" --distill-priors`
    (`distill-lesson` alone does not close a reservation; zero exam/holdout content), and hand off to
    `.agents/skills/strategy-portfolio/SKILL.md`.
 
 If no candidate clears Stage 1, leave no `REGISTRATION.sha256`, record all tested mechanisms, kill
 diagnostics, exact `KILLED_*` / `NULL` / `FAILED` verdict, and the proposed design-slice lesson truthfully
 in `RESULT.md` so the host coordinator closes the reservation in `ledger.py` with
-`complete --trial-id <id> --verdict <verdict> --lesson "<lesson>" --distill-priors`, and clean all scratch
-files.
+`complete --trial-id <id> --verdict <verdict> [--screen-stage full_pack] --lesson "<lesson>" --distill-priors`
+(passing `--screen-stage full_pack` when a scout promoted to full-pack evaluation before failing), and clean
+all scratch files.

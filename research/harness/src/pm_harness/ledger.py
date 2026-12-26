@@ -17,7 +17,7 @@ import tempfile
 from typing import Any, Sequence
 
 from . import registration
-from .evidence import TrialLedger, canonical_json_bytes
+from .evidence import GENESIS_PREV, TrialLedger, canonical_json_bytes
 
 AUM_TIERS_PATH = Path(__file__).resolve().parents[2] / "configs" / "aum_tiers.json"
 DEFAULT_PRIORS_PATH = Path(__file__).resolve().parents[3] / "memory" / "RESEARCH_PRIORS.md"
@@ -132,12 +132,20 @@ VERDICT_DEFAULT_TAGS: dict[str, tuple[str, ...]] = {
 
 EXAM_EVENT_TYPES = frozenset({"EXAM_START", "EXAM_PASS", "EXAM_FAILED", "EXAM_COMPLETE"})
 
-GOVERNANCE_EVENT_TYPES = frozenset({
-    "FAMILY_UNLOCKED",
-    "PIPELINE_MUTATION",
-    "AUTOPSY_COMPLETED",
-    "RETROSPECTIVE_COMPLETED",
-})
+
+def verify_records_chain(recs: Sequence[dict[str, Any]]) -> tuple[bool, str]:
+    """Verify hash-chain integrity over a single captured ledger snapshot."""
+    prev = GENESIS_PREV
+    for idx, rec in enumerate(recs, start=1):
+        if rec.get("seq") != idx:
+            return False, f"Sequence mismatch at line {idx}: got {rec.get('seq')}"
+        if rec.get("prev_hash") != prev:
+            return False, f"prev_hash broken at seq {idx}"
+        expected = TrialLedger._record_hash({k: v for k, v in rec.items() if k != "record_hash"})
+        if rec.get("record_hash") != expected:
+            return False, f"record_hash tamper detected at seq {idx}"
+        prev = expected
+    return True, f"OK ({len(recs)} records)"
 
 
 def load_aum_config(path: Path = AUM_TIERS_PATH) -> dict[str, Any]:
@@ -378,14 +386,9 @@ class CampaignLedger:
 
         fam_streak: dict[str, int] = {}
         fam_cooled: dict[str, bool] = {}
-        unlocks: list[dict[str, Any]] = []
-        mutations: list[dict[str, Any]] = []
         last_mutation_seq: dict[str, int] = {}
-        autopsies: list[dict[str, Any]] = []
         autopsied_trials: set[str] = set()
-        retrospectives: list[dict[str, Any]] = []
         last_retro_sci_count = 0
-        last_retro_seq = 0
 
         completed_scientific_count = 0
         max_assigned_study_index_s = 0
@@ -395,31 +398,26 @@ class CampaignLedger:
             seq = int(rec.get("seq", idx))
             p = rec.get("payload", {}) if isinstance(rec.get("payload"), dict) else {}
 
-            if ev in EXAM_EVENT_TYPES:
+            if ev.startswith("EXAM_"):
                 raise PermissionError(f"Development ledger must not contain exam event {ev!r} (seq={seq})")
 
             if ev == "FAMILY_UNLOCKED":
                 fam = str(p.get("family", ""))
                 fam_cooled[fam] = False
                 fam_streak[fam] = 0
-                unlocks.append({"seq": seq, **p})
                 continue
             if ev == "PIPELINE_MUTATION":
                 tag = str(p.get("failure_tag", ""))
                 if tag:
                     last_mutation_seq[tag] = seq
-                mutations.append({"seq": seq, **p})
                 continue
             if ev == "AUTOPSY_COMPLETED":
                 src_tid = str(p.get("source_trial_id", ""))
                 if src_tid:
                     autopsied_trials.add(src_tid)
-                autopsies.append({"seq": seq, **p})
                 continue
             if ev == "RETROSPECTIVE_COMPLETED":
                 last_retro_sci_count = completed_scientific_count
-                last_retro_seq = seq
-                retrospectives.append({"seq": seq, **p})
                 continue
 
             if ev == "PREFLIGHT_BLOCKED":
@@ -539,14 +537,9 @@ class CampaignLedger:
             "fam_cooled": fam_cooled,
             "completed_scientific_count": completed_scientific_count,
             "max_assigned_study_index_s": max_assigned_study_index_s,
-            "unlocks": unlocks,
-            "mutations": mutations,
             "last_mutation_seq": last_mutation_seq,
-            "autopsies": autopsies,
             "autopsied_trials": autopsied_trials,
-            "retrospectives": retrospectives,
             "last_retro_sci_count": last_retro_sci_count,
-            "last_retro_seq": last_retro_seq,
         }
 
     def compute_action_queues(self, hist: dict[str, Any]) -> dict[str, Any]:
@@ -777,7 +770,7 @@ class CampaignLedger:
             payload["tokens_used"] = tok_val
         if norm_tags is not None:
             payload["failure_tags"] = norm_tags
-        return self.ledger.locked_append("PREFLIGHT_BLOCKED", payload)
+        return self.ledger.locked_append("PREFLIGHT_BLOCKED", payload, validate=self.reduce_history)
 
     def complete(
         self,
@@ -845,8 +838,13 @@ class CampaignLedger:
             res_stage = res["screen_stage"]
             eff_stage = screen_stage or res_stage
 
+            if verdict == "SURVIVED_DEV" and eff_stage != "full_pack":
+                raise ValueError(
+                    f"SURVIVED_DEV requires effective screen_stage='full_pack', got {eff_stage!r}"
+                )
+
             if res_stage == "tier0_prescreen" and verdict == "SURVIVED_DEV":
-                if eff_stage != "full_pack" or pack_dir is None:
+                if pack_dir is None:
                     raise ValueError(
                         "A tier0_prescreen reservation cannot close as SURVIVED_DEV without "
                         "screen_stage='full_pack' and reservation-bound pack_dir manifest verification"
@@ -878,10 +876,10 @@ class CampaignLedger:
 
     def record_family_unlock(
         self,
-        *,
         family: str,
         unlock_type: str,
         reason: str,
+        *,
         ref_id: str = "",
     ) -> dict[str, Any]:
         """Explicitly clear hard auto-cooling on a family while preserving cumulative study counts."""
@@ -903,14 +901,15 @@ class CampaignLedger:
                 "reason": reason.strip(),
                 "ref_id": ref_id.strip(),
             },
+            validate=self.reduce_history,
         )
 
     def record_pipeline_mutation(
         self,
-        *,
         failure_tag: str,
         mutation_type: str,
         summary: str,
+        *,
         ref_id: str = "",
     ) -> dict[str, Any]:
         """Record a verified structural pipeline mutation addressing a recurring failure mode."""
@@ -932,13 +931,14 @@ class CampaignLedger:
                 "summary": summary.strip(),
                 "ref_id": ref_id.strip(),
             },
+            validate=self.reduce_history,
         )
 
     def record_autopsy_completed(
         self,
-        *,
         source_trial_id: str,
         summary: str,
+        *,
         spawned_trial_id: str = "",
         mutation_ref: str = "",
     ) -> dict[str, Any]:
@@ -975,8 +975,8 @@ class CampaignLedger:
 
     def record_retrospective(
         self,
-        *,
         summary: str,
+        *,
         window_trials: int | None = None,
         proposals: Sequence[str] = (),
     ) -> dict[str, Any]:
@@ -998,13 +998,16 @@ class CampaignLedger:
                 "summary": summary.strip(),
                 "proposals": prop_list,
             },
+            validate=self.reduce_history,
         )
 
     def summarize(self, *, worker_count: int = 10) -> dict[str, Any]:
         """Aggregate completed trials, survivors, hard-cooled streaks, alerts, and active-tier UCB1 frontier."""
         if worker_count < 1:
             raise ValueError("worker_count must be >= 1")
-        hist = self.reduce_history()
+        snapshot = self.ledger.read_all()
+        ok_chain, chain_msg = verify_records_chain(snapshot)
+        hist = self.reduce_history(snapshot)
         queues = self.compute_action_queues(hist)
         by_id = hist["by_id"]
         preflight_blocks = hist["preflight_blocks"]
@@ -1119,7 +1122,6 @@ class CampaignLedger:
         for s in eligible_uncooled[:max_tagged_fams]:
             s["allocation_bucket"] = "PROTECTED_20_EXPLORATION"
 
-        ok_chain, chain_msg = self.ledger.verify_chain()
         recent_completed = [by_id[tid] for tid, _ in completion_order[-12:]]
         blocked_ids = [r["trial_id"] for r in by_id.values() if r.get("verdict") in NON_SCIENTIFIC_VERDICTS] + [
             str(pb["trial_id"]) for pb in preflight_blocks
@@ -1129,6 +1131,7 @@ class CampaignLedger:
             "forced_mutations_due": queues["forced_mutations_due"],
             "operational_block_alerts": queues["operational_block_alerts"],
             "retrospective_due": queues["retrospective_due"],
+            "retrospective_cadence": queues["retrospective_cadence"],
             "scientific_trials_since_last_retrospective": queues["scientific_trials_since_last_retrospective"],
             "all_active_cooled": all_active_cooled,
         }
@@ -1193,8 +1196,9 @@ class CampaignLedger:
             nm_str = ", ".join(f"`{m['trial_id']}`" for m in alerts["near_miss_autopsies_due"])
             alert_lines.append(f"- **Near-miss autopsies due:** {nm_str}")
         if alerts["retrospective_due"]:
+            cadence = alerts["retrospective_cadence"]
             alert_lines.append(
-                f"- **20-study pipeline retrospective due:** `{alerts['scientific_trials_since_last_retrospective']}` scientific trials since last retrospective."
+                f"- **{cadence}-study pipeline retrospective due:** `{alerts['scientific_trials_since_last_retrospective']}` scientific trials since last retrospective."
             )
         if alert_lines:
             lines.extend(["## Recursive Pipeline Alerts (Dev-Train Only)", "", *alert_lines, ""])
