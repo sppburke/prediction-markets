@@ -8,10 +8,10 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
 1. Read `research/memory/RESEARCH_PRIORS.md` (pinned `## How Our Live Alpha Works` at the top, strictly
    `dev_train <= 2026-11-30`), `research/memory/ALPHA_ANATOMY.md`, and the dev-train-safe frontier brief
    (`PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --markdown`, which allocates
-   capacity adaptively via UCB1/Thompson scoring plus mandatory exploration floor across active-tier
-   families rather than blind fixed quotas) to pick an uncrowded family strictly inside the active
-   tier's `authorized_families` in `research/harness/configs/aum_tiers.json` and verify the mechanism
-   is NOT in `closed_dead_ends`.
+   capacity adaptively via active-tier UCB1 scoring plus a worker-scaled 20% exploration floor strictly
+   inside active-tier authorized families rather than blind fixed quotas) to pick an uncrowded family
+   strictly inside the active tier's `authorized_families` in `research/harness/configs/aum_tiers.json`
+   and verify the mechanism is NOT in `closed_dead_ends`.
 2. **Preflight first (`< 100 ms`):** Run `pm_harness preflight` (reading the staged
    `<stage>/preflight_manifest.json`) BEFORE writing `strategy.py` to verify that required datasets,
    tables, series/sports, date overlap, trade tapes, and official settlement metadata actually exist.
@@ -47,10 +47,11 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
 - Never use Kalshi Demo for pricing or shadow calibration.
 - Always price fills via exact L2 depth walk using **post-Dec-31 standard zero-promo fees** at actual order
   sizes and contract-level `fee_type` (`quadratic` vs `quadratic_with_maker_fees`) + `fee_multiplier`
-  (`venue_physics.py`, which also encodes exact Kalshi & PM US `T-60..T-1` BRTI averaging parity). Use
-  `pm_harness.replay` (`OrderBookL2`, `MakerQueueSimulator`, `MakerShadowLedger`) for deterministic FIFO
-  maker queue, cancellation-race, and markout simulation; treat `research/engine/` (`pm-replay`) as a
-  prototype compiled helper until per-market streams and fractional sizes land.
+  (`venue_physics.py`, which also encodes exact Kalshi & PM US `[T-60, T-1]` BRTI averaging parity). Use
+  `pm_harness.replay` (`L2Book`, `FifoMakerOrder`, `FifoMakerSimulator`, `compute_maker_markouts`) for
+  deterministic FIFO maker queue, cancel-on-move, cancellation-race, and markout simulation; treat
+  `research/engine/` (`pm-replay`) as a prototype compiled helper until per-market streams and fractional
+  sizes land.
 - Pass ALL Stage-1 bars:
   1. Causality suite (`pm_harness.registration.verify_causality_suite`: future truncation + separate
      market and `fair_prob` future perturbations across `>= 5` distinct **active decision timestamps**
@@ -92,11 +93,13 @@ Executed solely by the lead (`.agents/skills/strategy-portfolio/SKILL.md`) on `2
   `trial_id`) -> `EXAM_PASS` / `EXAM_FAILED` in the lead-only ledger plus an immutable `EvidenceEnvelope`.
 - Require positive net EV overall, on both halves, ex-top-2 trades / ex-best day, under delay and `1.5x`
   friction stress, markout ceilings (`<= 0.25c / 0.35c / 0.45c`), calibration superiority, step-up
-  Benjamini-Hochberg (`q <= 0.05`), and Romano-Wolf `maxT` (`L in {5, 21}` days). Because `stats.py`
-  requires `1 <= block_len <= n` (and exact `n = 21` yields degenerate complete-sample rotations for
-  `L = 21`), a `<= 21`-day unseen sample (including `Dec 1–17`, `17` days) cannot satisfy `L = 21` days on
-  its own: classify it as insufficient evidence for graduation until `n > 21` unseen exam days accumulate
-  (or an owner-approved short-window statistical design is pre-registered).
+  Benjamini-Hochberg (`q <= 0.05`), and Romano-Wolf `maxT` (`L in {5, 21}` days). Because
+  `stats.validate_block_length` requires `1 <= block_len <= n // 2` (so `L = 21` requires `n >= 42`
+  observations to prevent degenerate complete-sample rotations), a `<= 41`-day unseen sample (including
+  `Dec 1–17`, `17` days) cannot satisfy `L = 21` days on its own: score `adaptive_block_lengths(n)` (e.g.
+  `L = 5` on `Dec 1–17`) and classify `< 42` daily observations as insufficient evidence for `L = 21`
+  graduation until `n >= 42` unseen exam days accumulate (or an owner-approved short-window statistical
+  design is pre-registered).
 - Require independent zero-shared-code reproduction from `REGISTRATION.md` (`0` unexplained diffs) and
   portfolio admission under `.agents/skills/strategy-portfolio/SKILL.md` §2.
 - For any cross-venue basis strategy, require a signed Equivalence Certificate passing both structural
@@ -121,7 +124,7 @@ audit inside the authorized holdout veto (never before unlock, because TickFound
    and `--confirm-s19-approved`), then minimum-size `$1/event` live pilot (only on explicit owner go-ahead
    per `AGENTS.md`).
 3. Enforce post-settlement live-vs-backtest parity, outcome-blind `execution_physics.v1` exports
-   (closed 7-key mechanical telemetry built solely by `pm_harness.telemetry_physics.compile_execution_physics`
+   (closed 7-key mechanical telemetry built solely by `pm_harness.telemetry_physics.build_execution_physics`
    and validated by `firewall.validate_execution_physics`: `schema`, `venue`, `spread_ticks_p95`,
    `entry_effective_ms_p50`, `entry_effective_ms_p95`, `cancel_effective_ms_p50`, `cancel_effective_ms_p95`
    — strictly zero timestamps, fill counts, slippage, markouts, or PnL!), and owner-authorized resetting

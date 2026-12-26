@@ -121,8 +121,9 @@ that must be built and verified via `dev-cycle` before any domestic strategy run
 ## 5. Live drift monitoring, outcome-blind firewall and shelving (graduation prerequisites)
 
 - **Post-settlement live-vs-backtest parity:** Compare every settled live trade 1-for-1 against recorded
-  L2 + settlement-oracle replay (exact `[T-60, T]` / `[T-60, T-1]` window, station CLI report, fees). Any
-  outcome or clock mismatch halts that strategy immediately as a P0 execution bug.
+  L2 + settlement-oracle replay (verified 60-sample `[T-60, T-1]` CF Benchmarks BRTI window on both Kalshi
+  and Polymarket US, station CLI report, and contract-level fees). Any outcome or clock mismatch halts that
+  strategy immediately as a P0 execution bug.
 - **Outcome-blind live-to-research firewall (`execution_physics.v1`):** The lead owns private execution
   mirrors, lifecycle reconciliation, fee drift, realized markouts, settlement parity, and Page-CUSUM
   monitoring. Only `pm_harness publish-telemetry` may generate worker-visible `execution_physics.v1`

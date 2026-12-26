@@ -1,12 +1,13 @@
-"""Shared exact-Decimal L2 order-book, Kalshi snapshot-reset, depth-walk, and FIFO maker replay."""
+"""Shared exact-Decimal L2 order-book, Kalshi snapshot-reset, depth-walk, FIFO maker, and markout replay."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 ONE = Decimal("1")
 ZERO = Decimal("0")
+HUNDRED = Decimal("100")
 
 
 def _d(val: Decimal | str | int) -> Decimal:
@@ -29,16 +30,19 @@ class WalkResult:
 
 
 class L2Book:
-    """Binary YES/NO bid-ladder L2 book implementing Kalshi Eye's verified two-type empty semantics.
+    """Binary YES/NO bid-ladder L2 book implementing Kalshi Eye & native WS empty/reset semantics.
 
-    Kalshi Eye snapshot rules (verified across r01..r34):
-      1. First row of a new snapshot (`is_snapshot=True` with changed `seq` or `ts_recv_ns`) clears
-         BOTH YES and NO ladders before applying levels.
-      2. Known-empty snapshot (`side is None` and `seq is not None` and `ts_venue is None`) produces
-         a valid empty book (`valid=True`, empty ladders).
-      3. Unknown/corrupt reset (`side is None` and (`seq is None` or `ts_venue is not None`))
-         invalidates the book (`valid=False`) until a subsequent valid snapshot restores it.
-      4. Negative resulting depth on any delta invalidates the book until the next valid snapshot.
+    Snapshot & integrity rules:
+      1. First row of a new snapshot (`is_snapshot=True` with changed `(ts_recv_ns, seq)`) clears
+         BOTH YES and NO ladders and resets snapshot corruption state.
+      2. Known-empty snapshot: either Kalshi Eye (`side is None`, `seq is not None`, `ts_venue_ns is None`)
+         OR native `kalshi_ws.py` (`side == ""`, zero price & zero size) produces a valid empty book.
+      3. Unknown reset or any invalid price/size/side in a snapshot marks the entire snapshot corrupt
+         (`_snap_corrupt=True`, `valid=False`), clearing both ladders and rejecting all subsequent rows
+         of that snapshot until a new clean snapshot arrives.
+      4. Negative resulting depth or invalid side/price on any delta invalidates the book until the
+         next valid snapshot.
+      5. Crossed books (`best_yes_bid + best_no_bid >= 1`) refuse taker execution.
     """
 
     def __init__(self) -> None:
@@ -47,14 +51,22 @@ class L2Book:
         self.valid: bool = False
         self.last_ts_recv_ns: int = -1
         self._active_snap_key: tuple[int, int | None] | None = None
+        self._snap_corrupt: bool = False
+
+    def _invalidate(self, *, mark_snap_corrupt: bool = False) -> None:
+        self.yes_bids.clear()
+        self.no_bids.clear()
+        self.valid = False
+        if mark_snap_corrupt:
+            self._snap_corrupt = True
 
     def apply(
         self,
         *,
         ts_recv_ns: int,
         side: str | None,
-        price: Decimal | str | None,
-        size: Decimal | str | None,
+        price: Decimal | str | int | None,
+        size: Decimal | str | int | None,
         is_snapshot: bool,
         seq: int | None = None,
         ts_venue_ns: int | None = None,
@@ -66,18 +78,27 @@ class L2Book:
                 self.yes_bids.clear()
                 self.no_bids.clear()
                 self._active_snap_key = snap_key
-            if side is None:
-                if seq is not None and ts_venue_ns is None:
-                    self.valid = True  # Verified known-empty book snapshot
-                else:
-                    self.valid = False  # Unknown reset: wait for valid snapshot
-                return
-            p = _d(price) if price is not None else ZERO
-            sz = _d(size) if size is not None else ZERO
-            if not (ZERO < p < ONE) or sz < ZERO:
+                self._snap_corrupt = False
+            if self._snap_corrupt:
                 self.valid = False
                 return
-            ladder = self.yes_bids if side.lower() == "yes" else self.no_bids
+            if side is None:
+                if seq is not None and ts_venue_ns is None:
+                    self.valid = True  # Verified Kalshi Eye known-empty book snapshot
+                else:
+                    self._invalidate(mark_snap_corrupt=True)  # Unknown reset: wait for next snapshot
+                return
+            side_norm = side.lower()
+            p = _d(price) if price is not None else ZERO
+            sz = _d(size) if size is not None else ZERO
+            if side_norm == "" and p == ZERO and sz == ZERO:
+                # Native kalshi_ws.py explicit empty-book snapshot marker.
+                self.valid = True
+                return
+            if side_norm not in ("yes", "no") or not (ZERO < p < ONE) or sz < ZERO:
+                self._invalidate(mark_snap_corrupt=True)
+                return
+            ladder = self.yes_bids if side_norm == "yes" else self.no_bids
             if sz > ZERO:
                 ladder[p] = sz
             else:
@@ -87,22 +108,25 @@ class L2Book:
 
         # Delta update
         self._active_snap_key = None
+        self._snap_corrupt = False
         if not self.valid:
             return
         if side is None or price is None or size is None:
-            self.valid = False
+            self._invalidate()
+            return
+        side_norm = side.lower()
+        if side_norm not in ("yes", "no"):
+            self._invalidate()
             return
         p = _d(price)
         delta = _d(size)
         if not (ZERO < p < ONE):
-            self.valid = False
+            self._invalidate()
             return
-        ladder = self.yes_bids if side.lower() == "yes" else self.no_bids
+        ladder = self.yes_bids if side_norm == "yes" else self.no_bids
         new_sz = ladder.get(p, ZERO) + delta
         if new_sz < ZERO:
-            self.yes_bids.clear()
-            self.no_bids.clear()
-            self.valid = False
+            self._invalidate()
             return
         if new_sz == ZERO:
             ladder.pop(p, None)
@@ -129,14 +153,27 @@ class L2Book:
         yb = self.best_yes_bid()
         return (ONE - yb[0], yb[1]) if yb is not None else None
 
+    def is_crossed(self) -> bool:
+        yb = self.best_yes_bid()
+        nb = self.best_no_bid()
+        return yb is not None and nb is not None and (yb[0] + nb[0]) >= ONE
+
     def is_two_sided_uncrossed(self) -> bool:
         yb = self.best_yes_bid()
         ya = self.best_yes_ask()
         return yb is not None and ya is not None and yb[0] < ya[0]
 
+    def yes_mid(self) -> Decimal | None:
+        if not self.is_two_sided_uncrossed():
+            return None
+        yb = self.best_yes_bid()
+        ya = self.best_yes_ask()
+        assert yb is not None and ya is not None
+        return (yb[0] + ya[0]) / Decimal("2")
+
     def ask_levels(self, buy_side: str) -> list[tuple[Decimal, Decimal]]:
         """Executable ask ladder sorted cheapest-first for BUY_YES (1 - no_bid) or BUY_NO (1 - yes_bid)."""
-        if not self.valid:
+        if not self.valid or self.is_crossed():
             return []
         side = buy_side.lower()
         if side == "yes":
@@ -152,12 +189,22 @@ class L2Book:
         *,
         limit_price: Decimal | str = ONE,
         fee_fn: Callable[[Decimal, Decimal], Decimal] | None = None,
+        order_fee_fn: Callable[[Sequence[tuple[Decimal, Decimal]]], Decimal] | None = None,
     ) -> WalkResult:
-        """Walk executable opposite-side L2 depth up to limit_price with exact per-level Decimal fees."""
+        """Walk executable opposite-side L2 depth up to limit_price with exact Decimal fees.
+
+        Refuses execution on invalid or crossed books. Supply `order_fee_fn` (taking `[(price, qty), ...]`)
+        for per-order accumulated rounding (e.g. `venue_physics.kalshi_multi_fill_fee`), or `fee_fn(qty, price)`
+        for per-level fees (never both).
+        """
+        if fee_fn is not None and order_fee_fn is not None:
+            raise ValueError("Pass at most one of fee_fn or order_fee_fn")
         target = _d(contracts)
         lim = _d(limit_price)
         if target <= ZERO:
             raise ValueError("contracts must be positive")
+        if not self.valid or self.is_crossed():
+            return WalkResult(ZERO, target, ZERO, ZERO, ())
         remaining = target
         gross = ZERO
         fees = ZERO
@@ -171,6 +218,8 @@ class L2Book:
             if fee_fn is not None:
                 fees += fee_fn(qty, ask_p)
             remaining -= qty
+        if order_fee_fn is not None and fills:
+            fees = order_fee_fn(fills)
         return WalkResult(
             filled_qty=target - remaining,
             unfilled_qty=remaining,
@@ -200,7 +249,10 @@ class FifoMakerOrder:
         effective_entry_ns: int,
         queue_ahead: Decimal | int | str,
     ) -> None:
-        self.side = side.lower()
+        side_norm = side.lower()
+        if side_norm not in ("yes", "no"):
+            raise ValueError(f"Unsupported maker bid side: {side!r}")
+        self.side = side_norm
         self.price = _d(price)
         self.remaining = _d(qty)
         self.effective_entry_ns = effective_entry_ns
@@ -226,7 +278,6 @@ class FifoMakerOrder:
         tq = _d(trade_qty)
         if tq <= ZERO:
             return ZERO
-        # Trade must reach or trade through our resting bid price
         if tp > self.price:
             return ZERO
         in_race = (
@@ -235,7 +286,6 @@ class FifoMakerOrder:
             and self.cancel_request_ns <= ts_recv_ns <= self.effective_cancel_ns
         )
         if tp < self.price:
-            # Traded strictly through our price level -> queue ahead cleared
             self.queue_ahead = ZERO
             fill_q = min(self.remaining, tq)
         else:
@@ -247,3 +297,109 @@ class FifoMakerOrder:
             self.remaining -= fill_q
             self.fills.append(MakerFillEvent(ts_recv_ns=ts_recv_ns, price=self.price, qty=fill_q, in_cancel_race=in_race))
         return fill_q
+
+
+class FifoMakerSimulator:
+    """Cancel-on-move FIFO maker simulator pairing a resting `FifoMakerOrder` with live L2 updates."""
+
+    def __init__(
+        self,
+        order: FifoMakerOrder,
+        *,
+        reference_yes_mid: Decimal | str,
+        adverse_move_threshold: Decimal | str = Decimal("0.01"),
+        cancel_delay_ns: int = 100_000_000,
+    ) -> None:
+        self.order = order
+        self.reference_yes_mid = _d(reference_yes_mid)
+        self.adverse_move_threshold = _d(adverse_move_threshold)
+        if self.adverse_move_threshold <= ZERO:
+            raise ValueError("adverse_move_threshold must be strictly positive")
+        self.cancel_delay_ns = max(0, int(cancel_delay_ns))
+
+    def on_book_update(self, book: L2Book, *, ts_recv_ns: int) -> bool:
+        """Trigger cancel-on-move if the YES mid moves adversely against our resting bid side."""
+        if self.order.remaining <= ZERO or self.order.cancel_request_ns is not None:
+            return False
+        if ts_recv_ns < self.order.effective_entry_ns:
+            return False
+        mid = book.yes_mid()
+        if mid is None:
+            return False
+        # Buying YES suffers when YES mid drops; buying NO suffers when YES mid rises.
+        adverse_move = (self.reference_yes_mid - mid) if self.order.side == "yes" else (mid - self.reference_yes_mid)
+        if adverse_move >= self.adverse_move_threshold:
+            self.order.request_cancel(ts_recv_ns, self.cancel_delay_ns)
+            return True
+        return False
+
+    def on_trade(self, *, ts_recv_ns: int, trade_price: Decimal | str, trade_qty: Decimal | str, aggressor_hits_bid: bool) -> Decimal:
+        return self.order.on_trade(
+            ts_recv_ns=ts_recv_ns,
+            trade_price=trade_price,
+            trade_qty=trade_qty,
+            aggressor_hits_bid=aggressor_hits_bid,
+        )
+
+
+def compute_maker_markouts(
+    fills: Sequence[MakerFillEvent],
+    yes_mid_series: Sequence[tuple[int, Decimal | str]],
+    *,
+    side: str,
+    stream_end_ns: int | None = None,
+    horizons_ns: tuple[int, int, int] = (100_000_000, 1_000_000_000, 5_000_000_000),
+) -> dict[str, Any]:
+    """Compute causal, side-correct weighted adverse markouts (cents) at 100ms / 1s / 5s with coverage counts.
+
+    Positive markout means adverse selection (price moved against our passive bid fill):
+      - `side == "yes"`: `(fill.price - future_yes_mid) * 100`
+      - `side == "no"`:  `(fill.price - (1 - future_yes_mid)) * 100`
+
+    A horizon `h` is counted as observed for a fill ONLY when `stream_end_ns >= fill.ts_recv_ns + h`
+    and a valid midpoint exists at or before `fill.ts_recv_ns + h` (strictly causal).
+    """
+    side_norm = side.lower()
+    if side_norm not in ("yes", "no"):
+        raise ValueError(f"Unsupported maker side: {side!r}")
+    from bisect import bisect_right
+
+    mids = [(int(ts), _d(m)) for ts, m in yes_mid_series]
+    for i in range(1, len(mids)):
+        if mids[i][0] < mids[i - 1][0]:
+            raise ValueError("yes_mid_series must be sorted by non-decreasing ts_recv_ns")
+    ts_list = [ts for ts, _ in mids]
+    end_ns = stream_end_ns if stream_end_ns is not None else (ts_list[-1] if ts_list else -1)
+
+    labels = ("100ms", "1s", "5s")
+    out_markouts: dict[str, Decimal | None] = {}
+    obs_counts: dict[str, int] = {}
+
+    for label, h_ns in zip(labels, horizons_ns):
+        weighted_sum = ZERO
+        total_qty = ZERO
+        n_obs = 0
+        for fill in fills:
+            target_ts = fill.ts_recv_ns + int(h_ns)
+            if end_ns < target_ts:
+                continue
+            pos = bisect_right(ts_list, target_ts) - 1
+            if pos < 0:
+                continue
+            future_yes_mid = mids[pos][1]
+            future_side_mid = future_yes_mid if side_norm == "yes" else (ONE - future_yes_mid)
+            adverse_cents = (fill.price - future_side_mid) * HUNDRED
+            weighted_sum += adverse_cents * fill.qty
+            total_qty += fill.qty
+            n_obs += 1
+        obs_counts[label] = n_obs
+        out_markouts[label] = (weighted_sum / total_qty) if total_qty > ZERO else None
+
+    return {
+        "eligible_fills": len(fills),
+        "observed_counts": obs_counts,
+        "coverage_counts": {label: (obs_counts[label], len(fills)) for label in labels},
+        "markout_100ms_cents": out_markouts["100ms"],
+        "markout_1s_cents": out_markouts["1s"],
+        "markout_5s_cents": out_markouts["5s"],
+    }

@@ -37,16 +37,17 @@ Forensics** allocator enforced by `research/harness/src/pm_harness/ledger.py`:
 | Slot Group | Share | Mission Role |
 |---|---:|---|
 | **VOI-Ranked Yield & High-Signal Follow-Ups** | **80%** | Dynamically ranked by `ledger.py` VOI score (active AUM tier × data readiness × Empirical-Bayes posterior yield × expected capital velocity × orthogonality) — pursuing highest-EV untested paths and high-signal targeted fixes (e.g., fixing a verified calibration or margin defect) while immediately dropping dead tracks once falsified |
-| **Protected Orthogonal Exploration** | **20%** | Explicitly reserved (`>= 1` active slot) for genuinely untested causal mechanisms from `~/git/academic-papers` targeting `max(|rho_daily|, |rho_trade|) <= 0.35` vs all incumbents (prevents local-optima lock-in while capping blind churn) |
+| **Protected Orthogonal Exploration** | **20%** | Explicitly reserved (`max(1, ceil(0.20 * worker_count))` slots, strictly inside active-tier `authorized_families`) for genuinely untested or least-tested causal mechanisms from `~/git/academic-papers` targeting `max(|rho_daily|, |rho_trade|) <= 0.35` vs all incumbents (prevents local-optima lock-in while capping blind churn) |
 | **Slot 11 (Execution Forensics)** | **Special** | Runs in two physically separated contexts: (a) `dev_train` tape forensics for historical execution modeling, and (b) lead-only private operational forensics for drift/integrity monitoring. Stage-1 workers receive ONLY an immutable, independently verified `execution_physics.v1` snapshot eligible for their evaluation window |
 
 **Adapt worker depth to available compute capacity without weakening any gate:**
 - **`1–3` concurrent workers (`Precision`):** Require fast deterministic dev-only scout pre-filtering before
   launching a full pack; cap each plan at `<= 6` high-conviction rules on the highest-EV uncrowded tracks.
-- **`4–12` concurrent workers (`Balanced`):** Run interleaved `40/40/20` waves across active-tier tracks
-  with exact-cell deduplication `(mechanism_key, venue, asset_class, params)` via
-  `research/harness/src/pm_harness/ledger.py` plus coordinator review to avoid near-duplicate parameter
-  grinding (set `PM_RESEARCH_LEDGER` to a shared path when coordinating multiple worktrees).
+- **`4–12` concurrent workers (`Balanced`):** Run active-tier UCB1 `80/20` waves (`--workers <N>`)
+  across active-tier authorized families with exact-cell deduplication
+  `(mechanism_key, venue, asset_class, params)` via `research/harness/src/pm_harness/ledger.py` plus
+  coordinator review to avoid near-duplicate parameter grinding (set `PM_RESEARCH_LEDGER` to a shared
+  path when coordinating multiple worktrees).
 - **`13+` concurrent workers (`Surge`):** Expand deduplicated pathway matrices across bounded worker pools
   while strictly serializing heavy `sweep` / `private_exam` jobs (`flock` single-slot admission).
 

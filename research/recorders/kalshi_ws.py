@@ -188,7 +188,7 @@ def parse_kalshi_ws_message(obj: dict[str, Any], recv_ns: int) -> tuple[str | No
     return None, []
 
 
-def _paced_get_json(url: str, *, min_interval_s: float = 0.35, max_retries: int = 4) -> dict[str, Any]:
+def _paced_get_json_with_ts(url: str, *, min_interval_s: float = 0.35, max_retries: int = 4) -> tuple[dict[str, Any], int]:
     backoff = 1.0
     for attempt in range(max_retries):
         if attempt > 0:
@@ -196,9 +196,11 @@ def _paced_get_json(url: str, *, min_interval_s: float = 0.35, max_retries: int 
         req = urllib.request.Request(url, headers={"User-Agent": "pm-kalshi-recorder/1.0", "Accept": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
-                data = json.loads(r.read().decode("utf-8"))
+                raw = r.read()
+                recv_ns = time.time_ns()
+            data = json.loads(raw.decode("utf-8"))
             time.sleep(min_interval_s)
-            return data
+            return data, recv_ns
         except urllib.error.HTTPError as e:
             if e.code == 429 or 500 <= e.code < 600:
                 ra = e.headers.get("Retry-After")
@@ -206,6 +208,11 @@ def _paced_get_json(url: str, *, min_interval_s: float = 0.35, max_retries: int 
                 continue
             raise
     raise RuntimeError(f"Exhausted retries fetching {url}")
+
+
+def _paced_get_json(url: str, *, min_interval_s: float = 0.35, max_retries: int = 4) -> dict[str, Any]:
+    data, _ = _paced_get_json_with_ts(url, min_interval_s=min_interval_s, max_retries=max_retries)
+    return data
 
 
 def discover_us_weather_series() -> list[str]:
@@ -378,8 +385,7 @@ def backfill_historical_markets(
             url = f"{KALSHI_REST_BASE}/historical/markets?series_ticker={ser}&limit=200"
             if cursor:
                 url += f"&cursor={cursor}"
-            data = _paced_get_json(url)
-            recv_ns = time.time_ns()
+            data, recv_ns = _paced_get_json_with_ts(url)
             mkts = data.get("markets") or []
             for m in mkts:
                 sink.append((

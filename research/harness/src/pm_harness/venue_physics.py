@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_EVEN, ROUND_HALF_UP
 import math
 from typing import Any, Sequence
 
@@ -31,7 +31,7 @@ def _ceil_to_step(amount: Decimal, step: Decimal) -> Decimal:
     return units * step
 
 
-def kalshi_event_fee(
+def kalshi_event_fee_unrounded(
     contracts: Decimal | int | str,
     price: Decimal | str,
     *,
@@ -39,7 +39,7 @@ def kalshi_event_fee(
     series_type: str = "standard",
     fee_multiplier: Decimal | str | int = Decimal("1"),
 ) -> Decimal:
-    """Kalshi event contract fee in USD, rounded up to the next cent per order (supports fractional sizes)."""
+    """Exact unrounded Kalshi event fee in USD before per-order / balance-precision rounding."""
     c = _d(contracts)
     if c <= 0:
         raise ValueError("contracts must be positive")
@@ -52,15 +52,83 @@ def kalshi_event_fee(
 
     if role == "taker":
         coeff = Decimal("0.035") if series_type == "index" else Decimal("0.07")
-        return _ceil_to_step(coeff * mult * c * p * (Decimal("1") - p), CENT)
+        return coeff * mult * c * p * (Decimal("1") - p)
     if role == "maker":
         if series_type == "standard":
             return Decimal("0")
         if series_type == "maker_fee":
-            return _ceil_to_step(Decimal("0.0175") * mult * c * p * (Decimal("1") - p), CENT)
+            return Decimal("0.0175") * mult * c * p * (Decimal("1") - p)
         if series_type == "combo":
-            return _ceil_to_step(Decimal("0.00875") * mult * c, CENT)
+            return Decimal("0.00875") * mult * c
     raise ValueError(f"Unsupported role={role!r} / series_type={series_type!r}")
+
+
+def kalshi_event_fee(
+    contracts: Decimal | int | str,
+    price: Decimal | str,
+    *,
+    role: str = "taker",
+    series_type: str = "standard",
+    fee_multiplier: Decimal | str | int = Decimal("1"),
+) -> Decimal:
+    """Kalshi single-order event contract fee in USD, rounded up to the next cent."""
+    raw = kalshi_event_fee_unrounded(
+        contracts,
+        price,
+        role=role,
+        series_type=series_type,
+        fee_multiplier=fee_multiplier,
+    )
+    return _ceil_to_step(raw, CENT)
+
+
+def kalshi_multi_fill_fee(
+    fills: Sequence[tuple[Decimal | str | int, Decimal | str]],
+    *,
+    role: str = "taker",
+    series_type: str = "standard",
+    fee_multiplier: Decimal | str | int = Decimal("1"),
+    per_level_ceiling: bool = False,
+) -> Decimal:
+    """Accumulate Kalshi fees across fills of one order (`fills = [(qty, price), ...]`).
+
+    By default sums exact unrounded fees across fills of the same order before rounding up once to
+    $0.01 (matching Kalshi's order-level accumulator). Pass `per_level_ceiling=True` for strict
+    conservative per-level ceiling bounds.
+    """
+    if not fills:
+        return Decimal("0")
+    if per_level_ceiling:
+        return sum(
+            (
+                kalshi_event_fee(q, p, role=role, series_type=series_type, fee_multiplier=fee_multiplier)
+                for q, p in fills
+            ),
+            Decimal("0"),
+        )
+    unrounded = sum(
+        (
+            kalshi_event_fee_unrounded(q, p, role=role, series_type=series_type, fee_multiplier=fee_multiplier)
+            for q, p in fills
+        ),
+        Decimal("0"),
+    )
+    return _ceil_to_step(unrounded, CENT)
+
+
+def _map_kalshi_fee_type(fee_type: str | None) -> str:
+    if not fee_type or not isinstance(fee_type, str):
+        raise ValueError("Missing Kalshi fee_type metadata; refusing to guess fee schedule")
+    norm = fee_type.strip().lower()
+    mapping = {
+        "quadratic": "standard",
+        "quadratic_with_maker_fees": "maker_fee",
+        "index": "index",
+        "combo": "combo",
+    }
+    if norm not in mapping:
+        raise ValueError(f"Unsupported Kalshi fee_type metadata: {fee_type!r}")
+    return mapping[norm]
 
 
 def resolve_kalshi_event_fee(
@@ -71,28 +139,14 @@ def resolve_kalshi_event_fee(
     fee_type: str | None,
     fee_multiplier: Decimal | str | int | None,
 ) -> Decimal:
-    """Resolve Kalshi fee strictly from contract-level markets metadata (`fee_type`, `fee_multiplier`).
-
-    Fails closed when metadata is missing or unsupported instead of assuming zero maker fees.
-    """
-    if not fee_type or not isinstance(fee_type, str):
-        raise ValueError("Missing Kalshi fee_type metadata; refusing to guess fee schedule")
+    """Resolve Kalshi fee strictly from contract-level markets metadata (`fee_type`, `fee_multiplier`)."""
     if fee_multiplier is None:
         raise ValueError("Missing Kalshi fee_multiplier metadata; refusing to guess multiplier")
-    norm = fee_type.strip().lower()
-    mapping = {
-        "quadratic": "standard",
-        "quadratic_with_maker_fees": "maker_fee",
-        "index": "index",
-        "combo": "combo",
-    }
-    if norm not in mapping:
-        raise ValueError(f"Unsupported Kalshi fee_type metadata: {fee_type!r}")
     return kalshi_event_fee(
         contracts,
         price,
         role=role,
-        series_type=mapping[norm],
+        series_type=_map_kalshi_fee_type(fee_type),
         fee_multiplier=fee_multiplier,
     )
 
@@ -103,20 +157,36 @@ def polymarket_us_fee(
     *,
     role: str = "taker",
     is_combo: bool = False,
+    taker_coeff: Decimal | str = Decimal("0.0695"),
 ) -> Decimal:
-    """Polymarket US post-Dec-31, 2026 standard zero-promo fee in USD."""
+    """Polymarket US published standard API fee in USD (docs.polymarket.us/fees, zero promo rebates).
+
+    Published formulas (rounded to nearest $0.01 via banker's rounding ROUND_HALF_EVEN):
+      - Straight taker (API):  theta * C * p * (1 - p), theta = 0.0695
+      - Straight maker:        $0.00
+      - Combo taker (API):     C * p * (theta * (1 - p) + 0.06 * (1 - p)^4)
+      - Combo maker:           0.03 * C * p * (1 - p)
+    """
     c = _d(contracts)
     if c <= 0:
         raise ValueError("contracts must be positive")
     p = _d(price)
     if not (Decimal("0") < p < Decimal("1")):
         raise ValueError(f"binary price must lie strictly in (0, 1), got {p}")
+    theta = _d(taker_coeff)
+    one_minus_p = Decimal("1") - p
+
     if role == "maker":
         if is_combo:
-            return _ceil_to_step(Decimal("0.0075") * c, TENTH_MIL)
+            raw = Decimal("0.03") * c * p * one_minus_p
+            return raw.quantize(CENT, rounding=ROUND_HALF_EVEN)
         return Decimal("0")
     if role == "taker":
-        return _ceil_to_step(Decimal("0.07") * c * p * (Decimal("1") - p), TENTH_MIL)
+        if is_combo:
+            raw = c * p * (theta * one_minus_p + Decimal("0.06") * (one_minus_p ** 4))
+        else:
+            raw = theta * c * p * one_minus_p
+        return raw.quantize(CENT, rounding=ROUND_HALF_EVEN)
     raise ValueError(f"Unsupported role={role!r}")
 
 
@@ -175,12 +245,9 @@ def settlement_averaging_mean(
     venue: str,
     require_complete: bool = False,
 ) -> Decimal:
-    """Exact 60-second settlement averaging index for Kalshi and Polymarket US.
+    """Exact 60-second settlement averaging index `[T-60, T-1]` for Kalshi and Polymarket US.
 
-    Empirical Kalshi settlement parity audit (r11: 3,666/3,666 exact matches vs 508/3,666 on
-    [T-59, T] and 844/3,666 on 61 inclusive prints) established that CF Benchmarks BRTI 1-second
-    samples use the 60 half-open second labels `[T-60, T-1]`. Pass `require_complete=True` to
-    reject incomplete windows with missing or duplicate second ticks.
+    Verified 3,666/3,666 exact matches against official Kalshi settlements (r11).
     """
     if venue not in ("kalshi", "polymarket_us"):
         raise ValueError(f"Unsupported averaging venue: {venue!r}")
@@ -204,21 +271,37 @@ def dutch_book_net_edge(
     *,
     venue: str = "kalshi",
     role: str = "taker",
-    contracts: int = 1,
+    contracts: Decimal | int | str = 1,
+    fee_type: str = "quadratic",
+    fee_multiplier: Decimal | str | int = Decimal("1"),
+    is_combo: bool = False,
 ) -> Decimal:
-    """Net USD profit per contract basket for mutually exclusive exhaustive outcomes (payout = $1)."""
+    """Net USD profit for mutually exclusive exhaustive outcomes (payout = $1 * contracts)."""
     if len(ask_prices) < 2:
         raise ValueError("Dutch-book basket requires at least 2 mutually exclusive legs")
+    qty = _d(contracts)
+    if qty <= 0:
+        raise ValueError("contracts must be positive")
     prices = [_d(p) for p in ask_prices]
-    gross_cost = sum(prices, Decimal("0")) * Decimal(contracts)
+    gross_cost = sum(prices, Decimal("0")) * qty
     if venue in ("kalshi", "kalshi_events"):
-        fee_fn = kalshi_event_fee
+        total_fees = sum(
+            (
+                resolve_kalshi_event_fee(
+                    qty, p, role=role, fee_type=fee_type, fee_multiplier=fee_multiplier
+                )
+                for p in prices
+            ),
+            Decimal("0"),
+        )
     elif venue == "polymarket_us":
-        fee_fn = polymarket_us_fee
+        total_fees = sum(
+            (polymarket_us_fee(qty, p, role=role, is_combo=is_combo) for p in prices),
+            Decimal("0"),
+        )
     else:
         raise ValueError(f"Unsupported Dutch-book venue: {venue!r}")
-    total_fees = sum((fee_fn(contracts, p, role=role) for p in prices), Decimal("0"))
-    return Decimal(contracts) - gross_cost - total_fees
+    return qty - gross_cost - total_fees
 
 
 def evaluate_equivalence_certificate(
@@ -291,10 +374,7 @@ def sqrt_impact_capacity(
     *,
     y_const: float = 0.5,
 ) -> CapacityEstimate:
-    """Square-root impact law: DeltaP = Y * sigma * sqrt(Q / V).
-
-    Marginal Sharpe halves at Q = (1/9) * Q_be; total dollar profit peaks at Q = (4/9) * Q_be.
-    """
+    """Square-root impact law: DeltaP = Y * sigma * sqrt(Q / V)."""
     if edge_frac <= 0 or daily_vol_frac <= 0 or daily_volume_usd <= 0 or y_const <= 0:
         return CapacityEstimate(0.0, 0.0, 0.0, 0.0)
     q_be = daily_volume_usd * (edge_frac / (y_const * daily_vol_frac)) ** 2
@@ -309,9 +389,12 @@ def check_markout_ceilings(
     *,
     coverage_counts: dict[str, tuple[int, int]] | None = None,
     min_coverage_frac: float = 0.80,
+    require_coverage: bool = True,
 ) -> tuple[bool, list[str]]:
-    """Verify adverse-selection markouts stay under Week-1 ceilings with optional observation coverage."""
+    """Verify adverse-selection markouts stay under Week-1 ceilings with mandatory coverage evidence."""
     breaches: list[str] = []
+    if require_coverage and coverage_counts is None:
+        return False, ["missing markout coverage_counts evidence (refusing unverified zero markouts)"]
     for horizon, ceiling in MARKOUT_CEILINGS_USD.items():
         if horizon not in markouts_usd:
             breaches.append(f"missing {horizon} markout")
@@ -321,7 +404,7 @@ def check_markout_ceilings(
             breaches.append(f"{horizon} markout ${obs} > ceiling ${ceiling}")
         if coverage_counts is not None:
             pair = coverage_counts.get(horizon)
-            if pair is None or pair[1] <= 0 or (pair[0] / pair[1]) < min_coverage_frac:
+            if pair is None or pair[1] <= 0 or pair[0] <= 0 or (pair[0] / pair[1]) < min_coverage_frac:
                 breaches.append(f"{horizon} markout coverage insufficient: {pair}")
     return len(breaches) == 0, breaches
 

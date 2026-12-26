@@ -63,10 +63,11 @@ hypothesis concentration:
   signal frequency, raw gross edge `>= 2×` post-Dec-31 fees, and per-book correlation `<= 0.35` against
   active incumbents) before committing a full pack. Lock tight, high-power plans (`<= 2` free parameters,
   `<= 6` pre-registered rules) aimed at the highest-EV uncrowded frontiers for the active AUM tier.
-- **Balanced tier (`4–12` concurrent workers):** Interleave `40% Deeper / 40% Adjacent / 20% Different`
-  mechanisms plus literature-grounded wildcards while enforcing exact-cell deduplication
-  `(mechanism_key, venue, asset_class, params)` in `ledger.py` and coordinator review for near-duplicate
-  parameter variants.
+- **Balanced tier (`4–12` concurrent workers):** Follow the active-tier UCB1 `80/20` allocator in
+  `ledger.py` (`80%` ranked by Empirical-Bayes posterior yield + UCB1 uncertainty bonus + `20%`
+  worker-scaled protected orthogonal exploration inside active-tier authorized families) while enforcing
+  exact-cell deduplication `(mechanism_key, venue, asset_class, params)` and coordinator review for
+  near-duplicate parameter variants.
 - **Surge tier (`13+` concurrent workers):** Fan out deduplicated pathway matrices across distinct causal
   mechanisms under strict memory (`MemAvailable >= 8 GiB`) and disk (`>= 255 GiB` free) admission guards.
 
@@ -165,8 +166,9 @@ future rounds never repeat closed cells.
    - **Capacity & orthogonality check:**
      - Compute standalone square-root impact capacity (`pm_harness.venue_physics.sqrt_impact_capacity`:
        marginal-Sharpe cliff at `1/9` break-even, peak dollar profit at `4/9`).
-     - Verify per-book daily and trade correlation `<= 0.35` against each active incumbent separately
-       (using development-safe summaries only).
+     - Verify per-book daily and trade correlation `<= 0.35` against each active incumbent (or the frozen
+       `dev_train` baseline reference in `research/memory/ALPHA_ANATOMY.md` when no live sleeve is active)
+       separately on non-constant inputs using development-safe summaries only.
 
 ## 5. Cryptographic lock and handoff (`REGISTRATION.md` + `REGISTRATION.sha256`)
 

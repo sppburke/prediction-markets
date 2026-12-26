@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -212,6 +213,7 @@ class CampaignLedger:
         hypothesis_summary: str,
         literature_refs: list[str],
         pack_dir: str | Path,
+        execution_profile_sha256: str = "",
     ) -> dict[str, Any]:
         """Atomically pre-register a Stage-1 dev_train trial under exclusive flock."""
         dead = self.closed_dead_ends()
@@ -251,18 +253,74 @@ class CampaignLedger:
         fp = mechanism_fingerprint(mechanism_key, venue, asset_class, params)
 
         def _validate(recs: list[dict[str, Any]]) -> None:
+            verdict_by_tid: dict[str, str | None] = {}
+            fp_by_tid: dict[str, str] = {}
             for rec in recs:
-                if rec.get("event") == "PRE_REGISTERED":
-                    p = rec.get("payload", {})
-                    if p.get("trial_id") == trial_id:
+                ev = rec.get("event")
+                p = rec.get("payload", {})
+                tid = p.get("trial_id")
+                if ev == "PRE_REGISTERED" and tid:
+                    if tid == trial_id:
                         raise ValueError(f"Duplicate trial_id: {trial_id!r}")
-                    if p.get("fingerprint") == fp:
-                        raise ValueError(
-                            f"Duplicate mechanism/param fingerprint {fp} already reserved by trial {p.get('trial_id')!r}"
-                        )
+                    verdict_by_tid[tid] = None
+                    fp_by_tid[tid] = str(p.get("fingerprint", ""))
+                elif ev in ("COMPLETED", "KILLED", "FAILED") and tid in verdict_by_tid:
+                    verdict_by_tid[tid] = str(p.get("verdict", ""))
+            # Allow re-reserving a fingerprint ONLY if every prior trial with that fingerprint closed
+            # with a non-scientific verdict (BLOCKED_DATA / BLOCKED_INFRA / BLOCKED_POWER).
+            for prev_tid, prev_fp in fp_by_tid.items():
+                if prev_fp != fp:
+                    continue
+                prev_verdict = verdict_by_tid.get(prev_tid)
+                if prev_verdict not in NON_SCIENTIFIC_VERDICTS:
+                    raise ValueError(
+                        f"Duplicate mechanism/param fingerprint {fp} already reserved by trial {prev_tid!r} "
+                        f"(verdict={prev_verdict or 'OPEN'})"
+                    )
 
+        payload: dict[str, Any] = {
+            "trial_id": trial_id,
+            "pack_id": pack_id,
+            "mechanism_key": mechanism_key,
+            "family": family,
+            "venue": venue,
+            "asset_class": asset_class,
+            "aum_tier": aum_tier,
+            "fingerprint": fp,
+            "params": params,
+            "hypothesis_summary": hypothesis_summary,
+            "literature_refs": literature_refs,
+        }
+        if execution_profile_sha256:
+            payload["execution_profile_sha256"] = execution_profile_sha256.lower()
+        return self.ledger.locked_append("PRE_REGISTERED", payload, validate=_validate)
+
+    def record_preflight_block(
+        self,
+        *,
+        trial_id: str,
+        pack_id: str,
+        mechanism_key: str,
+        family: str,
+        venue: str,
+        asset_class: str,
+        aum_tier: str,
+        params: dict[str, Any],
+        block_reason: str,
+        verdict: str = "BLOCKED_DATA",
+    ) -> dict[str, Any]:
+        """Record a pre-reservation preflight block without consuming a scientific trial or blocking retries."""
+        if verdict not in NON_SCIENTIFIC_VERDICTS:
+            raise ValueError(f"record_preflight_block requires a non-scientific verdict, got {verdict!r}")
+        valid_fams = {f[0] for f in FRONTIER_FAMILIES}
+        if family not in valid_fams:
+            raise ValueError(f"Unknown family {family!r}; expected one of {sorted(valid_fams)}")
+        leaks = registration.find_oos_leaks(block_reason)
+        if leaks:
+            raise PermissionError(f"OOS/holdout leak in block_reason: {', '.join(leaks)}")
+        fp = mechanism_fingerprint(mechanism_key, venue, asset_class, params)
         return self.ledger.locked_append(
-            "PRE_REGISTERED",
+            "PREFLIGHT_BLOCKED",
             {
                 "trial_id": trial_id,
                 "pack_id": pack_id,
@@ -273,10 +331,10 @@ class CampaignLedger:
                 "aum_tier": aum_tier,
                 "fingerprint": fp,
                 "params": params,
-                "hypothesis_summary": hypothesis_summary,
-                "literature_refs": literature_refs,
+                "verdict": verdict,
+                "kill_reason": block_reason,
+                "lessons_learned": block_reason,
             },
-            validate=_validate,
         )
 
     def complete(
@@ -330,10 +388,13 @@ class CampaignLedger:
             validate=_validate,
         )
 
-    def summarize(self) -> dict[str, Any]:
-        """Aggregate completed trials, survivors, chronological null streaks, and frontier priorities."""
+    def summarize(self, *, worker_count: int = 10) -> dict[str, Any]:
+        """Aggregate completed trials, survivors, chronological null streaks, and active-tier UCB1 frontier."""
+        if worker_count < 1:
+            raise ValueError("worker_count must be >= 1")
         recs = self.ledger.read_all()
         by_id: dict[str, dict[str, Any]] = {}
+        preflight_blocks: list[dict[str, Any]] = []
         completion_order: list[tuple[str, str]] = []
 
         for rec in recs:
@@ -350,6 +411,8 @@ class CampaignLedger:
                     "kill_reason": "",
                     "lessons_learned": "",
                 }
+            elif rec["event"] == "PREFLIGHT_BLOCKED":
+                preflight_blocks.append(p)
             elif tid in by_id and rec["event"] in ("COMPLETED", "KILLED", "FAILED"):
                 verdict = str(p.get("verdict", ""))
                 by_id[tid].update({
@@ -362,12 +425,20 @@ class CampaignLedger:
                 })
                 completion_order.append((tid, verdict))
 
+        active_tier = str(self.aum_config.get("active_tier") or "tier0")
+        tier_obj = next((t for t in self.aum_config.get("tiers", []) if t.get("id") == active_tier), None)
+        raw_auth = tier_obj.get("authorized_families", []) if isinstance(tier_obj, dict) else []
+        auth_fams = set(raw_auth)
+        all_authorized = "all_domestic_capped" in auth_fams
+
         fam_stats: dict[str, dict[str, Any]] = {}
         for fam, tier, desc in FRONTIER_FAMILIES:
+            eligible = all_authorized or (fam in auth_fams)
             fam_stats[fam] = {
                 "family": fam,
                 "tier": tier,
                 "description": desc,
+                "authorized_in_active_tier": eligible,
                 "total": 0,
                 "scientific_trials": 0,
                 "blocked_trials": 0,
@@ -378,11 +449,17 @@ class CampaignLedger:
                 "consecutive_nulls": 0,
                 "stagnation_breaker_due": False,
                 "eb_posterior_yield": 0.2,
+                "ucb1_bonus": 0.0,
                 "voi_score": 0.0,
-                "allocation_bucket": "VOI_80_RANKED",
+                "allocation_bucket": "VOI_80_RANKED" if eligible else "LOCKED_HIGHER_TIER",
                 "best_sharpe": None,
                 "best_trial_id": None,
             }
+
+        for pb in preflight_blocks:
+            fam = pb.get("family")
+            if fam in fam_stats:
+                fam_stats[fam]["blocked_trials"] += 1
 
         for tid, row in by_id.items():
             fam = row.get("family")
@@ -418,49 +495,62 @@ class CampaignLedger:
             else:
                 fam_stats[fam]["consecutive_nulls"] += 1
 
-        active_tier = str(self.aum_config.get("active_tier") or "tier0")
         tier_rank = {"tier0": 0, "tier1": 1, "tier2": 2}
-        active_rank = tier_rank.get(active_tier, 0)
+        eligible_stats = [s for s in fam_stats.values() if s["authorized_in_active_tier"]]
+        total_eligible_sci = sum(s["scientific_trials"] for s in eligible_stats)
+        log_term = math.log(max(total_eligible_sci, 1) + 2.0)
 
         for st in fam_stats.values():
             st["stagnation_breaker_due"] = st["consecutive_nulls"] >= 10
-            # Empirical-Bayes Beta(1, 4) posterior yield (20% prior) with orthogonal novelty bonus & stagnation penalty.
+            # Empirical-Bayes Beta(1, 4) mean + UCB1 uncertainty bonus sqrt(2 * ln(N + 2) / (n + 1)).
             eb_yield = (st["survived"] + 1.0) / (st["scientific_trials"] + 5.0)
-            novelty = 1.35 if st["scientific_trials"] == 0 else (1.0 / (1.0 + 0.08 * st["scientific_trials"]))
+            ucb_bonus = math.sqrt((2.0 * log_term) / (st["scientific_trials"] + 1.0))
             stagnation_mult = 0.15 if st["stagnation_breaker_due"] else 1.0
-            tier_mult = 1.25 if tier_rank.get(st["tier"], 9) <= active_rank else 0.70
             st["eb_posterior_yield"] = round(eb_yield, 4)
-            st["voi_score"] = round(eb_yield * novelty * stagnation_mult * tier_mult, 4)
+            st["ucb1_bonus"] = round(ucb_bonus, 4)
+            if st["authorized_in_active_tier"]:
+                st["voi_score"] = round((eb_yield + 0.5 * ucb_bonus) * stagnation_mult, 4)
+            else:
+                st["voi_score"] = 0.0
 
-        # Rank 80% by VOI score (active tier + non-stagnant + highest EB expected yield),
-        # while tagging unexplored/least-tested orthogonal families for the protected 20% exploration budget.
+        # Active-tier families ALWAYS rank before locked higher-tier families.
         frontier = sorted(
             fam_stats.values(),
             key=lambda s: (
+                0 if s["authorized_in_active_tier"] else 1,
                 1 if s["stagnation_breaker_due"] else 0,
                 -s["voi_score"],
                 tier_rank.get(s["tier"], 9),
                 s["scientific_trials"],
+                s["family"],
             ),
         )
-        # Designate the top 2 least-explored non-stagnant families as protected 20% orthogonal exploration targets.
-        ortho_candidates = sorted(
-            (s for s in frontier if not s["stagnation_breaker_due"]),
-            key=lambda s: (s["scientific_trials"], tier_rank.get(s["tier"], 9), s["family"]),
+        # Protected 20% exploration budget scaled by worker_count, strictly within active-tier authorized families.
+        protected_slots = max(1, math.ceil(0.20 * worker_count))
+        eligible_non_stagnant = sorted(
+            (s for s in frontier if s["authorized_in_active_tier"] and not s["stagnation_breaker_due"]),
+            key=lambda s: (s["scientific_trials"], -s["ucb1_bonus"], s["family"]),
         )
-        for s in ortho_candidates[:2]:
+        # Keep at least 1 slot for VOI exploitation when >=2 eligible families exist.
+        max_tagged_fams = min(protected_slots, max(1, len(eligible_non_stagnant) - 1)) if len(eligible_non_stagnant) > 1 else len(eligible_non_stagnant)
+        for s in eligible_non_stagnant[:max_tagged_fams]:
             s["allocation_bucket"] = "PROTECTED_20_EXPLORATION"
+
         ok_chain, chain_msg = self.ledger.verify_chain()
         recent_completed = [by_id[tid] for tid, _ in completion_order[-12:]]
+        blocked_ids = [r["trial_id"] for r in by_id.values() if r.get("verdict") in NON_SCIENTIFIC_VERDICTS] + [
+            str(pb["trial_id"]) for pb in preflight_blocks
+        ]
         return {
             "chain_ok": ok_chain,
             "chain_msg": chain_msg,
+            "active_tier": active_tier,
+            "worker_count": worker_count,
+            "protected_exploration_slots": protected_slots,
             "total_trials": len(by_id),
             "open_trials": self.ledger.open_trial_ids(),
             "survivors": [r for r in by_id.values() if r.get("verdict") == "SURVIVED_DEV"],
-            "blocked_data_trials": [
-                r["trial_id"] for r in by_id.values() if r.get("verdict") in NON_SCIENTIFIC_VERDICTS
-            ],
+            "blocked_data_trials": blocked_ids,
             "recent_lessons": [
                 {
                     "trial_id": r["trial_id"],
@@ -474,27 +564,34 @@ class CampaignLedger:
             "frontier": frontier,
         }
 
-    def render_frontier_brief(self, *, priors_path: str | Path = DEFAULT_PRIORS_PATH) -> str:
+    def render_frontier_brief(self, *, priors_path: str | Path = DEFAULT_PRIORS_PATH, worker_count: int = 10) -> str:
         """Generate a dev-train-safe Markdown brief pinned with live alpha anatomy first."""
-        s = self.summarize()
+        s = self.summarize(worker_count=worker_count)
         lines = [
             "# Research Frontier Brief (Dev-Train Safe — Zero Exam/Holdout Data)",
             "",
-            f"- Ledger integrity: `{s['chain_msg']}` | Total trials: `{s['total_trials']}` | Open: `{len(s['open_trials'])}` | Dev survivors: `{len(s['survivors'])}` | Blocked (data/infra/power): `{len(s['blocked_data_trials'])}`",
-            "- Allocator: **Empirical-Bayes VOI 80/20** (`80%` ranked by expected risk-adjusted yield + `20%` protected orthogonal exploration; `BLOCKED_DATA`/`BLOCKED_INFRA`/`BLOCKED_POWER` never poison stagnation streaks).",
+            f"- Ledger integrity: `{s['chain_msg']}` | Active tier: `{s['active_tier']}` | Total trials: `{s['total_trials']}` | Open: `{len(s['open_trials'])}` | Dev survivors: `{len(s['survivors'])}` | Blocked (data/infra/power): `{len(s['blocked_data_trials'])}`",
+            f"- Allocator: **Active-Tier UCB1 80/20** (`worker_count={s['worker_count']}`, `protected_exploration_slots={s['protected_exploration_slots']}`; `BLOCKED_DATA`/`BLOCKED_INFRA`/`BLOCKED_POWER` never poison stagnation streaks or lock fingerprints).",
             "",
         ]
         live_alpha = extract_live_alpha_section(priors_path)
         if live_alpha:
             lines.extend([live_alpha, ""])
         lines.extend([
-            "## Priority Frontier Queue (VOI 80/20 Ranked — Attack Highest Yield & Protected Orthogonal Slots)",
+            "## Priority Frontier Queue (Active-Tier UCB1 Ranked — Attack Highest UCB1 & Protected Exploration Slots)",
             "",
-            "| Priority | Tier | Family | Survived / Sci (Blocked) | Study s | VOI | Bucket | Consec. Nulls | Status | Description |",
+            "| Priority | Tier | Family | Survived / Sci (Blocked) | Study s | UCB1 Score | Bucket | Consec. Nulls | Status | Description |",
             "|---:|---|---|---:|---:|---:|---|---:|---|---|",
         ])
         for idx, f in enumerate(s["frontier"], start=1):
-            status = "STAGNATION AUTOPSY DUE" if f["stagnation_breaker_due"] else ("UNEXPLORED" if f["scientific_trials"] == 0 else "ACTIVE")
+            if not f["authorized_in_active_tier"]:
+                status = "LOCKED (HIGHER TIER)"
+            elif f["stagnation_breaker_due"]:
+                status = "STAGNATION AUTOPSY DUE"
+            elif f["scientific_trials"] == 0:
+                status = "UNEXPLORED"
+            else:
+                status = "ACTIVE"
             lines.append(
                 f"| {idx} | `{f['tier']}` | `{f['family']}` | {f['survived']} / {f['scientific_trials']} ({f['blocked_trials']}) | {f['study_index_s']} | {f['voi_score']:.4f} | `{f['allocation_bucket']}` | {f['consecutive_nulls']} | {status} | {f['description']} |"
             )

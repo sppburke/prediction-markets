@@ -205,11 +205,15 @@ class VenuePhysicsTests(unittest.TestCase):
             venue_physics.kalshi_event_fee(100, "0.50", role="maker", series_type="maker_fee"),
             Decimal("0.44"),
         )
-        self.assertEqual(venue_physics.polymarket_us_fee(1, "0.50", role="taker"), Decimal("0.0175"))
+        # Verified official Polymarket US schedule (docs.polymarket.us/fees):
+        # Straight taker: round_half_even(0.0695 * C * p * (1 - p), $0.01) -> 100 @ 0.50 = $1.74, 1 @ 0.50 = $0.02
+        # Combo maker:    round_half_even(0.03 * C * p * (1 - p), $0.01)   -> 100 @ 0.10 = $0.27
+        self.assertEqual(venue_physics.polymarket_us_fee(1, "0.50", role="taker"), Decimal("0.02"))
+        self.assertEqual(venue_physics.polymarket_us_fee(100, "0.50", role="taker"), Decimal("1.74"))
         self.assertEqual(venue_physics.polymarket_us_fee(100, "0.50", role="maker"), Decimal("0"))
         self.assertEqual(
-            venue_physics.polymarket_us_fee(10, "0.50", role="maker", is_combo=True),
-            Decimal("0.0750"),
+            venue_physics.polymarket_us_fee(100, "0.10", role="maker", is_combo=True),
+            Decimal("0.27"),
         )
         self.assertEqual(venue_physics.kalshi_perp_fee("10000", role="maker"), Decimal("0.1200"))
         self.assertEqual(
@@ -250,10 +254,15 @@ class VenuePhysicsTests(unittest.TestCase):
         self.assertAlmostEqual(cap.marginal_sharpe_cliff_usd, 1600.0 / 9.0, places=6)
         self.assertAlmostEqual(cap.peak_profit_q_usd, 1600.0 * 4.0 / 9.0, places=6)
 
-        ok, breaches = venue_physics.check_markout_ceilings({"100ms": "0.0020", "1s": "0.0030", "5s": "0.0040"})
+        cov = {"100ms": (30, 30), "1s": (30, 30), "5s": (30, 30)}
+        ok, breaches = venue_physics.check_markout_ceilings(
+            {"100ms": "0.0020", "1s": "0.0030", "5s": "0.0040"}, coverage_counts=cov
+        )
         self.assertTrue(ok)
         self.assertEqual(breaches, [])
-        ok_bad, breaches_bad = venue_physics.check_markout_ceilings({"100ms": "0.0030", "1s": "0.0030", "5s": "0.0040"})
+        ok_bad, breaches_bad = venue_physics.check_markout_ceilings(
+            {"100ms": "0.0030", "1s": "0.0030", "5s": "0.0040"}, coverage_counts=cov
+        )
         self.assertFalse(ok_bad)
         self.assertEqual(len(breaches_bad), 1)
 

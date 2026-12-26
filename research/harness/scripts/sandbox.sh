@@ -121,6 +121,7 @@ fi
 # Read-only academic-papers RAG database when present
 if [[ -d "$PAPERS_ROOT/rag" ]]; then
   BWRAP_ARGS+=(--ro-bind "$PAPERS_ROOT/rag" "$PAPERS_ROOT/rag")
+  BWRAP_ARGS+=(--setenv ACADEMIC_PAPERS_DB "$PAPERS_ROOT/rag/academic.db")
 fi
 if [[ -d "$PAPERS_ROOT/_tools" ]]; then
   BWRAP_ARGS+=(--ro-bind "$PAPERS_ROOT/_tools" "$PAPERS_ROOT/_tools")

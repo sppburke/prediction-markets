@@ -1,18 +1,21 @@
-"""Outcome-blind, zero-lookahead execution_physics.v1 telemetry sanitizer, publisher, and verifier."""
+"""Outcome-blind, zero-lookahead execution_physics.v1 telemetry sanitizer, adapter, publisher, and verifier."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import tempfile
 from typing import Any, Sequence
 
-from . import evidence, firewall, registration
+from . import evidence, firewall, registration, replay
 
 CADENCE_STEP = 30
 VALID_EXECUTION_MODES = frozenset({"tape_dev", "shadow", "live"})
+_MICROS = Decimal("1000000")
 
 
 def _nearest_rank_quantile(sorted_vals: Sequence[int], q: float) -> int:
@@ -37,6 +40,76 @@ class TelemetryPublication:
     receipt: dict[str, Any]
 
 
+def kalshi_book_rows_to_observations(
+    book_rows: Sequence[dict[str, Any]],
+    *,
+    execution_mode: str = "tape_dev",
+    cutoff_ns: int | None = None,
+) -> list[dict[str, Any]]:
+    """Offline mechanical adapter converting recorded `kalshi_ws.py` book_l2 rows into telemetry observations.
+
+    Runs strictly outside the asynchronous capture loop. Replays frames through `replay.L2Book`
+    (honoring native empty-snapshot markers `side == ""` with zero price/size) and emits one
+    outcome-blind spread observation per valid two-sided uncrossed book state.
+    """
+    if execution_mode not in VALID_EXECUTION_MODES:
+        raise ValueError(f"Unsupported execution_mode {execution_mode!r}")
+    books: dict[str, replay.L2Book] = {}
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(book_rows):
+        ts_recv_ns = _strict_int(row["ts_recv_ns"], "ts_recv_ns")
+        if cutoff_ns is not None and ts_recv_ns > cutoff_ns:
+            continue
+        ticker = str(row.get("ticker") or "")
+        if not ticker:
+            continue
+        ts_venue_ms = row.get("ts_venue_ms")
+        ts_event_ns = (int(ts_venue_ms) * 1_000_000) if (ts_venue_ms is not None and int(ts_venue_ms) > 0) else ts_recv_ns
+        seq_raw = row.get("seq")
+        seq = int(seq_raw) if seq_raw is not None else None
+        is_snap = bool(row.get("is_snapshot", False))
+        side = row.get("side")
+
+        if "price_micros" in row and "size_micros" in row:
+            p_dec = Decimal(int(row["price_micros"])) / _MICROS
+            s_dec = Decimal(int(row["size_micros"])) / _MICROS
+        else:
+            p_dec = Decimal(str(row["price"])) if row.get("price") is not None else Decimal("0")
+            s_dec = Decimal(str(row["size"])) if row.get("size") is not None else Decimal("0")
+
+        book = books.setdefault(ticker, replay.L2Book())
+        book.apply(
+            ts_recv_ns=ts_recv_ns,
+            side=side,
+            price=p_dec,
+            size=s_dec,
+            is_snapshot=is_snap,
+            seq=seq,
+            ts_venue_ns=(ts_event_ns if (ts_venue_ms is not None and int(ts_venue_ms) > 0) else None),
+        )
+        if not book.is_two_sided_uncrossed():
+            continue
+        yb = book.best_yes_bid()
+        ya = book.best_yes_ask()
+        assert yb is not None and ya is not None
+        spread_ticks = int(((ya[0] - yb[0]) * Decimal("100")).to_integral_value())
+        if not (1 <= spread_ticks <= 99):
+            continue
+        out.append({
+            "obs_id": f"{ticker}:{ts_recv_ns}:{seq if seq is not None else idx}:{idx}",
+            "venue": "kalshi",
+            "execution_mode": execution_mode,
+            "ts_event_ns": min(ts_event_ns, ts_recv_ns),
+            "ts_recv_ns": ts_recv_ns,
+            "ts_avail_ns": ts_recv_ns,
+            "ts_horizon_end_ns": ts_recv_ns,
+            "spread_ticks": spread_ticks,
+            "entry_effective_ms": None,
+            "cancel_effective_ms": None,
+        })
+    return out
+
+
 def build_execution_physics(
     observations: Sequence[dict[str, Any]],
     *,
@@ -44,17 +117,20 @@ def build_execution_physics(
     execution_mode: str,
     cutoff_ns: int,
     cadence_step: int = CADENCE_STEP,
+    prior_published_ids: Sequence[str] | None = None,
 ) -> TelemetryPublication:
     """Build a strictly outcome-blind, causally eligible `execution_physics.v1` profile.
 
     Invariants enforced:
       - Single execution mode (`tape_dev`, `shadow`, or `live`) — never mixed.
       - Strict temporal eligibility: max(ts_event_ns, ts_recv_ns, ts_avail_ns, ts_horizon_end_ns) <= cutoff_ns.
-      - Deduplication by `obs_id` with fail-closed rejection of contradictory duplicates.
-      - Fixed deterministic cadence (`N // cadence_step * cadence_step >= cadence_step`): partial batches
-        never alter output bytes.
+      - Deduplication by `obs_id` checking the FULL tuple (spread, latencies, all 4 timestamps).
+      - Fixed deterministic cadence (`N // cadence_step * cadence_step >= cadence_step`): preserves
+        arrival stability on timestamp ties and pins any `prior_published_ids` cohort so partial batches
+        (and late-arriving observations) NEVER mutate already-published bytes.
       - Per-metric minimum support (`>= cadence_step` observations for entry/cancel latency; else null pair).
-      - Strictly invariant to any private outcome, PnL, markout, direction, or shelving fields (ignored/rejected).
+      - `artifact_sha256` hashes exact published file bytes (`canonical_json_bytes(profile) + b"\\n"`),
+        matching independent `sha256sum` checks.
     """
     if venue not in firewall.APPROVED_EXECUTION_VENUES:
         raise ValueError(f"Unsupported venue {venue!r}")
@@ -63,9 +139,9 @@ def build_execution_physics(
     if cadence_step < 30 or cadence_step % 30 != 0:
         raise ValueError("cadence_step must be a positive multiple of 30")
 
-    seen: dict[str, tuple[int, int | None, int | None, int]] = {}
+    # obs_id -> (spread, entry_ms, cancel_ms, ts_event, ts_recv, ts_avail, ts_end, obs_max)
+    seen: dict[str, tuple[int, int | None, int | None, int, int, int, int, int]] = {}
     ordered_ids: list[str] = []
-    max_obs_ns = 0
 
     for raw in observations:
         if raw.get("venue") != venue:
@@ -106,7 +182,7 @@ def build_execution_physics(
             if cancel_ms < 0 or cancel_ms > 60_000:
                 raise ValueError(f"cancel_effective_ms out of bounds for {obs_id!r}: {cancel_ms}")
 
-        proj = (spread, entry_ms, cancel_ms, obs_max)
+        proj = (spread, entry_ms, cancel_ms, ts_event, ts_recv, ts_avail, ts_end, obs_max)
         if obs_id in seen:
             if seen[obs_id] != proj:
                 raise ValueError(f"Contradictory duplicate telemetry observation for obs_id={obs_id!r}")
@@ -121,13 +197,29 @@ def build_execution_physics(
             f"UNCALIBRATED: only {qualified_n} qualified observations (< cadence_step {cadence_step})"
         )
 
-    # Sort deterministically by (obs_max_ns, obs_id) and freeze strictly the first `published_n` entries
-    # so trailing incomplete-batch observations (e.g. obs 31..59) leave output bytes 100% unchanged!
-    frozen_ids = sorted(ordered_ids, key=lambda oid: (seen[oid][3], oid))[:published_n]
+    # Freeze previously published cohort when provided, and extend purely by stable arrival order on obs_max
+    # (Timsort never reorders tied timestamps by obs_id, so trailing tied observations never mutate a batch!).
+    pinned: list[str] = []
+    pinned_set: set[str] = set()
+    if prior_published_ids:
+        for pid in prior_published_ids:
+            if pid not in seen:
+                raise ValueError(f"Previously published obs_id {pid!r} missing from observations")
+            if pid not in pinned_set:
+                pinned.append(pid)
+                pinned_set.add(pid)
+        if len(pinned) > published_n:
+            raise ValueError(f"Prior published cohort ({len(pinned)}) exceeds current published_n ({published_n})")
+
+    remaining_ids = [oid for oid in ordered_ids if oid not in pinned_set]
+    # Stable sort by obs_max ONLY (preserving exact append order within ties).
+    remaining_sorted = sorted(remaining_ids, key=lambda oid: seen[oid][7])
+    frozen_ids = (pinned + remaining_sorted)[:published_n]
+
     spreads = sorted(seen[oid][0] for oid in frozen_ids)
     entries = sorted(seen[oid][1] for oid in frozen_ids if seen[oid][1] is not None)
     cancels = sorted(seen[oid][2] for oid in frozen_ids if seen[oid][2] is not None)
-    max_obs_ns = max(seen[oid][3] for oid in frozen_ids)
+    max_obs_ns = max(seen[oid][7] for oid in frozen_ids)
 
     if len(entries) >= cadence_step:
         e_p50: int | None = _nearest_rank_quantile(entries, 0.50)
@@ -153,11 +245,12 @@ def build_execution_physics(
         "cancel_effective_ms_p95": c_p95,
     }
     firewall.validate_execution_physics(profile)
-    raw_bytes = evidence.canonical_json_bytes(profile)
-    leaks = registration.find_oos_leaks(raw_bytes.decode("utf-8"))
+    # Standardize digest on exact published file bytes (canonical JSON + trailing newline) so sha256sum matches!
+    file_bytes = evidence.canonical_json_bytes(profile) + b"\n"
+    leaks = registration.find_oos_leaks(file_bytes.decode("utf-8"))
     if leaks:
         raise PermissionError(f"Forbidden OOS token in execution_physics.v1: {', '.join(leaks)}")
-    digest = hashlib.sha256(raw_bytes).hexdigest()
+    digest = hashlib.sha256(file_bytes).hexdigest()
 
     receipt = {
         "schema": "pm-telemetry-receipt/v1",
@@ -167,6 +260,7 @@ def build_execution_physics(
         "max_observation_ns": max_obs_ns,
         "qualified_observations": qualified_n,
         "published_cadence_n": published_n,
+        "published_obs_ids": frozen_ids,
         "entry_latency_support": len(entries),
         "cancel_latency_support": len(cancels),
         "artifact_sha256": digest,
@@ -228,20 +322,26 @@ def verify_execution_physics(
     profile_path: str | Path,
     *,
     expected_sha256: str | None = None,
+    require_expected_sha256: bool = True,
 ) -> tuple[dict[str, Any], str]:
-    """Load, firewall-validate, and digest-verify a worker-visible execution_physics.v1 JSON file."""
+    """Load, firewall-validate, and byte-exact SHA-256 verify a worker-visible execution_physics.v1 file."""
     p = Path(profile_path)
     if p.is_symlink() or not p.is_file():
         raise ValueError(f"Invalid or symlinked execution_physics file: {p}")
-    text = p.read_text(encoding="utf-8")
+    raw_bytes = p.read_bytes()
+    text = raw_bytes.decode("utf-8")
     leaks = registration.find_oos_leaks(text)
     if leaks:
         raise PermissionError(f"OOS/holdout leak in execution_physics file: {', '.join(leaks)}")
-    import json
 
     doc = json.loads(text)
     firewall.validate_execution_physics(doc)
-    actual_sha = hashlib.sha256(evidence.canonical_json_bytes(doc)).hexdigest()
+    expected_canonical = evidence.canonical_json_bytes(doc) + b"\n"
+    if raw_bytes != expected_canonical:
+        raise ValueError(f"Execution physics file {p} is not in canonical byte format")
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if require_expected_sha256 and not expected_sha256:
+        raise ValueError("expected_sha256 is required to verify execution_physics against frozen reservation")
     if expected_sha256 is not None and actual_sha != expected_sha256.lower():
         raise ValueError(
             f"Execution physics digest mismatch for {p}: expected {expected_sha256}, got {actual_sha}"

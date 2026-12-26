@@ -428,14 +428,34 @@ def check_parameter_plateau(
     return (min_nb > 0.0 and ratio >= min_neighbor_fraction), ratio
 
 
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    """Strict recursive JSON equality preserving bool vs int and exact Decimal numeric values."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, Decimal)) and isinstance(b, (int, Decimal)):
+        return Decimal(a) == Decimal(b)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def compare_golden_traces(
     expected_jsonl: str | Path,
     actual_jsonl: str | Path,
+    *,
+    required_fields: Sequence[str] = (),
 ) -> tuple[bool, list[str]]:
     """Compare golden_inputs/golden_intents/golden_execution JSONL traces record-by-record.
 
-    Verifies exact decision, refusal, fill, fee, and cash parity across Python research,
-    zero-shared-code lead audits, and Rust production replay with zero silent omissions.
+    Enforces non-empty decision coverage, exact Decimal numeric parsing (zero float rounding),
+    strict JSON type equality (`False != 0`), and optional required record keys across Python
+    research, zero-shared-code lead audits, and Rust production replay.
     """
     import json
 
@@ -448,20 +468,37 @@ def compare_golden_traces(
 
     exp_lines = [ln for ln in exp_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
     act_lines = [ln for ln in act_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not exp_lines:
+        return False, ["Expected golden trace is empty (must contain at least one decision record)"]
+    if not act_lines:
+        return False, ["Actual trace is empty (must contain at least one decision record)"]
+
     diffs: list[str] = []
     if len(exp_lines) != len(act_lines):
         diffs.append(f"Trace record count mismatch: expected {len(exp_lines)}, actual {len(act_lines)}")
 
+    req_set = set(required_fields)
     for idx, (el, al) in enumerate(zip(exp_lines, act_lines)):
         try:
-            e_obj = json.loads(el)
-            a_obj = json.loads(al)
+            e_obj = json.loads(el, parse_float=Decimal)
+            a_obj = json.loads(al, parse_float=Decimal)
         except json.JSONDecodeError as exc:
             diffs.append(f"Malformed JSON at line {idx + 1}: {exc}")
             continue
-        if e_obj != a_obj:
-            keys = sorted(set(e_obj.keys()) | set(a_obj.keys())) if isinstance(e_obj, dict) and isinstance(a_obj, dict) else []
-            changed = [k for k in keys if e_obj.get(k) != a_obj.get(k)] if keys else ["<value>"]
+        if not isinstance(e_obj, dict) or not e_obj:
+            diffs.append(f"Line {idx + 1} expected record must be a non-empty JSON object")
+            continue
+        if not isinstance(a_obj, dict) or not a_obj:
+            diffs.append(f"Line {idx + 1} actual record must be a non-empty JSON object")
+            continue
+        missing_e = sorted(req_set - set(e_obj.keys()))
+        missing_a = sorted(req_set - set(a_obj.keys()))
+        if missing_e or missing_a:
+            diffs.append(f"Line {idx + 1} missing required fields: expected_missing={missing_e} actual_missing={missing_a}")
+            continue
+        if not _strict_json_equal(e_obj, a_obj):
+            keys = sorted(set(e_obj.keys()) | set(a_obj.keys()))
+            changed = [k for k in keys if k not in e_obj or k not in a_obj or not _strict_json_equal(e_obj[k], a_obj[k])]
             diffs.append(f"Line {idx + 1} mismatch on fields {changed}: expected={e_obj!r} actual={a_obj!r}")
             if len(diffs) >= 20:
                 break

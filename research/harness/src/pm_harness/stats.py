@@ -145,19 +145,20 @@ def romano_wolf_maxt_pvalues(
     validate_block_length(n, block_len)
 
     obs_means = [sum(a) / n for a in arms]
-    obs_stds = [
-        math.sqrt(sum((x - m) ** 2 for x in a) / max(n - 1, 1))
-        for a, m in zip(arms, obs_means)
-    ]
-    obs_t = [
-        (m / (sd / math.sqrt(n))) if sd > 0 else (math.inf if m > 0 else 0.0)
-        for m, sd in zip(obs_means, obs_stds)
-    ]
+    obs_t: list[float] = []
+    for idx_a, (a, m) in enumerate(zip(arms, obs_means)):
+        if min(a) == max(a):
+            raise ValueError(f"arm[{idx_a}] has zero variance (constant series); t-statistic is undefined")
+        sd = math.sqrt(sum((x - m) ** 2 for x in a) / max(n - 1, 1))
+        if sd == 0.0:
+            raise ValueError(f"arm[{idx_a}] has zero variance; t-statistic is undefined")
+        obs_t.append(m / (sd / math.sqrt(n)))
     centered = [[x - m for x in a] for a, m in zip(arms, obs_means)]
 
     rng = random.Random(seed)
     n_blocks = (n + block_len - 1) // block_len
     exceed = [0] * len(arms)
+    all_degenerate_draws = 0
 
     for _ in range(replicates):
         idxs: list[int] = []
@@ -168,16 +169,32 @@ def romano_wolf_maxt_pvalues(
                     break
                 idxs.append((st + off) % n)
         max_null_t = -math.inf
+        any_non_degenerate = False
         for c_arm in centered:
-            bm = sum(c_arm[i] for i in idxs) / n
-            bvar = sum((c_arm[i] - bm) ** 2 for i in idxs) / max(n - 1, 1)
-            bsd = math.sqrt(bvar)
-            bt = (bm / (bsd / math.sqrt(n))) if bsd > 0 else 0.0
+            vals = [c_arm[i] for i in idxs]
+            bm = sum(vals) / n
+            if min(vals) == max(vals):
+                # Consistent sign limit for zero-variance centered bootstrap resample:
+                # positive constant centered sample yields +inf (never 0.0!), negative yields -inf.
+                bt = math.inf if bm > 0.0 else (-math.inf if bm < 0.0 else 0.0)
+            else:
+                bvar = sum((v - bm) ** 2 for v in vals) / max(n - 1, 1)
+                bsd = math.sqrt(bvar)
+                if bsd == 0.0:
+                    bt = math.inf if bm > 0.0 else (-math.inf if bm < 0.0 else 0.0)
+                else:
+                    any_non_degenerate = True
+                    bt = bm / (bsd / math.sqrt(n))
             if bt > max_null_t:
                 max_null_t = bt
+        if not any_non_degenerate:
+            all_degenerate_draws += 1
         for a_idx, t_val in enumerate(obs_t):
             if max_null_t >= t_val:
                 exceed[a_idx] += 1
+
+    if all_degenerate_draws == replicates:
+        raise ValueError("Collapsed zero-variance null bootstrap distribution across all replicates")
 
     return [(e + 1) / (replicates + 1) for e in exceed]
 
@@ -275,9 +292,22 @@ def shrink_edge_empirical_bayes(
     prior_sd: float,
     z_lower: float = 1.6448536269514722,
 ) -> dict[str, float]:
-    """Normal-normal hierarchical Empirical-Bayes edge shrinkage with conservative lower bound."""
-    if standard_error <= 0.0 or prior_sd < 0.0:
-        raise ValueError("standard_error must be > 0 and prior_sd must be >= 0")
+    """Normal-normal shrinkage conditional on supplied prior parameters (mu_0, tau_0).
+
+    Callers estimating (prior_mean, prior_sd) empirically across a family should fit them strictly
+    on dev_train history before locking. All inputs must be finite.
+    """
+    for name, val in (
+        ("observed_edge", observed_edge),
+        ("standard_error", standard_error),
+        ("prior_mean", prior_mean),
+        ("prior_sd", prior_sd),
+        ("z_lower", z_lower),
+    ):
+        if not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+    if standard_error <= 0.0 or prior_sd < 0.0 or z_lower < 0.0:
+        raise ValueError("standard_error must be > 0, prior_sd >= 0, and z_lower >= 0")
     s2 = standard_error * standard_error
     t2 = prior_sd * prior_sd
     weight = t2 / (t2 + s2) if (t2 + s2) > 0.0 else 0.0
@@ -292,11 +322,14 @@ def shrink_edge_empirical_bayes(
 
 
 def pearson_corr_checked(xs: Sequence[float], ys: Sequence[float]) -> float | None:
-    """Pearson correlation returning None (undefined) when either series has zero variance."""
+    """Pearson correlation returning None (undefined) when either series is constant / zero-variance."""
     ax = _check_finite_seq(xs, "xs")
     ay = _check_finite_seq(ys, "ys")
     if len(ax) != len(ay) or len(ax) < 2:
         raise ValueError("Need at least 2 aligned finite observations for correlation")
+    # Detect constant input directly BEFORE float centering (avoids tiny float-mean residual drift on e.g. [0.11]*10).
+    if min(ax) == max(ax) or min(ay) == max(ay):
+        return None
     mx = sum(ax) / len(ax)
     my = sum(ay) / len(ay)
     num = sum((x - mx) * (y - my) for x, y in zip(ax, ay))
@@ -353,8 +386,18 @@ def quarter_kelly_binary_fraction(
     kelly_scale: float = 0.25,
 ) -> float:
     """Fractional Kelly stake fraction for buying YES at market_price + fee (payout $1)."""
+    for name, val in (
+        ("true_prob", true_prob),
+        ("market_price", market_price),
+        ("fee_per_contract", fee_per_contract),
+        ("kelly_scale", kelly_scale),
+    ):
+        if not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be finite")
     if not (0.0 < true_prob < 1.0):
         raise ValueError("true_prob must lie in (0, 1)")
+    if kelly_scale <= 0.0 or fee_per_contract < 0.0:
+        raise ValueError("kelly_scale must be > 0 and fee_per_contract >= 0")
     eff_cost = market_price + fee_per_contract
     if not (0.0 < eff_cost < 1.0):
         return 0.0
@@ -363,3 +406,50 @@ def quarter_kelly_binary_fraction(
         return 0.0
     full_kelly = edge / (1.0 - eff_cost)
     return max(0.0, kelly_scale * full_kelly)
+
+
+def validate_binary_simplex_allocation(
+    weights: Sequence[float] | dict[str, float],
+    *,
+    max_total: float = 1.0,
+    tol: float = 1e-12,
+) -> tuple[bool, float]:
+    """Validate 100%-collateralized binary simplex constraint: all w_i >= 0 and sum(w_i) <= max_total."""
+    if not math.isfinite(float(max_total)) or max_total <= 0.0:
+        raise ValueError("max_total must be finite and > 0")
+    vals = list(weights.values()) if isinstance(weights, dict) else list(weights)
+    clean: list[float] = []
+    for w in vals:
+        fw = float(w)
+        if not math.isfinite(fw):
+            raise ValueError(f"Non-finite allocation weight: {w!r}")
+        if fw < 0.0:
+            return False, sum(clean) + fw
+        clean.append(fw)
+    total = sum(clean)
+    return (total <= max_total + tol), total
+
+
+def allocate_quarter_kelly_simplex(
+    opportunities: Sequence[dict[str, float]],
+    *,
+    kelly_scale: float = 0.25,
+    max_total: float = 1.0,
+) -> list[float]:
+    """Allocate fractional-Kelly weights across simultaneous binary positions respecting sum(w_i) <= max_total."""
+    if not math.isfinite(float(max_total)) or max_total <= 0.0:
+        raise ValueError("max_total must be finite and > 0")
+    raw = [
+        quarter_kelly_binary_fraction(
+            float(op["true_prob"]),
+            float(op["market_price"]),
+            fee_per_contract=float(op.get("fee_per_contract", 0.0)),
+            kelly_scale=kelly_scale,
+        )
+        for op in opportunities
+    ]
+    total = sum(raw)
+    if total <= max_total or total <= 0.0:
+        return raw
+    scale = max_total / total
+    return [w * scale for w in raw]

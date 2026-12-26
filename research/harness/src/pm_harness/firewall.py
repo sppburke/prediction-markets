@@ -11,6 +11,8 @@ from typing import Any
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "datasets.json"
 VALID_STAGES = frozenset({"dev_train", "private_exam", "holdout", "sealed_holdout"})
 DATE_RE = re.compile(r"(?<!\d)(20\d{2})[-_/]?(\d{2})[-_/]?(\d{2})(?!\d)")
+SLASH_DATE_RE = re.compile(r"(?<!\d)(20\d{2})/(\d{2})/(\d{2})(?!\d)")
+MONTH_PART_RE = re.compile(r"^(?:date=)?(20\d{2})-(0[1-9]|1[0-2])$")
 BI5_TICK_RE = re.compile(r"(?:^|/)(20\d{2})/(\d{2})/(\d{2})_ticks\.bi5$")
 BI5_CANDLE_RE = re.compile(r"(?:^|/)(20\d{2})/(\d{2})_candles_[^/]+\.bi5$")
 BI5_DAILY_CANDLE_RE = re.compile(r"(?:^|/)(20\d{2})/(\d{2})/(\d{2})/(?:BID|ASK)_candles_[^/]+\.bi5$")
@@ -47,7 +49,14 @@ def load_dataset_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
 
 
 def _extract_dates_strict(rel_subpath: str) -> list[dt.date]:
-    """Extract all calendar dates from a dataset-relative path, failing closed on invalid dates."""
+    """Extract all calendar dates from a dataset-relative path, failing closed on invalid dates.
+
+    Supports:
+      - Dukascopy 0-based BI5 ticks (`YYYY/MM/DD_ticks.bi5`), daily BID/ASK candles
+        (`YYYY/MM/DD/{BID,ASK}_candles_*.bi5`), and monthly candles (`YYYY/MM_candles_*.bi5`).
+      - Hierarchical slash dates (`YYYY/MM/DD`), standard daily dates (`date=YYYY-MM-DD`, `YYYY-MM-DD`,
+        `YYYYMMDD`), and monthly partitions (`YYYY-MM`, expanded to `[first_day, last_day]`).
+    """
     posix = rel_subpath.replace("\\", "/")
     if posix.lower().endswith(".bi5"):
         m_tick = BI5_TICK_RE.search(posix)
@@ -82,13 +91,30 @@ def _extract_dates_strict(rel_subpath: str) -> list[dt.date]:
         raise PermissionError(f"Unsupported Dukascopy BI5 layout in path: {rel_subpath}")
 
     found: list[dt.date] = []
+    # 1. Hierarchical slash dates across adjacent path components (e.g. `2026/11/30/file.parquet`)
+    for y, m, d in SLASH_DATE_RE.findall(posix):
+        try:
+            found.append(dt.date(int(y), int(m), int(d)))
+        except ValueError as exc:
+            raise PermissionError(f"Invalid hierarchical date {y}/{m}/{d} in path {rel_subpath}: {exc}") from exc
+
+    # 2. Per-component daily dates AND explicit monthly partitions (`2026-12` -> [2026-12-01, 2026-12-31])
     for part in Path(posix).parts:
+        m_mon = MONTH_PART_RE.match(part)
+        if m_mon:
+            yr, mo = int(m_mon.group(1)), int(m_mon.group(2))
+            last_day = calendar.monthrange(yr, mo)[1]
+            found.append(dt.date(yr, mo, 1))
+            found.append(dt.date(yr, mo, last_day))
+            continue
         for y, m, d in DATE_RE.findall(part):
             try:
                 found.append(dt.date(int(y), int(m), int(d)))
             except ValueError as exc:
                 raise PermissionError(f"Invalid calendar date {y}-{m}-{d} in path {rel_subpath}: {exc}") from exc
-    return found
+
+    # Deduplicate preserving order
+    return list(dict.fromkeys(found))
 
 
 def _match_registered_dataset(norm: str, cfg: dict[str, Any]) -> tuple[str, dict[str, Any], str, str] | None:
@@ -97,7 +123,6 @@ def _match_registered_dataset(norm: str, cfg: dict[str, Any]) -> tuple[str, dict
     hub_raw = cfg.get("local_hub_root")
     hub = str(Path(hub_raw).resolve(strict=False)) if hub_raw else None
 
-    # 1. Layer-3 local/batches/<batch_id>/<stage>/<ds_name>/... matched FIRST so staged roots take precedence.
     if hub:
         batch_prefix = hub + "/batches/"
         if norm.startswith(batch_prefix):
@@ -109,7 +134,6 @@ def _match_registered_dataset(norm: str, cfg: dict[str, Any]) -> tuple[str, dict
                     return parts[2], datasets[parts[2]], parts[3] if len(parts) > 3 else "", "batch"
             return None
 
-        # 2. Layer-2 local/clean/<domain>/<provider>[-<table>]/... match
         clean_prefix = hub + "/clean/"
         if norm.startswith(clean_prefix):
             rel_clean = norm[len(clean_prefix) :]
@@ -131,7 +155,6 @@ def _match_registered_dataset(norm: str, cfg: dict[str, Any]) -> tuple[str, dict
                     sub = rest.split("/", 1)[1] if "/" in rest else ""
                     return ds_name, meta, sub, "clean"
 
-    # 3. Layer-1 raw dataset root match
     for ds_name, meta in datasets.items():
         root = str(Path(meta["path"]).resolve(strict=False))
         if norm == root:
@@ -148,11 +171,7 @@ def _validate_batch_stage(
     *,
     approved_batch_id: str | None = None,
 ) -> bool:
-    """Fail-closed stage guard on Layer-3 /mnt/data/market-data/local/batches/<batch_id>/ paths.
-
-    Returns True when the path is a validated stage-level batch artifact (e.g. `dev_train.duckdb` or
-    `dev_train/preflight_manifest.json`) requiring no further dataset lookup.
-    """
+    """Fail-closed stage guard on Layer-3 /mnt/data/market-data/local/batches/<batch_id>/ paths."""
     hub_raw = cfg.get("local_hub_root")
     if not hub_raw:
         return False
@@ -209,7 +228,6 @@ def validate_path_for_stage(
     norm = str(Path(path).resolve(strict=False))
     low = norm.lower()
 
-    # Never allow secret or live operational files in any offline stage.
     for secret_marker in ("/.env", ".ssh/", "rclone.conf", "credentials"):
         if secret_marker in low:
             raise PermissionError(f"Secret/credential path blocked in stage={norm_stage}: {norm}")
@@ -322,7 +340,6 @@ def validate_execution_physics(doc: dict[str, Any]) -> None:
             if p50 < 0 or p95 < p50 or p95 > 60_000:
                 raise ValueError(f"{prefix} invalid quantiles: p50={p50}, p95={p95}")
 
-    # Defense in depth: reject any nested objects or accidental outcome tokens.
     for k, v in doc.items():
         if isinstance(v, (dict, list)):
             raise ValueError(f"Nested containers forbidden in execution_physics.v1 key {k!r}")

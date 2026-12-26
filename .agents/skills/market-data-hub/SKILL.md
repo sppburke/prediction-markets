@@ -48,8 +48,8 @@ What `hub_stage.py build` publishes atomically under `/mnt/data/market-data/loca
   metadata Parquets (`markets`, `settlements`). Cross-device symlinks are refused.
 - `<stage>/preflight_manifest.json` (`market-data-preflight/v1`) — stage-isolated coverage manifest built
   from Parquet footers (zero cross-stage information!) listing exact tables, file/row counts, observed date
-  spans, series, sports, schema columns, `has_markets`, `has_settlements`, `book_trade_series`, and
-  `book_without_trade_series`.
+  spans, series, sports, schema columns, `has_markets`, `has_fee_metadata`, `has_settlements`, exact
+  day-level `book_trade_overlap_days`, `book_trade_series`, and `book_without_trade_series`.
 - `<stage>.duckdb` — read-only DuckDB catalog exposing clean per-table views (`<dataset>__<table>`, e.g.,
   `kalshi_eye__book_l2`, `kalshi_eye__trades`, `kalshi_eye__markets`, `kalshi_eye__settlements`).
 - *Note on `.pmticks`:* `--compile-pmticks` / `pm-replay` remain prototype helpers (whole-contract rounded
@@ -59,9 +59,10 @@ What `hub_stage.py build` publishes atomically under `/mnt/data/market-data/loca
 ## 3. Preflight first, then query read-only inside positive-allowlist `sandbox.sh`
 
 1. Pass `--batch <batch>` to `research/harness/scripts/sandbox.sh --mode=agent --stage=dev_train` —
-   `sandbox.sh` mounts ONLY the authorized `<batch>/<stage>/` and `<stage>.duckdb` read-only via positive
-   allowlist (zero access to Layer-1 raw, Layer-2 clean, host `MANIFEST.json`, or sibling stages; zero
-   forbidden-path probing; never build custom per-pack sandbox launchers!).
+   `sandbox.sh` mounts ONLY the authorized `<batch>/<stage>/`, `<stage>.duckdb`, and optional stage-specific
+   `pmticks_<stage>` directory (when present) read-only via positive allowlist (zero access to Layer-1 raw,
+   Layer-2 clean, host `MANIFEST.json`, or sibling stages; zero forbidden-path probing; never build custom
+   per-pack sandbox launchers!).
 2. Run zero-scan coverage preflight (`<100 ms`) BEFORE coding `strategy.py` or reserving trials:
 
 ```bash
