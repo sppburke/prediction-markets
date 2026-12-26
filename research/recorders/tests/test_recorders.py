@@ -264,6 +264,10 @@ class ExchangeParserAndGateTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             rc = polymarket_us_ws.main(["--slugs", "cpc-btc-updown-15m"])
         self.assertEqual(rc, 2)
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                polymarket_us_ws.main(["--co"])
+            self.assertEqual(cm.exception.code, 2)
 
     def test_polymarket_us_subscribe_envelope_parser_and_discovery(self) -> None:
         msgs, next_id = polymarket_us_ws.build_subscribe_messages(
@@ -318,28 +322,47 @@ class ExchangeParserAndGateTests(unittest.TestCase):
         def fake_fetch(pq: str) -> dict:
             calls.append(pq)
             if "categories=crypto" in pq:
+                # Place closed/inactive/malformed rows BEFORE valid rows so filtering is exercised.
                 return {"markets": [
-                    {"slug": "cpc-btc-1", "active": True, "closed": False},
-                    {"slug": "cpc-btc-2", "active": True, "closed": False},
                     {"slug": "cpc-closed", "active": True, "closed": True},
                     {"slug": "cpc-inactive", "active": False, "closed": False},
+                    {"slug": "cpc-missing-flags"},
+                    {"slug": "cpc-str-flags", "active": "true", "closed": "false"},
+                    {"slug": "cpc-btc-1", "active": True, "closed": False},
+                    {"slug": "cpc-btc-2", "active": True, "closed": False},
                 ]}
             if "categories=climate" in pq:
                 return {"markets": [
+                    {"slug": "cpc-btc-1", "active": True, "closed": False},  # duplicate skipped
                     {"slug": "windcli-1", "active": True, "closed": False},
-                    {"slug": "cpc-btc-1", "active": True, "closed": False},
                 ]}
+            # Top-volume fallback paginated across 2 pages when requested.
+            if "offset=200" in pq:
+                return {"markets": [{"slug": f"vol-{i}", "active": True, "closed": False} for i in range(200, 260)]}
+            if "limit=200" in pq:
+                return {"markets": [{"slug": f"vol-{i}", "active": True, "closed": False} for i in range(200)]}
             return {"markets": [
                 {"slug": "tec-nfl-1", "active": True, "closed": False},
                 {"slug": "tec-nfl-2", "active": True, "closed": False},
             ]}
 
-        # max_slugs=3 with 2 categories reserves 1 slot per category + 1 top-volume slot.
-        discovered = polymarket_us_ws.discover_active_slugs(
-            "k", "s", categories=("crypto", "climate"), max_slugs=3, fetch_json_fn=fake_fetch
+        # 5 categories with max_slugs=5 still reserves a volume slot (no volume starvation).
+        small = polymarket_us_ws.discover_active_slugs(
+            "k", "s", categories=("crypto", "climate", "finance", "macro", "sports"),
+            max_slugs=5, fetch_json_fn=fake_fetch,
         )
-        self.assertEqual(discovered, ["cpc-btc-1", "windcli-1", "tec-nfl-1"])
-        self.assertEqual(len(calls), 3)
+        self.assertIn("tec-nfl-1", small)
+        self.assertNotIn("cpc-closed", small)
+        self.assertNotIn("cpc-missing-flags", small)
+        self.assertNotIn("cpc-str-flags", small)
+
+        # Empty categories paginates beyond 200 up to max_slugs=250.
+        paged = polymarket_us_ws.discover_active_slugs(
+            "k", "s", categories=(), max_slugs=250, fetch_json_fn=fake_fetch
+        )
+        self.assertEqual(len(paged), 250)
+        self.assertEqual(paged[0], "vol-0")
+        self.assertEqual(paged[-1], "vol-249")
 
 
 class WeatherArchiveParserTests(unittest.TestCase):

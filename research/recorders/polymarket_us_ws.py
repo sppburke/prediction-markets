@@ -119,54 +119,77 @@ def discover_active_slugs(
     if max_slugs <= 0:
         return []
     fetcher = fetch_json_fn or (lambda pq: _paced_auth_get_json(api_key_id, api_secret_b64, pq))
+    active_cats = [c.strip() for c in categories if c and c.strip()]
+    # Reserve top-volume slots whenever max_slugs >= 2 so volume coverage is never starved.
+    vol_reserve = max(1, max_slugs // (len(active_cats) + 1)) if (active_cats and max_slugs >= 2) else 0
+    cat_budget = max(0, max_slugs - vol_reserve) if active_cats else 0
     cat_cap = (
         per_category_limit
         if per_category_limit is not None
-        else max(1, max_slugs // (len(categories) + 1))
+        else (max(1, cat_budget // len(active_cats)) if (active_cats and cat_budget > 0) else 0)
     )
     seen: set[str] = set()
     ordered: list[str] = []
 
-    def _collect(path_and_query: str, cap: int) -> None:
-        data = fetcher(path_and_query)
+    def _collect(base_params: dict[str, Any], cap: int, total_limit: int) -> None:
+        if cap <= 0 or len(ordered) >= total_limit:
+            return
         added = 0
-        for m in data.get("markets") or ():
-            if not isinstance(m, dict):
-                continue
-            if m.get("closed") is True or m.get("active") is False:
-                continue
-            slug = str(m.get("slug") or m.get("marketSlug") or "").strip()
-            if not slug or slug in seen:
-                continue
-            seen.add(slug)
-            ordered.append(slug)
-            added += 1
-            if len(ordered) >= max_slugs or added >= cap:
+        offset = 0
+        while added < cap and len(ordered) < total_limit:
+            page_limit = min(200, cap - added, total_limit - len(ordered))
+            params = dict(base_params)
+            params["limit"] = page_limit
+            if offset > 0:
+                params["offset"] = offset
+            data = fetcher(f"/v1/markets?{urllib.parse.urlencode(params)}")
+            markets = data.get("markets") or ()
+            if not markets:
                 break
+            for m in markets:
+                if not isinstance(m, dict):
+                    continue
+                if m.get("active") is not True or m.get("closed") is not False:
+                    continue
+                slug = str(m.get("slug") or m.get("marketSlug") or "").strip()
+                if not slug or slug in seen:
+                    continue
+                seen.add(slug)
+                ordered.append(slug)
+                added += 1
+                if len(ordered) >= total_limit or added >= cap:
+                    break
+            if len(markets) < page_limit:
+                break
+            offset += len(markets)
 
-    for cat in categories:
-        if len(ordered) >= max_slugs:
+    for cat in active_cats:
+        if len(ordered) >= cat_budget:
             break
-        q = urllib.parse.urlencode({
-            "limit": min(200, max(1, cat_cap)),
-            "active": "true",
-            "closed": "false",
-            "categories": cat,
-            "orderBy": "created_at",
-            "orderDirection": "desc",
-        })
-        _collect(f"/v1/markets?{q}", cat_cap)
+        _collect(
+            {
+                "active": "true",
+                "closed": "false",
+                "categories": cat,
+                "orderBy": "created_at",
+                "orderDirection": "desc",
+            },
+            cat_cap,
+            cat_budget,
+        )
 
     if len(ordered) < max_slugs:
         rem = max_slugs - len(ordered)
-        q = urllib.parse.urlencode({
-            "limit": min(200, rem),
-            "active": "true",
-            "closed": "false",
-            "orderBy": "volume",
-            "orderDirection": "desc",
-        })
-        _collect(f"/v1/markets?{q}", rem)
+        _collect(
+            {
+                "active": "true",
+                "closed": "false",
+                "orderBy": "volume",
+                "orderDirection": "desc",
+            },
+            rem,
+            max_slugs,
+        )
 
     return ordered
 
@@ -247,9 +270,10 @@ async def record_ws(
     backoff = 2.0
     explicit_slugs = [s.strip() for s in slugs if s.strip()]
 
-    while not stop:
-        if duration_secs is not None and (time.monotonic() - start_mono) >= duration_secs:
-            break
+    def _deadline_reached() -> bool:
+        return stop or (duration_secs is not None and (time.monotonic() - start_mono) >= duration_secs)
+
+    while not _deadline_reached():
         try:
             env = load_env_0600(env_file)
             api_key_id = env["POLYMARKET_US_API_KEY_ID"]
@@ -264,37 +288,45 @@ async def record_ws(
                     categories=categories,
                     max_slugs=max_slugs,
                 )
+            if _deadline_reached():
+                break
             if not initial_slugs:
                 print(
-                    f"[{datetime.now(timezone.utc).isoformat()}] Polymarket US: 0 active slugs found; retrying in 30s",
+                    f"[{datetime.now(timezone.utc).isoformat()}] Polymarket US: 0 active slugs found; retrying",
                     flush=True,
                 )
-                await asyncio.sleep(30.0)
+                wait_s = 30.0
+                if duration_secs is not None:
+                    wait_s = max(0.0, min(wait_s, duration_secs - (time.monotonic() - start_mono)))
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
                 continue
 
             hdrs = polymarket_us_auth_headers(api_key_id, api_secret, "GET", PMUS_WS_PATH)
-            last_refresh = time.monotonic()
             subscribed: set[str] = set()
+            req_slugs: dict[str, list[str]] = {}
             req_id = 1
-            async with websockets.connect(PMUS_WS_URL, extra_headers=hdrs, open_timeout=15, max_size=16 * 1024 * 1024) as ws:
-                sub_msgs, req_id = build_subscribe_messages(initial_slugs, start_req_id=req_id)
-                for payload in sub_msgs:
-                    await ws.send(json.dumps(payload))
-                subscribed.update(initial_slugs)
-                backoff = 2.0
-                print(
-                    f"[{datetime.now(timezone.utc).isoformat()}] Polymarket US WS connected "
-                    f"({len(subscribed)} slugs, channels={','.join(DEFAULT_SUBSCRIPTION_TYPES)})",
-                    flush=True,
-                )
-                while not stop:
-                    if duration_secs is not None and (time.monotonic() - start_mono) >= duration_secs:
-                        stop = True
-                        break
-                    if not explicit_slugs and (time.monotonic() - last_refresh) >= refresh_secs:
-                        if len(subscribed) > MAX_ACTIVE_SUBSCRIBED_SLUGS:
-                            break  # Periodic clean reconnect to prune expired short-horizon slugs.
-                        last_refresh = time.monotonic()
+            reconnect_requested = False
+
+            async def _send_subs(ws_conn: Any, batch_slugs: Sequence[str]) -> None:
+                nonlocal req_id
+                msgs, req_id = build_subscribe_messages(batch_slugs, start_req_id=req_id)
+                for payload in msgs:
+                    sub = payload["subscribe"]
+                    req_slugs[str(sub["requestId"])] = list(sub["marketSlugs"])
+                    await ws_conn.send(json.dumps(payload))
+                subscribed.update(batch_slugs)
+
+            async def _refresh_loop(ws_conn: Any) -> None:
+                nonlocal reconnect_requested
+                while not _deadline_reached():
+                    await asyncio.sleep(refresh_secs)
+                    if _deadline_reached():
+                        return
+                    if len(subscribed) > MAX_ACTIVE_SUBSCRIBED_SLUGS:
+                        reconnect_requested = True
+                        return
+                    try:
                         latest = await asyncio.to_thread(
                             discover_active_slugs,
                             api_key_id,
@@ -303,31 +335,75 @@ async def record_ws(
                             max_slugs=max_slugs,
                         )
                         added = [s for s in latest if s not in subscribed]
-                        if added:
-                            add_msgs, req_id = build_subscribe_messages(added, start_req_id=req_id)
-                            for payload in add_msgs:
-                                await ws.send(json.dumps(payload))
-                            subscribed.update(added)
+                        if added and not _deadline_reached():
+                            await _send_subs(ws_conn, added)
                             print(
                                 f"[{datetime.now(timezone.utc).isoformat()}] Polymarket US WS subscribed "
                                 f"+{len(added)} newly active slugs (total={len(subscribed)})",
                                 flush=True,
                             )
-                    sink.maybe_flush()
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        continue
-                    row = parse_polymarket_us_ws_message(json.loads(raw), time.time_ns())
-                    if row is not None:
-                        sink.append(row)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        # Isolate transient REST discovery errors from the healthy WS stream.
+                        print(
+                            f"[{datetime.now(timezone.utc).isoformat()}] Polymarket US slug refresh skipped after {type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
+
+            async with websockets.connect(PMUS_WS_URL, extra_headers=hdrs, open_timeout=15, max_size=16 * 1024 * 1024) as ws:
+                await _send_subs(ws, initial_slugs)
+                backoff = 2.0
+                print(
+                    f"[{datetime.now(timezone.utc).isoformat()}] Polymarket US WS connected "
+                    f"({len(subscribed)} slugs, channels={','.join(DEFAULT_SUBSCRIPTION_TYPES)})",
+                    flush=True,
+                )
+                refresh_task = None if explicit_slugs else asyncio.create_task(_refresh_loop(ws))
+                try:
+                    while not _deadline_reached():
+                        if reconnect_requested:
+                            break
+                        sink.maybe_flush()
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        try:
+                            obj = json.loads(raw)
+                        except json.JSONDecodeError as exc:
+                            print(
+                                f"[{datetime.now(timezone.utc).isoformat()}] Polymarket US WS ignored malformed JSON frame: {exc}",
+                                flush=True,
+                            )
+                            continue
+                        if isinstance(obj, dict) and "error" in obj:
+                            rid = str(obj.get("requestId") or "")
+                            rejected = req_slugs.pop(rid, [])
+                            if rejected:
+                                subscribed.difference_update(rejected)
+                                print(
+                                    f"[{datetime.now(timezone.utc).isoformat()}] Polymarket US WS subscription error for {rid} "
+                                    f"({len(rejected)} slugs unsubscribed): {obj.get('error')}",
+                                    flush=True,
+                                )
+                        row = parse_polymarket_us_ws_message(obj, time.time_ns())
+                        if row is not None:
+                            sink.append(row)
+                finally:
+                    if refresh_task is not None:
+                        refresh_task.cancel()
+                        try:
+                            await refresh_task
+                        except asyncio.CancelledError:
+                            pass
         except (DiskGuardError, MemGuardError) as exc:
             print(f"[{datetime.now(timezone.utc).isoformat()}] {exc}", file=sys.stderr, flush=True)
             raise
         except Exception as exc:
             print(f"[{datetime.now(timezone.utc).isoformat()}] Polymarket US WS reconnecting after {type(exc).__name__}: {exc}", flush=True)
             sink.flush()
-            if not stop:
+            if not _deadline_reached():
                 await asyncio.sleep(backoff)
                 backoff = min(60.0, backoff * 2.0)
 
@@ -336,7 +412,10 @@ async def record_ws(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Read-only Polymarket US WS recorder (§19-gated)")
+    ap = argparse.ArgumentParser(
+        description="Read-only Polymarket US WS recorder (§19-gated)",
+        allow_abbrev=False,
+    )
     ap.add_argument("--confirm-s19-approved", action="store_true",
                     help="Required explicit confirmation that Polymarket US §19 written archival approval is on file")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT_ROOT)
