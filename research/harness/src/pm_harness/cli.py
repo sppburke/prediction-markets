@@ -3,9 +3,37 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import tempfile
 
 from . import evidence, firewall, ledger as camp_ledger, preflight, recursive, registration, telemetry_physics, venue_physics
+
+
+def _atomic_write_report(dest: Path, content: str, *, input_ledger: Path) -> None:
+    """Atomically write Markdown report via a unique temp file while refusing to overwrite the input ledger."""
+    dest_res = dest.resolve()
+    ledger_res = input_ledger.resolve()
+    if dest_res == ledger_res or (dest_res.exists() and ledger_res.exists() and os.path.samefile(dest_res, ledger_res)):
+        raise ValueError("--write output path must not resolve to the input ledger file")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tf.write(content)
+            tmp_name = tf.name
+        os.replace(tmp_name, dest)
+        tmp_name = None
+    finally:
+        if tmp_name is not None and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -389,13 +417,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "scorecard":
         sc = recursive.build_yield_scorecard(args.ledger, window=args.window)
         if args.write is not None:
-            if args.write.resolve() == args.ledger.resolve():
-                raise ValueError("--write output path must not resolve to the input ledger file")
             md = recursive.render_scorecard_markdown(sc)
-            args.write.parent.mkdir(parents=True, exist_ok=True)
-            tmp = args.write.with_suffix(args.write.suffix + ".tmp")
-            tmp.write_text(md, encoding="utf-8")
-            tmp.replace(args.write)
+            _atomic_write_report(args.write, md, input_ledger=args.ledger)
             print(json.dumps({"wrote": str(args.write), "bytes": len(md.encode("utf-8"))}))
         elif args.markdown:
             print(recursive.render_scorecard_markdown(sc), end="")
@@ -414,13 +437,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "frontier":
         cl = camp_ledger.CampaignLedger(args.ledger)
         if args.write is not None:
-            if args.write.resolve() == args.ledger.resolve():
-                raise ValueError("--write output path must not resolve to the input ledger file")
             brief = cl.render_frontier_brief(priors_path=args.priors, worker_count=args.workers)
-            args.write.parent.mkdir(parents=True, exist_ok=True)
-            tmp = args.write.with_suffix(args.write.suffix + ".tmp")
-            tmp.write_text(brief, encoding="utf-8")
-            tmp.replace(args.write)
+            _atomic_write_report(args.write, brief, input_ledger=args.ledger)
             print(json.dumps({"wrote": str(args.write), "bytes": len(brief.encode("utf-8"))}))
         elif args.markdown:
             print(cl.render_frontier_brief(priors_path=args.priors, worker_count=args.workers), end="")

@@ -10,6 +10,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 from pm_harness import evidence, ledger, recursive, registration, stats
@@ -676,17 +677,50 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             )
             self.assertEqual(recursive.build_yield_scorecard(lp)["forced_mutations_due"], [])
 
-            # Rolling breakdown test across window=1 vs window=4 (plus both operational block types).
+            # Rolling breakdown test across window=1 vs window=4 including BOTH operational block types
+            # (intervening PREFLIGHT_BLOCKED + reserved BLOCKED_INFRA) and historical extra family.
+            cl.record_preflight_block(
+                trial_id="roll_pf_blk",
+                pack_id="p_rpf",
+                mechanism_key="m_rpf",
+                family="metals_fix_15m",
+                venue="kalshi",
+                asset_class="metals",
+                aum_tier="tier0",
+                params={"b": 1},
+                block_reason="Intervening preflight block in rolling window",
+                verdict="BLOCKED_DATA",
+            )
+            pk_rb = _make_hypothesis_pack(root / "packs" / "p_res_blk", tag="rb")
+            cl.reserve(
+                trial_id="roll_res_blk",
+                pack_id="p_res_blk",
+                mechanism_key="m_rb",
+                family="metals_fix_15m",
+                venue="kalshi",
+                asset_class="metals",
+                aum_tier="tier0",
+                params={"b": 2},
+                hypothesis_summary="Intervening reserved block in rolling window",
+                literature_refs=[],
+                pack_dir=pk_rb,
+            )
+            cl.complete(trial_id="roll_res_blk", verdict="BLOCKED_INFRA", dev_metrics={})
+
             sc_w1 = recursive.build_yield_scorecard(lp, window=1)
-            sc_w4 = recursive.build_yield_scorecard(lp, window=4)
+            sc_w6 = recursive.build_yield_scorecard(lp, window=6)
             w1_fams = {f["family"]: f["scientific_trials"] for f in sc_w1["rolling"]["by_family"]}
-            w4_fams = {f["family"]: f["scientific_trials"] for f in sc_w4["rolling"]["by_family"]}
+            w6_fams = {f["family"]: f["scientific_trials"] for f in sc_w6["rolling"]["by_family"]}
             self.assertEqual(w1_fams["weather_emos"], 1)
             self.assertEqual(w1_fams["metals_fix_15m"], 0)
-            self.assertEqual(w4_fams["metals_fix_15m"], 3)
+            self.assertEqual(w6_fams["metals_fix_15m"], 4)
+            self.assertEqual(sc_w1["rolling"]["blocked_attempts"], 2)
+            self.assertEqual(sc_w1["rolling"]["operational_block_counts"], {"blocked_data": 1, "blocked_infra": 1})
             self.assertEqual(sc_w1["rolling"]["scientific_failure_counts"], {})
-            self.assertEqual(sc_w4["rolling"]["scientific_failure_counts"]["fee_death"], 3)
-            self.assertNotEqual(sc_w1["rolling"]["by_provenance"], sc_w4["rolling"]["by_provenance"])
+            self.assertEqual(sc_w6["rolling"]["scientific_failure_counts"]["fee_death"], 4)
+            self.assertEqual(sc_w6["rolling"]["scientific_since_last_mutation"], {})
+            self.assertEqual(sc_w6["rolling"]["extra_historical_families"]["families"], ["crypto_spot_statarb"])
+            self.assertNotEqual(sc_w1["rolling"]["by_provenance"], sc_w6["rolling"]["by_provenance"])
 
             # Push to 20 scientific trials -> retrospective_due True, then reset after RETROSPECTIVE_COMPLETED.
             for idx in range(13):
@@ -1166,13 +1200,36 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
             self.assertEqual([m["failure_tag"] for m in sc_data["forced_mutations_due"]], ["fee_death"])
             self.assertEqual([m["trial_id"] for m in sc_data["near_miss_autopsies_due"]], ["t_m_0"])
 
-            # Refuse overwriting input ledger on BOTH scorecard --write and frontier --write!
+            # Refuse overwriting input ledger (direct path AND hardlink) AND preserve ledger named report.md.tmp!
             ledger_bytes_safe = shared_ledger.read_bytes()
             bad_sw = _run_cli(["scorecard", "--write", str(shared_ledger)], cwd=tree_a, extra_env=env_shared)
             self.assertNotEqual(bad_sw.returncode, 0)
             bad_fw = _run_cli(["frontier", "--write", str(shared_ledger)], cwd=tree_a, extra_env=env_shared)
             self.assertNotEqual(bad_fw.returncode, 0)
+            hl_path = root / "hardlink_to_ledger.md"
+            os.link(shared_ledger, hl_path)
+            self.assertNotEqual(_run_cli(["scorecard", "--write", str(hl_path)], cwd=tree_a, extra_env=env_shared).returncode, 0)
+            self.assertNotEqual(_run_cli(["frontier", "--write", str(hl_path)], cwd=tree_a, extra_env=env_shared).returncode, 0)
             self.assertEqual(shared_ledger.read_bytes(), ledger_bytes_safe)
+
+            # Ledger named <out>.tmp must NOT be clobbered or renamed away when writing <out>!
+            tmp_named_ledger = root / "report.md.tmp"
+            tmp_named_ledger.write_bytes(ledger_bytes_safe)
+            out_report = root / "report.md"
+            ok_sc_tmp = _run_cli(
+                ["scorecard", "--ledger", str(tmp_named_ledger), "--write", str(out_report)],
+                cwd=tree_a,
+            )
+            self.assertEqual(ok_sc_tmp.returncode, 0, ok_sc_tmp.stderr)
+            self.assertTrue(tmp_named_ledger.is_file())
+            self.assertEqual(tmp_named_ledger.read_bytes(), ledger_bytes_safe)
+            ok_fr_tmp = _run_cli(
+                ["frontier", "--ledger", str(tmp_named_ledger), "--write", str(out_report)],
+                cwd=tree_a,
+            )
+            self.assertEqual(ok_fr_tmp.returncode, 0, ok_fr_tmp.stderr)
+            self.assertTrue(tmp_named_ledger.is_file())
+            self.assertEqual(tmp_named_ledger.read_bytes(), ledger_bytes_safe)
 
             sc_md = _run_cli(["scorecard", "--markdown"], cwd=tree_a, extra_env=env_shared)
             self.assertEqual(sc_md.returncode, 0, sc_md.stderr)
@@ -1183,41 +1240,42 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
             self.assertIn("13 (11 / 2)", sc_md.stdout)
             self.assertIn("92.3%", sc_md.stdout)
 
-            # Simultaneous parallel subprocess reserve contention test (proving flock serialization & distinct monotonic s).
+            # Barrier-synchronized concurrent reserve contention (proving flock serialization & distinct monotonic s).
             pk_p1 = _make_hypothesis_pack(tree_a / "research" / "packs" / "par_1", tag="p1")
             pk_p2 = _make_hypothesis_pack(tree_b / "research" / "packs" / "par_2", tag="p2")
-            env_par = os.environ.copy()
-            env_par["PYTHONPATH"] = str(HARNESS_SRC)
-            env_par["PM_RESEARCH_LEDGER"] = str(shared_ledger)
-            env_par.pop("PM_HARNESS_STAGE", None)
-            env_par.pop("PM_MARKET_DATA_BATCH", None)
-            proc1 = subprocess.Popen(
-                [
-                    sys.executable, "-B", "-m", "pm_harness", "reserve",
-                    "--trial-id", "t_par_1", "--pack-id", "par_1", "--mechanism-key", "mech_par_1",
-                    "--family", "weather_emos", "--venue", "kalshi", "--asset-class", "weather",
-                    "--params-json", '{"p": 1}', "--hypothesis", "Parallel 1", "--pack-dir", str(pk_p1),
-                ],
-                cwd=str(tree_a), env=env_par, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            proc2 = subprocess.Popen(
-                [
-                    sys.executable, "-B", "-m", "pm_harness", "reserve",
-                    "--trial-id", "t_par_2", "--pack-id", "par_2", "--mechanism-key", "mech_par_2",
-                    "--family", "weather_emos", "--venue", "kalshi", "--asset-class", "weather",
-                    "--params-json", '{"p": 2}', "--hypothesis", "Parallel 2", "--pack-dir", str(pk_p2),
-                ],
-                cwd=str(tree_b), env=env_par, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            out1, err1 = proc1.communicate(timeout=30)
-            out2, err2 = proc2.communicate(timeout=30)
-            self.assertEqual(proc1.returncode, 0, err1)
-            self.assertEqual(proc2.returncode, 0, err2)
-            s_pair = sorted([
-                json.loads(out1)["payload"]["assigned_study_index_s"],
-                json.loads(out2)["payload"]["assigned_study_index_s"],
-            ])
-            self.assertEqual(s_pair, [13, 14])
+            barrier = threading.Barrier(2)
+            results_par: list[int] = []
+            errs_par: list[BaseException] = []
+
+            def _worker(tid: str, pid: str, mkey: str, pval: int, pdir: Path) -> None:
+                try:
+                    cl_w = ledger.CampaignLedger(shared_ledger)
+                    barrier.wait(timeout=10)
+                    rec = cl_w.reserve(
+                        trial_id=tid,
+                        pack_id=pid,
+                        mechanism_key=mkey,
+                        family="weather_emos",
+                        venue="kalshi",
+                        asset_class="weather",
+                        aum_tier="tier0",
+                        params={"p": pval},
+                        hypothesis_summary=f"Concurrent {tid}",
+                        literature_refs=[],
+                        pack_dir=pdir,
+                    )
+                    results_par.append(int(rec["payload"]["assigned_study_index_s"]))
+                except BaseException as exc:
+                    errs_par.append(exc)
+
+            t1 = threading.Thread(target=_worker, args=("t_par_1", "par_1", "mech_par_1", 1, pk_p1))
+            t2 = threading.Thread(target=_worker, args=("t_par_2", "par_2", "mech_par_2", 2, pk_p2))
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+            self.assertEqual(errs_par, [])
+            self.assertEqual(sorted(results_par), [13, 14])
             self.assertEqual(_run_cli(["complete", "--trial-id", "t_par_1", "--verdict", "NULL"], cwd=tree_a, extra_env=env_shared).returncode, 0)
             self.assertEqual(_run_cli(["complete", "--trial-id", "t_par_2", "--verdict", "NULL"], cwd=tree_b, extra_env=env_shared).returncode, 0)
 
