@@ -264,6 +264,113 @@ class ExchangeParserAndGateTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             rc = polymarket_us_ws.main(["--slugs", "cpc-btc-updown-15m"])
         self.assertEqual(rc, 2)
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                polymarket_us_ws.main(["--co"])
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_polymarket_us_subscribe_envelope_parser_and_discovery(self) -> None:
+        msgs, next_id = polymarket_us_ws.build_subscribe_messages(
+            ["slug-a", "slug-b", "slug-c"],
+            chunk_size=2,
+            start_req_id=10,
+        )
+        # 2 subscription types (MARKET_DATA + TRADE) x 2 chunks each = 4 frames
+        self.assertEqual(len(msgs), 4)
+        self.assertEqual(next_id, 14)
+        self.assertEqual(msgs[0], {
+            "subscribe": {
+                "requestId": "pm-rec-10",
+                "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
+                "marketSlugs": ["slug-a", "slug-b"],
+            }
+        })
+        self.assertEqual(msgs[2]["subscribe"]["subscriptionType"], "SUBSCRIPTION_TYPE_TRADE")
+        self.assertEqual(msgs[3]["subscribe"]["marketSlugs"], ["slug-c"])
+
+        md_row = polymarket_us_ws.parse_polymarket_us_ws_message(
+            {
+                "requestId": "pm-rec-10",
+                "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
+                "marketData": {"marketSlug": "cpc-btc-range-hr", "bids": []},
+            },
+            1234,
+        )
+        self.assertIsNotNone(md_row)
+        assert md_row is not None
+        self.assertEqual(md_row[:3], (1234, "SUBSCRIPTION_TYPE_MARKET_DATA", "cpc-btc-range-hr"))
+
+        tr_row = polymarket_us_ws.parse_polymarket_us_ws_message(
+            {
+                "requestId": "pm-rec-12",
+                "subscriptionType": "SUBSCRIPTION_TYPE_TRADE",
+                "trade": {"marketSlug": "cpc-btc-range-hr", "qty": "5.0"},
+            },
+            1235,
+        )
+        self.assertIsNotNone(tr_row)
+        assert tr_row is not None
+        self.assertEqual(tr_row[:3], (1235, "SUBSCRIPTION_TYPE_TRADE", "cpc-btc-range-hr"))
+
+        err_row = polymarket_us_ws.parse_polymarket_us_ws_message({"error": "invalid_message"}, 1236)
+        self.assertIsNotNone(err_row)
+        assert err_row is not None
+        self.assertEqual(err_row[1], "error")
+
+        calls: list[str] = []
+
+        def fake_fetch(pq: str) -> dict:
+            calls.append(pq)
+            if "categories=crypto" in pq:
+                # Place closed/inactive/malformed rows BEFORE valid rows so filtering is exercised.
+                return {"markets": [
+                    {"slug": "cpc-closed", "active": True, "closed": True},
+                    {"slug": "cpc-inactive", "active": False, "closed": False},
+                    {"slug": "cpc-missing-flags"},
+                    {"slug": "cpc-str-flags", "active": "true", "closed": "false"},
+                    {"slug": "cpc-btc-1", "active": True, "closed": False},
+                    {"slug": "cpc-btc-2", "active": True, "closed": False},
+                ]}
+            if "categories=climate" in pq:
+                return {"markets": [
+                    {"slug": "cpc-btc-1", "active": True, "closed": False},  # duplicate skipped
+                    {"slug": "windcli-1", "active": True, "closed": False},
+                ]}
+            if "categories=finance" in pq:
+                return {"markets": [{"slug": "kpic-1", "active": True, "closed": False}]}
+            if "categories=macro" in pq:
+                return {"markets": [{"slug": "aaagaspc-1", "active": True, "closed": False}]}
+            if "categories=sports" in pq:
+                return {"markets": [{"slug": "astatc-1", "active": True, "closed": False}]}
+            # Top-volume fallback paginated across 2 pages when requested.
+            if "offset=200" in pq:
+                return {"markets": [{"slug": f"vol-{i}", "active": True, "closed": False} for i in range(200, 260)]}
+            if "limit=200" in pq:
+                return {"markets": [{"slug": f"vol-{i}", "active": True, "closed": False} for i in range(200)]}
+            return {"markets": [
+                {"slug": "tec-nfl-1", "active": True, "closed": False},
+                {"slug": "tec-nfl-2", "active": True, "closed": False},
+            ]}
+
+        # 5 categories with max_slugs=5 still reserves a volume slot (no volume starvation).
+        small = polymarket_us_ws.discover_active_slugs(
+            "k", "s", categories=("crypto", "climate", "finance", "macro", "sports"),
+            max_slugs=5, fetch_json_fn=fake_fetch,
+        )
+        self.assertEqual(len(small), 5)
+        self.assertIn("tec-nfl-1", small)
+        self.assertTrue(any("orderBy=volume" in c for c in calls))
+        self.assertNotIn("cpc-closed", small)
+        self.assertNotIn("cpc-missing-flags", small)
+        self.assertNotIn("cpc-str-flags", small)
+
+        # Empty categories paginates beyond 200 up to max_slugs=250.
+        paged = polymarket_us_ws.discover_active_slugs(
+            "k", "s", categories=(), max_slugs=250, fetch_json_fn=fake_fetch
+        )
+        self.assertEqual(len(paged), 250)
+        self.assertEqual(paged[0], "vol-0")
+        self.assertEqual(paged[-1], "vol-249")
 
 
 class WeatherArchiveParserTests(unittest.TestCase):
