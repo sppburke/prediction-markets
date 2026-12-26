@@ -70,7 +70,9 @@ Forensics** allocator enforced by `research/harness/src/pm_harness/ledger.py`:
      because `sandbox.sh` strips host env vars and `verify-ledger` reports `OK (0 records)` on missing files),
      publishes a fresh development batch via `hub_stage.py build --stage dev_train` and verifies the
      host completion receipt. Before inspecting outcomes, freeze the [assignment](../../../research/harness/README.md#assignment-evidence).
-     Run `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --batch-dir "$BATCH_DIR" --assignment "$ASSIGNMENT" --pack-dir research/packs/<pack> --screen-stage <tier0_prescreen|full_pack> --provenance <...> ...`.
+     Use `kalshi` for `kalshi_eye` and `polymarket_us` for `pmdata_polymarket_us` in the assignment
+     and `$VENUE`. Require verified `standard_utc_offset_minutes` for `iem_asos_1m` and `iem_cli`.
+     Run `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --batch-dir "$BATCH_DIR" --assignment "$ASSIGNMENT" --venue "$VENUE" --pack-dir research/packs/<pack> --screen-stage <tier0_prescreen|full_pack> --provenance <...> ...`.
      Dispatch only on success with `PRE_REGISTERED`, matching batch ID, preflight and assignment
      digests and a positive integer `payload.assigned_study_index_s`. Pass that exact integer to
      screening. Preserve the same reservation on promotion. A failed assignment records one

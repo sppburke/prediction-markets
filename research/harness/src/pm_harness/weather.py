@@ -118,29 +118,45 @@ def normalize_asos(row: Mapping[str, Any]) -> AsosObservation:
     )
 
 
-def trailing_asos_5m(
+@dataclass(frozen=True)
+class AsosWindow:
+    mean_f: Decimal
+    observations: tuple[AsosObservation, ...]
+
+
+def asos_window_5m(
     observations: Iterable[AsosObservation], *, station: str, climate_start_ns: int,
     observation_end_ns: int, decision_ns: int,
-) -> Decimal | None:
+) -> AsosWindow | None:
     first = observation_end_ns - 4 * _MINUTE
     if (not _identity(station) or observation_end_ns % _MINUTE or first < climate_start_ns
             or observation_end_ns >= climate_start_ns + _DAY or observation_end_ns > decision_ns):
         return None
-    temperatures: dict[int, Decimal] = {}
+    minutes: dict[int, AsosObservation] = {}
     for obs in observations:
         if (obs.station != station or not first <= obs.valid_ns <= observation_end_ns
                 or obs.valid_ns % _MINUTE or obs.receipt_verified is not True
                 or type(obs.received_ns) is not int or not obs.valid_ns <= obs.received_ns <= decision_ns
                 or not _identity(obs.revision)):
             continue
-        if not obs.temp_f.is_finite() or temperatures.setdefault(obs.valid_ns, obs.temp_f) != obs.temp_f:
+        if not obs.temp_f.is_finite() or minutes.setdefault(obs.valid_ns, obs) != obs:
             return None
-    if len(temperatures) != 5:
+    if len(minutes) != 5:
         return None
-    values = temperatures.values()
+    selected = tuple(minutes[t] for t in sorted(minutes))
+    values = [obs.temp_f for obs in selected]
     with localcontext() as ctx:
         ctx.prec = max(v.adjusted() for v in values) - min(v.as_tuple().exponent for v in values) + 3
-        return sum(values, Decimal(0)) / 5
+        return AsosWindow(sum(values, Decimal(0)) / 5, selected)
+
+
+def trailing_asos_5m(
+    observations: Iterable[AsosObservation], *, station: str, climate_start_ns: int,
+    observation_end_ns: int, decision_ns: int,
+) -> Decimal | None:
+    window = asos_window_5m(observations, station=station, climate_start_ns=climate_start_ns,
+                            observation_end_ns=observation_end_ns, decision_ns=decision_ns)
+    return window.mean_f if window else None
 
 
 @dataclass(frozen=True)
@@ -168,10 +184,11 @@ def normalize_cli(row: Mapping[str, Any], *, variable: str) -> CliReport:
 
 
 def cli_asof(
-    reports: Iterable[CliReport], *, station: str, climate_date: date, variable: str, decision_ns: int,
+    reports: Iterable[CliReport], *, station: str, climate_date: date, climate_start_ns: int,
+    variable: str, decision_ns: int,
 ) -> CliReport | None:
     """Decision features only. An eventual evaluation label does not prove availability."""
-    if not _identity(station) or variable not in _VARIABLES[_CLI]:
+    if not _identity(station) or variable not in _VARIABLES[_CLI] or type(climate_start_ns) is not int:
         return None
     eligible: dict[str, CliReport] = {}
     for report in reports:
@@ -179,7 +196,7 @@ def cli_asof(
                 or not _identity(report.product_id) or not report.value.is_finite()
                 or report.publication_verified is not True or report.receipt_verified is not True
                 or type(report.published_ns) is not int or type(report.received_ns) is not int
-                or not _midnight(climate_date) <= report.published_ns <= report.received_ns <= decision_ns):
+                or not climate_start_ns <= report.published_ns <= report.received_ns <= decision_ns):
             continue
         if eligible.setdefault(report.product_id, report) != report:
             return None
@@ -289,10 +306,21 @@ def forecast_asof(
     forecasts: Iterable[ForecastRow], *, station: str, model: str, variable: str,
     decision_ns: int, targets_ns: Sequence[int], expiry_ns: int,
 ) -> ForecastVintage | None:
+    candidates = _forecast_vintages(
+        forecasts, station=station, model=model, variable=variable,
+        decision_ns=decision_ns, targets_ns=targets_ns, expiry_ns=expiry_ns,
+    )
+    return max(candidates, key=lambda v: (v.runtime_ns, v.rows[0].published_ns), default=None)
+
+
+def _forecast_vintages(
+    forecasts: Iterable[ForecastRow], *, station: str, model: str, variable: str,
+    decision_ns: int, targets_ns: Sequence[int], expiry_ns: int,
+) -> list[ForecastVintage]:
     targets = set(targets_ns)
     if (not targets or len(targets) != len(targets_ns)
             or max(targets) >= expiry_ns or decision_ns >= expiry_ns):
-        return None
+        return []
     # A bulletin's leads share a revision. HRRR leads are independently published objects.
     runs = defaultdict(dict)
     identities = {}
@@ -303,7 +331,7 @@ def forecast_asof(
         # Neither a duplicate release time nor a duplicate revision may disagree, in any input order.
         for identity in (row.revision, row.published_ns):
             if identities.setdefault((row.runtime_ns, row.target_ns, identity), row) != row:
-                return None
+                return []
         bulletin = row.revision if row.source == _NBM else None
         latest = runs[row.runtime_ns, bulletin]
         previous = latest.get(row.target_ns)
@@ -312,12 +340,10 @@ def forecast_asof(
     candidates = []
     for (issue, bulletin), latest in runs.items():
         if bulletin and len({row.published_ns for row in latest.values()}) != 1:
-            return None
+            return []
         if latest.keys() == targets:
             candidates.append(ForecastVintage(issue, tuple(latest[t] for t in targets_ns)))
-    if not candidates:
-        return None
-    return max(candidates, key=lambda v: (v.runtime_ns, v.rows[0].published_ns))
+    return candidates
 
 
 @dataclass(frozen=True)
@@ -428,26 +454,51 @@ class WeatherRequirement:
             raise ValueError("Invalid weather requirement")
         if self.source in (_ASOS, _CLI):
             day = _date(self.climate_date)
+            climate_day_bounds(day, standard_utc_offset_minutes=self.standard_utc_offset_minutes)
             if (self.required_leads_ns or any(x is not None for x in (
                     self.model, self.first_issue_ns, self.last_issue_ns, self.issue_step_ns, self.expiry_ns))):
                 raise ValueError("Unexpected forecast schedule")
-            if self.source == _ASOS:
-                climate_day_bounds(day, standard_utc_offset_minutes=self.standard_utc_offset_minutes)
-                if type(self.observation_end_ns) is not int:
-                    raise ValueError("Missing observation end")
-                return
-        else:
-            schedule = self.schedule
-            if (type(self.expiry_ns) is not int or self.decision_ns >= self.expiry_ns
-                    or schedule.last_issue_ns + max(schedule.required_leads_ns) >= self.expiry_ns
-                    or self.climate_date is not None):
-                raise ValueError("Invalid forecast expiry or date")
+            if self.source == _ASOS and type(self.observation_end_ns) is not int:
+                raise ValueError("Missing observation end")
+            if self.source == _CLI and self.observation_end_ns is not None:
+                raise ValueError("Unexpected observation end")
+            return
+        schedule = self.schedule
+        if (type(self.expiry_ns) is not int or self.decision_ns >= self.expiry_ns
+                or schedule.last_issue_ns + max(schedule.required_leads_ns) >= self.expiry_ns
+                or self.climate_date is not None):
+            raise ValueError("Invalid forecast expiry or date")
         if self.standard_utc_offset_minutes is not None or self.observation_end_ns is not None:
             raise ValueError("Unexpected observation window")
 
 
+class NbmBulletins:
+    """One publication per bulletin and a common eligible revision across stations and leads."""
+
+    def __init__(self):
+        self.published: dict[tuple[int, str], int] = {}
+        self.revisions: dict[tuple[int, str, int], set[str]] = {}
+
+    def publication_matches(self, row: ForecastRow, decision_ns: int) -> bool:
+        if type(row.received_ns) is int and row.received_ns > decision_ns:
+            return True
+        if availability_gap(row, decision_ns=decision_ns) == "UNVERIFIED_PUBLICATION":
+            return False
+        return self.published.setdefault((row.runtime_ns, row.etag), row.published_ns) == row.published_ns
+
+    def share_revision(self, candidates: Sequence[ForecastVintage], decision_ns: int) -> bool:
+        row = candidates[0].rows[0]
+        key = row.runtime_ns, row.variable, decision_ns
+        revisions = {v.rows[0].revision for v in candidates}
+        # A newer partial revision may coexist with a complete earlier one.
+        common = self.revisions.setdefault(key, revisions)
+        common.intersection_update(revisions)
+        return bool(common)
+
+
 def check_weather(
     rows: Iterable[Mapping[str, Any]], *, requirement: WeatherRequirement, start_ns: int, end_ns: int,
+    bulletins: NbmBulletins | None = None,
 ) -> tuple[str, ...]:
     """Verify each scheduled issue independently within the registered half-open development interval."""
     req = requirement
@@ -458,10 +509,10 @@ def check_weather(
         day = _date(req.climate_date)
         if not start_ns <= _midnight(day) < end_ns:
             return ("STAGE_REJECTED",)
+        start, _ = climate_day_bounds(day, standard_utc_offset_minutes=req.standard_utc_offset_minutes)
         if req.source == _ASOS:
             if req.observation_end_ns - 4 * _MINUTE < start_ns or req.observation_end_ns >= end_ns:
                 return ("STAGE_REJECTED",)
-            start, _ = climate_day_bounds(day, standard_utc_offset_minutes=req.standard_utc_offset_minutes)
             observations = [obs for obs in map(normalize_asos, relevant)
                             if req.observation_end_ns - 4 * _MINUTE <= obs.valid_ns <= req.observation_end_ns]
             available = all(trailing_asos_5m(
@@ -472,7 +523,8 @@ def check_weather(
             reports = [normalize_cli(row, variable=req.variable)
                        for row in relevant if row["valid_date"] == req.climate_date]
             available = all(cli_asof(
-                reports, station=s, climate_date=day, variable=req.variable, decision_ns=req.decision_ns,
+                reports, station=s, climate_date=day, climate_start_ns=start,
+                variable=req.variable, decision_ns=req.decision_ns,
             ) is not None for s in req.stations)
         return () if available else ("UNVERIFIED_AVAILABILITY",)
 
@@ -480,6 +532,8 @@ def check_weather(
     lo, hi = schedule.first_issue_ns, schedule.last_issue_ns
     if lo < start_ns or hi + max(schedule.required_leads_ns) >= end_ns:
         return ("STAGE_REJECTED",)
+    if req.source == _NBM and bulletins is None:
+        bulletins = NbmBulletins()
     by_issue = defaultdict(list)
     other_leads = {}
     for raw in relevant:
@@ -488,6 +542,9 @@ def check_weather(
         row = normalize_forecast(raw, source=req.source, variable=req.variable)
         if not lo <= row.runtime_ns <= hi:
             continue
+        if (req.source == _NBM and (row.runtime_ns - lo) % schedule.issue_step_ns == 0
+                and not bulletins.publication_matches(row, req.decision_ns)):
+            return ("UNVERIFIED_PUBLICATION",)
         if row.lead_ns not in schedule.required_leads_ns:
             # One other lead distinguishes an observed issue missing a target from a missing issue.
             other_leads.setdefault((row.station, row.runtime_ns), row)
@@ -503,11 +560,13 @@ def check_weather(
     for (station, issue), group in by_issue.items():
         if (issue - lo) % schedule.issue_step_ns:
             continue
-        vintage = forecast_asof(
+        candidates = _forecast_vintages(
             group, station=station, model=req.model, variable=req.variable, decision_ns=req.decision_ns,
             targets_ns=tuple(issue + lead for lead in schedule.required_leads_ns), expiry_ns=req.expiry_ns,
         )
-        if vintage is None:
+        if not candidates:
             reasons = {availability_gap(r, decision_ns=req.decision_ns) for r in group}
             errors.update((reasons - {None}) or {"UNVERIFIED_AVAILABILITY"})
+        elif req.source == _NBM and not bulletins.share_revision(candidates, req.decision_ns):
+            errors.add("UNVERIFIED_AVAILABILITY")
     return tuple(sorted(errors))

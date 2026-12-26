@@ -87,6 +87,8 @@ and stage-local `preflight_manifest.json`):
 `preflight --dataset` is a zero-scan diagnostic. On the host, `preflight --batch-dir "$BATCH_DIR" --assignment "$ASSIGNMENT"`
 verifies the frozen assignment without writing to the ledger. Both reservation stages require those
 two paths and repeat the check. Follow the [dispatch procedure](../../../research/harness/PLAYBOOK.md).
+Set assignment `venue` and `reserve --venue` to `kalshi` for `kalshi_eye` or `polymarket_us` for
+`pmdata_polymarket_us`. Both `iem_asos_1m` and `iem_cli` require verified `standard_utc_offset_minutes`.
 Each assignment failure records one operational block. Preserve the guard exit code and do not call
 `record-block` or `complete` for that attempt.
 

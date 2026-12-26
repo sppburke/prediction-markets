@@ -37,11 +37,11 @@ bytes, including whitespace.
 
 | Fields | Meaning |
 |---|---|
-| `batch_id`, `preflight_sha256`, `trial_id`, `pack_id`, `venue`, `screen_stage` | Match the published batch and proposed reservation exactly. The stage is `tier0_prescreen` or `full_pack`. |
+| `batch_id`, `preflight_sha256`, `trial_id`, `pack_id`, `venue`, `screen_stage` | Match the published batch and proposed reservation exactly. Use `kalshi` for `kalshi_eye` and `polymarket_us` for `pmdata_polymarket_us` in both `venue` and `reserve --venue`. The stage is `tier0_prescreen` or `full_pack`. |
 | `dataset`, `mode`, `contracts`, `windows` | Use `kalshi_eye` or `pmdata_polymarket_us`, `maker` or `taker`, a nonempty list of exact tickers or slugs, and a list of windows. Each window has integer UTC nanoseconds `start_ns` inclusive and `end_ns` exclusive. An optional `contracts` list restricts a window to part of the universe. |
 | `tables`, `series`, `sports`, `min_days`, `min_days_per_half`, `require_official_settlement` | Optional coverage requirements. Book, contract terms and fee evidence are mandatory. Makers also require positive v1 series overlap and exact book and trade evidence on every required contract day. Only disable settlement for an assignment that does not use settlement labels. |
-| `coverage` | Optional extra manifest requirements for registered sources. Each object requires `dataset` and `tables` and may specify `series`, `sports` and `min_days`. Keep executable weather requirements in `weather`. |
-| `weather` | List each required source, variable, station list (`stations`) and `decision_ns`. Forecasts also specify `model`, `first_issue_ns`, `last_issue_ns`, `issue_step_ns`, `required_leads_ns` and `expiry_ns`. ASOS and CLI use `climate_date`. ASOS also requires `observation_end_ns` and the verified `standard_utc_offset_minutes`. |
+| `coverage` | Optional extra coverage for registered sources. Each object requires `dataset` and `tables` and may specify `series`, `sports` and `min_days`. Required Parquet views must match the catalog and staged files. Keep executable weather requirements in `weather`. |
+| `weather` | List each required source, variable, station list (`stations`) and `decision_ns`. Forecasts also specify `model`, `first_issue_ns`, `last_issue_ns`, `issue_step_ns`, `required_leads_ns` and `expiry_ns`. Both `iem_asos_1m` and `iem_cli` require `climate_date` and the station's verified fixed `standard_utc_offset_minutes`. Supply `observation_end_ns` for `iem_asos_1m` only. |
 
 For a complete synthetic assignment see [the publisher integration](tests/test_staging_preflight.py).
 The fast `preflight --dataset` checks the manifest only. The host command
@@ -49,6 +49,21 @@ The fast `preflight --dataset` checks the manifest only. The host command
 read-only. Both the CLI and Python `CampaignLedger.reserve` require the two paths and recheck the
 assignment. A rejected assignment returns a single safe operational reason and consumes no study index.
 Governance errors and failed ledger writes remain separate errors.
+
+Kalshi listing evidence uses `ts_recv` when present. Without it, the dated markets partition must
+show the listing by the first window's UTC day. That date cannot prove an intraday receipt time.
+For Polymarket US, enriched terms require a receipt by the first decision. Physical PMData
+market and recording intervals must both cover the requested windows.
+The fee check treats `moneyline`, `spreads`, `totals` and `straight` as non-combo markets.
+Other types require an explicit `is_combo` flag. Conflicting fee evidence blocks the assignment.
+Metadata checks use the exact published UTC units. Converting microseconds to nanoseconds cannot
+recover sub-microsecond details discarded during staging. Execution clocks require native nanoseconds.
+
+## Replay and weather helpers
+
+Keep these helpers in verification until independent parity checks pass, source availability is
+verified and representative cold and warm runs show time savings from staging through screening.
+Continue to require assignment checks for every reservation.
 
 Inside the sandbox, bind `BatchContext` to `approved_batch_id` and `expected_preflight_sha256`.
 Its `replay_events` projects one contract and its initialization and tail from the catalog's concrete

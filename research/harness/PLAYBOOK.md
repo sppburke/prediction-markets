@@ -28,6 +28,10 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
    reads only the stage manifest. Before seeing outcomes, freeze the
    [assignment](README.md#assignment-evidence) with the exact published digest, identity, decision
    windows, contracts, sources and minimum coverage. Keep the host receipt out of worker inputs.
+   Match the assignment's `venue` and the reservation's `$VENUE` to the registered dataset. Use
+   `kalshi` for `kalshi_eye` and `polymarket_us` for `pmdata_polymarket_us`. Replace the template's
+   `kalshi_events` placeholder in your pack copy. For `iem_asos_1m` and `iem_cli`, supply the station's
+   verified `standard_utc_offset_minutes` for local standard time year-round.
 3. Mine `~/git/academic-papers` via `research/harness/scripts/query_papers_ro.py` and complete ALL FOUR
    required subsections under `## Explain the Mechanism First` in `research/packs/<pack>/HYPOTHESIS.md`
    (interaction with live alpha & capital displacement, economic mechanism & counterparty, regime-shift

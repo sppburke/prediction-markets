@@ -39,6 +39,14 @@ def bounded_batch(
     contracts: Collection[str], ordinal_start: int = 0,
 ) -> pa.RecordBatch:
     """Replace source clocks with exact UTC integers. Keep only [lo, hi) on both clocks."""
+    return _project_clocks(batch, dataset=dataset, bounds_ns=bounds_ns, contracts=contracts,
+                           ordinal_start=ordinal_start, before_trade_filter=False)
+
+
+def _project_clocks(
+    batch: pa.RecordBatch, *, dataset: str, bounds_ns: tuple[int, int],
+    contracts: Collection[str], ordinal_start: int, before_trade_filter: bool,
+) -> pa.RecordBatch:
     import pyarrow as pa
     import pyarrow.compute as pc
 
@@ -57,7 +65,7 @@ def bounded_batch(
         clock = batch[name]
         within = pc.and_(pc.greater_equal(clock, lo), pc.less(clock, hi))
         keep = pc.and_(keep, within.fill_null(name == venue))
-    if dataset == PMUS:
+    if dataset == PMUS and not before_trade_filter:
         keep = pc.and_(keep, pc.less_equal(batch[venue], batch[receipt]).fill_null(True))
     indices = pc.indices_nonzero(keep).cast(pa.int64())
     if len(indices) != len(batch):
@@ -96,13 +104,18 @@ class TradePrint:
 
 
 def _amount(value: float | Decimal | int, scale: int) -> Decimal:
-    # The shortest round-tripping spelling recovers the vendor DOUBLE grid without rounding.
     if not isinstance(value, (float, Decimal, int)) or isinstance(value, bool):
         raise ValueError("missing or nonnumeric level")
     number = value if isinstance(value, Decimal) else Decimal(str(value))
-    if not number.is_finite() or scale % number.as_integer_ratio()[1]:
+    if not number.is_finite():
         raise ValueError("off-grid level")
-    return number
+    if scale % number.as_integer_ratio()[1] == 0:
+        return number
+    # Archived DOUBLE snapshots accumulate sub-nanocontract residuals. Exact inputs must match.
+    nearest = (number * scale).to_integral_value() / scale
+    if not isinstance(value, float) or abs(number - nearest) > Decimal("1e-9"):
+        raise ValueError("off-grid level")
+    return nearest
 
 
 def _pm_levels(row: dict) -> tuple[Level, ...] | None:
@@ -130,8 +143,10 @@ def _trade(source: str, row: dict) -> tuple[Side, Decimal, Decimal] | None:
         if row.get("is_block_trade", False) is not False or taker not in ("yes", "no"):
             return None
         hit_yes = taker == "no"
-        price, qty = _amount(row["yes_price"], 1_000), _amount(row["size"], 100)
+        price, qty = _amount(row["yes_price"], 10_000), _amount(row["size"], 100)
     else:
+        if row["timestamp"] is not None and row["timestamp"] > row["local_timestamp"]:
+            return None
         if row["event_type"] != "trade" or row["state"] != "TRADE_STATE_NEW":
             return None
         if {row["maker_side"], taker} != {"ORDER_SIDE_BUY", "ORDER_SIDE_SELL"}:
@@ -150,18 +165,29 @@ def project_events(
     """Consume a table's batches in stable source order, including initialization and tails."""
     contract, receipt, venue = CLOCK_COLUMNS[dataset]
     ordinal = 0
+    identities = {}
     for raw in batches:
-        batch = bounded_batch(raw, dataset=dataset, bounds_ns=bounds_ns,
-                              contracts=contracts, ordinal_start=ordinal)
+        batch = _project_clocks(raw, dataset=dataset, bounds_ns=bounds_ns, contracts=contracts,
+                                ordinal_start=ordinal, before_trade_filter=trades)
         ordinal += len(raw)
         for row in batch.to_pylist():
             key = dataset, row[contract], row[receipt], row[venue], row["source_ordinal"]
             if trades:
+                trade_id = row["trade_id"]
+                if not isinstance(trade_id, str) or not trade_id.strip():
+                    raise ValueError("missing trade identity")
+                # Re-deliveries can have different receipt clocks, never different eligibility.
+                if dataset == KALSHI:
+                    identity = (row[venue], row["taker_side"], row["yes_price"], row["size"],
+                                row.get("is_block_trade", False))
+                else:
+                    identity = (row[venue], row["event_type"], row["state"], row["maker_side"],
+                                row["taker_side"], row["price"], row["quantity"])
+                if identities.setdefault((row[contract], trade_id), identity) != identity:
+                    raise ValueError("conflicting trade identity")
                 trade = _trade(dataset, row)
                 if trade is not None:
-                    if not isinstance(row["trade_id"], str) or not row["trade_id"].strip():
-                        raise ValueError("missing trade identity")
-                    yield TradePrint(*key, row["trade_id"], *trade)
+                    yield TradePrint(*key, trade_id, *trade)
             elif dataset == PMUS:
                 if row["event_type"] != "marketData":
                     continue
@@ -175,7 +201,7 @@ def project_events(
                     raise ValueError("unknown snapshot boundary")
                 side = row["side"]
                 try:
-                    price = _amount(row["price"], 1_000) if side is not None else None
+                    price = _amount(row["price"], 10_000) if side is not None else None
                     size = _amount(row["size"], 100) if side is not None else None
                 except ValueError:
                     side, price, size = "invalid", None, None
@@ -185,27 +211,68 @@ def project_events(
 def _event_order(event: BookRow | TradePrint) -> tuple:
     if isinstance(event, TradePrint):
         return event.ts_recv_ns, 1, 0, event.source_ordinal
-    seq = event.seq if event.source == KALSHI else event.ts_venue_ns
+    seq = event.seq if event.source == KALSHI else 0
     return event.ts_recv_ns, 0, -1 if seq is None else seq, event.source_ordinal
 
 
-def _ordered(events: Iterable[BookRow | TradePrint]) -> Iterator[BookRow | TradePrint]:
+def _reduction_key(row: BookRow) -> tuple | None:
+    if (not row.is_snapshot and row.ts_venue_ns is not None and row.side is not None
+            and row.size is not None and row.size < ZERO):
+        return row.ts_venue_ns, row.side.lower(), row.price, -row.size
+    return None
+
+
+def _receipt_start(tape: list[BookRow | TradePrint], index: int) -> int:
+    while index and tape[index - 1].ts_recv_ns == tape[index].ts_recv_ns:
+        index -= 1
+    return index
+
+
+def _link_prefixes(tape: list[BookRow | TradePrint], prints: dict[tuple, int | None]) -> dict[int, int]:
+    """A print needs the snapshot that initialized its reduction, even across a later reset."""
+    prefixes = {}
+    snapshot = None
+    for i, row in enumerate(tape):
+        if not isinstance(row, BookRow):
+            continue
+        if row.is_snapshot:
+            if snapshot is None or tape[snapshot].ts_recv_ns != row.ts_recv_ns:
+                snapshot = _receipt_start(tape, i)
+            continue
+        key = _reduction_key(row)
+        if key not in prints:
+            continue
+        index = prints[key]
+        if index is None or index in prefixes:
+            raise ValueError("ambiguous reduction linkage")
+        # A reduction arriving after the print counts for ambiguity but cannot authorize a fill.
+        prefixes[index] = snapshot if snapshot is not None and i < index else index
+    return prefixes
+
+
+def _ordered(events: Iterable[BookRow | TradePrint]) -> tuple[list[BookRow | TradePrint], dict[int, int]]:
     market = None
     previous = None
     latest_venue = -1
     trades = {}
+    prints = {}
+    tape = []
     for event in sorted(events, key=_event_order):
         if market is None:
             market = event.source, event.contract
         if market != (event.source, event.contract) or event.source not in CLOCK_COLUMNS:
             raise ValueError("one registered source and contract required")
         if isinstance(event, TradePrint):
+            if event.reduction_ns is not None:
+                raise ValueError("use original trades for reduction linkage")
             identity = event.ts_venue_ns, event.side, event.price, event.qty
             if event.trade_id in trades:
                 if trades[event.trade_id] != identity:
                     raise ValueError("conflicting trade identity")
                 continue
             trades[event.trade_id] = identity
+            if event.source == KALSHI and event.ts_venue_ns is not None:
+                prints[identity] = None if identity in prints else len(tape)
         elif event.source == PMUS and event.ts_venue_ns is not None:
             if event.ts_venue_ns < latest_venue or event.ts_venue_ns > event.ts_recv_ns:
                 continue
@@ -214,7 +281,8 @@ def _ordered(events: Iterable[BookRow | TradePrint]) -> Iterator[BookRow | Trade
         if previous == key:
             raise ValueError("unresolved source order")
         previous = key
-        yield event
+        tape.append(event)
+    return tape, _link_prefixes(tape, prints) if prints else {}
 
 
 class _WindowTape(tuple):
@@ -227,7 +295,7 @@ def window_events(
     """Merge inclusive windows with initialization prefixes, tails and book reach evidence."""
     if not windows_ns or tail_ns < 0 or any(start > end for start, end in windows_ns):
         raise ValueError("invalid replay windows")
-    tape = list(_ordered(events))
+    tape, prefixes = _ordered(events)
     cursor = 0
     snapshot = None
     ranges = []
@@ -236,7 +304,7 @@ def window_events(
             row = tape[cursor]
             if (isinstance(row, BookRow) and row.is_snapshot
                     and (snapshot is None or tape[snapshot].ts_recv_ns != row.ts_recv_ns)):
-                snapshot = cursor
+                snapshot = _receipt_start(tape, cursor)
             cursor += 1
         if snapshot is None:
             raise ValueError("missing initialization snapshot")
@@ -245,6 +313,20 @@ def window_events(
             first, previous_stop = ranges.pop()
             stop = max(stop, previous_stop)
         ranges.append((first, stop))
+    if prefixes:
+        # Scan backwards so a newly included print can require an even earlier generation.
+        expanded = []
+        for first, stop in reversed(ranges):
+            end = bisect_right(tape, stop, key=lambda event: event.ts_recv_ns)
+            if expanded and expanded[-1][0] < end:
+                end, stop = expanded.pop()
+                first = min(first, end)
+            while end > first:
+                end -= 1
+                if end in prefixes:
+                    first = min(first, prefixes[end])
+            expanded.append((first, stop))
+        ranges = expanded[::-1]
     selected = []
     for index, (first, stop) in enumerate(ranges):
         limit = ranges[index + 1][0] if index + 1 < len(ranges) else len(tape)
@@ -264,7 +346,9 @@ def window_events(
 def _fresh(source: str, receipt: int, venue: int | None, cut: int, age: int) -> bool:
     if receipt < 0 or not 0 <= cut - receipt <= age:
         return False
-    return source == KALSHI or (venue is not None and venue <= receipt and cut - venue <= age)
+    if source == KALSHI:
+        return venue is None or venue <= cut
+    return venue is not None and venue <= receipt and cut - venue <= age
 
 
 @dataclass(frozen=True)
@@ -338,25 +422,19 @@ def _receipts(events: Iterable[BookRow | TradePrint]) -> Iterator[BookFrame]:
     generation = 0
     venue = None
     reductions = {}
-    linked = set()
-    tape = events if isinstance(events, _WindowTape) else _ordered(events)
+    tape = events if isinstance(events, _WindowTape) else _ordered(events)[0]
     for receipt, group in groupby(tape, key=lambda event: event.ts_recv_ns):
         rows, prints = [], []
         snapshot_levels = {}
         for event in group:
             if isinstance(event, TradePrint):
                 key = event.ts_venue_ns, event.side, event.price, event.qty
-                if event.reduction_ns is not None:
-                    raise ValueError("use original trades for reduction linkage")
                 if key in reductions:
-                    if reductions[key] is None or key in linked:
-                        raise ValueError("ambiguous reduction linkage")
-                    linked.add(key)
                     event = replace(event, reduction_ns=reductions[key])
                 prints.append(event)
                 continue
-            venue = event.ts_venue_ns
             if event.source == PMUS:
+                venue = event.ts_venue_ns
                 generation += 1
                 book = L2Book()
                 for side, p, q in event.levels or ((None, None, None),):
@@ -368,18 +446,17 @@ def _receipts(events: Iterable[BookRow | TradePrint]) -> Iterator[BookFrame]:
                 if event.is_snapshot:
                     if not rows or not rows[-1].is_snapshot or rows[-1].seq != event.seq:
                         generation += 1
+                        venue = None
                         snapshot_levels.clear()
                     level = (event.side or "").lower(), event.price
                     if snapshot_levels.setdefault(level, event.size) != event.size:
                         raise ValueError("conflicting snapshot level")
-                book.apply(ts_recv_ns=receipt, ts_venue_ns=venue, is_snapshot=event.is_snapshot,
+                book.apply(ts_recv_ns=receipt, ts_venue_ns=event.ts_venue_ns, is_snapshot=event.is_snapshot,
                            seq=event.seq, side=event.side, price=event.price, size=event.size)
-                if (book.valid and not event.is_snapshot and venue is not None
-                        and event.size is not None and event.size < ZERO):
-                    key = venue, event.side, event.price, -event.size
-                    if key in linked:
-                        raise ValueError("ambiguous reduction linkage")
-                    reductions[key] = receipt if key not in reductions else None
+                if event.ts_venue_ns is not None and (venue is None or event.ts_venue_ns > venue):
+                    venue = event.ts_venue_ns
+                if book.valid and (key := _reduction_key(event)) is not None:
+                    reductions[key] = receipt
             rows.append(event)
         if not generation:
             raise ValueError("missing initialization snapshot")

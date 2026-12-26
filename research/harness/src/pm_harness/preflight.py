@@ -234,6 +234,12 @@ def _coverage(doc, fallback_id, dataset, tables, series, sports, min_days,
                     reasons.append(f"INSUFFICIENT_BOOK_TRADE_OVERLAP:{dataset}:{ov_total or 0}<{min_days}")
 
     global_meta_tables = {"markets", "settlements", "polymarket_markets", "limitless_markets"}
+    if require_maker_replay:
+        # The overlap check covers the book and trades, but no other requested series data.
+        req_tables = [t for t in tables if t not in global_meta_tables and t not in (book_table_name, "trades")]
+    else:
+        raw_tables = tables or ds_tables.keys()
+        req_tables = [t for t in raw_tables if t not in global_meta_tables] or raw_tables
     for ser in series:
         if require_maker_replay:
             if ser not in book_trade:
@@ -248,13 +254,7 @@ def _coverage(doc, fallback_id, dataset, tables, series, sports, min_days,
                     ov_days = min(b_days, t_days)
                 if ov_days < min_days:
                     reasons.append(f"INSUFFICIENT_MAKER_OVERLAP_DAYS:{dataset}:{ser}:{ov_days}<{min_days}")
-        else:
-            raw_tables = tuple(tables) if tables else tuple(ds_tables.keys())
-            # Global metadata tables (`markets`, `settlements`) are not partitioned by series; check
-            # per-series coverage strictly on series-bearing data tables.
-            req_tables = tuple(t for t in raw_tables if t not in global_meta_tables)
-            if not req_tables:
-                req_tables = raw_tables
+        if req_tables or not require_maker_replay:
             per_table_days: list[int] = []
             for t_name in req_tables:
                 t_info = ds_tables.get(t_name, {})
@@ -389,8 +389,15 @@ class BatchContext:
                 _require(not any(p.startswith("noaa_hrrr_3km_f00_f18") for p in parts), "BATCH_MISMATCH")
             yield path
 
+    def _validate_file(self, path: Path) -> None:
+        _concrete(path)
+        firewall.validate_path_for_stage(path, "dev_train", config=self.config, approved_batch_id=self.approved_batch_id)
+        _require(path.is_file(), "INSUFFICIENT_COVERAGE")
+
     def _batches(self, con, dataset: str, table: str, columns: Sequence[str], *,
+                 optional_columns: Sequence[str] = (),
                  days: set[int] | None = None, series: tuple[str, ...] = (), batch_size: int = 65_536):
+        import pyarrow as pa
         import pyarrow.parquet as pq
 
         _require(self.approved_batch_id and self.stage == "dev_train", "STAGE_REJECTED")
@@ -409,12 +416,18 @@ class BatchContext:
                     start, end = (min(dates) - _EPOCH).days, (max(dates) - _EPOCH).days
                     if not any(start <= d <= end for d in days):
                         continue
-            _concrete(path)
-            firewall.validate_path_for_stage(path, "dev_train", config=self.config,
-                                             approved_batch_id=self.approved_batch_id)
-            _require(path.is_file(), "INSUFFICIENT_COVERAGE")
+            self._validate_file(path)
             with pq.ParquetFile(path) as parquet:
-                yield from parquet.iter_batches(batch_size=batch_size, columns=list(columns), use_threads=False)
+                names = set(parquet.schema_arrow.names)
+                _require(names.issuperset(columns))
+                selected = [*columns, *(c for c in optional_columns if c in names)]
+                daily = dataset == "kalshi_eye" and table == "markets" and "ts_recv" not in names
+                if daily:
+                    day = _listing_day(rel)
+                for batch in parquet.iter_batches(batch_size=batch_size, columns=selected, use_threads=False):
+                    if daily:
+                        batch = batch.append_column("listing_day", pa.repeat(day, len(batch)))
+                    yield batch
 
     def replay_events(self, *, requirements: AssignmentRequirements, contract: str,
                       tail_ns: int, batch_size: int = 65_536):
@@ -434,8 +447,9 @@ class BatchContext:
             def events(trades):
                 name = "trades" if trades else _book(req)
                 columns = l2_stream.L2_COLUMNS[req.dataset, trades]
-                batches = self._batches(con, req.dataset, name, columns, days=days, series=req.series,
-                                        batch_size=batch_size)
+                optional = ("is_block_trade",) if trades and req.dataset == l2_stream.KALSHI else ()
+                batches = self._batches(con, req.dataset, name, [c for c in columns if c not in optional],
+                                        optional_columns=optional, days=days, series=req.series, batch_size=batch_size)
                 return l2_stream.project_events(batches, dataset=req.dataset, trades=trades,
                                                 contracts=(contract,), bounds_ns=(lo, hi))
 
@@ -825,10 +839,14 @@ def _contract_days(ctx, con, req, table, required):
     return keys
 
 
-def _project_rows(batches, key, values):
+def _project_rows(batches, key, values, *, table=None):
     import pyarrow as pa
     import pyarrow.compute as pc
 
+    # Only metadata is rewritten by the publisher. Execution uses bounded_batch.
+    units = {"ns": 1, "us": 1_000}
+    if key == "market_slug" and table == "markets":
+        units["ms"] = 1_000_000
     for batch in batches:
         batch = batch.filter(pc.is_in(batch[key], value_set=pa.array(values)))
         for i, column in enumerate(batch.schema):
@@ -839,58 +857,128 @@ def _project_rows(batches, key, values):
             ):
                 _require(column.type == pa.timestamp("us", tz="UTC"))
             if pa.types.is_timestamp(column.type):
-                # Forecast writers publish UTC microseconds. Execution clocks must be native ns.
-                micros = key == "station" and column.type == pa.timestamp("us", tz="UTC")
-                _require(micros or column.type == pa.timestamp("ns", tz="UTC"))
+                _require(column.type.tz == "UTC" and column.type.unit in units)
                 clock = batch[i].view(pa.int64())
-                batch = batch.set_column(i, column.name, pc.multiply_checked(clock, 1000) if micros else clock)
+                scale = units[column.type.unit]
+                batch = batch.set_column(i, column.name, pc.multiply_checked(clock, scale) if scale > 1 else clock)
         yield from batch.to_pylist()
 
 
+_STRIKES = ("strike_type", "floor_strike", "cap_strike")
+_TERMS = ("open_ts", "close_ts", *_STRIKES, "rules_primary", "rules_secondary")
+_PM_TIMES = ("market_start", "market_end", "record_start", "record_end")
+
+
+def _listing_day(path: Path) -> int | None:
+    dates = {part[5:] for part in path.parts[:-1] if part.startswith("date=")}
+    if match := re.fullmatch(r"markets-(\d{4}-\d{2}-\d{2})", path.stem):
+        dates.add(match[1])
+    if len(dates) == 1:
+        return (dt.date.fromisoformat(dates.pop()) - _EPOCH).days
+    return None
+
+
+def _check_strike(row):
+    strike = row["strike_type"]
+    above = ("greater", "greater_or_equal", "between")
+    below = ("less", "less_or_equal", "between")
+    _require(strike in (*above, *below, "structured", "custom"))
+    for name, required in (("floor_strike", above), ("cap_strike", below)):
+        if strike in required or row.get(name) is not None:
+            value = Decimal(str(row[name]))
+            _require(value.is_finite())
+            row[name] = value
+    if strike == "between":
+        _require(row["floor_strike"] <= row["cap_strike"])
+
+
+def _pm_terms(row, lo, hi, start, end, mode):
+    if any(key in row for key in _PM_TIMES):
+        opened, closed, first, last = (row[key] for key in _PM_TIMES)
+        _require(all(type(row[k]) is int for k in _PM_TIMES) and lo <= first <= start < end <= last < hi)
+        _require(row.setdefault("open_ts", opened) == opened and row.setdefault("close_ts", closed) == closed)
+        for field in ("question", "title"):
+            _require(isinstance(row[field], str) and row[field].strip())
+        if "strike_type" in row:
+            _check_strike(row)
+    else:
+        _require(isinstance(row["rules_primary"], str) and row["rules_primary"].strip())
+        _check_strike(row)
+
+    if "yes_outcome" in row or "no_outcome" in row:
+        yes, no = row["yes_outcome"], row["no_outcome"]
+        _require(isinstance(yes, str) and isinstance(no, str) and yes.strip() and no.strip()
+                 and yes.strip().casefold() != no.strip().casefold())
+
+    # Binary outcomes alone say nothing about the straight versus combo fee schedule.
+    kind = row.get("market_type")
+    if kind is not None:
+        _require(isinstance(kind, str))
+        kind = kind.strip().casefold()
+    if kind in ("moneyline", "spreads", "totals", "straight"):
+        _require(row.setdefault("is_combo", False) is False)
+    elif kind in ("combo", "parlay"):
+        _require(row.get("is_combo") is True)
+    _require(type(row.get("is_combo")) is bool)
+    venue_physics.polymarket_us_fee(1, "0.50", role=mode, is_combo=row["is_combo"])
+
+
 def _check_terms(ctx, con, req):
-    from .l2_stream import CLOCK_COLUMNS
+    from .l2_stream import CLOCK_COLUMNS, KALSHI
 
     key = CLOCK_COLUMNS[req.dataset][0]
+    kalshi = req.dataset == KALSHI
     lo, hi = ctx.bounds_ns(req.dataset)
     terms = {}
     available = set()
     windows = {c: [w for w in req.windows if c in (w.contracts or req.contracts)] for c in req.contracts}
-    columns = (key, "ts_recv", "open_ts", "close_ts", "strike_type", "floor_strike", "cap_strike",
-               "rules_primary", "rules_secondary", "fee_type", "fee_multiplier", "is_combo")
-    batches = ctx._batches(con, req.dataset, "markets", columns)
+    spans = {c: (min(w.start_ns for w in ws), max(w.end_ns for w in ws)) for c, ws in windows.items()}
+    if kalshi:
+        columns = (key, *_TERMS, "fee_type", "fee_multiplier")
+        optional = ("ts_recv",)
+    else:
+        columns = (key,)
+        optional = ("ts_recv", *_TERMS, "is_combo", *_PM_TIMES, "question", "title",
+                    "market_type", "yes_outcome", "no_outcome", "exchange", "event_slug")
     try:
-        for row in _project_rows(batches, key, req.contracts):
+        batches = ctx._batches(con, req.dataset, "markets", columns, optional_columns=optional)
+        for row in _project_rows(batches, key, req.contracts, table="markets"):
             contract = row[key]
-            received = row.pop("ts_recv")
-            _require(type(received) is int and lo <= received < hi)
-            if received >= max(w.end_ns for w in windows[contract]):
-                continue
-            if received <= min(w.start_ns for w in windows[contract]):
+            start, end = spans[contract]
+            if "ts_recv" in row:
+                received = row.pop("ts_recv")
+                _require(type(received) is int and lo <= received < hi)
+                if received > end:
+                    continue
+                if received <= start:
+                    available.add(contract)
+            elif kalshi:
+                day = row.pop("listing_day")
+                _require(type(day) is int and lo <= day * _DAY < hi)
+                if day > end // _DAY:
+                    continue
+                if day <= start // _DAY:
+                    available.add(contract)
+            else:
+                _require("record_start" in row)
                 available.add(contract)
-            opened, close = row["open_ts"], row["close_ts"]
-            _require(type(opened) is int and type(close) is int and lo <= opened < close < hi)
-            _require(all(opened <= w.start_ns < w.end_ns <= close for w in windows[contract]))
-            for source in req.weather:
-                if any(w.start_ns <= source.decision_ns < w.end_ns for w in windows[contract]):
-                    _require(source.expiry_ns is None or source.expiry_ns <= close)
-            _require(isinstance(row["rules_primary"], str) and row["rules_primary"].strip())
-            strike = row["strike_type"]
-            _require(strike in ("greater", "between", "less"))
-            if strike != "less":
-                floor = Decimal(str(row["floor_strike"]))
-                _require(floor.is_finite())
-            if strike != "greater":
-                cap = Decimal(str(row["cap_strike"]))
-                _require(cap.is_finite() and (strike != "between" or floor <= cap))
-            if req.dataset == "kalshi_eye":
+
+            if kalshi:
+                _require(isinstance(row["rules_primary"], str) and row["rules_primary"].strip())
+                _check_strike(row)
                 mult = Decimal(str(row["fee_multiplier"]))
                 _require(mult.is_finite())
                 venue_physics.resolve_kalshi_event_fee(
                     1, "0.50", role=req.mode, fee_type=row["fee_type"], fee_multiplier=mult,
                 )
             else:
-                _require(type(row["is_combo"]) is bool)
-                venue_physics.polymarket_us_fee(1, "0.50", role=req.mode, is_combo=row["is_combo"])
+                _pm_terms(row, lo, hi, start, end, req.mode)
+
+            opened, close = row["open_ts"], row["close_ts"]
+            _require(type(opened) is int and type(close) is int and lo <= opened <= start < end <= close < hi)
+            for source in req.weather:
+                if any(w.start_ns <= source.decision_ns < w.end_ns for w in windows[contract]):
+                    _require(source.expiry_ns is None or source.expiry_ns <= close)
             _require(terms.setdefault(contract, row) == row)
         _require(available == set(req.contracts))
     except (KeyError, TypeError, AttributeError, ValueError, InvalidOperation) as exc:
@@ -901,13 +989,21 @@ def _check_terms(ctx, con, req):
     if not req.require_official_settlement:
         return
     outcomes = {}
-    batches = ctx._batches(con, req.dataset, "settlements", (key, "settlement_ts", "ts_recv", "result", "settlement_value"))
+    columns = (key, "settlement_ts", "ts_recv", "result", "settlement_value")
+    if kalshi:
+        columns += ("close_ts", "strike_type")
     try:
-        for row in _project_rows(batches, key, req.contracts):
+        batches = ctx._batches(con, req.dataset, "settlements", columns,
+                               optional_columns=("floor_strike", "cap_strike") if kalshi else ())
+        for row in _project_rows(batches, key, req.contracts, table="settlements"):
             contract, result = row[key], row["result"]
             settled, received = row["settlement_ts"], row["ts_recv"]
-            _require(type(settled) is int and type(received) is int
-                     and terms[contract]["close_ts"] <= settled <= received < hi)
+            market = terms[contract]
+            if kalshi:
+                _check_strike(row)
+                _require(type(row["close_ts"]) is int and row["close_ts"] == market["close_ts"]
+                         and all(row.get(k) == market[k] for k in _STRIKES))
+            _require(type(settled) is int and type(received) is int and market["close_ts"] <= settled <= received < hi)
             _require(result in ("yes", "no") and Decimal(str(row["settlement_value"])) == int(result == "yes"))
             _require(outcomes.setdefault(contract, result) == result)
         _require(set(outcomes) == set(req.contracts))
@@ -922,20 +1018,29 @@ def _weather_checks(ctx, con, requirements):
 
     if not requirements:
         return ()
+    offsets = {}
+    for req in requirements:
+        offset = req.standard_utc_offset_minutes
+        if offset is not None:
+            for station in req.stations:
+                _require(offsets.setdefault(station, offset) == offset)
     _require("weather_free" in ctx.manifest["datasets"], "INSUFFICIENT_COVERAGE")
     lo, hi = ctx.bounds_ns("weather_free")
     reasons = set()
+    bulletins = weather.NbmBulletins()
     for req in requirements:
-        columns = weather.weather_columns(req.source, req.variable) + weather.optional_weather_columns(req.source)
+        columns = weather.weather_columns(req.source, req.variable)
         if req.source in ("iem_asos_1m", "iem_cli"):
             day = (dt.date.fromisoformat(req.climate_date) - _EPOCH).days
             days = {day, day + 1, day - 1}
         else:
             _require(lo <= req.first_issue_ns <= req.last_issue_ns < hi, "STAGE_REJECTED")
             days = set(range(req.first_issue_ns // _DAY, req.last_issue_ns // _DAY + 1))
-        batches = ctx._batches(con, "weather_free", req.source, columns, days=days)
+        batches = ctx._batches(con, "weather_free", req.source, columns, days=days,
+                               optional_columns=weather.optional_weather_columns(req.source))
         rows = _project_rows(batches, "station", req.stations)
-        reasons.update(weather.check_weather(rows, requirement=req, start_ns=lo, end_ns=hi))
+        reasons.update(weather.check_weather(rows, requirement=req, start_ns=lo, end_ns=hi,
+                                             bulletins=bulletins))
     return tuple(sorted(reasons))
 
 
@@ -959,6 +1064,19 @@ def check_assignment(
         with ctx.connect_duckdb() as con:
             views = con.execute("SELECT view_name FROM duckdb_views() WHERE schema_name='main' AND NOT internal").fetchall()
             _require(sorted(v for v, in views) == ctx.manifest["views"], "BATCH_MISMATCH")
+            # Row projections validate their own views. Other requirements need only the catalog and paths.
+            projected = {_book(req), "markets"}
+            if req.mode == "maker":
+                projected.add("trades")
+            if req.require_official_settlement:
+                projected.add("settlements")
+            requested = {(need.dataset, table) for need in (req, *req.coverage) for table in need.tables}
+            for dataset, table in sorted(requested):
+                if dataset == req.dataset and table in projected:
+                    continue
+                if ctx.manifest["datasets"][dataset]["tables"][table]["format"] == "parquet":
+                    for path in ctx._files(con, dataset, table):
+                        ctx._validate_file(path)
             book = _contract_days(ctx, con, req, _book(req), required)
             if req.mode == "maker":
                 trades = _contract_days(ctx, con, req, "trades", required)

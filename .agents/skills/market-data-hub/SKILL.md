@@ -82,8 +82,12 @@ PYTHONPATH=research/harness/src python3 -B -m pm_harness preflight \
 3. The host freezes [assignment evidence](../../../research/harness/README.md#assignment-evidence)
    before inspecting outcomes. For either screening stage pass `--batch-dir "$BATCH_DIR" --assignment "$ASSIGNMENT"`
    to `pm_harness reserve`. It runs the exact contract and weather checks in the development sandbox.
-   Use `BatchContext.connect_duckdb()` for read-only UTC catalog access. For execution use
-   `BatchContext.replay_events` and `l2_stream`. Extract native Arrow nanoseconds with
+   Match assignment `venue` and `--venue` to the registered dataset with `kalshi` for `kalshi_eye`
+   and `polymarket_us` for `pmdata_polymarket_us`.
+   Use `BatchContext.connect_duckdb()` for read-only UTC catalog access. Before adopting
+   `BatchContext.replay_events`, `l2_stream` or the weather helpers for screening, verify independent
+   parity, source availability and time savings from staging through screening on representative
+   cold and warm runs. Extract native Arrow nanoseconds with
    `batch[col].view(pa.int64())` after verifying the source units and UTC convention. Timezone-aware
    DuckDB timestamps can lose sub-microsecond precision even with `epoch_ns`. Apply both development
    bounds to receipts and all non-null venue clocks before initialization, counts, updates or tails.
@@ -104,7 +108,8 @@ PYTHONPATH=research/harness/src python3 -B -m pm_harness preflight \
    - **Weather (`weather_free`):** NOAA NBM `is_high = true` `valid_utc` (`fhr=24`, `00:00Z`) maps to the
      previous climate day. Keep `noaa_hrrr_3km` separate from `noaa_hrrr_3km_f00_f18`. Use the
      named `weather_free__<table>` views for HRRR, NBM v5, MOS, ASOS and CLI. Parse monthly ASOS
-     `obs_utc` as UTC minutes. Missing individual publication or receipt evidence blocks executable use.
+     `obs_utc` as UTC minutes. Both `iem_asos_1m` and `iem_cli` require the station's verified fixed
+     `standard_utc_offset_minutes`. Missing individual publication or receipt evidence blocks executable use.
    - **Strictly sealed holdout datasets:** `tickfoundry-kalshi` (`2026-12-18..2026-12-24`) and Day-0
      `native-live` (`>= 2026-12-25`) are excluded from `dev_train` and `private_exam` batches.
 
