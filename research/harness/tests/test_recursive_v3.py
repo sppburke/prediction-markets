@@ -12,10 +12,15 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
-from pm_harness import evidence, ledger, recursive, registration, stats
+from pm_harness import evidence, ledger, preflight, recursive, registration, stats
 
 HARNESS_SRC = Path(__file__).resolve().parents[1] / "src"
+
+APPROVED = preflight.AssignmentResult(
+    batch_id="example", preflight_sha256="a" * 64, assignment_sha256="b" * 64, reasons=(), exit_code=0,
+)
 
 
 def _frozen_head_romano_wolf_maxt(
@@ -119,8 +124,22 @@ def _run_cli(
                 env.pop(k, None)
             else:
                 env[k] = v
+    command = ["-m", "pm_harness"]
+    if args[0] == "reserve" and "--assignment" in args and "--batch-dir" in args:
+        # Exercise the real entry point and parser with just the host projection isolated.
+        command = ["-c", """
+import runpy
+from unittest.mock import patch
+from pm_harness import preflight
+
+approved = preflight.AssignmentResult(
+    batch_id="example", preflight_sha256="a" * 64, assignment_sha256="b" * 64, reasons=(), exit_code=0,
+)
+with patch.object(preflight, "verify_assignment", autospec=True, return_value=approved):
+    runpy.run_module("pm_harness", run_name="__main__")
+"""]
     return subprocess.run(
-        [sys.executable, "-B", "-m", "pm_harness", *args],
+        [sys.executable, "-B", *command, *args],
         cwd=str(cwd),
         env=env,
         capture_output=True,
@@ -202,7 +221,54 @@ class CircularBlockJointInferenceTests(unittest.TestCase):
 
 
 class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
-    def test_prescreen_promotion_cross_worktree_identity_and_legacy_pathless(self) -> None:
+    @mock.patch.object(preflight, "verify_assignment", autospec=True)
+    def test_failed_assignment_retries_and_ledger_write_failure(self, verify) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cl = ledger.CampaignLedger(root / "dev_trials.jsonl")
+            reservation = dict(
+                trial_id="retry", pack_id="scout", pack_dir=_make_hypothesis_pack(root / "scout"),
+                family="weather_emos", mechanism_key="mech_retry", venue="kalshi", asset_class="weather",
+                aum_tier="tier0", params={"k": 1}, literature_refs=["EMOS"], hypothesis_summary="Retry",
+            )
+            paths = {"batch_dir": root / "example", "assignment": root / "assignment.json"}
+            for missing in paths:
+                with self.assertRaisesRegex(TypeError, missing):
+                    cl.reserve(**reservation, **{k: v for k, v in paths.items() if k != missing})
+            verify.assert_not_called()
+
+            verify.return_value = preflight.AssignmentResult(
+                reasons=("MISSING_MANIFEST", "INSUFFICIENT_COVERAGE"), exit_code=1,
+            )
+            with mock.patch.object(cl.ledger, "locked_append", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    cl.reserve(**reservation, **paths)
+            self.assertEqual(cl.ledger.read_all(), [])
+
+            for attempt in (1, 2):
+                with self.assertRaises(preflight.AssignmentBlocked) as blocked:
+                    cl.reserve(**reservation, **paths)
+                records = cl.ledger.read_all()
+                self.assertEqual([r["event"] for r in records], ["PREFLIGHT_BLOCKED"] * attempt)
+                self.assertEqual(records[-1], blocked.exception.record)
+                payload = records[-1]["payload"]
+                self.assertEqual(payload["verdict"], "BLOCKED_DATA")
+                self.assertEqual(payload["failure_tags"], ["blocked_data"])
+                self.assertNotIn("assigned_study_index_s", payload)
+            self.assertEqual(cl.ledger.open_trial_ids(), [])
+            verify.return_value = APPROVED
+            record = cl.reserve(**reservation, **paths)
+            self.assertEqual(record["event"], "PRE_REGISTERED")
+            self.assertEqual(record["payload"]["assigned_study_index_s"], 1)
+            self.assertEqual(record["payload"]["fingerprint"], payload["fingerprint"])
+            for key in ("batch_id", "preflight_sha256", "assignment_sha256"):
+                self.assertEqual(record["payload"][key], getattr(APPROVED, key))
+            for key in ("params", "literature_refs"):
+                self.assertEqual(record["payload"][key], reservation[key])
+            self.assertTrue(cl.ledger.verify_chain()[0])
+
+    @mock.patch.object(preflight, "verify_assignment", autospec=True, return_value=APPROVED)
+    def test_prescreen_promotion_cross_worktree_identity_and_legacy_pathless(self, verify) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             lp = root / "dev_trials.jsonl"
@@ -214,6 +280,7 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
 
             # Reserve hypothesis-only scout in treeA.
             r1 = cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="scout_a",
                 pack_id="emos_same",
                 mechanism_key="mech_a",
@@ -230,9 +297,14 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             )
             self.assertEqual(r1["payload"]["assigned_study_index_s"], 1)
             self.assertEqual(r1["payload"]["pack_dir"], str(pack_a.resolve()))
+            verify.assert_called_once_with(
+                root / "example", root / "assignment.json", trial_id="scout_a", pack_id="emos_same",
+                venue="kalshi", screen_stage="tier0_prescreen",
+            )
 
             # Concurrent reservation in treeB with SAME basename but distinct mechanism/params.
             r2 = cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="full_b",
                 pack_id="emos_same",
                 mechanism_key="mech_b",
@@ -248,6 +320,10 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
                 screen_stage="full_pack",
             )
             self.assertEqual(r2["payload"]["assigned_study_index_s"], 2)
+            verify.assert_called_with(
+                root / "example", root / "assignment.json", trial_id="full_b", pack_id="emos_same",
+                venue="kalshi", screen_stage="full_pack",
+            )
 
             # Scout cannot close as SURVIVED_DEV without promotion + pack_dir.
             with self.assertRaisesRegex(ValueError, "full_pack"):
@@ -318,6 +394,7 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             pack_dup = _make_hypothesis_pack(root / "treeA" / "research" / "packs" / "dup_leg", tag="D")
             with self.assertRaisesRegex(ValueError, "Duplicate mechanism/param fingerprint"):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="dup_of_legacy",
                     pack_id="dup_leg",
                     mechanism_key="legacy_mech",
@@ -341,7 +418,8 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             self.assertFalse(c_leg["payload"].get("registration_verified", False))
             self.assertEqual(c_leg["payload"]["registration_sha256"], "")
 
-    def test_persistent_latched_hard_cooling_concurrent_survivor_all_cooled_and_unlock(self) -> None:
+    @mock.patch.object(preflight, "verify_assignment", autospec=True, return_value=APPROVED)
+    def test_persistent_latched_hard_cooling_concurrent_survivor_all_cooled_and_unlock(self, verify) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             lp = root / "dev_trials.jsonl"
@@ -353,6 +431,7 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             # Reserve one early concurrent trial on crypto_15m_maker that will close SURVIVED_DEV AFTER cooling.
             p_conc = _make_hypothesis_pack(root / "packs" / "p_conc", tag="conc")
             cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="conc_surv",
                 pack_id="p_conc",
                 mechanism_key="conc_mech",
@@ -370,6 +449,7 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             for i in range(10):
                 p = _make_hypothesis_pack(root / "packs" / f"ck_{i}", tag=f"ck{i}")
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id=f"ck_{i}",
                     pack_id=f"ck_{i}",
                     mechanism_key=f"m_ck_{i}",
@@ -388,6 +468,7 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             p11 = _make_hypothesis_pack(root / "packs" / "ck_10", tag="ck10")
             with self.assertRaisesRegex(ValueError, "auto-cooled"):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="ck_10",
                     pack_id="ck_10",
                     mechanism_key="m_ck_10",
@@ -405,6 +486,7 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             cl.complete(trial_id="conc_surv", verdict="SURVIVED_DEV", dev_metrics={"sharpe_ann": 1.5})
             with self.assertRaisesRegex(ValueError, "auto-cooled"):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="ck_10_after_conc",
                     pack_id="ck_10",
                     mechanism_key="m_ck_10",
@@ -422,6 +504,7 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             for i in range(10):
                 p = _make_hypothesis_pack(root / "packs" / f"wk_{i}", tag=f"wk{i}")
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id=f"wk_{i}",
                     pack_id=f"wk_{i}",
                     mechanism_key=f"m_wk_{i}",
@@ -461,6 +544,7 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
             self.assertEqual(by_fam2["crypto_15m_maker"]["study_index_s"], 11)
 
             r_after = cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="ck_11_unlocked",
                 pack_id="ck_10",
                 mechanism_key="m_ck_11",
@@ -477,7 +561,8 @@ class CampaignLedgerCoolingAndPromotionTests(unittest.TestCase):
 
 
 class ScorecardAndExamBrakeTests(unittest.TestCase):
-    def test_scorecard_edge_cases_preflight_retries_tag_separation_and_queues(self) -> None:
+    @mock.patch.object(preflight, "verify_assignment", autospec=True, return_value=APPROVED)
+    def test_scorecard_edge_cases_preflight_retries_tag_separation_and_queues(self, verify) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             lp = root / "dev_trials.jsonl"
@@ -548,6 +633,7 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             # 3. Cross-category tags & near_miss misuse rejected fail-closed.
             p_retry = _make_hypothesis_pack(root / "packs" / "p_retry", tag="retry")
             cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="retry_same_id",
                 pack_id="p_retry",
                 mechanism_key="m_retry",
@@ -616,6 +702,7 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             for idx in range(4):
                 pk = _make_hypothesis_pack(root / "packs" / f"fd_{idx}", tag=f"fd{idx}")
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id=f"fd_{idx}",
                     pack_id=f"fd_{idx}",
                     mechanism_key=f"m_fd_{idx}",
@@ -653,6 +740,7 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             # One metered survivor + one explicit-empty-tags kill.
             pk_ok = _make_hypothesis_pack(root / "packs" / "ok_metered", tag="okm", lock=True)
             cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="ok_metered",
                 pack_id="ok_metered",
                 mechanism_key="m_okm",
@@ -694,6 +782,7 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             # Rolling breakdown test across window=1 vs window=6 (intervening preflight block + trailing reserved block).
             pk_rb = _make_hypothesis_pack(root / "packs" / "p_res_blk", tag="rb")
             cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="roll_res_blk",
                 pack_id="p_res_blk",
                 mechanism_key="m_rb",
@@ -730,6 +819,7 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
                 fam = "intra_venue_structural_arb" if idx < 7 else "weather_emos"
                 pk = _make_hypothesis_pack(root / "packs" / f"ret_{idx}", tag=f"ret{idx}")
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id=f"ret_{idx}",
                     pack_id=f"ret_{idx}",
                     mechanism_key=f"m_ret_{idx}",
@@ -755,7 +845,8 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             cl.record_retrospective("20-study review completed", proposals=["Upgrade prescreen"])
             self.assertFalse(recursive.build_yield_scorecard(lp)["retrospective_due"])
 
-    def test_exam_brake_isolation_allowlist_grading_and_zero_leak_invariance(self) -> None:
+    @mock.patch.object(preflight, "verify_assignment", autospec=True, return_value=APPROVED)
+    def test_exam_brake_isolation_allowlist_grading_and_zero_leak_invariance(self, verify) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_repo = root / "repo"
@@ -867,6 +958,7 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
             #    and byte-identical dev frontier/scorecard when exam outcomes change.
             pk = _make_hypothesis_pack(fake_repo / "packs" / "dev_surv_pack", tag="ds", lock=True)
             cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="dev_surv_1",
                 pack_id="dev_surv_pack",
                 mechanism_key="m_ds",
@@ -945,7 +1037,26 @@ class ScorecardAndExamBrakeTests(unittest.TestCase):
 
 
 class EndToEndSubprocessLifecycleTests(unittest.TestCase):
-    def test_two_worktree_cli_lifecycle_study_index_10_and_exam_brake(self) -> None:
+    def test_missing_reservation_arguments_never_write_to_the_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "dev_trials.jsonl"
+            pack = _make_hypothesis_pack(root / "example_pack")
+            base = [
+                "reserve", "--ledger", str(path), "--trial-id", "scout", "--pack-id", pack.name,
+                "--pack-dir", str(pack), "--family", "weather_emos", "--venue", "kalshi",
+                "--asset-class", "weather", "--mechanism-key", "mech_scout", "--hypothesis", "Scout",
+            ]
+            for stage in ([], ["--screen-stage", "full_pack"], ["--screen-stage", "tier0_prescreen"]):
+                for present, absent in (("--batch-dir", "--assignment"), ("--assignment", "--batch-dir")):
+                    with self.subTest(stage=stage, absent=absent):
+                        proc = _run_cli([*base, *stage, present, str(root / "example")], cwd=root)
+                        self.assertEqual(proc.returncode, 2, proc.stderr)
+                        self.assertIn(absent, proc.stderr.splitlines()[-1])
+                        self.assertFalse(path.exists())
+
+    @mock.patch.object(preflight, "verify_assignment", autospec=True, return_value=APPROVED)
+    def test_two_worktree_cli_lifecycle_study_index_10_and_exam_brake(self, verify) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tree_a = root / "treeA"
@@ -955,6 +1066,7 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
             shared_ledger = root / "shared_campaign" / "dev_trials.jsonl"
             exam_ledger = root / "lead_only_external" / "exam_ledger.jsonl"
             env_shared = {"PM_RESEARCH_LEDGER": str(shared_ledger)}
+            evidence_args = ["--batch-dir", str(root / "example"), "--assignment", str(root / "assignment.json")]
 
             # Identically named packs across two worktrees with distinct hypotheses & fingerprints.
             pack_a = _make_hypothesis_pack(tree_a / "research" / "packs" / "shared_emos", tag="treeA", lock=False)
@@ -984,7 +1096,7 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
             # 2. Reserve scout in treeA (s=1) and concurrent full_pack in treeB (s=2) sharing same basename!
             r1 = _run_cli(
                 [
-                    "reserve",
+                    "reserve", *evidence_args,
                     "--trial-id", "t_scout_a",
                     "--pack-id", "shared_emos",
                     "--mechanism-key", "mech_tree_a",
@@ -1005,7 +1117,7 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
 
             r2 = _run_cli(
                 [
-                    "reserve",
+                    "reserve", *evidence_args,
                     "--trial-id", "t_full_b",
                     "--pack-id", "shared_emos",
                     "--mechanism-key", "mech_tree_b",
@@ -1078,7 +1190,7 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
                 pk = _make_hypothesis_pack(wt / "research" / "packs" / f"m_{idx}", tag=f"m{idx}")
                 res_p = _run_cli(
                     [
-                        "reserve",
+                        "reserve", *evidence_args,
                         "--trial-id", f"t_m_{idx}",
                         "--pack-id", f"m_{idx}",
                         "--mechanism-key", f"mech_m_{idx}",
@@ -1113,7 +1225,7 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
             pk10 = _make_hypothesis_pack(tree_b / "research" / "packs" / "m_study10", tag="m10")
             r10 = _run_cli(
                 [
-                    "reserve",
+                    "reserve", *evidence_args,
                     "--trial-id", "t_study_10",
                     "--pack-id", "m_study10",
                     "--mechanism-key", "mech_m_10",
@@ -1158,7 +1270,7 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
                 self.assertEqual(
                     _run_cli(
                         [
-                            "reserve", "--trial-id", f"t_m_{idx}", "--pack-id", f"m_{idx}",
+                            "reserve", *evidence_args, "--trial-id", f"t_m_{idx}", "--pack-id", f"m_{idx}",
                             "--mechanism-key", f"mech_m_{idx}", "--family", "metals_fix_15m",
                             "--venue", "kalshi", "--asset-class", "metals",
                             "--params-json", json.dumps({"idx": idx}),
@@ -1181,7 +1293,7 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
             pk_denied = _make_hypothesis_pack(tree_a / "research" / "packs" / "m_denied", tag="md")
             denied = _run_cli(
                 [
-                    "reserve", "--trial-id", "t_m_denied", "--pack-id", "m_denied",
+                    "reserve", *evidence_args, "--trial-id", "t_m_denied", "--pack-id", "m_denied",
                     "--mechanism-key", "mech_m_denied", "--family", "metals_fix_15m",
                     "--venue", "kalshi", "--asset-class", "metals",
                     "--params-json", '{"idx": 99}', "--hypothesis", "Should fail", "--pack-dir", str(pk_denied),
@@ -1243,18 +1355,24 @@ class EndToEndSubprocessLifecycleTests(unittest.TestCase):
             self.assertIn("13 (11 / 2)", sc_md.stdout)
             self.assertIn("92.3%", sc_md.stdout)
 
-            # Barrier-synchronized concurrent reserve contention (proving flock serialization & distinct monotonic s).
+            # Projection must run outside the ledger lock, so both workers can enter it together.
             pk_p1 = _make_hypothesis_pack(tree_a / "research" / "packs" / "par_1", tag="p1")
             pk_p2 = _make_hypothesis_pack(tree_b / "research" / "packs" / "par_2", tag="p2")
             barrier = threading.Barrier(2)
+
+            def project(*args, **kwargs):
+                barrier.wait(timeout=10)
+                return APPROVED
+
+            verify.side_effect = project
             results_par: list[int] = []
             errs_par: list[BaseException] = []
 
             def _worker(tid: str, pid: str, mkey: str, pval: int, pdir: Path) -> None:
                 try:
                     cl_w = ledger.CampaignLedger(shared_ledger)
-                    barrier.wait(timeout=10)
                     rec = cl_w.reserve(
+                        batch_dir=root / "example", assignment=root / "assignment.json",
                         trial_id=tid,
                         pack_id=pid,
                         mechanism_key=mkey,

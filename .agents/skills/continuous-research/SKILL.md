@@ -68,11 +68,15 @@ Forensics** allocator enforced by `research/harness/src/pm_harness/ledger.py`:
    - The **host coordinator** explicitly binds `PM_RESEARCH_LEDGER` to the continuing campaign ledger
      (verifying the file exists and matches expected prior trial count before launching in any new worktree
      because `sandbox.sh` strips host env vars and `verify-ledger` reports `OK (0 records)` on missing files),
-     runs `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --pack-dir research/packs/<pack> --screen-stage <tier0_prescreen|full_pack> --provenance <...> ...`
-     BEFORE granting `strategy.py` sweeps so ungrounded ideas, hard-cooled families, out-of-tier families,
-     canonicalized legacy/exact-cell duplicates, and closed dead-ends fail at `$0` compute cost, extracts the
-     returned campaign-wide `assigned_study_index_s`, and passes that exact integer explicitly into the
-     worker's screening command.
+     publishes a fresh development batch via `hub_stage.py build --stage dev_train` and verifies the
+     host completion receipt. Before inspecting outcomes, freeze the [assignment](../../../research/harness/README.md#assignment-evidence).
+     Run `PYTHONPATH=research/harness/src python3 -B -m pm_harness reserve --batch-dir "$BATCH_DIR" --assignment "$ASSIGNMENT" --pack-dir research/packs/<pack> --screen-stage <tier0_prescreen|full_pack> --provenance <...> ...`.
+     Dispatch only on success with `PRE_REGISTERED`, matching batch ID, preflight and assignment
+     digests and a positive integer `payload.assigned_study_index_s`. Pass that exact integer to
+     screening. Preserve the same reservation on promotion. A failed assignment records one
+     `PREFLIGHT_BLOCKED`. Do not dispatch, call `complete` or double-count it with `record-block`.
+     Retry after fixing the evidence. Use `record-mutation` with `blocked_data` and `harness_data_unlock`
+     for a verified remediation. Success alone does not clear historical alerts.
 3. **Self-compounding design-slice memory, coordinator telemetry & mandatory cleanup on exit:** After every
    completed round (survivor, kill or null), the **host coordinator** owns process telemetry measurement
    (`--wall-seconds`, `--tokens-used` kept distinct from unknown/`None`, verdict-compatible `--failure-tag`,
@@ -99,7 +103,7 @@ Forensics** allocator enforced by `research/harness/src/pm_harness/ledger.py`:
 
 - **Split governance (Immutable Judge vs. Recursive Search Engine):** The recursive pipeline NEVER alters
   acceptance, fee, slippage, causality, firewall, or holdout rules (`firewall.py`, `registration.py`,
-  `venue_physics.py`, `portfolio.py`, `telemetry_physics.py`, `sandbox.sh` stay frozen). Only discovery
+  `venue_physics.py`, `portfolio.py`, `telemetry_physics.py`, `sandbox.sh`, `replay.py`, `stats.py` stay frozen). Only discovery
   search efficiency improves via `pm_harness scorecard` (`dev_train`-only):
   - **Hard family auto-cooling (`auto_cooled`):** Infrastructure/coverage blocks (`BLOCKED_DATA`,
     `BLOCKED_INFRA`, `BLOCKED_POWER` — tracked separately in `operational_block_alerts`, never entering

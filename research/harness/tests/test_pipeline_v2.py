@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import io
 import json
@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
@@ -29,8 +30,47 @@ from pm_harness import (
     venue_physics,
 )
 
+APPROVED = preflight.AssignmentResult(
+    batch_id="example", preflight_sha256="a" * 64, assignment_sha256="b" * 64, reasons=(), exit_code=0,
+)
+
 
 class FirewallAndPreflightV2Tests(unittest.TestCase):
+    def test_assignment_is_frozen_and_requires_development_scope(self) -> None:
+        start = (date(2026, 11, 18) - date(1970, 1, 1)).days * 86_400_000_000_000
+        window = dict(start_ns=start, end_ns=start + 10, contracts=["A"])
+        raw = dict(batch_id="example", preflight_sha256="a" * 64, trial_id="t", pack_id="p",
+                   venue="kalshi", screen_stage="full_pack", dataset="kalshi_eye", mode="maker",
+                   contracts=["A"], windows=[window])
+        req = preflight.AssignmentRequirements.from_dict(raw)
+        self.assertTrue(req.require_official_settlement)
+        digest = req.assignment_sha256
+        reordered = preflight.AssignmentRequirements.from_dict(dict(reversed(raw.items())))
+        self.assertEqual(reordered.assignment_sha256, digest)
+        changed = preflight.AssignmentRequirements.from_dict(dict(raw, trial_id="other"))
+        self.assertNotEqual(changed.assignment_sha256, digest)
+        with mock.patch.dict("os.environ", clear=True), tempfile.TemporaryDirectory() as td:
+            batch = Path(td) / req.batch_id
+            result = preflight.check_assignment(
+                batch, approved_batch_id=req.batch_id, expected_preflight_sha256=req.preflight_sha256, requirements=req,
+            )
+            self.assertEqual(result.reasons, ("STAGE_REJECTED",))
+            path = Path(td) / "assignment.json"
+            for invalid in (
+                {}, dict(raw, unknown=True), dict(raw, contracts=[]), dict(raw, windows=[]),
+                dict(raw, windows=[dict(window, end_ns=start)]), dict(raw, windows=[dict(window, start_ns=True)]),
+                dict(raw, windows=[dict(window, contracts=["other"])]), dict(raw, require_official_settlement="false"),
+            ):
+                with self.subTest(invalid=invalid):
+                    path.write_text(json.dumps(invalid), encoding="utf-8")
+                    self.assertEqual(preflight.verify_assignment(batch, path).reasons, ("INVALID_EVIDENCE",))
+            self.assertEqual(list(Path(td).iterdir()), [path])
+        window["contracts"].append("B")
+        self.assertEqual(req.windows[0].contracts, ("A",))
+        self.assertEqual(req.assignment_sha256, digest)
+        with self.assertRaises(AttributeError):
+            req.trial_id = "other"
+
     def test_strict_bounds_bi5_invalid_date_and_unknown_hub_paths(self) -> None:
         # Lower bound enforced in dev_train (PM US starts 2026-11-11) & private_exam (starts 2026-12-01)
         pm_base = "/mnt/data/market-data/local/prediction-markets/pmdata-polymarket-us/data"
@@ -214,6 +254,21 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
             self.assertFalse(r_noser.passed)
             self.assertTrue(any("INSUFFICIENT_BOOK_TRADE_OVERLAP" in x for x in r_noser.reasons))
 
+            # v1 accepts a declared series without overlap evidence. Assignment checks must be stricter.
+            caps = manifest["datasets"]["kalshi_eye"]["capabilities"]
+            for overlap, series, expected in (({}, [], False), ({"KXTHIN": 0}, ["KXTHIN"], False),
+                                               (None, ["KXTHIN"], True)):
+                with self.subTest(overlap=overlap, series=series):
+                    if overlap is None:
+                        del caps["book_trade_overlap_days"]
+                    else:
+                        caps["book_trade_overlap_days"] = overlap
+                    (stage_dir / "preflight_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                    result = preflight.check_preflight(
+                        bdir, dataset="kalshi_eye", series=series, require_maker_replay=True,
+                    )
+                    self.assertEqual(result.passed, expected, result.reasons)
+
             # Empty table (rows=0) fails preflight
             r_empty = preflight.check_preflight(bdir, dataset="kalshi_eye", tables=["empty_tbl"])
             self.assertFalse(r_empty.passed)
@@ -264,7 +319,8 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             firewall.validate_path_for_stage(f"{dk}/2026/00/02/ASK_candles_min_1.bi5", "dev_train")
 
-    def test_review_regressions_all_pillars_end_to_end(self) -> None:
+    @mock.patch.object(preflight, "verify_assignment", autospec=True, return_value=APPROVED)
+    def test_review_regressions_all_pillars_end_to_end(self, verify) -> None:
         # 1. Kalshi multi-level order-level rounding passed DIRECTLY (no lambda tuple swap!) + fractional fills
         book = replay.L2Book()
         book.apply(ts_recv_ns=10, side="no", price="0.95", size="1", is_snapshot=True, seq=1)  # YES ask 0.05
@@ -311,6 +367,8 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
         # Crossed book (YES bid 0.55, NO bid 0.50 -> YES ask 0.50 <= YES bid 0.55) refuses taker walk
         b2.apply(ts_recv_ns=60, side="yes", price="0.55", size="10", is_snapshot=True, seq=6)
         b2.apply(ts_recv_ns=60, side="no", price="0.50", size="10", is_snapshot=True, seq=6)
+        self.assertTrue(b2.valid)
+        self.assertFalse(b2.is_two_sided_uncrossed())
         self.assertTrue(b2.is_crossed())
         self.assertEqual(b2.walk_taker("yes", "1").filled_qty, Decimal("0"))
         # Native kalshi_ws empty snapshot (side="", price=0, size=0) leaves book valid=True and accepts deltas
@@ -524,6 +582,7 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
                 (pd_i / "HYPOTHESIS.md").write_text(hyp_txt, encoding="utf-8")
                 (pd_i / "strategy.py").write_text("PARAM_GRID = [{'x': 1}]\n", encoding="utf-8")
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id=f"t_{fam_idx}", pack_id=f"p_{fam}", mechanism_key=f"m_{fam}",
                     family=fam, venue="kalshi", asset_class="test", aum_tier="tier0",
                     params={"x": 1}, hypothesis_summary="Tier0 test", literature_refs=[], pack_dir=pd_i,
@@ -541,6 +600,7 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
             (pd_blk / "HYPOTHESIS.md").write_text(hyp_txt, encoding="utf-8")
             (pd_blk / "strategy.py").write_text("PARAM_GRID = [{'x': 9}]\n", encoding="utf-8")
             cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="t_blk1", pack_id="p_retry", mechanism_key="m_retry",
                 family="weather_emos", venue="kalshi", asset_class="weather", aum_tier="tier0",
                 params={"x": 9}, hypothesis_summary="Initial blocked try", literature_refs=[], pack_dir=pd_blk,
@@ -548,131 +608,16 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
             cl.complete(trial_id="t_blk1", verdict="BLOCKED_DATA", dev_metrics={}, kill_reason="missing trades")
             # Retry with identical fingerprint succeeds!
             cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="t_blk2", pack_id="p_retry", mechanism_key="m_retry",
                 family="weather_emos", venue="kalshi", asset_class="weather", aum_tier="tier0",
                 params={"x": 9}, hypothesis_summary="Retried after data restored", literature_refs=[], pack_dir=pd_blk,
             )
             cl.complete(trial_id="t_blk2", verdict="SURVIVED_DEV", dev_metrics={"sharpe_ann": 2.0})
+            self.assertEqual(verify.call_count, 6)
             self.assertTrue(cl.ledger.verify_chain()[0])
 
-    def test_live_hub_stage_producer_to_preflight_and_sandbox_rag(self) -> None:
-        hub_stage_py = Path("/mnt/data/market-data/scripts/hub_stage.py")
-        hub_py = Path("/mnt/data/market-data/.venv/bin/python")
-        py_bin = str(hub_py) if hub_py.is_file() else sys.executable
-        if hub_stage_py.is_file():
-            try:
-                import duckdb
-            except ImportError:
-                duckdb = None  # type: ignore[assignment]
-            import subprocess
-
-            if duckdb is not None and (hub_py.is_file() or __import__("importlib").util.find_spec("pyarrow")):
-                with tempfile.TemporaryDirectory() as td:
-                    root = Path(td)
-                    src = root / "kalshi_src"
-                    (src / "book_l2" / "series=KXTEST" / "date=2026-11-18").mkdir(parents=True)
-                    (src / "trades" / "series=KXTEST" / "date=2026-11-18").mkdir(parents=True)
-                    (src / "book_l2" / "series=KXBOOKONLY" / "date=2026-11-19").mkdir(parents=True)
-                    (src / "trades" / "series=KXTRADEONLY" / "date=2026-11-19").mkdir(parents=True)
-                    (src / "markets").mkdir(parents=True)
-                    (src / "settlements").mkdir(parents=True)
-                    con = duckdb.connect(":memory:")
-                    con.execute(
-                        f"COPY (SELECT 50 AS px) TO '{src}/book_l2/series=KXTEST/date=2026-11-18/KXTEST-26NOV18.parquet' (FORMAT PARQUET)"
-                    )
-                    con.execute(
-                        f"COPY (SELECT 50 AS px) TO '{src}/trades/series=KXTEST/date=2026-11-18/KXTEST-26NOV18.parquet' (FORMAT PARQUET)"
-                    )
-                    con.execute(
-                        f"COPY (SELECT 50 AS px) TO '{src}/book_l2/series=KXBOOKONLY/date=2026-11-19/KXBOOKONLY-26NOV19.parquet' (FORMAT PARQUET)"
-                    )
-                    con.execute(
-                        f"COPY (SELECT 50 AS px) TO '{src}/trades/series=KXTRADEONLY/date=2026-11-19/KXTRADEONLY-26NOV19.parquet' (FORMAT PARQUET)"
-                    )
-                    con.execute(
-                        f"COPY (SELECT 'KXTEST-26NOV18' AS ticker, 'quadratic' AS fee_type, 1.0 AS fee_multiplier, '2026-11-18T12:00:00Z' AS close_time) "
-                        f"TO '{src}/markets/markets.parquet' (FORMAT PARQUET)"
-                    )
-                    con.execute(
-                        f"COPY (SELECT 'KXTEST-26NOV18' AS ticker, 'yes' AS result, '2026-11-18T12:05:00Z' AS settlement_ts) "
-                        f"TO '{src}/settlements/settlements.parquet' (FORMAT PARQUET)"
-                    )
-                    con.close()
-                    mf = root / "manifest.json"
-                    mf.write_text(
-                        json.dumps({"datasets": {"kalshi_eye": {"path": str(src), "dev_train": ["2026-10-12", "2026-11-30"]}}}),
-                        encoding="utf-8",
-                    )
-                    br = root / "batches"
-                    disk_guard_target = "/mnt/data" if Path("/mnt/data").is_dir() else str(root)
-                    proc = subprocess.run(
-                        [
-                            py_bin,
-                            "-B",
-                            str(hub_stage_py),
-                            "build",
-                            "--batch",
-                            "pm-2026-12-25",
-                            "--manifest",
-                            str(mf),
-                            "--batches-root",
-                            str(br),
-                            "--stage",
-                            "dev_train",
-                            "--disk-guard-path",
-                            disk_guard_target,
-                            "--min-free-gib",
-                            "0",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                    )
-                    self.assertIn("pm-2026-12-25", proc.stdout)
-                    bdir = br / "pm-2026-12-25"
-                    # 1. Valid maker preflight on KXTEST passes
-                    res = preflight.check_preflight(
-                        bdir,
-                        stage="dev_train",
-                        dataset="kalshi_eye",
-                        tables=["book_l2", "trades"],
-                        series=["KXTEST"],
-                        min_days=1,
-                        require_maker_replay=True,
-                        require_markets=True,
-                        require_official_settlement=True,
-                    )
-                    self.assertTrue(res.passed, res.reasons)
-                    # 2. Non-maker preflight including global metadata tables (`markets,settlements`) with --series passes!
-                    res_nonmaker = preflight.check_preflight(
-                        bdir,
-                        stage="dev_train",
-                        dataset="kalshi_eye",
-                        tables=["book_l2", "markets", "settlements"],
-                        series=["KXTEST"],
-                        min_days=1,
-                    )
-                    self.assertTrue(res_nonmaker.passed, res_nonmaker.reasons)
-                    # 3. Maker preflight without --series requiring 2 days rejects (only 1 matched series-day, even though
-                    #    mismatched KXBOOKONLY + KXTRADEONLY add a 2nd unrelated date in book_trade_overlap_days_total!)
-                    res_mismatch = preflight.check_preflight(
-                        bdir,
-                        stage="dev_train",
-                        dataset="kalshi_eye",
-                        min_days=2,
-                        require_maker_replay=True,
-                    )
-                    self.assertFalse(res_mismatch.passed)
-                    ctx = preflight.BatchContext(bdir, stage="dev_train")
-                    self.assertIn("kalshi_eye__book_l2", ctx.manifest["views"])
-                    con2 = ctx.connect_duckdb(temp_dir=str(root / "duckdb_tmp"))
-                    try:
-                        cnt = con2.execute("SELECT COUNT(*) FROM kalshi_eye__book_l2").fetchone()[0]
-                        self.assertEqual(cnt, 2)
-                    finally:
-                        con2.close()
-
-        # Verify sandbox.sh exports ACADEMIC_PAPERS_DB whenever papers RAG exists
+    def test_sandbox_exports_academic_papers_db(self) -> None:
         sandbox_sh = Path(__file__).resolve().parents[1] / "scripts" / "sandbox.sh"
         self.assertIn("ACADEMIC_PAPERS_DB", sandbox_sh.read_text(encoding="utf-8"))
 
@@ -751,6 +696,28 @@ class TelemetryPhysicsTests(unittest.TestCase):
 
 
 class StatsReplayPortfolioAndLedgerV2Tests(unittest.TestCase):
+    def test_order_fee_uses_all_levels_before_rounding(self) -> None:
+        book = replay.L2Book()
+        for price in ("0.90", "0.80"):
+            book.apply(ts_recv_ns=10, side="no", price=price, size="1", is_snapshot=True, seq=1)
+        walk = book.walk_taker("yes", "2", order_fee_fn=venue_physics.kalshi_multi_fill_fee)
+        self.assertEqual(walk.fills, ((Decimal("0.10"), Decimal(1)), (Decimal("0.20"), Decimal(1))))
+        self.assertEqual(walk.total_fee_usd, Decimal("0.02"))
+        fills = [(quantity, price) for price, quantity in walk.fills]
+        self.assertEqual(venue_physics.kalshi_multi_fill_fee(fills, per_level_ceiling=True), Decimal("0.03"))
+
+    def test_markout_coverage_is_required_at_each_horizon(self) -> None:
+        values = {"100ms": "0", "1s": "0", "5s": "0"}
+        counts = {key: (4, 5) for key in values}
+        for horizon in values:
+            missing = {key: value for key, value in values.items() if key != horizon}
+            self.assertFalse(venue_physics.check_markout_ceilings(missing, coverage_counts=counts)[0])
+            for pair, passed in (((0, 5), False), ((3, 4), False), ((4, 5), True)):
+                with self.subTest(horizon=horizon, counts=pair):
+                    ok, reasons = venue_physics.check_markout_ceilings(values, coverage_counts={**counts, horizon: pair})
+                    self.assertEqual(ok, passed, reasons)
+        self.assertFalse(venue_physics.check_markout_ceilings(values, coverage_counts=counts, min_coverage_frac=0.9)[0])
+
     def test_bootstrap_rejects_22_day_21_block_counterexample_and_shrinkage_works(self) -> None:
         fair_22 = [1.0] * 13 + [-1.0] * 9
         with self.assertRaises(ValueError):
@@ -826,7 +793,8 @@ class StatsReplayPortfolioAndLedgerV2Tests(unittest.TestCase):
         dg = portfolio.incremental_log_growth([100.0, 105.0, 110.25], [100.0, 101.0, 102.01])
         self.assertLess(dg, 0.0)
 
-    def test_ledger_blocked_data_never_poisons_stagnation_and_golden_traces_compare(self) -> None:
+    @mock.patch.object(preflight, "verify_assignment", autospec=True, return_value=APPROVED)
+    def test_ledger_blocked_data_never_poisons_stagnation_and_golden_traces_compare(self, verify) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             lp = root / "dev_trials.jsonl"
@@ -844,6 +812,7 @@ class StatsReplayPortfolioAndLedgerV2Tests(unittest.TestCase):
                 (pdir / "HYPOTHESIS.md").write_text(hyp_txt, encoding="utf-8")
                 (pdir / "strategy.py").write_text("PARAM_GRID = [{'a': 1}]\n", encoding="utf-8")
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id=f"blk_{i}",
                     pack_id=f"p_blk_{i}",
                     mechanism_key=f"m_blk_{i}",
@@ -859,6 +828,7 @@ class StatsReplayPortfolioAndLedgerV2Tests(unittest.TestCase):
                 cl.complete(trial_id=f"blk_{i}", verdict="BLOCKED_DATA", dev_metrics={}, kill_reason="missing trades")
 
             summ = cl.summarize()
+            self.assertEqual(verify.call_count, 12)
             we = next(f for f in summ["frontier"] if f["family"] == "weather_emos")
             self.assertEqual(we["blocked_trials"], 12)
             self.assertEqual(we["scientific_trials"], 0)

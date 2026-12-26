@@ -13,12 +13,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from pm_harness import cli, evidence, firewall, ledger, registration, stats, venue_physics
+from pm_harness import cli, evidence, firewall, ledger, preflight, registration, stats, venue_physics
+
+APPROVED = preflight.AssignmentResult(
+    batch_id="example", preflight_sha256="a" * 64, assignment_sha256="b" * 64, reasons=(), exit_code=0,
+)
 
 
 class EvidenceAndLedgerTests(unittest.TestCase):
@@ -335,6 +340,33 @@ anchored to calibrated NBM dispersion plus causal intraday ASOS running-max trun
 
 
 class RegistrationAndCampaignLedgerTests(unittest.TestCase):
+    @mock.patch.object(preflight, "verify_assignment", autospec=True)
+    def test_reserve_preserves_sandbox_resource_exit_codes_and_records_one_block(self, verify) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "dev_trials.jsonl"
+            pack = root / "scout"
+            pack.mkdir()
+            (pack / "HYPOTHESIS.md").write_text(VALID_HYPOTHESIS_MD, encoding="utf-8")
+            args = [
+                "reserve", "--ledger", str(path), "--trial-id", "retry", "--pack-id", pack.name,
+                "--pack-dir", str(pack), "--family", "weather_emos", "--venue", "kalshi",
+                "--asset-class", "weather", "--mechanism-key", "mech_retry", "--hypothesis", "Scout",
+                "--batch-dir", str(root / "example"), "--assignment", str(root / "assignment.json"),
+            ]
+            for attempt, code in enumerate((42, 46), start=1):
+                verify.return_value = preflight.AssignmentResult(reasons=("PREFLIGHT_INFRA_FAILURE",), exit_code=code)
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(cli.main(args), code)
+                records = evidence.TrialLedger(path).read_all()
+                self.assertEqual(len(records), attempt)
+                self.assertEqual(records[-1], json.loads(out.getvalue()))
+                self.assertEqual(records[-1]["event"], "PREFLIGHT_BLOCKED")
+                payload = records[-1]["payload"]
+                self.assertEqual(payload["verdict"], "BLOCKED_INFRA")
+                self.assertEqual(payload["failure_tags"], ["blocked_infra"])
+                self.assertEqual(payload["kill_reason"], "PREFLIGHT_INFRA_FAILURE")
+
     def test_registration_lock_tamper_and_causality_suite(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             pack = Path(td) / "pack1"
@@ -461,7 +493,8 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             errs_sub = registration.validate_mechanism_first(pack)
             self.assertGreaterEqual(len(errs_sub), 4)
 
-    def test_priors_pinning_line_cap_and_distill_lesson_firewall(self) -> None:
+    @mock.patch.object(preflight, "verify_assignment", autospec=True, return_value=APPROVED)
+    def test_priors_pinning_line_cap_and_distill_lesson_firewall(self, verify) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             lp = root / "dev_trials.jsonl"
@@ -482,6 +515,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             # >2 free parameters, non-dict params, or mismatched pack_id rejected at reservation.
             with self.assertRaises(ValueError):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="too_many",
                     pack_id="p1",
                     mechanism_key="m_too_many",
@@ -496,6 +530,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                 )
             with self.assertRaises(ValueError):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="bad_params_type",
                     pack_id="p1",
                     mechanism_key="m_bad_type",
@@ -510,6 +545,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                 )
             with self.assertRaises(ValueError):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="wrong_pack",
                     pack_id="p_other",
                     mechanism_key="m_wrong_pack",
@@ -524,7 +560,9 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                 )
 
             # Valid pack_dir passes reserve; leaking lesson or multiline metric fails BEFORE closing the trial.
+            verify.assert_not_called()
             cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="weather-2026-12-25",
                 pack_id="p1",
                 mechanism_key="m_priors",
@@ -622,7 +660,8 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
         self.assertEqual(registration.find_oos_leaks(priors.read_text(encoding="utf-8")), [])
         self.assertEqual(registration.find_oos_leaks(anatomy.read_text(encoding="utf-8")), [])
 
-    def test_campaign_ledger_dedup_dead_end_stagnation_and_frontier_brief(self) -> None:
+    @mock.patch.object(preflight, "verify_assignment", autospec=True, return_value=APPROVED)
+    def test_campaign_ledger_dedup_dead_end_stagnation_and_frontier_brief(self, verify) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             lp = root / "dev_trials.jsonl"
@@ -638,6 +677,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             # Closed dead-end blocked immediately.
             with self.assertRaises(ValueError):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="t0",
                     pack_id="p0",
                     mechanism_key="naive_taker_taker_cross_arb",
@@ -653,6 +693,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             # Active-tier and authorized-family fail-closed enforcement.
             with self.assertRaises(ValueError):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="t_wrong_tier",
                     pack_id="p_wrong_tier",
                     mechanism_key="tier1_sports_test",
@@ -667,6 +708,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                 )
             with self.assertRaises(ValueError):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="t_wrong_fam",
                     pack_id="p_wrong_fam",
                     mechanism_key="tier1_fam_in_tier0",
@@ -683,6 +725,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             bad_cfg_no_active.pop("active_tier", None)
             with self.assertRaises(ValueError):
                 ledger.CampaignLedger(lp, aum_config=bad_cfg_no_active).reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="t_no_active",
                     pack_id="p_no_active",
                     mechanism_key="missing_active_tier_test",
@@ -699,6 +742,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             bad_cfg_empty_fams["tiers"][0]["authorized_families"] = []
             with self.assertRaises(ValueError):
                 ledger.CampaignLedger(lp, aum_config=bad_cfg_empty_fams).reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="t_empty_fams",
                     pack_id="p_empty_fams",
                     mechanism_key="empty_auth_fams_test",
@@ -712,7 +756,9 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                     pack_dir=_mk_pack("p_empty_fams"),
                 )
             # Reserve and complete a surviving trial.
+            verify.assert_not_called()
             cl.reserve(
+                batch_dir=root / "example", assignment=root / "assignment.json",
                 trial_id="t1",
                 pack_id="p1",
                 mechanism_key="emos_nbm_asos_v1",
@@ -728,6 +774,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
             # Duplicate mechanism/params blocked.
             with self.assertRaises(ValueError):
                 cl.reserve(
+                    batch_dir=root / "example", assignment=root / "assignment.json",
                     trial_id="t1_dup",
                     pack_id="p1b",
                     mechanism_key="emos_nbm_asos_v1",
@@ -758,6 +805,7 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                     p_null = _mk_pack(f"p_null_{idx}")
                     rc = cli.main([
                         "reserve", "--ledger", str(lp),
+                        "--batch-dir", str(root / "example"), "--assignment", str(root / "assignment.json"),
                         "--trial-id", f"null_{idx}",
                         "--pack-id", f"p_null_{idx}",
                         "--mechanism-key", f"mech_null_{idx}",
@@ -769,6 +817,10 @@ class RegistrationAndCampaignLedgerTests(unittest.TestCase):
                         "--pack-dir", str(p_null),
                     ])
                     self.assertEqual(rc, 0)
+                    verify.assert_called_with(
+                        root / "example", root / "assignment.json", trial_id=f"null_{idx}", pack_id=f"p_null_{idx}",
+                        venue="kalshi", screen_stage="full_pack",
+                    )
                     rc2 = cli.main([
                         "complete", "--ledger", str(lp),
                         "--trial-id", f"null_{idx}",

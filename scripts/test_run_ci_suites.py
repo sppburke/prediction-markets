@@ -72,6 +72,7 @@ class Selection(unittest.TestCase):
     def test_local_runs_what_ci_runs(self):
         rust = [*runner.NEXTEST, *runner.LINT, "postgres"]
         drift = [name for name, *_ in runner.drift_suites()]
+        integrations = ["staging preflight", "accelerator parity"]
         activation = [*(f"generation activation {shard}" for shard in EVERYTHING["generation"]),
                       *(f"financial activation {shard}" for shard in EVERYTHING["financial"])]
         for path, suites in {
@@ -80,6 +81,12 @@ class Selection(unittest.TestCase):
             ".github/workflows/site.yml": ["site"],
             "docs/glossary.md": [],
             "research/kalshi/study.py": [],
+            "research/harness/src/pm_harness/ledger.py": integrations,
+            "research/harness/scripts/sandbox.sh": integrations,
+            "research/harness/configs/datasets.json": integrations,
+            "research/harness/tests/fixtures/accelerator_oracle.sql": integrations,
+            "scripts/run_ci_suites.py": rust + drift + integrations,
+            "scripts/test_run_ci_suites.py": rust + drift + integrations,
             "strategies/copy-trade/crates/service/src/main.rs": rust + drift,
             ".github/workflows/ci.yml": rust + activation + drift,
         }.items():
@@ -89,6 +96,19 @@ class Selection(unittest.TestCase):
                 self.assertEqual([name for name, *_ in runner.local_suites(None)], [*suites, *runner.CONTRACTS])
                 output.assert_called_once_with("git", "fetch", "--quiet", "origin", "main")
                 changed.assert_called_once_with("FETCH_HEAD")
+
+    def test_only_local_integration_suites_require_the_hub_interpreter(self):
+        with mock.patch.object(runner, "changed_files", return_value=["README.md", "research/harness/tests/a.py"]), \
+                mock.patch.object(runner, "output"):
+            suites = runner.local_suites(None)
+        self.assertEqual(
+            suites[:2],
+            [(name, ["/mnt/data/market-data/.venv/bin/python", "-B", "scripts/run_ci_suites.py", "harness", module],
+              {"PYTHONPATH": "research/harness/src"}, runner.ROOT)
+             for name, module in [("staging preflight", "test_staging_preflight.py"),
+                                  ("accelerator parity", "test_accelerator_parity.py")]],
+        )
+        self.assertNotIn("/mnt/data", runner.CONTRACTS["research harness"])
 
     def test_the_workflow_hands_each_output_on_under_its_own_name(self):
         workflow = (runner.ROOT / ".github/workflows/ci.yml").read_text()
@@ -199,6 +219,35 @@ class Scope(unittest.TestCase):
 
 
 class Run(unittest.TestCase):
+    def test_portable_discovery_excludes_integrations_and_mandatory_tests_cannot_be_missing_or_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tests = root / "research/harness/tests"
+            tests.mkdir(parents=True)
+            script = root / "scripts/run_ci_suites.py"
+            script.parent.mkdir()
+            shutil.copy(runner.__file__, script)
+
+            def harness(*args):
+                return subprocess.run([sys.executable, "-B", str(script), "harness", *args],
+                                      capture_output=True, text=True)
+
+            passing = "import unittest\nclass Case(unittest.TestCase):\n    def test_pass(self): pass\n"
+            (tests / "test_portable.py").write_text(passing)
+            staging = tests / "test_staging_preflight.py"
+            parity = tests / "test_accelerator_parity.py"
+            staging.write_text("raise ImportError('host dependency')\n")
+            parity.write_text(passing.replace("pass\n", "self.skipTest('required')\n"))
+            self.assertEqual(harness().returncode, 0)
+            self.assertNotEqual(harness(staging.name).returncode, 0)
+            self.assertNotEqual(harness(parity.name).returncode, 0)
+            parity.write_text("")
+            self.assertNotEqual(harness(parity.name).returncode, 0)
+            parity.unlink()
+            self.assertNotEqual(harness(parity.name).returncode, 0)
+            parity.write_text(passing)
+            self.assertEqual(harness(parity.name).returncode, 0)
+
     def test_only_a_suite_given_a_database_sees_one(self):
         with mock.patch.dict(os.environ, PE_TEST_PG_URL="from the shell"):
             self.assertEqual(runner.run_suite(["sh", "-c", 'echo "$PE_TEST_PG_URL"'], {}, None)[2], "\n")

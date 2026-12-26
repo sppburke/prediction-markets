@@ -83,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_res = sub.add_parser("reserve", help="Atomically pre-register a dev_train trial in the campaign ledger")
     p_res.add_argument("--ledger", type=Path, default=camp_ledger.DEFAULT_DEV_LEDGER)
+    p_res.add_argument("--batch-dir", type=Path, required=True)
+    p_res.add_argument("--assignment", type=Path, required=True)
     p_res.add_argument("--trial-id", required=True)
     p_res.add_argument("--pack-id", required=True)
     p_res.add_argument("--mechanism-key", required=True)
@@ -180,7 +182,9 @@ def main(argv: list[str] | None = None) -> int:
     p_pf = sub.add_parser("preflight", help="Fast zero-scan coverage preflight on staged batch preflight_manifest.json")
     p_pf.add_argument("--batch-dir", type=Path, required=True)
     p_pf.add_argument("--stage", default="dev_train", choices=sorted(firewall.VALID_STAGES))
-    p_pf.add_argument("--dataset", required=True)
+    source = p_pf.add_mutually_exclusive_group(required=True)
+    source.add_argument("--dataset")
+    source.add_argument("--assignment", type=Path)
     p_pf.add_argument("--tables", default="")
     p_pf.add_argument("--series", default="")
     p_pf.add_argument("--sports", default="")
@@ -295,22 +299,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "reserve":
         cl = camp_ledger.CampaignLedger(args.ledger)
-        rec = cl.reserve(
-            trial_id=args.trial_id,
-            pack_id=args.pack_id,
-            mechanism_key=args.mechanism_key,
-            family=args.family,
-            venue=args.venue,
-            asset_class=args.asset_class,
-            aum_tier=args.aum_tier,
-            params=json.loads(args.params_json),
-            hypothesis_summary=args.hypothesis,
-            literature_refs=args.lit_ref,
-            pack_dir=args.pack_dir,
-            execution_profile_sha256=args.execution_profile_sha256,
-            provenance=args.provenance,
-            screen_stage=args.screen_stage,
-        )
+        try:
+            rec = cl.reserve(
+                batch_dir=args.batch_dir,
+                assignment=args.assignment,
+                trial_id=args.trial_id,
+                pack_id=args.pack_id,
+                mechanism_key=args.mechanism_key,
+                family=args.family,
+                venue=args.venue,
+                asset_class=args.asset_class,
+                aum_tier=args.aum_tier,
+                params=json.loads(args.params_json),
+                hypothesis_summary=args.hypothesis,
+                literature_refs=args.lit_ref,
+                pack_dir=args.pack_dir,
+                execution_profile_sha256=args.execution_profile_sha256,
+                provenance=args.provenance,
+                screen_stage=args.screen_stage,
+            )
+        except preflight.AssignmentBlocked as exc:
+            print(json.dumps(exc.record, indent=2))
+            return exc.exit_code
         print(json.dumps(rec, indent=2))
         return 0
 
@@ -447,6 +457,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "preflight":
+        if args.assignment is not None:
+            if (args.stage != "dev_train" or args.tables or args.series or args.sports or args.min_days != 1
+                    or args.require_maker_replay or args.require_official_settlement or args.require_markets):
+                ap.error("Assignment preflight requires dev_train and takes requirements only from --assignment")
+            result = preflight.verify_assignment(args.batch_dir, args.assignment)
+            print(json.dumps(result.to_dict(), indent=2))
+            return result.exit_code
         res = preflight.check_preflight(
             args.batch_dir,
             stage=args.stage,
