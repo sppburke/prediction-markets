@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 from datetime import date, datetime, timedelta, timezone
+import http.client
 import io
 import json
 from pathlib import Path
@@ -243,37 +244,74 @@ def _http_get_bytes(url: str, *, timeout: int = 30) -> bytes:
         return r.read()
 
 
-def collect_nbm(out_root: Path, stations: Sequence[str], day_str: str, cycles: Sequence[str], min_free_gib: int) -> int:
+class _UnavailableBulletin(Exception):
+    """Abort the streaming parser before any partial bulletin reaches the sink."""
+
+
+def _nbm_lines(url: str, *, live: bool) -> Iterable[str]:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    received = 0
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            length = response.headers.get("Content-Length", "").strip()
+            for raw in response:
+                received += len(raw)
+                yield raw.decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 or (live and 500 <= exc.code < 600):
+            raise _UnavailableBulletin(f"HTTP {exc.code}") from exc
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        if not live:
+            raise
+        raise _UnavailableBulletin(repr(exc)) from exc
+    # HTTPResponse iteration can stop at premature EOF without raising IncompleteRead.
+    if length.isdecimal() and received != int(length):
+        raise _UnavailableBulletin(f"received {received}/{length} bytes")
+
+
+def collect_nbm(
+    out_root: Path, stations: Sequence[str], day_str: str, cycles: Sequence[str], min_free_gib: int,
+    *, live: bool = False,
+) -> int:
     ymd = day_str.replace("-", "")
-    sink = ParquetTableSink(out_root, "nbm_station", NBM_SCHEMA, min_free_gib=min_free_gib)
+    sink = ParquetTableSink(out_root, "nbm_station", NBM_SCHEMA, min_free_gib=min_free_gib, default_date_tag=day_str)
     for cyc in cycles:
         url = f"{NBM_S3_BASE}/blend.{ymd}/{cyc}/text/blend_nbptx.t{cyc}z"
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                lines = (raw.decode("utf-8", "replace") for raw in r)
-                rows = parse_nbm_nbptx_stream(lines, stations)
-                sink.extend(rows)
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                print(f"  NBM {day_str} {cyc}z not available (404); skipping", flush=True)
-                continue
-            raise
-    sink.flush(date_tag=day_str)
+            rows = parse_nbm_nbptx_stream(_nbm_lines(url, live=live), stations)
+        except _UnavailableBulletin as exc:
+            print(f"  Skipping NBM {day_str} {cyc}z ({exc})", flush=True)
+            continue
+        sink.extend(rows)
+    sink.flush()
     return sink.total_written_rows
 
 
-def collect_iem_cli(out_root: Path, stations: Sequence[str], year: int, min_free_gib: int) -> int:
-    sink = ParquetTableSink(out_root, "iem_cli", CLI_SCHEMA, min_free_gib=min_free_gib)
+def _station_bytes(url: str, source: str, *, live: bool) -> bytes | None:
+    try:
+        return _http_get_bytes(url, timeout=20)
+    except urllib.error.HTTPError as exc:
+        print(f"  Skipping {source} (HTTP {exc.code})", flush=True)
+    except (OSError, http.client.HTTPException) as exc:
+        if not live:
+            raise
+        print(f"  Skipping {source} ({exc!r})", flush=True)
+    return None
+
+
+def collect_iem_cli(
+    out_root: Path, stations: Sequence[str], year: int, min_free_gib: int, *, live: bool = False,
+) -> int:
+    sink = ParquetTableSink(out_root, "iem_cli", CLI_SCHEMA, min_free_gib=min_free_gib, default_date_tag=str(year))
     for st in stations:
         url = f"{IEM_CLI_URL}?station={st}&year={year}"
-        try:
-            doc = json.loads(_http_get_bytes(url, timeout=20).decode("utf-8"))
-            sink.extend(parse_iem_cli_json(doc))
-            time.sleep(0.15)
-        except urllib.error.HTTPError as e:
-            print(f"  IEM CLI {st} {year} HTTP {e.code}; skipping", flush=True)
-    sink.flush(date_tag=str(year))
+        raw = _station_bytes(url, f"IEM CLI {st} {year}", live=live)
+        if raw is None:
+            continue
+        sink.extend(parse_iem_cli_json(json.loads(raw)))
+        time.sleep(0.15)
+    sink.flush()
     return sink.total_written_rows
 
 
@@ -281,14 +319,12 @@ def collect_nws_live(out_root: Path, stations: Sequence[str], limit: int, min_fr
     sink = ParquetTableSink(out_root, "nws_obs_5m", NWS_OBS_SCHEMA, min_free_gib=min_free_gib)
     for st in stations:
         url = NWS_OBS_URL.format(station=st, limit=limit)
-        try:
-            raw = _http_get_bytes(url, timeout=20)
-            recv_ns = time.time_ns()
-            doc = json.loads(raw.decode("utf-8"))
-            sink.extend(parse_nws_observations_json(st, doc, recv_ns))
-            time.sleep(0.15)
-        except urllib.error.HTTPError as e:
-            print(f"  NWS obs {st} HTTP {e.code}; skipping", flush=True)
+        raw = _station_bytes(url, f"NWS obs {st}", live=True)
+        if raw is None:
+            continue
+        recv_ns = time.time_ns()
+        sink.extend(parse_nws_observations_json(st, json.loads(raw), recv_ns))
+        time.sleep(0.15)
     sink.flush()
     return sink.total_written_rows
 
@@ -322,19 +358,31 @@ def collect_asos_1m(out_root: Path, stations: Sequence[str], year_month: str, mi
     return sink.total_written_rows
 
 
+def _latest_nbm_cycle(now_utc: datetime, cycles: Sequence[str]) -> tuple[str, str] | None:
+    if not cycles:
+        return None
+    due_today = [hour for hour in cycles if int(hour) <= now_utc.hour]
+    if due_today:
+        return now_utc.date().isoformat(), max(due_today)
+    yesterday = now_utc.date() - timedelta(days=1)
+    return yesterday.isoformat(), max(cycles)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="$0/mo NOAA NBM + IEM CLI/ASOS + NWS live weather collector")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT_ROOT)
     ap.add_argument("--stations", default=",".join(DEFAULT_US_STATIONS))
     ap.add_argument("--nbm-date", default="", help="Single YYYY-MM-DD date to fetch NOAA NBM nbptx")
     ap.add_argument("--nbm-backfill-days", type=int, default=0, help="Fetch last N UTC days of NOAA NBM nbptx")
-    ap.add_argument("--nbm-cycles", default="00,06,12,18")
+    ap.add_argument("--nbm-cycles", default="01,07,13,19",
+                    help="UTC cycle hours (defaults to the NBM full-availability cycles %(default)s)")
     ap.add_argument("--cli-year", type=int, default=0, help="Fetch IEM NWS CLI daily settlement reports for YYYY")
     ap.add_argument("--asos1m-month", default="", help="Fetch IEM 1-min historical ASOS for YYYY-MM")
     ap.add_argument("--nws-live", action="store_true", help="Fetch latest 5-min/hourly NWS station observations")
     ap.add_argument("--nws-limit", type=int, default=48)
     ap.add_argument("--live-poll-secs", type=float, default=0.0,
-                    help="When > 0, continuously poll NWS live obs (and today's NBM/CLI hourly) until SIGTERM")
+                    help="When > 0, poll NWS every interval, retry the latest due NBM cycle until recorded, "
+                         "and fetch IEM CLI once per configured cycle")
     ap.add_argument("--min-free-gib", type=int, default=DEFAULT_MIN_FREE_GIB)
     args = ap.parse_args(argv)
 
@@ -354,15 +402,20 @@ def main(argv: list[str] | None = None) -> int:
 
             signal.signal(signal.SIGTERM, _sig)
             signal.signal(signal.SIGINT, _sig)
-            last_nbm_hour = -1
+            last_nbm_written = last_iem_poll = None
             while not stop:
-                now_utc = datetime.now(timezone.utc)
                 n_obs = collect_nws_live(args.out, stations, args.nws_limit, args.min_free_gib)
+                now_utc = datetime.now(timezone.utc)
                 n_nbm = 0
-                if now_utc.hour != last_nbm_hour and now_utc.hour in (1, 7, 13, 19):
-                    n_nbm = collect_nbm(args.out, stations, now_utc.date().isoformat(), cycles, args.min_free_gib)
-                    collect_iem_cli(args.out, stations, now_utc.year, args.min_free_gib)
-                    last_nbm_hour = now_utc.hour
+                due = _latest_nbm_cycle(now_utc, cycles)
+                if due and due != last_nbm_written:
+                    day, hour = due
+                    n_nbm = collect_nbm(args.out, stations, day, [hour], args.min_free_gib, live=True)
+                    if n_nbm > 0:
+                        last_nbm_written = due
+                if due and due != last_iem_poll:
+                    collect_iem_cli(args.out, stations, now_utc.year, args.min_free_gib, live=True)
+                    last_iem_poll = due
                 print(
                     f"[{now_utc.isoformat()}] weather poll: nws_obs_5m={n_obs} nbm_station={n_nbm}",
                     flush=True,
