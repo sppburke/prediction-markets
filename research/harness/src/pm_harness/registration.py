@@ -375,9 +375,14 @@ def verify_causality_suite(
             if bid is not None and ask is not None:
                 if _is_int_like(bid) and _is_int_like(ask):
                     ib, ia = int(bid), int(ask)
-                    spread = max(1, ia - ib)
-                    nb = ib + 25 if ib < 50 else max(1, ib - 25)
-                    na = nb + spread
+                    if max(ib, ia) <= 100:
+                        nb, na = (93, 98) if (ib + ia) < 100 else (2, 7)
+                        if (na - nb) == (ia - ib):
+                            na = min(99, na + 1)
+                    else:
+                        step = max(1, (ia - ib) + 1)
+                        nb = max(1, ib // 2) if ib >= 500_000 else ib + step * 2
+                        na = nb + step
                     ev["best_bid"] = str(nb) if isinstance(bid, str) else nb
                     ev["best_ask"] = str(na) if isinstance(ask, str) else na
                 else:

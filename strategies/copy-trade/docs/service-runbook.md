@@ -275,7 +275,7 @@ entries in `SHA256SUMS` strictly without `--ignore-missing` (excluding only the 
 helpers=$(dirname "$(ls ~/pe-deploy/2*/SHA256SUMS | tail -n 1)") &&
   ( cd "$helpers" || exit 1
     for f in deploy_pe_service.sh pe_service_census.sh generation_common.sh; do
-      test -f "$f" && grep -qE "^[0-9a-f]{64}  $f\$" SHA256SUMS || exit 1
+      test -f "$f" && grep -qE "^[0-9a-f]{64}  ${f%.sh}[.]sh\$" SHA256SUMS || exit 1
     done
     grep -vE '^[0-9a-f]{64}  pe-service$' SHA256SUMS | sha256sum -c - || exit 1 ) &&
   exec 9< ~/.pe-deploy.lock && flock -n 9 &&
