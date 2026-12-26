@@ -1,10 +1,10 @@
 ---
 name: continuous-research
 description: >-
-  Use when scheduling, orchestrating, auditing, or refilling the continuous 10+1 (40/40/20 + Slot 11
-  Execution Forensics) autonomous strategy research loop in prediction-markets across Kalshi,
-  Polymarket US, and Crypto.com US under the active AUM-tier mission lock and host resource guardrails.
-  Never pivots AUM tiers or starts live trading without explicit owner direction.
+  Use when scheduling, orchestrating, auditing, or refilling the continuous 10+1 (Active-Tier UCB1
+  80/20 + Slot 11 Execution Forensics) autonomous strategy research loop in prediction-markets across
+  Kalshi, Polymarket US, and Crypto.com US under the active AUM-tier mission lock and host resource
+  guardrails. Never pivots AUM tiers or starts live trading without explicit owner direction.
 ---
 
 # Continuous 10+1 strategy research & forensics loop
@@ -36,7 +36,7 @@ Forensics** allocator enforced by `research/harness/src/pm_harness/ledger.py`:
 
 | Slot Group | Share | Mission Role |
 |---|---:|---|
-| **VOI-Ranked Yield & High-Signal Follow-Ups** | **80%** | Dynamically ranked by `ledger.py` VOI score (active AUM tier × data readiness × Empirical-Bayes posterior yield × expected capital velocity × orthogonality) — pursuing highest-EV untested paths and high-signal targeted fixes (e.g., fixing a verified calibration or margin defect) while immediately dropping dead tracks once falsified |
+| **VOI-Ranked Yield & High-Signal Follow-Ups** | **80%** | Dynamically ranked by `ledger.py` Active-Tier UCB1 score (Empirical-Bayes posterior yield + UCB1 uncertainty bonus strictly inside active-tier `authorized_families`) — pursuing highest-EV untested paths and high-signal targeted fixes while immediately dropping dead tracks once falsified |
 | **Protected Orthogonal Exploration** | **20%** | Explicitly reserved (`max(1, ceil(0.20 * worker_count))` slots, strictly inside active-tier `authorized_families`) for genuinely untested or least-tested causal mechanisms from `~/git/academic-papers` targeting `max(|rho_daily|, |rho_trade|) <= 0.35` vs all incumbents (prevents local-optima lock-in while capping blind churn) |
 | **Slot 11 (Execution Forensics)** | **Special** | Runs in two physically separated contexts: (a) `dev_train` tape forensics for historical execution modeling, and (b) lead-only private operational forensics for drift/integrity monitoring. Stage-1 workers receive ONLY an immutable, independently verified `execution_physics.v1` snapshot eligible for their evaluation window |
 

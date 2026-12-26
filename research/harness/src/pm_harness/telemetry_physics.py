@@ -48,45 +48,87 @@ def kalshi_book_rows_to_observations(
 ) -> list[dict[str, Any]]:
     """Offline mechanical adapter converting recorded `kalshi_ws.py` book_l2 rows into telemetry observations.
 
-    Runs strictly outside the asynchronous capture loop. Replays frames through `replay.L2Book`
-    (honoring native empty-snapshot markers `side == ""` with zero price/size) and emits one
-    outcome-blind spread observation per valid two-sided uncrossed book state.
+    Runs strictly outside the asynchronous capture loop. Applies every multi-row snapshot atomically
+    (grouping consecutive snapshot rows sharing `(ticker, ts_recv_ns, seq)`) before emitting at most
+    ONE outcome-blind observation per completed frame with a valid two-sided uncrossed book.
+    Preserves original `ts_event_ns` (`ts_venue_ms * 1_000_000` when present) and enforces
+    `max(ts_event_ns, ts_recv_ns) <= cutoff_ns` BEFORE mutating replay state.
     """
     if execution_mode not in VALID_EXECUTION_MODES:
         raise ValueError(f"Unsupported execution_mode {execution_mode!r}")
     books: dict[str, replay.L2Book] = {}
     out: list[dict[str, Any]] = []
-    for idx, row in enumerate(book_rows):
-        ts_recv_ns = _strict_int(row["ts_recv_ns"], "ts_recv_ns")
-        if cutoff_ns is not None and ts_recv_ns > cutoff_ns:
-            continue
-        ticker = str(row.get("ticker") or "")
+    n_rows = len(book_rows)
+    i = 0
+    frame_idx = 0
+
+    while i < n_rows:
+        row0 = book_rows[i]
+        ticker = str(row0.get("ticker") or "")
+        is_snap = bool(row0.get("is_snapshot", False))
+        ts_recv_ns = _strict_int(row0["ts_recv_ns"], "ts_recv_ns")
+        seq_raw = row0.get("seq")
+        seq = int(seq_raw) if seq_raw is not None else None
+
+        # Group all consecutive rows belonging to the same atomic snapshot frame.
+        j = i + 1
+        if is_snap:
+            while j < n_rows:
+                rj = book_rows[j]
+                if (
+                    bool(rj.get("is_snapshot", False))
+                    and str(rj.get("ticker") or "") == ticker
+                    and _strict_int(rj["ts_recv_ns"], "ts_recv_ns") == ts_recv_ns
+                    and (int(rj["seq"]) if rj.get("seq") is not None else None) == seq
+                ):
+                    j += 1
+                else:
+                    break
+
+        frame_rows = book_rows[i:j]
+        i = j
         if not ticker:
             continue
-        ts_venue_ms = row.get("ts_venue_ms")
-        ts_event_ns = (int(ts_venue_ms) * 1_000_000) if (ts_venue_ms is not None and int(ts_venue_ms) > 0) else ts_recv_ns
-        seq_raw = row.get("seq")
-        seq = int(seq_raw) if seq_raw is not None else None
-        is_snap = bool(row.get("is_snapshot", False))
-        side = row.get("side")
 
-        if "price_micros" in row and "size_micros" in row:
-            p_dec = Decimal(int(row["price_micros"])) / _MICROS
-            s_dec = Decimal(int(row["size_micros"])) / _MICROS
-        else:
-            p_dec = Decimal(str(row["price"])) if row.get("price") is not None else Decimal("0")
-            s_dec = Decimal(str(row["size"])) if row.get("size") is not None else Decimal("0")
+        # Compute original frame event timestamp & check temporal eligibility BEFORE mutating book state.
+        frame_event_ns = ts_recv_ns
+        has_venue_ts = False
+        for r in frame_rows:
+            tvm = r.get("ts_venue_ms")
+            if tvm is not None and int(tvm) > 0:
+                has_venue_ts = True
+                ev_ns = int(tvm) * 1_000_000
+                if not has_venue_ts or ev_ns > frame_event_ns:
+                    frame_event_ns = ev_ns
+        if has_venue_ts:
+            venue_vals = [int(r["ts_venue_ms"]) * 1_000_000 for r in frame_rows if r.get("ts_venue_ms") is not None and int(r["ts_venue_ms"]) > 0]
+            frame_event_ns = max(venue_vals)
+
+        frame_max_ns = max(frame_event_ns, ts_recv_ns)
+        if cutoff_ns is not None and frame_max_ns > cutoff_ns:
+            continue
 
         book = books.setdefault(ticker, replay.L2Book())
-        book.apply(
-            ts_recv_ns=ts_recv_ns,
-            side=side,
-            price=p_dec,
-            size=s_dec,
-            is_snapshot=is_snap,
-            seq=seq,
-            ts_venue_ns=(ts_event_ns if (ts_venue_ms is not None and int(ts_venue_ms) > 0) else None),
-        )
+        for r in frame_rows:
+            tvm = r.get("ts_venue_ms")
+            row_venue_ns = (int(tvm) * 1_000_000) if (tvm is not None and int(tvm) > 0) else None
+            if "price_micros" in r and "size_micros" in r:
+                p_dec = Decimal(int(r["price_micros"])) / _MICROS
+                s_dec = Decimal(int(r["size_micros"])) / _MICROS
+            else:
+                p_dec = Decimal(str(r["price"])) if r.get("price") is not None else Decimal("0")
+                s_dec = Decimal(str(r["size"])) if r.get("size") is not None else Decimal("0")
+            book.apply(
+                ts_recv_ns=ts_recv_ns,
+                side=r.get("side"),
+                price=p_dec,
+                size=s_dec,
+                is_snapshot=is_snap,
+                seq=seq,
+                ts_venue_ns=row_venue_ns,
+            )
+
+        frame_idx += 1
         if not book.is_two_sided_uncrossed():
             continue
         yb = book.best_yes_bid()
@@ -96,13 +138,13 @@ def kalshi_book_rows_to_observations(
         if not (1 <= spread_ticks <= 99):
             continue
         out.append({
-            "obs_id": f"{ticker}:{ts_recv_ns}:{seq if seq is not None else idx}:{idx}",
+            "obs_id": f"{ticker}:{ts_recv_ns}:{seq if seq is not None else frame_idx}",
             "venue": "kalshi",
             "execution_mode": execution_mode,
-            "ts_event_ns": min(ts_event_ns, ts_recv_ns),
+            "ts_event_ns": frame_event_ns,
             "ts_recv_ns": ts_recv_ns,
             "ts_avail_ns": ts_recv_ns,
-            "ts_horizon_end_ns": ts_recv_ns,
+            "ts_horizon_end_ns": frame_max_ns,
             "spread_ticks": spread_ticks,
             "entry_effective_ms": None,
             "cancel_effective_ms": None,

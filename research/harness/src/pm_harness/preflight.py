@@ -201,15 +201,21 @@ def check_preflight(
         if not (has_book and has_trades):
             reasons.append(f"MISSING_MAKER_BOOK_OR_TRADES:{dataset}")
         else:
-            ov_total = caps.get("book_trade_overlap_days_total")
-            if ov_total is None:
-                ov_total = max(overlap_map.values(), default=0) if overlap_map else min(
-                    int(ds_tables[book_table_name].get("covered_days", 0)),
-                    int(ds_tables["trades"].get("covered_days", 0)),
-                )
-            if int(ov_total) < min_days:
-                reasons.append(f"INSUFFICIENT_BOOK_TRADE_OVERLAP:{dataset}:{ov_total}<{min_days}")
+            # For series-partitioned datasets (any series present in book/trades or overlap_map declared),
+            # require genuine matched series-day overlap (never allow BTC books + ETH trades!).
+            book_series_dict = ds_tables[book_table_name].get("series") or {}
+            trade_series_dict = ds_tables["trades"].get("series") or {}
+            series_partitioned = bool(book_series_dict or trade_series_dict or "book_trade_overlap_days" in caps)
+            if series_partitioned:
+                ov_matched = max(overlap_map.values(), default=0)
+                if ov_matched < min_days:
+                    reasons.append(f"INSUFFICIENT_BOOK_TRADE_OVERLAP:{dataset}:{ov_matched}<{min_days}")
+            else:
+                ov_total = caps.get("book_trade_overlap_days_total")
+                if ov_total is None or int(ov_total) < min_days:
+                    reasons.append(f"INSUFFICIENT_BOOK_TRADE_OVERLAP:{dataset}:{ov_total or 0}<{min_days}")
 
+    global_meta_tables = {"markets", "settlements", "polymarket_markets", "limitless_markets"}
     for ser in series:
         if require_maker_replay:
             if ser not in book_trade:
@@ -225,7 +231,12 @@ def check_preflight(
                 if ov_days < min_days:
                     reasons.append(f"INSUFFICIENT_MAKER_OVERLAP_DAYS:{dataset}:{ser}:{ov_days}<{min_days}")
         else:
-            req_tables = tuple(tables) if tables else tuple(ds_tables.keys())
+            raw_tables = tuple(tables) if tables else tuple(ds_tables.keys())
+            # Global metadata tables (`markets`, `settlements`) are not partitioned by series; check
+            # per-series coverage strictly on series-bearing data tables.
+            req_tables = tuple(t for t in raw_tables if t not in global_meta_tables)
+            if not req_tables:
+                req_tables = raw_tables
             per_table_days: list[int] = []
             for t_name in req_tables:
                 t_info = ds_tables.get(t_name, {})

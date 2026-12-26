@@ -42,9 +42,9 @@ portfolio admission, sealed holdout vetoes, Rust production parity and live roll
    - Routine 50¢ binary taker trading (Kalshi parabolic taker fee rounded up to `$0.01`/order = `2¢` at 1
      contract / `1.75¢` per contract at 100 contracts + spread requires `>52.25%` hurdle; PM US
      post-Dec-31 standard taker fees eliminate thin taker edges);
-   - Naive taker-taker cross-venue binary arbitrage (post-Dec-31 combined taker fees at `50¢` via
-     `venue_physics.py` are `3.75¢` at 1 contract or `3.50¢`/contract at 100 contracts, plus spreads and
-     semantic non-fungibility risk);
+   - Naive taker-taker cross-venue binary arbitrage (post-Dec-31 combined Kalshi + PM US standard API
+     taker fees at `50¢` via `venue_physics.py` are `4¢` at 1 contract or `3.49¢`/contract at 100
+     contracts, plus spreads and semantic non-fungibility risk);
    - Continuous expiry-minute linear perpetual delta hedging of ATM binaries (`~$835` notional per `$1`
      ATM binary destroys edge in hedge fees);
    - Naive day-before deterministic GFS weather bots (decayed ~76% in Q3 2026);

@@ -159,6 +159,8 @@ def romano_wolf_maxt_pvalues(
     n_blocks = (n + block_len - 1) // block_len
     exceed = [0] * len(arms)
     all_degenerate_draws = 0
+    min_null_max_t = math.inf
+    max_null_max_t = -math.inf
 
     for _ in range(replicates):
         idxs: list[int] = []
@@ -189,12 +191,16 @@ def romano_wolf_maxt_pvalues(
                 max_null_t = bt
         if not any_non_degenerate:
             all_degenerate_draws += 1
+        if max_null_t < min_null_max_t:
+            min_null_max_t = max_null_t
+        if max_null_t > max_null_max_t:
+            max_null_max_t = max_null_t
         for a_idx, t_val in enumerate(obs_t):
             if max_null_t >= t_val:
                 exceed[a_idx] += 1
 
-    if all_degenerate_draws == replicates:
-        raise ValueError("Collapsed zero-variance null bootstrap distribution across all replicates")
+    if all_degenerate_draws == replicates or (replicates >= 2 and abs(max_null_max_t - min_null_max_t) <= 1e-12):
+        raise ValueError("Collapsed zero-variance null bootstrap distribution across replicates")
 
     return [(e + 1) / (replicates + 1) for e in exceed]
 

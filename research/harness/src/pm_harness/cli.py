@@ -336,6 +336,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "verify-telemetry":
+        if args.schema_only and args.expected_sha256:
+            print(json.dumps({"verified": False, "error": "Pass either --expected-sha256 or --schema-only, not both."}))
+            return 2
         if not args.expected_sha256 and not args.schema_only:
             print(
                 json.dumps({
@@ -350,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
             require_expected_sha256=not args.schema_only,
         )
         print(json.dumps({
-            "verified": bool(args.expected_sha256),
+            "verified": bool(args.expected_sha256) and not args.schema_only,
             "schema_valid": True,
             "artifact_sha256": sha,
             "profile": doc,

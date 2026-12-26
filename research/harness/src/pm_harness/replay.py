@@ -193,9 +193,9 @@ class L2Book:
     ) -> WalkResult:
         """Walk executable opposite-side L2 depth up to limit_price with exact Decimal fees.
 
-        Refuses execution on invalid or crossed books. Supply `order_fee_fn` (taking `[(price, qty), ...]`)
-        for per-order accumulated rounding (e.g. `venue_physics.kalshi_multi_fill_fee`), or `fee_fn(qty, price)`
-        for per-level fees (never both).
+        Refuses execution on invalid or crossed books. Supply `order_fee_fn` (taking `[(qty, price), ...]`,
+        matching `venue_physics.kalshi_multi_fill_fee` directly) for per-order accumulated rounding, or
+        `fee_fn(qty, price)` for per-level fees (never both).
         """
         if fee_fn is not None and order_fee_fn is not None:
             raise ValueError("Pass at most one of fee_fn or order_fee_fn")
@@ -219,7 +219,7 @@ class L2Book:
                 fees += fee_fn(qty, ask_p)
             remaining -= qty
         if order_fee_fn is not None and fills:
-            fees = order_fee_fn(fills)
+            fees = order_fee_fn([(qty, ask_p) for ask_p, qty in fills])
         return WalkResult(
             filled_qty=target - remaining,
             unfilled_qty=remaining,

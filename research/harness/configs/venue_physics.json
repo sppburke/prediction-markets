@@ -31,6 +31,7 @@
     "maker_straight_coeff": "0.00",
     "combo_maker_coeff": "0.03",
     "combo_taker_extra_quartic_coeff": "0.06",
+    "combo_taker_extra_p8_coeff": "0.60",
     "fee_rounding_increment_usd": "0.01",
     "fee_rounding_mode": "ROUND_HALF_EVEN",
     "idle_cash_apy": "0.00",

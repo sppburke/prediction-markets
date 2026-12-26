@@ -265,17 +265,20 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
             firewall.validate_path_for_stage(f"{dk}/2026/00/02/ASK_candles_min_1.bi5", "dev_train")
 
     def test_review_regressions_all_pillars_end_to_end(self) -> None:
-        # 1. Kalshi multi-level order-level rounding (1@0.05 + 1@0.06 -> unrounded $0.007273 -> $0.01, not $0.02)
+        # 1. Kalshi multi-level order-level rounding passed DIRECTLY (no lambda tuple swap!) + fractional fills
         book = replay.L2Book()
         book.apply(ts_recv_ns=10, side="no", price="0.95", size="1", is_snapshot=True, seq=1)  # YES ask 0.05
         book.apply(ts_recv_ns=10, side="no", price="0.94", size="1", is_snapshot=True, seq=1)  # YES ask 0.06
-        walk = book.walk_taker(
-            "yes",
-            "2",
-            order_fee_fn=lambda fills: venue_physics.kalshi_multi_fill_fee([(q, p) for p, q in fills], role="taker"),
-        )
+        walk = book.walk_taker("yes", "2", order_fee_fn=venue_physics.kalshi_multi_fill_fee)
         self.assertTrue(walk.complete)
         self.assertEqual(walk.total_fee_usd, Decimal("0.01"))
+        b_frac = replay.L2Book()
+        b_frac.apply(ts_recv_ns=11, side="no", price="0.80", size="0.9", is_snapshot=True, seq=2)  # YES ask 0.20
+        b_frac.apply(ts_recv_ns=11, side="no", price="0.79", size="0.9", is_snapshot=True, seq=2)  # YES ask 0.21
+        w_frac = b_frac.walk_taker("yes", "1.8", order_fee_fn=venue_physics.kalshi_multi_fill_fee)
+        self.assertEqual(w_frac.total_fee_usd, Decimal("0.03"))
+        # Polymarket US combo taker includes 0.60 * p^8 * C * p * (1 - p): 100 @ 0.90 = $2.95
+        self.assertEqual(venue_physics.polymarket_us_fee(100, "0.90", role="taker", is_combo=True), Decimal("2.95"))
 
         # 2. Dutch-book routes through contract-level fee_type (maker fees turn +$0.01 into -$0.03)
         self.assertEqual(
@@ -338,9 +341,11 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
         self.assertFalse(ok_nocov)
         self.assertTrue(any("coverage" in b.lower() for b in br_nocov))
 
-        # 5. Romano-Wolf degenerate resample counterexample + constant arm rejection + [0.11]*10 corr + finite + simplex
+        # 5. Romano-Wolf degenerate resample counterexample + collapsed constant null + constant arm + [0.11]*10 + finite + simplex
         p_deg = stats.romano_wolf_maxt_pvalues([[1.0] * 14 + [-1.0] * 3], block_len=5, replicates=1000, seed=0)
         self.assertGreaterEqual(p_deg[0], 0.14)
+        with self.assertRaises(ValueError):
+            stats.romano_wolf_maxt_pvalues([[0.0, 0.0, 0.0, 0.0, 1.25] * 4], block_len=5, replicates=200, seed=0)
         with self.assertRaises(ValueError):
             stats.romano_wolf_maxt_pvalues([[1.0] * 17], block_len=5, replicates=100, seed=0)
         ok_c, corrs_c = stats.check_per_book_independence([0.11] * 10, {"inc": [1.0, -1.0] * 5})
@@ -377,6 +382,27 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
             maintenance_margin_ratio="0.20",
         )
         self.assertFalse(part_breach.feasible)
+        # Partial exit scales remaining unrealized PnL by remaining notional (not collateral): $38.50/$195 = 19.74% < 20%
+        notional_scale_breach = portfolio.replay_capital(
+            [
+                {"kind": "perp_entry", "ts_ns": 0, "position_id": "A", "collateral_usd": "100", "notional_usd": "400"},
+                {"kind": "perp_mark", "ts_ns": 1, "position_id": "A", "unrealized_pnl_usd": "-10", "notional_usd": "390"},
+                {"kind": "perp_exit", "ts_ns": 2, "position_id": "A", "released_collateral_usd": "56.50", "remaining_notional_usd": "195", "realized_pnl_usd": "-5"},
+            ],
+            initial_cash_usd="500",
+            maintenance_margin_ratio="0.20",
+        )
+        self.assertFalse(notional_scale_breach.feasible)
+        # Funding without position_id rejected when multiple isolated positions are open
+        with self.assertRaises(ValueError):
+            portfolio.replay_capital(
+                [
+                    {"kind": "perp_entry", "ts_ns": 0, "position_id": "A", "collateral_usd": "100", "notional_usd": "400"},
+                    {"kind": "perp_entry", "ts_ns": 1, "position_id": "B", "collateral_usd": "100", "notional_usd": "400"},
+                    {"kind": "perp_funding", "ts_ns": 2, "cashflow_usd": "-10"},
+                ],
+                initial_cash_usd="500",
+            )
         split_ev = portfolio.replay_capital(
             [
                 {"kind": "binary_entry", "ts_ns": 0, "event_id": "EV1", "debit_usd": "3.00", "fee_usd": "0.05"},
@@ -425,7 +451,27 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             telemetry_physics.build_execution_physics(dup_bad, venue="kalshi", execution_mode="tape_dev", cutoff_ns=10_000)
 
-        # Native empty snapshot -> delta -> telemetry adapter produces valid observations
+        # Native empty snapshot + multi-row atomic snapshot (30 NO levels = 1 obs, NOT 30!) + venue cutoff check
+        multi_snap = [
+            {"ts_recv_ns": 1000, "ts_venue_ms": 0, "seq": 1, "ticker": "KXTEST", "is_snapshot": True, "side": "yes", "price_micros": 490000, "size_micros": 5000000},
+        ] + [
+            {"ts_recv_ns": 1000, "ts_venue_ms": 0, "seq": 1, "ticker": "KXTEST", "is_snapshot": True, "side": "no", "price_micros": (21 + k) * 10000, "size_micros": 5000000}
+            for k in range(30)
+        ]
+        obs_atomic = telemetry_physics.kalshi_book_rows_to_observations(multi_snap, execution_mode="tape_dev", cutoff_ns=999999)
+        self.assertEqual(len(obs_atomic), 1)
+        self.assertEqual(obs_atomic[0]["spread_ticks"], 1)  # best_no_bid = 0.50 -> yes_ask = 0.50 -> spread = 1 tick!
+        # Future ts_venue_ms beyond cutoff_ns excluded before mutating replay state
+        future_frame = [
+            {"ts_recv_ns": 1000, "ts_venue_ms": 500, "seq": 1, "ticker": "KXFUT", "is_snapshot": True, "side": "yes", "price_micros": 480000, "size_micros": 5000000},
+            {"ts_recv_ns": 1000, "ts_venue_ms": 500, "seq": 1, "ticker": "KXFUT", "is_snapshot": True, "side": "no", "price_micros": 500000, "size_micros": 5000000},
+        ]
+        self.assertEqual(
+            telemetry_physics.kalshi_book_rows_to_observations(future_frame, execution_mode="tape_dev", cutoff_ns=100_000_000),
+            [],
+        )
+
+        # Native empty snapshot -> 30 distinct snapshots -> telemetry adapter -> build_execution_physics
         book_rows = [
             {"ts_recv_ns": 1000, "ts_venue_ms": 0, "seq": 1, "ticker": "KXTEST", "is_snapshot": True, "side": "", "price_micros": 0, "size_micros": 0},
         ]
@@ -447,6 +493,7 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(out_p.read_bytes()).hexdigest(), p30.artifact_sha256)
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(["verify-telemetry", str(out_p)]), 2)
+                self.assertEqual(cli.main(["verify-telemetry", str(out_p), "--schema-only", "--expected-sha256", p30.artifact_sha256]), 2)
                 self.assertEqual(cli.main(["verify-telemetry", str(out_p), "--expected-sha256", p30.artifact_sha256]), 0)
 
             e_empty, a_empty = root / "e0.jsonl", root / "a0.jsonl"
@@ -510,85 +557,120 @@ class FirewallAndPreflightV2Tests(unittest.TestCase):
 
     def test_live_hub_stage_producer_to_preflight_and_sandbox_rag(self) -> None:
         hub_stage_py = Path("/mnt/data/market-data/scripts/hub_stage.py")
+        hub_py = Path("/mnt/data/market-data/.venv/bin/python")
+        py_bin = str(hub_py) if hub_py.is_file() else sys.executable
         if hub_stage_py.is_file():
-            import duckdb
+            try:
+                import duckdb
+            except ImportError:
+                duckdb = None  # type: ignore[assignment]
             import subprocess
 
-            with tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                src = root / "kalshi_src"
-                (src / "book_l2" / "series=KXTEST" / "date=2026-11-18").mkdir(parents=True)
-                (src / "trades" / "series=KXTEST" / "date=2026-11-18").mkdir(parents=True)
-                (src / "markets").mkdir(parents=True)
-                (src / "settlements").mkdir(parents=True)
-                con = duckdb.connect(":memory:")
-                con.execute(
-                    f"COPY (SELECT 50 AS px) TO '{src}/book_l2/series=KXTEST/date=2026-11-18/KXTEST-26NOV18.parquet' (FORMAT PARQUET)"
-                )
-                con.execute(
-                    f"COPY (SELECT 50 AS px) TO '{src}/trades/series=KXTEST/date=2026-11-18/KXTEST-26NOV18.parquet' (FORMAT PARQUET)"
-                )
-                con.execute(
-                    f"COPY (SELECT 'KXTEST-26NOV18' AS ticker, 'quadratic' AS fee_type, 1.0 AS fee_multiplier, '2026-11-18T12:00:00Z' AS close_time) "
-                    f"TO '{src}/markets/markets.parquet' (FORMAT PARQUET)"
-                )
-                con.execute(
-                    f"COPY (SELECT 'KXTEST-26NOV18' AS ticker, 'yes' AS result, '2026-11-18T12:05:00Z' AS settlement_ts) "
-                    f"TO '{src}/settlements/settlements.parquet' (FORMAT PARQUET)"
-                )
-                con.close()
-                mf = root / "manifest.json"
-                mf.write_text(
-                    json.dumps({"datasets": {"kalshi_eye": {"path": str(src), "dev_train": ["2026-10-12", "2026-11-30"]}}}),
-                    encoding="utf-8",
-                )
-                br = root / "batches"
-                disk_guard_target = "/mnt/data" if Path("/mnt/data").is_dir() else str(root)
-                proc = subprocess.run(
-                    [
-                        sys.executable,
-                        "-B",
-                        str(hub_stage_py),
-                        "build",
-                        "--batch",
-                        "pm-2026-12-25",
-                        "--manifest",
-                        str(mf),
-                        "--batches-root",
-                        str(br),
-                        "--stage",
-                        "dev_train",
-                        "--disk-guard-path",
-                        disk_guard_target,
-                        "--min-free-gib",
-                        "0",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                self.assertIn("pm-2026-12-25", proc.stdout)
-                bdir = br / "pm-2026-12-25"
-                res = preflight.check_preflight(
-                    bdir,
-                    stage="dev_train",
-                    dataset="kalshi_eye",
-                    tables=["book_l2", "trades"],
-                    series=["KXTEST"],
-                    min_days=1,
-                    require_maker_replay=True,
-                    require_markets=True,
-                    require_official_settlement=True,
-                )
-                self.assertTrue(res.passed, res.reasons)
-                ctx = preflight.BatchContext(bdir, stage="dev_train")
-                self.assertIn("kalshi_eye__book_l2", ctx.manifest["views"])
-                con2 = ctx.connect_duckdb(temp_dir=str(root / "duckdb_tmp"))
-                try:
-                    cnt = con2.execute("SELECT COUNT(*) FROM kalshi_eye__book_l2").fetchone()[0]
-                    self.assertEqual(cnt, 1)
-                finally:
-                    con2.close()
+            if duckdb is not None and (hub_py.is_file() or __import__("importlib").util.find_spec("pyarrow")):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    src = root / "kalshi_src"
+                    (src / "book_l2" / "series=KXTEST" / "date=2026-11-18").mkdir(parents=True)
+                    (src / "trades" / "series=KXTEST" / "date=2026-11-18").mkdir(parents=True)
+                    (src / "book_l2" / "series=KXBOOKONLY" / "date=2026-11-19").mkdir(parents=True)
+                    (src / "trades" / "series=KXTRADEONLY" / "date=2026-11-19").mkdir(parents=True)
+                    (src / "markets").mkdir(parents=True)
+                    (src / "settlements").mkdir(parents=True)
+                    con = duckdb.connect(":memory:")
+                    con.execute(
+                        f"COPY (SELECT 50 AS px) TO '{src}/book_l2/series=KXTEST/date=2026-11-18/KXTEST-26NOV18.parquet' (FORMAT PARQUET)"
+                    )
+                    con.execute(
+                        f"COPY (SELECT 50 AS px) TO '{src}/trades/series=KXTEST/date=2026-11-18/KXTEST-26NOV18.parquet' (FORMAT PARQUET)"
+                    )
+                    con.execute(
+                        f"COPY (SELECT 50 AS px) TO '{src}/book_l2/series=KXBOOKONLY/date=2026-11-19/KXBOOKONLY-26NOV19.parquet' (FORMAT PARQUET)"
+                    )
+                    con.execute(
+                        f"COPY (SELECT 50 AS px) TO '{src}/trades/series=KXTRADEONLY/date=2026-11-19/KXTRADEONLY-26NOV19.parquet' (FORMAT PARQUET)"
+                    )
+                    con.execute(
+                        f"COPY (SELECT 'KXTEST-26NOV18' AS ticker, 'quadratic' AS fee_type, 1.0 AS fee_multiplier, '2026-11-18T12:00:00Z' AS close_time) "
+                        f"TO '{src}/markets/markets.parquet' (FORMAT PARQUET)"
+                    )
+                    con.execute(
+                        f"COPY (SELECT 'KXTEST-26NOV18' AS ticker, 'yes' AS result, '2026-11-18T12:05:00Z' AS settlement_ts) "
+                        f"TO '{src}/settlements/settlements.parquet' (FORMAT PARQUET)"
+                    )
+                    con.close()
+                    mf = root / "manifest.json"
+                    mf.write_text(
+                        json.dumps({"datasets": {"kalshi_eye": {"path": str(src), "dev_train": ["2026-10-12", "2026-11-30"]}}}),
+                        encoding="utf-8",
+                    )
+                    br = root / "batches"
+                    disk_guard_target = "/mnt/data" if Path("/mnt/data").is_dir() else str(root)
+                    proc = subprocess.run(
+                        [
+                            py_bin,
+                            "-B",
+                            str(hub_stage_py),
+                            "build",
+                            "--batch",
+                            "pm-2026-12-25",
+                            "--manifest",
+                            str(mf),
+                            "--batches-root",
+                            str(br),
+                            "--stage",
+                            "dev_train",
+                            "--disk-guard-path",
+                            disk_guard_target,
+                            "--min-free-gib",
+                            "0",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    self.assertIn("pm-2026-12-25", proc.stdout)
+                    bdir = br / "pm-2026-12-25"
+                    # 1. Valid maker preflight on KXTEST passes
+                    res = preflight.check_preflight(
+                        bdir,
+                        stage="dev_train",
+                        dataset="kalshi_eye",
+                        tables=["book_l2", "trades"],
+                        series=["KXTEST"],
+                        min_days=1,
+                        require_maker_replay=True,
+                        require_markets=True,
+                        require_official_settlement=True,
+                    )
+                    self.assertTrue(res.passed, res.reasons)
+                    # 2. Non-maker preflight including global metadata tables (`markets,settlements`) with --series passes!
+                    res_nonmaker = preflight.check_preflight(
+                        bdir,
+                        stage="dev_train",
+                        dataset="kalshi_eye",
+                        tables=["book_l2", "markets", "settlements"],
+                        series=["KXTEST"],
+                        min_days=1,
+                    )
+                    self.assertTrue(res_nonmaker.passed, res_nonmaker.reasons)
+                    # 3. Maker preflight without --series requiring 2 days rejects (only 1 matched series-day, even though
+                    #    mismatched KXBOOKONLY + KXTRADEONLY add a 2nd unrelated date in book_trade_overlap_days_total!)
+                    res_mismatch = preflight.check_preflight(
+                        bdir,
+                        stage="dev_train",
+                        dataset="kalshi_eye",
+                        min_days=2,
+                        require_maker_replay=True,
+                    )
+                    self.assertFalse(res_mismatch.passed)
+                    ctx = preflight.BatchContext(bdir, stage="dev_train")
+                    self.assertIn("kalshi_eye__book_l2", ctx.manifest["views"])
+                    con2 = ctx.connect_duckdb(temp_dir=str(root / "duckdb_tmp"))
+                    try:
+                        cnt = con2.execute("SELECT COUNT(*) FROM kalshi_eye__book_l2").fetchone()[0]
+                        self.assertEqual(cnt, 2)
+                    finally:
+                        con2.close()
 
         # Verify sandbox.sh exports ACADEMIC_PAPERS_DB whenever papers RAG exists
         sandbox_sh = Path(__file__).resolve().parents[1] / "scripts" / "sandbox.sh"

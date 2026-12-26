@@ -164,7 +164,7 @@ def polymarket_us_fee(
     Published formulas (rounded to nearest $0.01 via banker's rounding ROUND_HALF_EVEN):
       - Straight taker (API):  theta * C * p * (1 - p), theta = 0.0695
       - Straight maker:        $0.00
-      - Combo taker (API):     C * p * (theta * (1 - p) + 0.06 * (1 - p)^4)
+      - Combo taker (API):     C * p * (theta * (1 - p) + 0.06 * (1 - p)^4) + 0.60 * p^8 * C * p * (1 - p)
       - Combo maker:           0.03 * C * p * (1 - p)
     """
     c = _d(contracts)
@@ -183,7 +183,10 @@ def polymarket_us_fee(
         return Decimal("0")
     if role == "taker":
         if is_combo:
-            raw = c * p * (theta * one_minus_p + Decimal("0.06") * (one_minus_p ** 4))
+            raw = (
+                c * p * (theta * one_minus_p + Decimal("0.06") * (one_minus_p ** 4))
+                + Decimal("0.60") * (p ** 8) * c * p * one_minus_p
+            )
         else:
             raw = theta * c * p * one_minus_p
         return raw.quantize(CENT, rounding=ROUND_HALF_EVEN)

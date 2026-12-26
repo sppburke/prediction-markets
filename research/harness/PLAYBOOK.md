@@ -34,10 +34,10 @@ strategies across **Kalshi**, **Polymarket US**, and **Crypto.com Exchange US**.
 
 - Stage and independently verify stage-only batch workspaces on the host (`TZ=UTC hub_stage.py build --stage dev_train`).
   `sandbox.sh` enforces a **positive allowlist** over `/mnt/data/market-data/local/` (bind-mounting ONLY the
-  approved `<batch>/<stage>/` and `<stage>.duckdb` while keeping raw archives, `local/clean/`, `.env*`,
-  host `MANIFEST.json`, and sibling stages absent from the sandbox namespace), backed in-process by
-  `firewall.py` (which enforces exact dataset split bounds, Dukascopy 0-based BI5 paths, and fails closed
-  on globs or undated clean paths). Enforce exact dataset-specific date boundaries from
+  approved `<batch>/<stage>/`, `<stage>.duckdb`, and optional `pmticks_<stage>` while keeping raw archives,
+  `local/clean/`, `.env*`, host `MANIFEST.json`, and sibling stages absent from the sandbox namespace), backed
+  in-process by `firewall.py` (which enforces exact dataset split bounds, Dukascopy 0-based BI5 paths, and fails
+  closed on globs or undated clean paths). Enforce exact dataset-specific date boundaries from
   `research/harness/configs/datasets.json`:
   - Kalshi Eye: `2026-10-12 .. 2026-11-30` (clean core `>= 2026-11-11`).
   - PMData Polymarket US: `2026-11-11 .. 2026-11-30`.

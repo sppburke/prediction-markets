@@ -144,10 +144,23 @@ def replay_capital(
                 pos["notional"] = n_val
         elif kind == "perp_funding":
             cf = _d(ev["cashflow_usd"])
-            pid = str(ev.get("position_id", "default"))
-            pos = perp_positions.get(pid)
-            if pos is not None and pos["collateral"] > ZERO:
-                pos["collateral"] += cf
+            if "position_id" in ev and ev["position_id"] is not None:
+                pid = str(ev["position_id"])
+                pos = perp_positions.get(pid)
+                if pos is not None and pos["collateral"] > ZERO:
+                    pos["collateral"] += cf
+                else:
+                    cash += cf
+            elif len(perp_positions) == 1:
+                only_pos = next(iter(perp_positions.values()))
+                if only_pos["collateral"] > ZERO:
+                    only_pos["collateral"] += cf
+                else:
+                    cash += cf
+            elif len(perp_positions) > 1:
+                raise ValueError(
+                    f"event {idx}: perp_funding requires explicit position_id when {len(perp_positions)} isolated positions are open"
+                )
             else:
                 cash += cf
         elif kind == "perp_exit":
@@ -163,21 +176,22 @@ def replay_capital(
                     f"event {idx}: released collateral ${rel} invalid for position {pid!r} (recorded ${pos['collateral']})"
                 )
             prev_collat = pos["collateral"]
+            prev_notional = pos["notional"]
             rem_collat = prev_collat - rel
             if "remaining_notional_usd" in ev:
                 rem_notional = _d(ev["remaining_notional_usd"])
-                if rem_notional < ZERO or rem_notional > pos["notional"]:
+                if rem_notional < ZERO or rem_notional > prev_notional:
                     raise ValueError(f"event {idx}: invalid remaining_notional_usd ${rem_notional}")
             elif "closed_notional_usd" in ev:
                 closed_n = _d(ev["closed_notional_usd"])
-                if closed_n < ZERO or closed_n > pos["notional"]:
-                    raise ValueError(f"event {idx}: closed_notional_usd ${closed_n} exceeds position notional ${pos['notional']}")
-                rem_notional = pos["notional"] - closed_n
+                if closed_n < ZERO or closed_n > prev_notional:
+                    raise ValueError(f"event {idx}: closed_notional_usd ${closed_n} exceeds position notional ${prev_notional}")
+                rem_notional = prev_notional - closed_n
             elif rem_collat == ZERO:
                 rem_notional = ZERO
             else:
                 # Proportional residual notional on partial exit so maintenance margin checks remain active.
-                rem_notional = (pos["notional"] * rem_collat) / prev_collat
+                rem_notional = (prev_notional * rem_collat) / prev_collat
             pos["collateral"] = rem_collat
             pos["notional"] = rem_notional
             if rem_notional == ZERO:
@@ -187,7 +201,8 @@ def replay_capital(
             elif "remaining_unrealized_pnl_usd" in ev:
                 pos["unrealized"] = _d(ev["remaining_unrealized_pnl_usd"])
             else:
-                pos["unrealized"] = (pos["unrealized"] * rem_collat) / prev_collat if prev_collat > ZERO else ZERO
+                # Scale remaining unrealized PnL by remaining notional exposure fraction (NOT released collateral!).
+                pos["unrealized"] = (pos["unrealized"] * rem_notional) / prev_notional if prev_notional > ZERO else ZERO
             cash += rel + rpnl - fee
         else:
             raise ValueError(f"Unknown capital event kind: {kind!r}")
