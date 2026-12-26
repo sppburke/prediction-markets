@@ -303,7 +303,7 @@ def _station_bytes(url: str, source: str, *, live: bool) -> bytes | None:
 def collect_iem_cli(
     out_root: Path, stations: Sequence[str], year: int, min_free_gib: int, *, live: bool = False,
 ) -> int:
-    sink = ParquetTableSink(out_root, "iem_cli", CLI_SCHEMA, min_free_gib=min_free_gib)
+    sink = ParquetTableSink(out_root, "iem_cli", CLI_SCHEMA, min_free_gib=min_free_gib, default_date_tag=str(year))
     for st in stations:
         url = f"{IEM_CLI_URL}?station={st}&year={year}"
         raw = _station_bytes(url, f"IEM CLI {st} {year}", live=live)
@@ -311,7 +311,7 @@ def collect_iem_cli(
             continue
         sink.extend(parse_iem_cli_json(json.loads(raw)))
         time.sleep(0.15)
-    sink.flush(date_tag=str(year))
+    sink.flush()
     return sink.total_written_rows
 
 

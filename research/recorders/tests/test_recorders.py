@@ -706,6 +706,15 @@ class RecorderLifecycleTests(unittest.TestCase):
             self.assertEqual(kalshi_ws.main(["--series", "KXGOLD15M,KXBTC15M"]), 0)
         self.assertEqual(get.call_count, 3)  # Both initial series, then only the first on refresh.
 
+    def test_kalshi_empty_snapshot_logs_first_book_once(self):
+        empty_snap = {"type": "orderbook_snapshot", "seq": 1, "msg": {"market_ticker": self.gold, "yes": [], "no": []}}
+        delta = {"type": "orderbook_delta", "seq": 2, "msg": {"market_ticker": self.gold, "price": 50, "delta": 5, "side": "yes"}}
+        self.sockets([(1, {"id": 1, "type": "subscribed", "msg": {"sid": 1}}), (2, empty_snap), (3, delta)])
+        with patch.object(kalshi_ws, "discover_open_tickers", return_value=[self.gold]):
+            self.assertEqual(kalshi_ws.main(["--series", "KXGOLD15M"]), 0)
+        self.assertEqual(len(self.rows["book_l2"]), 2)
+        self.assertEqual(self.output.getvalue().count(f"Kalshi WS first book {self.gold} id=1"), 1)
+
     def test_cryptocom_recovery_waits_for_nonempty_books(self):
         def book(pair, seq, bids=True):
             data = {"u": seq, "bids": [["3", "2", "1"]] if bids else []}

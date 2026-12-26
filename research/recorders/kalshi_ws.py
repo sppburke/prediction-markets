@@ -390,7 +390,7 @@ async def record_ws(
                         table, rows = parse_kalshi_ws_message(obj, recv_ns)
                         if table and rows:
                             sinks[table].extend(rows)
-                            if table == "book_l2" and rows[0][6]:
+                            if table == "book_l2":
                                 subscriptions.recorded_book(rows[0][4])
             except (DiskGuardError, MemGuardError) as exc:
                 print(f"[{datetime.now(timezone.utc).isoformat()}] {exc}", file=sys.stderr, flush=True)
