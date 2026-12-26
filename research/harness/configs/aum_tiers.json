@@ -2,6 +2,15 @@
   "schema": "pm-aum-tiers/v1",
   "active_tier": "tier0",
   "max_per_book_corr": 0.35,
+  "recursive_loop": {
+    "auto_cool_null_streak": 10,
+    "scorecard_window": 20,
+    "forced_mutation_threshold": 5,
+    "retrospective_cadence": 20,
+    "exam_brake_min_graded": 4,
+    "exam_brake_min_conversion": 0.25,
+    "exam_brake_rolling_window": 5
+  },
   "tiers": [
     {
       "id": "tier0",

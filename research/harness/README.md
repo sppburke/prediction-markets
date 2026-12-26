@@ -10,7 +10,7 @@ US (`QCX LLC`)**, and **Crypto.com Exchange US**, completely isolated from produ
 |---|---|---|
 | **1. Binary-Book Replay & Fee Helper** (`research/engine/`) | Zero-dependency compiled Rust (`pm-replay`) | Streams packed 32-byte L2/trade/signal frames for a single binary market book; exact integer micro-dollar (`i64`/`i128`) post-Dec-31 Kalshi/PM US fees and taker depth-walk VWAP. Trade frames only increment a counter while signal frames generate fills (walking depth for takers, assuming full fill for passive makers, with no queue/cancel model); unresolved markouts are omitted from horizon means (returning `0` only when none resolve) — require separate maker-fill, latency, cancellation, and markout-coverage evidence (`--bench` measures synthetic level deltas only) |
 | **2. Columnar Lake Scanner** | DuckDB C++ SIMD engine | Scans Parquet archives under `/mnt/data/market-data/local/` (`Kalshi Eye`, `PMData Polymarket US + Chainlink`, `TickFoundry`, `The Odds API`, `CME 1s`, `Dukascopy`, `ThetaData/SPXW`, `Binance 1m`, `weather`, `macro`) against host-staged, independently verified stage batches (`TZ=UTC`) |
-| **3. Control Plane, Replay & Governance** (`research/harness/src/pm_harness/`) | Pure Python stdlib (`< 0.5s` CI) | Registered-root 3-way split validation (`firewall.py`), zero-scan coverage gate (`preflight.py`), exact `Decimal` venue fees/payoffs (`venue_physics.py`), deterministic L2/FIFO maker/markout replay (`replay.py`), account-level isolated-margin/cap replay (`portfolio.py`), outcome-blind mechanical telemetry compiler (`telemetry_physics.py`), content-addressed `EvidenceEnvelope` + hash-chained `TrialLedger` (`evidence.py`), active-tier UCB1 campaign ledger (`ledger.py`), statistical inference + simplex Kelly (`stats.py`), and `REGISTRATION.sha256` lock + causality/golden-trace parity (`registration.py`) |
+| **3. Control Plane, Replay & Governance** (`research/harness/src/pm_harness/`) | Pure Python stdlib (`< 2s` CI) | Registered-root 3-way split validation (`firewall.py`), zero-scan coverage gate (`preflight.py`), exact `Decimal` venue fees/payoffs (`venue_physics.py`), deterministic L2/FIFO maker/markout replay (`replay.py`), account-level isolated-margin/cap replay (`portfolio.py`), outcome-blind mechanical telemetry compiler (`telemetry_physics.py`), content-addressed `EvidenceEnvelope` + hash-chained `TrialLedger` (`evidence.py`), active-tier UCB1 + hard-cooling campaign ledger (`ledger.py`), recursive dev-only yield scorecard & lead-only coarse exam conversion monitor (`recursive.py`), exact single-pass circular-block joint inference + simplex Kelly (`stats.py`), and `REGISTRATION.sha256` lock + causality/golden-trace parity (`registration.py`) |
 | **4. Positive-Allowlist Sandbox & Literature RAG** (`research/harness/scripts/`) | `sandbox.sh` (`bwrap` + `systemd-run` + `flock`) + `query_papers_ro.py` | Constructs a strict **positive-allowlist** filesystem namespace (never mounting host `/` or probing forbidden paths), exposing ONLY OS runtime, `.venv`, read-only repo code, the approved `<batch>/<stage>/`, `<stage>.duckdb` (plus optional `pmticks_<stage>` and frozen `execution_physics.v1`), the nominated writable `--pack`, and read-only `~/git/academic-papers/rag/academic.db` (`ACADEMIC_PAPERS_DB`); isolates network/PID (`--unshare-net --unshare-pid`), applies cgroup caps (`CPUQuota=400%`, `MemoryMax=8G`, `MemorySwapMax=0`) when available, and enforces `PM_HARNESS_MIN_DISK_GIB` (`>= 255 GiB`) / `PM_HARNESS_MIN_MEM_GIB` |
 
 ## Directory Layout
@@ -39,9 +39,14 @@ PYTHONPATH=research/harness/src python3 -B -m unittest discover -s research/harn
 CARGO_TARGET_DIR=/mnt/data/cargo-target/<worktree> cargo test --locked --manifest-path research/engine/Cargo.toml
 CARGO_TARGET_DIR=/mnt/data/cargo-target/<worktree> cargo run --locked --release --manifest-path research/engine/Cargo.toml -- --bench 5000000
 
-# Host coordinator frontier brief & reservation / completion commands
+# Host coordinator frontier brief, yield scorecard, governance & reservation / completion commands
+# (Set PM_RESEARCH_LEDGER to the continuing host campaign ledger across worktrees)
 PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --markdown
 PYTHONPATH=research/harness/src python3 -B -m pm_harness frontier --write /tmp/FRONTIER_BRIEF.md
+PYTHONPATH=research/harness/src python3 -B -m pm_harness scorecard --markdown
+PYTHONPATH=research/harness/src python3 -B -m pm_harness scorecard --write /tmp/RESEARCH_YIELD_SCORECARD.md
+# Lead-only, read-only coarse conversion monitor (exam ledger MUST reside outside repository root)
+PYTHONPATH=research/harness/src python3 -B -m pm_harness exam-brake --dev-ledger <dev_trials.jsonl> --exam-ledger <external_exam_ledger.jsonl> --markdown
 ```
 
 ### Sandboxed worker & market-data commands
